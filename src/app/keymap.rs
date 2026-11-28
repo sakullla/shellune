@@ -30,7 +30,16 @@ use crate::app::actions::{
     ToggleSidebar, ZoomPane,
 };
 
-gpui::actions!(shellune, [ToggleFocusMode]);
+gpui::actions!(
+    shellune,
+    [
+        ToggleFocusMode,
+        TerminalJumpBottom,
+        TerminalContextMenu,
+        TerminalToolsMenu,
+        TerminalFocusBlocks
+    ]
+);
 use crate::app::copy::Locale;
 use crate::app::nav::{Destination, Platform};
 use shellune_storage::{KeymapEntry, KeymapPreferences};
@@ -148,6 +157,9 @@ pub enum DefaultKey {
     PreviousTab,
     /// Jumping straight to tab `n`, one-based.
     TabJump(usize),
+    /// The platform's back-to-bottom shortcut: Ctrl+Shift+End on Windows and Linux,
+    /// ⌘↓ on macOS.
+    JumpBottom,
 }
 
 impl DefaultKey {
@@ -165,6 +177,10 @@ impl DefaultKey {
             Self::NextTab => vec![platform.tab_cycle_keystrokes().0.to_owned()],
             Self::PreviousTab => vec![platform.tab_cycle_keystrokes().1.to_owned()],
             Self::TabJump(number) => vec![format!("{}-{number}", platform.tab_jump_modifier())],
+            Self::JumpBottom => vec![match platform {
+                Platform::MacOs => "cmd-down".to_owned(),
+                Platform::Windows | Platform::Linux => "ctrl-shift-end".to_owned(),
+            }],
         }
     }
 }
@@ -543,6 +559,34 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_zh: "粘贴到终端",
         defaults: &[DefaultKey::Modifier("v")],
     },
+    ActionSpec {
+        id: "terminal.jump_bottom",
+        context: Context::Terminal,
+        name_en: "Jump to the bottom",
+        name_zh: "回到底部",
+        defaults: &[DefaultKey::JumpBottom],
+    },
+    ActionSpec {
+        id: "terminal.context_menu",
+        context: Context::Terminal,
+        name_en: "Open the context menu",
+        name_zh: "打开上下文菜单",
+        defaults: &[DefaultKey::Modifier("shift-m")],
+    },
+    ActionSpec {
+        id: "terminal.tools_menu",
+        context: Context::Terminal,
+        name_en: "Open the more menu",
+        name_zh: "打开更多菜单",
+        defaults: &[DefaultKey::Modifier("shift-.")],
+    },
+    ActionSpec {
+        id: "terminal.focus_blocks",
+        context: Context::Terminal,
+        name_en: "Focus the command blocks",
+        name_zh: "键盘进入命令块面板",
+        defaults: &[DefaultKey::Modifier("shift-b")],
+    },
 ];
 
 /// The catalogue entry with this identifier.
@@ -770,6 +814,8 @@ impl Keymap {
             return (defaults, None);
         }
         let mut keymap = defaults.clone();
+        let mut user_set: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
         for entry in entries {
             let Some(spec) = action(&entry.action) else {
                 return (defaults, Some(Problem::UnknownAction(entry.action.clone())));
@@ -793,6 +839,42 @@ impl Keymap {
                         return (defaults, Some(Problem::InvalidKeystroke(keystroke.clone())));
                     }
                 },
+            }
+            user_set.insert(spec.id);
+        }
+        // A binding the user chose is never sacrificed to a default they never asked
+        // for: when a catalogue addition takes a combination a saved binding already
+        // uses, the new action's default steps aside for exactly that combination
+        // instead of the whole saved set being thrown away. Two saved bindings that
+        // collide with each other are still a broken set and fall back whole (R5).
+        for _ in 0..ACTIONS.len() {
+            let Some(Problem::Conflict {
+                keystroke,
+                first,
+                second,
+            }) = keymap.first_conflict()
+            else {
+                return (keymap, None);
+            };
+            let first_user = user_set.contains(first);
+            let second_user = user_set.contains(second);
+            let default_owner = match (first_user, second_user) {
+                (true, false) => Some(second),
+                (false, true) => Some(first),
+                _ => None,
+            };
+            let Some(owner) = default_owner else {
+                return (
+                    defaults,
+                    Some(Problem::Conflict {
+                        keystroke,
+                        first,
+                        second,
+                    }),
+                );
+            };
+            if let Some(index) = index_of(owner) {
+                keymap.bindings[index].retain(|bound| bound != &keystroke);
             }
         }
         if let Some(conflict) = keymap.first_conflict() {
@@ -1081,6 +1163,10 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "terminal.search" => KeyBinding::new(keystroke, TerminalSearch, context),
         "terminal.copy" => KeyBinding::new(keystroke, TerminalCopy, context),
         "terminal.paste" => KeyBinding::new(keystroke, TerminalPaste, context),
+        "terminal.jump_bottom" => KeyBinding::new(keystroke, TerminalJumpBottom, context),
+        "terminal.context_menu" => KeyBinding::new(keystroke, TerminalContextMenu, context),
+        "terminal.tools_menu" => KeyBinding::new(keystroke, TerminalToolsMenu, context),
+        "terminal.focus_blocks" => KeyBinding::new(keystroke, TerminalFocusBlocks, context),
         // The catalogue and this match are kept in step by a test; an unknown
         // identifier would be a programming error, not a user's.
         other => unreachable!("no action is bound under {other}"),
@@ -1571,7 +1657,7 @@ mod tests {
         assert_eq!(by_key[0].id, "terminal.search");
 
         let in_terminal = keymap.matching("终端内", Locale::Chinese);
-        assert_eq!(in_terminal.len(), 3, "the three terminal actions");
+        assert_eq!(in_terminal.len(), 7, "the seven terminal actions");
 
         assert_eq!(
             keymap.matching("  ", Locale::English).len(),
@@ -1623,5 +1709,120 @@ mod tests {
             keystroke_label("alt-shift-f", Platform::MacOs),
             "\u{2325}\u{21e7}F"
         );
+    }
+
+    #[test]
+    fn the_terminal_menu_and_block_actions_are_in_the_catalogue_without_conflicts() {
+        // ADR-4: the four terminal actions of the keyboard path, each reachable
+        // through the bindings in force and none of them colliding with the rest.
+        for platform in PLATFORMS {
+            let keymap = Keymap::defaults(platform);
+            assert_eq!(
+                keymap.first_conflict(),
+                None,
+                "the defaults collide on {platform:?}"
+            );
+            for id in [
+                "terminal.jump_bottom",
+                "terminal.context_menu",
+                "terminal.tools_menu",
+                "terminal.focus_blocks",
+            ] {
+                let spec = action(id).unwrap_or_else(|| panic!("{id} is in the catalogue"));
+                assert_eq!(spec.context, Context::Terminal, "{id}");
+                assert!(
+                    !keymap.keystrokes(id).is_empty(),
+                    "{id} has a default on {platform:?}"
+                );
+            }
+        }
+        // Every catalogue entry, the new ones included, builds a GPUI binding: the
+        // unreachable arm of binding_for is proof enough, but the count says no entry
+        // silently dropped its keystrokes.
+        for platform in PLATFORMS {
+            let keymap = Keymap::defaults(platform);
+            let expected: usize = ACTIONS
+                .iter()
+                .map(|spec| spec.default_keystrokes(platform).len())
+                .sum();
+            assert_eq!(keymap.bindings().len(), expected, "{platform:?}");
+        }
+        for platform in [Platform::Windows, Platform::Linux] {
+            let keymap = Keymap::defaults(platform);
+            assert_eq!(
+                keymap.keystroke("terminal.jump_bottom"),
+                Some("ctrl-shift-end"),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.context_menu"),
+                Some("ctrl-shift-m"),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.tools_menu"),
+                Some("ctrl-shift-."),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.focus_blocks"),
+                Some("ctrl-shift-b"),
+                "{platform:?}"
+            );
+        }
+        let macos = Keymap::defaults(Platform::MacOs);
+        assert_eq!(macos.keystroke("terminal.jump_bottom"), Some("cmd-down"));
+        assert_eq!(
+            macos.keystroke("terminal.context_menu"),
+            Some("cmd-shift-m")
+        );
+    }
+
+    #[test]
+    fn a_saved_binding_that_collides_only_with_a_new_default_keeps_the_users_changes() {
+        // The user bound copy to Ctrl+Shift+M before the catalogue grew the context
+        // menu action. The new action's default steps aside; the user's choice and
+        // every other saved change survive (R5).
+        let saved = KeymapPreferences {
+            windows: vec![
+                KeymapEntry::new("terminal.copy", "terminal", Some("ctrl-shift-m".to_owned())),
+                KeymapEntry::new("palette.open", "shell", Some("ctrl-alt-p".to_owned())),
+            ],
+            macos: Vec::new(),
+            linux: Vec::new(),
+        };
+        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
+        assert_eq!(problem, None, "the set is applied, not thrown away");
+        assert_eq!(keymap.keystroke("terminal.copy"), Some("ctrl-shift-m"));
+        assert_eq!(keymap.keystroke("palette.open"), Some("ctrl-alt-p"));
+        assert!(
+            keymap.is_unbound("terminal.context_menu"),
+            "the new action's default steps aside for the saved binding"
+        );
+        assert_eq!(keymap.first_conflict(), None);
+        assert_eq!(
+            keymap.keystroke("terminal.search"),
+            Keymap::defaults(Platform::Windows).keystroke("terminal.search"),
+            "actions nobody touched keep their defaults"
+        );
+    }
+
+    #[test]
+    fn two_saved_bindings_that_collide_still_fall_back_together() {
+        let saved = KeymapPreferences {
+            windows: vec![
+                KeymapEntry::new("terminal.copy", "terminal", Some("ctrl-shift-m".to_owned())),
+                KeymapEntry::new(
+                    "terminal.context_menu",
+                    "terminal",
+                    Some("ctrl-shift-m".to_owned()),
+                ),
+            ],
+            macos: Vec::new(),
+            linux: Vec::new(),
+        };
+        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
+        assert_eq!(keymap, Keymap::defaults(Platform::Windows));
+        assert!(matches!(problem, Some(Problem::Conflict { .. })));
     }
 }

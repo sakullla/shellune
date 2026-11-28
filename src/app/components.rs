@@ -1598,6 +1598,24 @@ pub fn menu_entry(
     danger: bool,
     metrics: Metrics,
 ) -> gpui::Stateful<Div> {
+    menu_entry_selected(label, selector, icon, enabled, danger, false, metrics)
+}
+
+/// One command of a [`menu_card`] that can also be the keyboard's current row.
+///
+/// It is [`menu_entry`] with the keyboard selection drawn: an interactive fill and
+/// a bar at the row's leading edge, so the current row is read from a shape and not
+/// from colour alone (ADR-5). Callers that never move a keyboard cursor keep using
+/// [`menu_entry`], which is this with `selected` unset.
+pub fn menu_entry_selected(
+    label: impl Into<SharedString>,
+    selector: &'static str,
+    icon: Option<Icon>,
+    enabled: bool,
+    danger: bool,
+    selected: bool,
+    metrics: Metrics,
+) -> gpui::Stateful<Div> {
     let hover = theme::swatch(palette::SURFACE_HOVER);
     let color = if !enabled {
         theme::swatch(palette::TEXT_MUTED)
@@ -1607,6 +1625,8 @@ pub fn menu_entry(
         theme::swatch(palette::TEXT_PRIMARY)
     };
     let danger_hover = theme::swatch(palette::DANGER_TINT);
+    let accent = theme::swatch(palette::ACCENT);
+    let selected_fill = theme::swatch_over(palette::SURFACE_SELECTED, palette::RAISED);
     div()
         .id(selector)
         .debug_selector(move || selector.to_owned())
@@ -1621,9 +1641,25 @@ pub fn menu_entry(
         .rounded(px(radius::SMALL))
         .text_size(metrics.label_size())
         .text_color(color)
-        .when(enabled, |item| {
+        .when(enabled && !selected, |item| {
             let hover = if danger { danger_hover } else { hover };
             item.cursor_pointer().hover(move |style| style.bg(hover))
+        })
+        .when(selected, |item| {
+            item.cursor_pointer()
+                .bg(selected_fill)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(1.0))
+                        .top(px(4.0))
+                        .bottom(px(4.0))
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(accent)
+                        .debug_selector(move || format!("{selector}.selected")),
+                )
+                .hover(move |style| style.bg(selected_fill))
         })
         .children(icon.map(|icon| icons::icon(icon, metrics.small_icon_size(), color)))
         // The label takes the room, so a shortcut appended after it sits at the far end

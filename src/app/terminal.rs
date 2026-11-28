@@ -50,6 +50,9 @@ use crate::app::components;
 use crate::app::copy::Locale;
 use crate::app::glyphs;
 use crate::app::icons::Icon;
+use crate::app::keymap::{
+    TerminalContextMenu, TerminalFocusBlocks, TerminalJumpBottom, TerminalToolsMenu,
+};
 use crate::app::serial::{
     CloseReport, NewlineFormat, PortScan, SerialLink, SerialPane, SerialTarget, describe_for,
 };
@@ -218,7 +221,10 @@ impl MenuCloser {
     /// Closes the menu the command was chosen in.
     fn close(&self, pane: &mut TerminalPane, window: &mut Window, cx: &mut App) {
         match self {
-            Self::Own => pane.more_menu = None,
+            Self::Own => {
+                pane.more_menu = None;
+                pane.menu_cursor = None;
+            }
             Self::Window(close) => close(window, cx),
         }
     }
@@ -811,6 +817,18 @@ pub struct TerminalPane {
     menu: Option<gpui::Point<Pixels>>,
     /// Openable `http(s)://` URL under the pointer when the right-click menu opened.
     menu_link: Option<String>,
+    /// The keyboard cursor of the open menu, shared by the right-click menu and the
+    /// "more" menu (ADR-5): the row's index in the menu's row list, `None` when the
+    /// menu was opened with the pointer and no arrow key has been pressed yet.
+    menu_cursor: Option<usize>,
+    /// Scroll position of the right-click menu's card, so the cursor row can be
+    /// scrolled into view in a menu taller than its cap.
+    menu_scroll: gpui::ScrollHandle,
+    /// Scroll position of the "more" menu's card.
+    more_scroll: gpui::ScrollHandle,
+    /// Whether the command blocks panel holds the keyboard (ADR-6). Entered through
+    /// the `terminal.focus_blocks` action; Escape hands the keyboard back to the grid.
+    blocks_focused: bool,
     /// Openable `http(s)://` URL currently hovered while the primary modifier is held.
     hovered_link: Option<DetectedLink>,
     /// Whether the modifier that opens the hovered link is held, so a click opens it.
@@ -842,6 +860,10 @@ pub struct TerminalPane {
     /// search; Escape belongs to the find bar only while it holds the keyboard, and
     /// then it closes the bar and gives the terminal back (R1, R4).
     search_focused: bool,
+    /// The part of the find bar Tab has put the keyboard on (ADR-6). The query is
+    /// the part the bar opens on; the others are its controls, activated with
+    /// Enter or Space.
+    search_part: SearchPart,
     search_query: String,
     /// Byte offset of the editing caret inside [`Self::search_query`].
     search_cursor: usize,
@@ -952,6 +974,8 @@ pub struct TerminalShortcuts {
     pub split_right: Option<String>,
     /// Split pane down.
     pub split_down: Option<String>,
+    /// Jump back to the live output, `Ctrl+Shift+End` or `⌘↓` by default.
+    pub jump_bottom: Option<String>,
 }
 
 impl TerminalShortcuts {
@@ -964,6 +988,7 @@ impl TerminalShortcuts {
             paste: keymap.label("terminal.paste"),
             split_right: keymap.label("pane.split-right"),
             split_down: keymap.label("pane.split-down"),
+            jump_bottom: keymap.label("terminal.jump_bottom"),
         }
     }
 
@@ -1013,6 +1038,100 @@ struct PendingPaste {
     /// high-risk — but what happens after it differs: a paste is only typed, a command is
     /// typed and submitted.
     execute: bool,
+}
+
+/// One stop of the find bar's keyboard order (ADR-6).
+///
+/// Tab walks them in this order and Shift+Tab walks back; the clear control only
+/// exists while the query is not empty, so it is skipped then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchPart {
+    /// The query field; Enter steps to the next match, as it always has.
+    #[default]
+    Query,
+    /// The previous-match button.
+    Previous,
+    /// The next-match button.
+    Next,
+    /// The case switch.
+    Case,
+    /// The regex switch.
+    Regex,
+    /// The clear button, present only while the query holds text.
+    Clear,
+    /// The close button.
+    Close,
+}
+
+/// One row of a pane menu: a divider, a stated-not-pressed row, or a command (ADR-5).
+///
+/// The keyboard cursor indexes into the row list, so its position is also the child
+/// index the menu's scroll handle scrolls into view; rows that cannot be activated
+/// are skipped by every cursor move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuRow {
+    /// The hairline between groups.
+    Divider,
+    /// The grid size row of the tools menu: stated, never pressed.
+    Info,
+    /// A command row of the right-click menu, with whether it can be activated.
+    Context(ContextCommand, bool),
+    /// A command row of the tools menu, with whether it can be activated.
+    Tool(ToolCommand, bool),
+}
+
+/// A command of the right-click menu. The click and the keyboard activate the same
+/// command through the same function, so the two paths cannot diverge (ADR-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextCommand {
+    OpenLink,
+    CopyLink,
+    Copy,
+    Paste,
+    SelectAll,
+    Search,
+    JumpBottom,
+    Clear,
+    Snippets,
+    SplitRight,
+    SplitDown,
+    LogStop,
+    LogPlain,
+    LogRaw,
+}
+
+/// A command of the tools menu (the pane's own "more" menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCommand {
+    Mode,
+    Copy,
+    FontDecrease,
+    FontIncrease,
+    FontReset,
+}
+
+/// Moves a menu cursor by `delta` rows (sign is the direction), skipping rows that
+/// cannot be activated and wrapping at either end; `None` starts at the first or the
+/// last selectable row (ADR-5).
+fn step_menu_cursor(current: Option<usize>, selectable: &[bool], delta: isize) -> Option<usize> {
+    let len = selectable.len();
+    if len == 0 || !selectable.iter().any(|row| *row) {
+        return None;
+    }
+    let first = selectable.iter().position(|row| *row)?;
+    let last = selectable.iter().rposition(|row| *row)?;
+    let Some(start) = current.filter(|index| *index < len && selectable[*index]) else {
+        return Some(if delta < 0 { last } else { first });
+    };
+    let step = if delta < 0 { len - 1 } else { 1 };
+    let mut index = start;
+    for _ in 0..len {
+        index = (index + step) % len;
+        if selectable[index] {
+            return Some(index);
+        }
+    }
+    Some(start)
 }
 
 /// What the find bar says beside the query (R1).
@@ -1120,6 +1239,10 @@ impl TerminalPane {
             last_report_cell: None,
             menu: None,
             menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1143,6 +1266,7 @@ impl TerminalPane {
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
             search_focused: false,
+            search_part: SearchPart::Query,
             search_query: String::new(),
             search_cursor: 0,
             search_selection: None,
@@ -1229,6 +1353,10 @@ impl TerminalPane {
             last_report_cell: None,
             menu: None,
             menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1252,6 +1380,7 @@ impl TerminalPane {
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
             search_focused: false,
+            search_part: SearchPart::Query,
             search_query: String::new(),
             search_cursor: 0,
             search_selection: None,
@@ -1337,6 +1466,10 @@ impl TerminalPane {
             last_report_cell: None,
             menu: None,
             menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1360,6 +1493,7 @@ impl TerminalPane {
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
             search_focused: false,
+            search_part: SearchPart::Query,
             search_query: String::new(),
             search_cursor: 0,
             search_selection: None,
@@ -1536,6 +1670,10 @@ impl TerminalPane {
             last_report_cell: None,
             menu: None,
             menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1559,6 +1697,7 @@ impl TerminalPane {
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
             search_focused: false,
+            search_part: SearchPart::Query,
             search_query: String::new(),
             search_cursor: 0,
             search_selection: None,
@@ -1878,6 +2017,10 @@ impl TerminalPane {
             last_report_cell: None,
             menu: None,
             menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1901,6 +2044,7 @@ impl TerminalPane {
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
             search_focused: false,
+            search_part: SearchPart::Query,
             search_query: String::new(),
             search_cursor: 0,
             search_selection: None,
@@ -2991,14 +3135,42 @@ impl TerminalPane {
 
     /// Sends what a key press means, or scrolls for the view-only combinations.
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if (self.menu.is_some() || self.more_menu.is_some()) && event.keystroke.key == "escape" {
-            self.menu = None;
-            self.menu_link = None;
-            self.more_menu = None;
-            cx.notify();
+        // An open menu owns the keyboard (ADR-5): the arrows walk its cursor,
+        // Home/End jump, Enter or Space activate the row once, Escape closes the
+        // menu, and nothing - not even an unhandled key - is written to the shell
+        // behind it. A repeat of a held Enter or Space does not activate again;
+        // the arrows are free to repeat.
+        if self.menu.is_some() || self.more_menu.is_some() {
+            self.menu_key(event, window, cx);
+            cx.stop_propagation();
             return;
         }
         let keystroke = &event.keystroke;
+        // The physical menu key and Shift+F10 open the right-click menu at the cursor
+        // row, on the primary screen only: a full-screen program owns its keys, and
+        // there they reach it unchanged (ADR-4).
+        let menu_key_pressed = (keystroke.key == "menu"
+            && keystroke.modifiers.number_of_modifiers() == 0)
+            || (keystroke.key == "f10"
+                && keystroke.modifiers.shift
+                && keystroke.modifiers.number_of_modifiers() == 1);
+        if !self.alternate_screen() && menu_key_pressed {
+            self.open_context_menu_at_cursor(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // The command blocks panel, while it holds the keyboard, consumes every key:
+        // Escape steps back to the grid and nothing else may leak to the shell. The
+        // panel's own walk is the command-block task's; this mode only guarantees the
+        // keyboard has a defined, leak-free owner (ADR-6).
+        if self.blocks_focused {
+            if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
+                self.blocks_focused = false;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let modifiers = KeyModifiers {
             shift: keystroke.modifiers.shift,
             control: keystroke.modifiers.control,
@@ -3031,12 +3203,32 @@ impl TerminalPane {
             let secondary_only = ((modifiers.control && !modifiers.platform)
                 || (modifiers.platform && !modifiers.control))
                 && !modifiers.alt;
-            match keystroke.key.as_str() {
-                "escape" if plain => {
-                    self.close_search(window, cx);
-                    cx.stop_propagation();
-                    return;
+            // Escape closes the bar from any of its parts, one layer at a time (ADR-5).
+            if keystroke.key == "escape" && plain {
+                self.close_search(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            // Tab and Shift+Tab walk the bar's parts: the query, the two match
+            // arrows, the switches, the clear control while there is something to
+            // clear, and the close button (ADR-6).
+            if keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform
+            {
+                self.step_search_part(!modifiers.shift, cx);
+                cx.stop_propagation();
+                return;
+            }
+            // Away from the query the bar still owns every key: Enter or Space
+            // activate the part the keyboard is on, once per press, and nothing else
+            // edits the query or reaches the shell (R3).
+            if self.search_part != SearchPart::Query {
+                if matches!(keystroke.key.as_str(), "enter" | "space") && plain && !event.is_held {
+                    self.activate_search_part(window, cx);
                 }
+                cx.stop_propagation();
+                return;
+            }
+            match keystroke.key.as_str() {
                 "enter" if plain => {
                     if modifiers.shift {
                         self.previous_search_hit(cx);
@@ -3727,6 +3919,426 @@ impl TerminalPane {
         self.search_focused && self.search_open && !self.alternate_screen()
     }
 
+    /// The parts of the find bar in their Tab order; the clear control only exists
+    /// while the query holds text (ADR-6).
+    fn search_parts(&self) -> Vec<SearchPart> {
+        let mut parts = vec![
+            SearchPart::Query,
+            SearchPart::Previous,
+            SearchPart::Next,
+            SearchPart::Case,
+            SearchPart::Regex,
+        ];
+        if !self.search_query.is_empty() {
+            parts.push(SearchPart::Clear);
+        }
+        parts.push(SearchPart::Close);
+        parts
+    }
+
+    /// Walks the find bar's parts forwards, or backwards with Shift (ADR-6).
+    fn step_search_part(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let parts = self.search_parts();
+        let at = parts
+            .iter()
+            .position(|part| *part == self.search_part)
+            .unwrap_or(0);
+        let len = parts.len();
+        let next = if forward {
+            (at + 1) % len
+        } else {
+            (at + len - 1) % len
+        };
+        self.search_part = parts[next];
+        cx.notify();
+    }
+
+    /// Activates the part of the find bar the keyboard is on: the same action its
+    /// click runs (ADR-6).
+    fn activate_search_part(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.search_part {
+            SearchPart::Query => self.next_search_hit(cx),
+            SearchPart::Previous => self.previous_search_hit(cx),
+            SearchPart::Next => self.next_search_hit(cx),
+            SearchPart::Case => self.toggle_case_sensitive(cx),
+            SearchPart::Regex => self.toggle_regex(cx),
+            SearchPart::Clear => self.clear_search_query(window, cx),
+            SearchPart::Close => self.close_search(window, cx),
+        }
+    }
+
+    /// The rows of the right-click menu as it would be drawn now: entries and
+    /// dividers in order, each entry with whether it can be activated (ADR-5).
+    fn context_menu_rows(&self, cx: &mut Context<Self>) -> Vec<MenuRow> {
+        let can_copy = self.core.has_selection();
+        let can_search = self.can_search();
+        let can_clear = !self.alternate_screen();
+        let can_snippets = self.state.accepts_input();
+        let can_paste = if self.search_captures_keyboard() {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| !text.is_empty())
+        } else if !self.state.accepts_input() {
+            false
+        } else {
+            cx.read_from_clipboard().is_some_and(|item| {
+                if item.text().is_some_and(|text| !text.is_empty()) {
+                    return true;
+                }
+                !matches!(self.origin, PaneOrigin::Serial { .. })
+                    && item
+                        .into_entries()
+                        .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
+            })
+        };
+        let scrolled_back = !self.alternate_screen() && self.core.display_offset() > 0;
+        let mut rows = Vec::new();
+        if self.menu_link.is_some() {
+            rows.push(MenuRow::Context(ContextCommand::OpenLink, true));
+            rows.push(MenuRow::Context(ContextCommand::CopyLink, true));
+            rows.push(MenuRow::Divider);
+        }
+        rows.push(MenuRow::Context(ContextCommand::Copy, can_copy));
+        rows.push(MenuRow::Context(ContextCommand::Paste, can_paste));
+        rows.push(MenuRow::Context(ContextCommand::SelectAll, true));
+        rows.push(MenuRow::Divider);
+        rows.push(MenuRow::Context(ContextCommand::Search, can_search));
+        if scrolled_back {
+            rows.push(MenuRow::Context(ContextCommand::JumpBottom, true));
+        }
+        rows.push(MenuRow::Context(ContextCommand::Clear, can_clear));
+        rows.push(MenuRow::Divider);
+        rows.push(MenuRow::Context(ContextCommand::Snippets, can_snippets));
+        rows.push(MenuRow::Context(ContextCommand::SplitRight, true));
+        rows.push(MenuRow::Context(ContextCommand::SplitDown, true));
+        rows.push(MenuRow::Divider);
+        if self.log.is_some() {
+            rows.push(MenuRow::Context(ContextCommand::LogStop, true));
+        } else {
+            rows.push(MenuRow::Context(ContextCommand::LogPlain, true));
+            rows.push(MenuRow::Context(ContextCommand::LogRaw, true));
+        }
+        rows
+    }
+
+    /// The rows of the pane's own "more" menu: the grid size statement, the
+    /// commands and the divider, in the order they are drawn (ADR-5).
+    fn more_menu_rows(&self) -> Vec<MenuRow> {
+        let can_copy = self.core.has_selection();
+        let font_changed =
+            (self.font_size - shellune_terminal::DEFAULT_FONT_SIZE).abs() >= f32::EPSILON;
+        vec![
+            MenuRow::Info,
+            MenuRow::Tool(ToolCommand::Mode, true),
+            MenuRow::Tool(ToolCommand::Copy, can_copy),
+            MenuRow::Divider,
+            MenuRow::Tool(ToolCommand::FontDecrease, true),
+            MenuRow::Tool(ToolCommand::FontIncrease, true),
+            MenuRow::Tool(ToolCommand::FontReset, font_changed),
+        ]
+    }
+
+    /// Whether a row of the open menu can be activated, per row index.
+    fn open_menu_selectable(&self, cx: &mut Context<Self>) -> Vec<bool> {
+        let rows = if self.menu.is_some() {
+            self.context_menu_rows(cx)
+        } else {
+            self.more_menu_rows()
+        };
+        rows.iter()
+            .map(|row| match row {
+                MenuRow::Context(_, enabled) | MenuRow::Tool(_, enabled) => *enabled,
+                MenuRow::Divider | MenuRow::Info => false,
+            })
+            .collect()
+    }
+
+    /// One key while a menu is open (ADR-5). Every key is consumed by the caller;
+    /// this moves the cursor, activates or closes.
+    fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modified =
+            keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform;
+        if keystroke.key == "escape" && !modified {
+            self.close_menus(cx);
+            return;
+        }
+        if modified {
+            return;
+        }
+        let selectable = self.open_menu_selectable(cx);
+        let scroll = if self.menu.is_some() {
+            self.menu_scroll.clone()
+        } else {
+            self.more_scroll.clone()
+        };
+        match keystroke.key.as_str() {
+            "up" => {
+                self.menu_cursor = step_menu_cursor(self.menu_cursor, &selectable, -1);
+            }
+            "down" => {
+                self.menu_cursor = step_menu_cursor(self.menu_cursor, &selectable, 1);
+            }
+            "home" => {
+                self.menu_cursor = selectable.iter().position(|row| *row);
+            }
+            "end" => {
+                self.menu_cursor = selectable.iter().rposition(|row| *row);
+            }
+            "enter" | "space" => {
+                if event.is_held {
+                    return;
+                }
+                let Some(index) = self.menu_cursor else {
+                    return;
+                };
+                let rows = if self.menu.is_some() {
+                    self.context_menu_rows(cx)
+                } else {
+                    self.more_menu_rows()
+                };
+                match rows.get(index) {
+                    Some(MenuRow::Context(command, true)) => {
+                        let command = *command;
+                        self.run_context_command(command, window, cx);
+                    }
+                    Some(MenuRow::Tool(command, true)) => {
+                        let command = *command;
+                        self.run_tool_command(command, window, cx);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            _ => return,
+        }
+        if let Some(index) = self.menu_cursor {
+            scroll.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
+    /// Closes both menus of the pane; at most one is ever open, so one call is
+    /// enough whichever it is.
+    fn close_menus(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.menu_link = None;
+        self.more_menu = None;
+        self.menu_cursor = None;
+        cx.notify();
+    }
+
+    /// Runs a command of the right-click menu, from its click or from the keyboard:
+    /// one path, so the two cannot diverge (ADR-5).
+    fn run_context_command(
+        &mut self,
+        command: ContextCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            ContextCommand::OpenLink => {
+                if let Some(url) = self.menu_link.clone() {
+                    self.close_menus(cx);
+                    self.open_link(&url, cx);
+                }
+            }
+            ContextCommand::CopyLink => {
+                if let Some(url) = self.menu_link.clone() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    self.last_copy = Some(url);
+                    self.close_menus(cx);
+                }
+            }
+            ContextCommand::Copy => {
+                self.copy_selection(cx);
+                self.close_menus(cx);
+            }
+            ContextCommand::Paste => {
+                self.close_menus(cx);
+                self.paste(window, cx);
+            }
+            ContextCommand::SelectAll => {
+                self.core.select_all();
+                self.close_menus(cx);
+            }
+            ContextCommand::Search => {
+                self.close_menus(cx);
+                self.toggle_search(window, cx);
+            }
+            ContextCommand::JumpBottom => {
+                self.close_menus(cx);
+                self.reveal_input(cx);
+            }
+            ContextCommand::Clear => {
+                self.close_menus(cx);
+                self.clear_terminal_and_scrollback(cx);
+            }
+            ContextCommand::Snippets => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::OpenSnippets);
+            }
+            ContextCommand::SplitRight => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::Split(shellune_core::SplitAxis::LeftRight));
+            }
+            ContextCommand::SplitDown => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::Split(shellune_core::SplitAxis::TopBottom));
+            }
+            ContextCommand::LogStop => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::StopLog);
+            }
+            ContextCommand::LogPlain => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::StartLog(LogFormat::Plain));
+            }
+            ContextCommand::LogRaw => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::StartLog(LogFormat::Raw));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Runs a command of the tools menu, from its click or from the keyboard (ADR-5).
+    /// The font steps leave the menu open, as their clicks always have, so a size
+    /// can be stepped more than once.
+    fn run_tool_command(
+        &mut self,
+        command: ToolCommand,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            ToolCommand::Mode => {
+                self.more_menu = None;
+                self.menu_cursor = None;
+                self.set_presentation(
+                    if self.core.presentation() == TerminalMode::Integrated {
+                        TerminalMode::Classic
+                    } else {
+                        TerminalMode::Integrated
+                    },
+                    cx,
+                );
+            }
+            ToolCommand::Copy => {
+                self.more_menu = None;
+                self.menu_cursor = None;
+                self.copy_selection(cx);
+            }
+            ToolCommand::FontDecrease => self.step_font_size(false, cx),
+            ToolCommand::FontIncrease => self.step_font_size(true, cx),
+            ToolCommand::FontReset => self.set_font_size(shellune_terminal::DEFAULT_FONT_SIZE, cx),
+        }
+        cx.notify();
+    }
+
+    /// Opens the right-click menu at the cursor row, the way the keyboard opens it
+    /// (ADR-4): the first enabled command is preselected, so the arrows and Enter
+    /// have a defined row from the first frame.
+    fn open_context_menu_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(bounds) = self.viewport else {
+            return;
+        };
+        let cell = self.cell.sanitized();
+        let (row, column) = self
+            .core
+            .visible_cursor()
+            .map(|cursor| (cursor.row, cursor.column))
+            .unwrap_or((0, 0));
+        let position = point(
+            bounds.origin.x + px(column as f32 * cell.width),
+            bounds.origin.y + px((row + 1) as f32 * cell.height),
+        );
+        self.more_menu = None;
+        self.menu_link = None;
+        self.menu = Some(position);
+        let rows = self.context_menu_rows(cx);
+        self.menu_cursor = rows
+            .iter()
+            .position(|row| matches!(row, MenuRow::Context(_, true)));
+        cx.notify();
+    }
+
+    /// Opens the "more" menu from the keyboard at the bar's end, first enabled
+    /// command preselected (ADR-4).
+    fn open_tools_menu(&mut self, cx: &mut Context<Self>) {
+        if self.bar_has_slot.get() {
+            return;
+        }
+        let Some(bounds) = self.viewport else {
+            return;
+        };
+        self.menu = None;
+        self.menu_link = None;
+        self.more_menu = Some(point(bounds.right(), bounds.bottom()));
+        self.menu_cursor = self
+            .more_menu_rows()
+            .iter()
+            .position(|row| matches!(row, MenuRow::Tool(_, true)));
+        cx.notify();
+    }
+
+    /// Closes the pane's topmost floating layer, one at a time: a menu first, then
+    /// the command blocks' keyboard mode, then the find bar (ADR-5). Returns whether
+    /// anything was closed, so the window's Escape handling knows the key is spent
+    /// before it would close a banner or a toast underneath.
+    pub fn close_topmost_overlay(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.menu.is_some() || self.more_menu.is_some() {
+            self.close_menus(cx);
+            return true;
+        }
+        if self.blocks_focused {
+            self.blocks_focused = false;
+            cx.notify();
+            return true;
+        }
+        if self.search_open {
+            self.close_search(_window, cx);
+            return true;
+        }
+        false
+    }
+
+    /// The menu cursor's row, for tests that walk a menu by key.
+    #[cfg(test)]
+    #[must_use]
+    pub fn menu_cursor_for_test(&self) -> Option<usize> {
+        self.menu_cursor
+    }
+
+    /// Whether the right-click menu is open, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn menu_open_for_test(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// The find bar part the keyboard is on, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn search_part_for_test(&self) -> SearchPart {
+        self.search_part
+    }
+
+    /// Whether the command blocks panel holds the keyboard, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn blocks_focused_for_test(&self) -> bool {
+        self.blocks_focused
+    }
+
+    /// Puts the command blocks panel on the keyboard without the walk that leads
+    /// there, so the leak-free owner can be tested on a bare pane.
+    #[cfg(test)]
+    pub fn set_blocks_focused_for_test(&mut self, focused: bool, cx: &mut Context<Self>) {
+        self.blocks_focused = focused;
+        cx.notify();
+    }
+
     fn clamp_char_boundary(&self, index: usize) -> usize {
         let mut clamped = index.min(self.search_query.len());
         while clamped > 0 && !self.search_query.is_char_boundary(clamped) {
@@ -3871,6 +4483,7 @@ impl TerminalPane {
         self.search_selection = None;
         self.marked = None;
         self.search_focused = true;
+        self.search_part = SearchPart::Query;
         self.search_evicted = false;
         self.refresh_search(false);
         window.focus(&self.focus);
@@ -3886,6 +4499,7 @@ impl TerminalPane {
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
         self.search_focused = true;
+        self.search_part = SearchPart::Query;
         self.search_selection = None;
         self.search_evicted = false;
         let selected = if self.can_search() {
@@ -3933,6 +4547,7 @@ impl TerminalPane {
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
         self.search_focused = false;
+        self.search_part = SearchPart::Query;
         self.search_selection = None;
         self.marked = None;
         self.search_hits = Vec::new();
@@ -4529,6 +5144,8 @@ impl TerminalPane {
         self.search_selection = None;
         self.menu = None;
         self.menu_link = None;
+        self.menu_cursor = None;
+        self.blocks_focused = false;
         if event.click_count == 1
             && Self::link_modifier_active(&event.modifiers)
             && let Some(link) = self.hit_test_link(event.position)
@@ -4634,6 +5251,8 @@ impl TerminalPane {
         }
         self.menu_link = self.hit_test_link(event.position).map(|link| link.url);
         self.menu = Some(event.position);
+        self.menu_cursor = None;
+        self.more_menu = None;
         cx.notify();
     }
 
@@ -4938,296 +5557,158 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// The label, icon, hint and selector a right-click menu command draws with.
+    fn context_command_visual(
+        &self,
+        command: ContextCommand,
+    ) -> (&'static str, Icon, Option<String>, &'static str) {
+        let strings = self.locale.strings();
+        let ux = crate::app::copy::ux_for(self.locale);
+        match command {
+            ContextCommand::OpenLink => (
+                ux.terminal_open_link,
+                Icon::Globe,
+                None,
+                "terminal.menu.open_link",
+            ),
+            ContextCommand::CopyLink => (
+                ux.terminal_copy_link,
+                Icon::Copy,
+                None,
+                "terminal.menu.copy_link",
+            ),
+            ContextCommand::Copy => (
+                strings.field_copy,
+                Icon::Copy,
+                self.shortcuts.copy.clone(),
+                "terminal.menu.copy",
+            ),
+            ContextCommand::Paste => (
+                strings.field_paste,
+                Icon::Import,
+                self.shortcuts.paste.clone(),
+                "terminal.menu.paste",
+            ),
+            ContextCommand::SelectAll => (
+                ux.terminal_select_all,
+                Icon::Layers,
+                None,
+                "terminal.menu.select_all",
+            ),
+            ContextCommand::Search => (
+                strings.terminal_search,
+                Icon::Search,
+                self.shortcuts.search.clone(),
+                "terminal.menu.search",
+            ),
+            ContextCommand::JumpBottom => (
+                ux.terminal_jump_bottom_short,
+                Icon::ChevronDown,
+                self.shortcuts.jump_bottom.clone(),
+                "terminal.menu.jump_bottom",
+            ),
+            ContextCommand::Clear => (
+                ux.terminal_clear_scrollback,
+                Icon::Trash,
+                None,
+                "terminal.menu.clear",
+            ),
+            ContextCommand::Snippets => (
+                ux.terminal_snippets_menu,
+                Icon::Play,
+                None,
+                "terminal.menu.snippets",
+            ),
+            ContextCommand::SplitRight => (
+                strings.pane_split_right,
+                Icon::SplitRight,
+                self.shortcuts.split_right.clone(),
+                "terminal.menu.split_right",
+            ),
+            ContextCommand::SplitDown => (
+                strings.pane_split_down,
+                Icon::SplitDown,
+                self.shortcuts.split_down.clone(),
+                "terminal.menu.split_down",
+            ),
+            ContextCommand::LogStop => (
+                ux.terminal_log_stop,
+                Icon::Stop,
+                None,
+                "terminal.menu.log_stop",
+            ),
+            ContextCommand::LogPlain => (
+                ux.terminal_log_start_plain,
+                Icon::File,
+                None,
+                "terminal.menu.log_plain",
+            ),
+            ContextCommand::LogRaw => (
+                ux.terminal_log_start_raw,
+                Icon::File,
+                None,
+                "terminal.menu.log_raw",
+            ),
+        }
+    }
+
     /// The right-click menu: link actions, copy/paste, search, scrollback clear,
     /// snippets and pane splits.
+    ///
+    /// The rows come from the same list the keyboard walks, so what is drawn and
+    /// what the arrows can reach can never disagree, and a click and Enter run one
+    /// command path (ADR-5). The hint names the binding in force, like the tooltips
+    /// do: a rebound key, or an unbinding that handed the combination back to the
+    /// program, is described as it really is (R5).
     fn context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let position = self.menu?;
         let metrics = theme::metrics();
-        let strings = self.locale.strings();
         let viewport = window.viewport_size();
-        let can_copy = self.core.has_selection();
-        let can_search = self.can_search();
-        let can_clear = !self.alternate_screen();
-        let can_snippets = self.state.accepts_input();
-        let can_paste = if self.search_captures_keyboard() {
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .is_some_and(|text| !text.is_empty())
-        } else if !self.state.accepts_input() {
-            false
-        } else {
-            cx.read_from_clipboard().is_some_and(|item| {
-                if item.text().is_some_and(|text| !text.is_empty()) {
-                    return true;
-                }
-                !matches!(self.origin, PaneOrigin::Serial { .. })
-                    && item
-                        .into_entries()
-                        .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
-            })
-        };
-        // The hint names the binding in force, like the tooltips do: a rebound key, or
-        // an unbinding that handed the combination back to the program, is described as
-        // it really is (R5).
-        // The entries are the shared menu entry, so this menu is the same object as the
-        // tab's and the file view's (R6).
-        let item = |label: &'static str,
-                    icon: Icon,
-                    shortcut: &Option<String>,
-                    enabled: bool,
-                    id: &'static str| {
-            components::menu_entry(label, id, Some(icon), enabled, false, metrics).when_some(
-                shortcut.clone(),
-                |item, shortcut| {
-                    item.child(
-                        components::menu_shortcut(SharedString::from(shortcut), metrics)
-                            .debug_selector(move || format!("{id}.shortcut")),
-                    )
-                },
-            )
-        };
-        let ux = crate::app::copy::ux_for(self.locale);
-        let scrolled_back = !self.alternate_screen() && self.core.display_offset() > 0;
-        let menu = components::menu_card("terminal.menu", metrics)
+        let rows = self.context_menu_rows(cx);
+        let mut menu = components::menu_card("terminal.menu", metrics)
             .id("terminal.menu.scroll")
+            .track_scroll(&self.menu_scroll)
             .max_h(
                 (viewport.height - metrics.scale(spacing::LOOSE))
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
-            .overflow_y_scroll()
-            .when_some(self.menu_link.clone(), |menu, url| {
-                let open_url = url.clone();
-                let copy_url = url;
-                menu.child(
-                    item(
-                        ux.terminal_open_link,
-                        Icon::Globe,
-                        &None,
-                        true,
-                        "terminal.menu.open_link",
+            .overflow_y_scroll();
+        for (index, row) in rows.iter().enumerate() {
+            match *row {
+                MenuRow::Divider => {
+                    menu = menu.child(components::menu_divider(metrics));
+                }
+                MenuRow::Context(command, enabled) => {
+                    let (label, icon, shortcut, id) = self.context_command_visual(command);
+                    let selected = self.menu_cursor == Some(index);
+                    let entry = components::menu_entry_selected(
+                        label,
+                        id,
+                        Some(icon),
+                        enabled,
+                        false,
+                        selected,
+                        metrics,
                     )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        this.open_link(&open_url, cx);
-                    })),
-                )
-                .child(
-                    item(
-                        ux.terminal_copy_link,
-                        Icon::Copy,
-                        &None,
-                        true,
-                        "terminal.menu.copy_link",
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                        this.last_copy = Some(copy_url.clone());
-                        this.menu = None;
-                        this.menu_link = None;
-                        cx.notify();
-                    })),
-                )
-                .child(components::menu_divider(metrics))
-            })
-            .child(
-                item(
-                    strings.field_copy,
-                    Icon::Copy,
-                    &self.shortcuts.copy,
-                    can_copy,
-                    "terminal.menu.copy",
-                )
-                .when(can_copy, |item| {
-                    item.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.copy_selection(cx);
-                        this.menu = None;
-                        this.menu_link = None;
-                        cx.notify();
-                    }))
-                }),
-            )
-            .child(
-                item(
-                    strings.field_paste,
-                    Icon::Import,
-                    &self.shortcuts.paste,
-                    can_paste,
-                    "terminal.menu.paste",
-                )
-                .when(can_paste, |item| {
-                    item.on_click(cx.listener(|this, _event, window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        this.paste(window, cx);
-                        cx.notify();
-                    }))
-                }),
-            )
-            .child(
-                item(
-                    ux.terminal_select_all,
-                    Icon::Layers,
-                    &None,
-                    true,
-                    "terminal.menu.select_all",
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.core.select_all();
-                    this.menu = None;
-                    this.menu_link = None;
-                    cx.notify();
-                })),
-            )
-            .child(components::menu_divider(metrics))
-            .child(
-                item(
-                    strings.terminal_search,
-                    Icon::Search,
-                    &self.shortcuts.search,
-                    can_search,
-                    "terminal.menu.search",
-                )
-                .when(can_search, |item| {
-                    item.on_click(cx.listener(|this, _event, window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        this.toggle_search(window, cx);
-                    }))
-                }),
-            )
-            .when(scrolled_back, |menu| {
-                menu.child(
-                    item(
-                        ux.terminal_jump_bottom_short,
-                        Icon::ChevronDown,
-                        &None,
-                        true,
-                        "terminal.menu.jump_bottom",
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        this.reveal_input(cx);
-                    })),
-                )
-            })
-            .child(
-                item(
-                    ux.terminal_clear_scrollback,
-                    Icon::Trash,
-                    &None,
-                    can_clear,
-                    "terminal.menu.clear",
-                )
-                .when(can_clear, |item| {
-                    item.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        this.clear_terminal_and_scrollback(cx);
-                    }))
-                }),
-            )
-            .child(components::menu_divider(metrics))
-            .child(
-                item(
-                    ux.terminal_snippets_menu,
-                    Icon::Play,
-                    &None,
-                    can_snippets,
-                    "terminal.menu.snippets",
-                )
-                .when(can_snippets, |item| {
-                    item.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        cx.emit(PaneRequest::OpenSnippets);
-                        cx.notify();
-                    }))
-                }),
-            )
-            .child(
-                item(
-                    strings.pane_split_right,
-                    Icon::SplitRight,
-                    &self.shortcuts.split_right,
-                    true,
-                    "terminal.menu.split_right",
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.menu = None;
-                    this.menu_link = None;
-                    cx.emit(PaneRequest::Split(shellune_core::SplitAxis::LeftRight));
-                    cx.notify();
-                })),
-            )
-            .child(
-                item(
-                    strings.pane_split_down,
-                    Icon::SplitDown,
-                    &self.shortcuts.split_down,
-                    true,
-                    "terminal.menu.split_down",
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.menu = None;
-                    this.menu_link = None;
-                    cx.emit(PaneRequest::Split(shellune_core::SplitAxis::TopBottom));
-                    cx.notify();
-                })),
-            )
-            // Logging this terminal's output, the same three entries for a local, an
-            // SSH and a serial terminal (R3).
-            .child(components::menu_divider(metrics))
-            .when(self.log.is_some(), |menu| {
-                menu.child(
-                    item(
-                        ux.terminal_log_stop,
-                        Icon::Stop,
-                        &None,
-                        true,
-                        "terminal.menu.log_stop",
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        cx.emit(PaneRequest::StopLog);
-                        cx.notify();
-                    })),
-                )
-            })
-            .when(self.log.is_none(), |menu| {
-                menu.child(
-                    item(
-                        ux.terminal_log_start_plain,
-                        Icon::File,
-                        &None,
-                        true,
-                        "terminal.menu.log_plain",
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        cx.emit(PaneRequest::StartLog(LogFormat::Plain));
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    item(
-                        ux.terminal_log_start_raw,
-                        Icon::File,
-                        &None,
-                        true,
-                        "terminal.menu.log_raw",
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.menu = None;
-                        this.menu_link = None;
-                        cx.emit(PaneRequest::StartLog(LogFormat::Raw));
-                        cx.notify();
-                    })),
-                )
-            });
+                    .when_some(shortcut, |item, shortcut| {
+                        item.child(
+                            components::menu_shortcut(SharedString::from(shortcut), metrics)
+                                .debug_selector(move || format!("{id}.shortcut")),
+                        )
+                    });
+                    menu = menu.child(if enabled {
+                        entry
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.run_context_command(command, window, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        entry.into_any_element()
+                    });
+                }
+                MenuRow::Info | MenuRow::Tool(..) => {}
+            }
+        }
         Some(
             gpui::deferred(
                 gpui::anchored().position(gpui::Point::default()).child(
@@ -5244,6 +5725,7 @@ impl TerminalPane {
                                 .on_any_mouse_down(cx.listener(|this, _event, _window, cx| {
                                     this.menu = None;
                                     this.menu_link = None;
+                                    this.menu_cursor = None;
                                     cx.notify();
                                 })),
                         )
@@ -5954,6 +6436,8 @@ impl TerminalPane {
                             cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                                 cx.stop_propagation();
                                 this.menu = None;
+                                this.menu_link = None;
+                                this.menu_cursor = None;
                                 this.more_menu = if this.more_menu.is_some() {
                                     None
                                 } else {
@@ -6004,6 +6488,11 @@ impl TerminalPane {
         let integrated = self.core.presentation() == TerminalMode::Integrated;
         let font_changed =
             (self.font_size - shellune_terminal::DEFAULT_FONT_SIZE).abs() >= f32::EPSILON;
+        // The keyboard cursor only exists in the pane's own "more" menu: the entries
+        // the session's menu borrows draw no selection, because that menu's keys are
+        // not the pane's (ADR-5). Row indexes are the rows of `more_menu_rows`.
+        let own = matches!(closer, MenuCloser::Own);
+        let selected = |index: usize| own && self.menu_cursor == Some(index);
         // What an entry carries at its end: the value or the key it stands for.
         let hint = |entry: gpui::Stateful<gpui::Div>, text: String| {
             entry
@@ -6049,12 +6538,13 @@ impl TerminalPane {
         let close = closer.clone();
         entries.push(
             hint(
-                components::menu_entry(
+                components::menu_entry_selected(
                     strings.terminal_mode_blocks,
                     "terminal.more.mode",
                     Some(Icon::Layers),
                     true,
                     false,
+                    selected(1),
                     metrics,
                 ),
                 if integrated {
@@ -6064,26 +6554,31 @@ impl TerminalPane {
                 },
             )
             .on_click(cx.listener(move |this, _event, window, cx| {
-                close.close(this, window, cx);
-                this.set_presentation(
-                    if integrated {
-                        TerminalMode::Classic
-                    } else {
-                        TerminalMode::Integrated
-                    },
-                    cx,
-                );
-                cx.notify();
+                if own {
+                    this.run_tool_command(ToolCommand::Mode, window, cx);
+                } else {
+                    close.close(this, window, cx);
+                    this.set_presentation(
+                        if integrated {
+                            TerminalMode::Classic
+                        } else {
+                            TerminalMode::Integrated
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                }
             }))
             .into_any_element(),
         );
         let copy = hint(
-            components::menu_entry(
+            components::menu_entry_selected(
                 strings.terminal_copy,
                 "terminal.more.copy",
                 Some(Icon::Copy),
                 can_copy,
                 false,
+                selected(2),
                 metrics,
             ),
             self.shortcuts.copy.clone().unwrap_or_default(),
@@ -6091,21 +6586,26 @@ impl TerminalPane {
         let close = closer;
         entries.push(if can_copy {
             copy.on_click(cx.listener(move |this, _event, window, cx| {
-                close.close(this, window, cx);
-                this.copy_selection(cx);
-                cx.notify();
+                if own {
+                    this.run_tool_command(ToolCommand::Copy, window, cx);
+                } else {
+                    close.close(this, window, cx);
+                    this.copy_selection(cx);
+                    cx.notify();
+                }
             }))
             .into_any_element()
         } else {
             copy.into_any_element()
         });
         let reset = hint(
-            components::menu_entry(
+            components::menu_entry_selected(
                 self.font_reset_label(),
                 "terminal.more.font.reset",
                 None,
                 font_changed,
                 false,
+                selected(6),
                 metrics,
             ),
             format!("{}px", self.font_size),
@@ -6113,42 +6613,44 @@ impl TerminalPane {
         entries.push(components::menu_divider(metrics).into_any_element());
         entries.push(
             hint(
-                components::menu_entry(
+                components::menu_entry_selected(
                     strings.terminal_smaller,
                     "terminal.more.font.decrease",
                     Some(Icon::TextSize),
                     true,
                     false,
+                    selected(4),
                     metrics,
                 ),
                 "A\u{2212}".to_owned(),
             )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.step_font_size(false, cx);
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.run_tool_command(ToolCommand::FontDecrease, window, cx);
             }))
             .into_any_element(),
         );
         entries.push(
             hint(
-                components::menu_entry(
+                components::menu_entry_selected(
                     strings.terminal_larger,
                     "terminal.more.font.increase",
                     Some(Icon::TextSize),
                     true,
                     false,
+                    selected(5),
                     metrics,
                 ),
                 "A+".to_owned(),
             )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.step_font_size(true, cx);
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.run_tool_command(ToolCommand::FontIncrease, window, cx);
             }))
             .into_any_element(),
         );
         entries.push(if font_changed {
             reset
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.set_font_size(shellune_terminal::DEFAULT_FONT_SIZE, cx);
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.run_tool_command(ToolCommand::FontReset, window, cx);
                 }))
                 .into_any_element()
         } else {
@@ -6168,6 +6670,7 @@ impl TerminalPane {
         let viewport = window.viewport_size();
         let menu = components::menu_card("terminal.more.menu", metrics)
             .id("terminal.more.menu.scroll")
+            .track_scroll(&self.more_scroll)
             .max_w(viewport.width - metrics.scale(spacing::TIGHT) * 2.0)
             .max_h(
                 (viewport.height - metrics.scale(spacing::LOOSE))
@@ -6190,6 +6693,7 @@ impl TerminalPane {
                                 .occlude()
                                 .on_any_mouse_down(cx.listener(|this, _event, _window, cx| {
                                     this.more_menu = None;
+                                    this.menu_cursor = None;
                                     cx.notify();
                                 })),
                         )
@@ -6767,8 +7271,17 @@ impl TerminalPane {
         } else {
             bar_height
         };
+        let ringed = self.blocks_focused;
         let mut panel = div()
             .absolute()
+            .when(ringed, |panel| {
+                panel.shadow(vec![BoxShadow {
+                    color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.4).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(SEARCH_FOCUS_HALO),
+                }])
+            })
             .when(dodge_bottom, |panel| panel.top(px(0.0)).border_b_1())
             .when(!dodge_bottom, |panel| {
                 panel.bottom(bottom_inset).border_t_1()
@@ -6820,6 +7333,23 @@ impl TerminalPane {
         let strings = self.locale.strings();
         let ux = crate::app::copy::ux_for(self.locale);
         let focused = self.search_focused;
+        // The query field is the keyboard's part only until Tab moves on; its ring
+        // and caret follow the part, not the bar (ADR-6).
+        let query_active = focused && self.search_part == SearchPart::Query;
+        // The part Tab put the keyboard on is drawn with the focus ring, so the
+        // walk is visible on the control itself rather than only in the order (ADR-6).
+        let part_ring = |part: SearchPart| -> Vec<BoxShadow> {
+            if self.search_focused && self.search_part == part {
+                vec![BoxShadow {
+                    color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(SEARCH_FOCUS_HALO),
+                }]
+            } else {
+                Vec::new()
+            }
+        };
         let inline_marked = if self.search_captures_keyboard() {
             self.marked.as_deref().filter(|text| !text.is_empty())
         } else {
@@ -6960,7 +7490,7 @@ impl TerminalPane {
                         .debug_selector(|| "terminal.search.selection".to_owned())
                         .child(SharedString::from(sel_text.to_owned())),
                 )
-                .when(focused, |row| {
+                .when(query_active, |row| {
                     row.child(
                         div()
                             .flex_none()
@@ -7004,7 +7534,7 @@ impl TerminalPane {
                             .child(SharedString::from(marked.to_owned())),
                     )
                 })
-                .when(focused, |row| {
+                .when(query_active, |row| {
                     row.child(
                         div()
                             .flex_none()
@@ -7082,6 +7612,7 @@ impl TerminalPane {
                                 this.search_cursor = this.search_query.len();
                             }
                             this.search_focused = true;
+                            this.search_part = SearchPart::Query;
                             window.focus(&this.focus);
                             cx.notify();
                         }),
@@ -7100,12 +7631,12 @@ impl TerminalPane {
                     .rounded(px(radius::SMALL))
                     .bg(theme::swatch(shell_palette::SURFACE))
                     .border_1()
-                    .border_color(if focused {
+                    .border_color(if query_active {
                         accent
                     } else {
                         theme::swatch(shell_palette::BORDER_STRONG)
                     })
-                    .when(focused, |field| {
+                    .when(query_active, |field| {
                         field.shadow(vec![BoxShadow {
                             color: theme::faded(accent, 0.22).into(),
                             offset: point(px(0.0), px(0.0)),
@@ -7131,6 +7662,7 @@ impl TerminalPane {
                         field.child(
                             components::icon_only_button(Icon::Close, metrics)
                                 .size(metrics.hit_target())
+                                .shadow(part_ring(SearchPart::Clear))
                                 .id("terminal.search.clear")
                                 .debug_selector(|| "terminal.search.clear".to_owned())
                                 .tooltip(components::tooltip(ux.field_clear))
@@ -7186,6 +7718,7 @@ impl TerminalPane {
                 .items_center()
                 .child(
                     components::icon_only_button(Icon::ChevronUp, metrics)
+                        .shadow(part_ring(SearchPart::Previous))
                         .id("terminal.search.previous")
                         .debug_selector(|| "terminal.search.previous".to_owned())
                         .tooltip(components::tooltip(with_key(
@@ -7198,6 +7731,7 @@ impl TerminalPane {
                 )
                 .child(
                     components::icon_only_button(Icon::ChevronDown, metrics)
+                        .shadow(part_ring(SearchPart::Next))
                         .id("terminal.search.next")
                         .debug_selector(|| "terminal.search.next".to_owned())
                         .tooltip(components::tooltip(with_key(
@@ -7214,28 +7748,35 @@ impl TerminalPane {
                 .flex()
                 .flex_none()
                 .items_center()
-                .child(Self::search_switch(
-                    "Aa",
-                    with_key(strings.terminal_search_case, "Alt+C"),
-                    self.search_options.case_sensitive,
-                    metrics,
-                    "terminal.search.case",
-                    Self::toggle_case_sensitive,
-                    cx,
-                ))
-                .child(Self::search_switch(
-                    ".*",
-                    with_key(strings.terminal_search_regex, "Alt+R"),
-                    self.search_options.regex,
-                    metrics,
-                    "terminal.search.regex",
-                    Self::toggle_regex,
-                    cx,
-                )),
+                .child(
+                    Self::search_switch(
+                        "Aa",
+                        with_key(strings.terminal_search_case, "Alt+C"),
+                        self.search_options.case_sensitive,
+                        metrics,
+                        "terminal.search.case",
+                        Self::toggle_case_sensitive,
+                        cx,
+                    )
+                    .shadow(part_ring(SearchPart::Case)),
+                )
+                .child(
+                    Self::search_switch(
+                        ".*",
+                        with_key(strings.terminal_search_regex, "Alt+R"),
+                        self.search_options.regex,
+                        metrics,
+                        "terminal.search.regex",
+                        Self::toggle_regex,
+                        cx,
+                    )
+                    .shadow(part_ring(SearchPart::Regex)),
+                ),
         )
         .child(hint)
         .child(
             components::icon_only_button(Icon::Close, metrics)
+                .shadow(part_ring(SearchPart::Close))
                 .id("terminal.search.close")
                 .debug_selector(|| "terminal.search.close".to_owned())
                 .tooltip(components::tooltip(with_key(
@@ -7722,7 +8263,16 @@ impl TerminalPane {
                 metrics.small_icon_size(),
                 accent,
             ))
-            .child(SharedString::from(label));
+            .child(SharedString::from(label))
+            .when_some(self.shortcuts.jump_bottom.clone(), |pill, shortcut| {
+                pill.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                        .debug_selector(|| "terminal.scroll_bottom.shortcut".to_owned())
+                        .child(SharedString::from(shortcut)),
+                )
+            });
         Some(pill)
     }
 
@@ -7926,6 +8476,43 @@ impl TerminalPane {
                     return;
                 }
                 this.paste(window, cx);
+                cx.stop_propagation();
+            }))
+            // The keyboard path's own actions (ADR-4): they only change what the
+            // window draws - nothing here writes to the program - so a full-screen
+            // program, which owns its screen and its keys, is handed the combination
+            // instead.
+            .on_action(cx.listener(|this, _: &TerminalJumpBottom, _window, cx| {
+                if this.alternate_screen() {
+                    cx.propagate();
+                    return;
+                }
+                this.reveal_input(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalContextMenu, _window, cx| {
+                if this.alternate_screen() {
+                    cx.propagate();
+                    return;
+                }
+                this.open_context_menu_at_cursor(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalToolsMenu, _window, cx| {
+                if this.alternate_screen() || this.bar_has_slot.get() {
+                    cx.propagate();
+                    return;
+                }
+                this.open_tools_menu(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalFocusBlocks, _window, cx| {
+                if this.alternate_screen() || !this.core.shows_command_blocks() {
+                    cx.propagate();
+                    return;
+                }
+                this.blocks_focused = true;
+                cx.notify();
                 cx.stop_propagation();
             }))
     }

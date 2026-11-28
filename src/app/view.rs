@@ -16102,6 +16102,29 @@ impl ShelluneView {
     /// covering it. Escape runs this whether or not the terminal holds the keys: a
     /// menu is the shell's surface, and the program must not receive an Escape that
     /// was meant for it. With nothing floating the key goes on to the program.
+    /// Asks the visible terminal panes of the active session to close their topmost
+    /// layer, and says whether one did (ADR-5). At most one pane can hold the
+    /// keyboard, so at most one pane has a layer to close; the first one that does
+    /// ends the walk.
+    fn dismiss_pane_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.active else {
+            return false;
+        };
+        let panes: Vec<Entity<TerminalPane>> = self
+            .panes
+            .iter()
+            .filter(|open| open.tag.session == session)
+            .filter_map(|open| open.content.terminal().cloned())
+            .collect();
+        for pane in panes {
+            let dismissed = pane.update(cx, |pane, cx| pane.close_topmost_overlay(window, cx));
+            if dismissed {
+                return true;
+            }
+        }
+        false
+    }
+
     fn dismiss_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
@@ -24588,10 +24611,14 @@ impl Render for ShelluneView {
                 // Escape closes what floats above the terminal, whichever control has
                 // the keys: a menu or a dialog belongs to the shell, and the program
                 // in the terminal must not receive an Escape that was meant for it.
-                // With nothing floating the key goes on to the program, untouched.
+                // The active pane's own layers - its menus, its find bar, the command
+                // blocks panel - answer before the window's floating layers, one key
+                // one layer, and the window's modal dialogs have already answered
+                // above, so they keep their priority (ADR-5). With nothing floating
+                // the key goes on to the program, untouched.
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && this.dismiss_floating(window, cx)
+                    && (this.dismiss_pane_overlay(window, cx) || this.dismiss_floating(window, cx))
                 {
                     cx.stop_propagation();
                     return;

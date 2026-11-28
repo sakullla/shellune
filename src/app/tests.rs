@@ -56298,3 +56298,409 @@ async fn t2_focus_mode_desktop_top_exit_does_not_overlap_desktop_controls(cx: &m
         "clicking focus.mode.top.exit leaves focus mode on a live desktop session"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The terminal keyboard path (T3, ADR-4/ADR-5/ADR-6)
+// ---------------------------------------------------------------------------
+
+fn sent_bytes(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) -> Vec<u8> {
+    cx.update(|_window, app| pane.read(app).sent().to_vec())
+}
+
+fn held_key(cx: &mut VisualTestContext, key: &str) {
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).expect("a key"),
+        is_held: true,
+    });
+}
+
+#[gpui::test]
+async fn menu_keys_walk_the_cursor_skip_disabled_wrap_and_never_reach_the_shell(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("some output\r\n", cx);
+    // A clipboard with only an empty string keeps Paste disabled, so the walk over
+    // the disabled rows is deterministic.
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    let before = sent_bytes(&pane, cx);
+
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "Shift+F10 opens the context menu"
+    );
+    // Copy and Paste are disabled, Select All is the first enabled command.
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(2),
+        "opening by keyboard preselects the first enabled row"
+    );
+
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(4),
+        "Down skips the divider"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(2),
+        "Up skips the divider back"
+    );
+    cx.simulate_keystrokes("up");
+    let wrapped = cx.update(|_window, app| pane.read(app).menu_cursor_for_test());
+    assert!(
+        wrapped.unwrap_or(0) > 4,
+        "Up on the first row wraps to the last enabled row: {wrapped:?}"
+    );
+    cx.simulate_keystrokes("home");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(2),
+        "Home jumps to the first enabled row"
+    );
+    cx.simulate_keystrokes("end");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        wrapped,
+        "End jumps to the last enabled row"
+    );
+
+    // No key of the walk writes to the shell behind the menu.
+    cx.simulate_keystrokes("x");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "not even an unhandled key may leak to the shell while a menu is open"
+    );
+
+    // Enter on Select All activates once and closes the menu.
+    cx.simulate_keystrokes("home");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "Enter activates the row and closes the menu"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).selection_text_for_test().is_some()),
+        "Select All ran"
+    );
+    assert_eq!(sent_bytes(&pane, cx), before, "activating writes nothing");
+
+    // After the menu closes the keys are the shell's again.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("x");
+    let mut expected = before.clone();
+    expected.extend_from_slice(b"\x1bx");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        expected,
+        "after closing, Escape and letters reach the program"
+    );
+}
+
+#[gpui::test]
+async fn a_held_enter_does_not_repeat_a_menu_command_while_held_arrows_keep_moving(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("some output\r\n", cx);
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+
+    let tools_key = if cfg!(target_os = "macos") {
+        "cmd-shift-."
+    } else {
+        "ctrl-shift-."
+    };
+    cx.simulate_keystrokes(tools_key);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the more menu opens from its shortcut"
+    );
+    // First enabled row is the presentation switch; Down skips Copy (disabled) and
+    // the divider to land on the font step.
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(1)
+    );
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(4),
+        "Down skips the disabled Copy and the divider"
+    );
+
+    let size_before = cx.update(|_window, app| pane.read(app).font_size());
+    held_key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).font_size()),
+        size_before,
+        "a held Enter does not activate the row"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let size_after = cx.update(|_window, app| pane.read(app).font_size());
+    assert!(
+        size_after < size_before,
+        "one press activates once: the font stepped down exactly one step"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).font_size()) < size_after,
+        "a second press is a second activation, so the steppers stay open"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the font steps leave the menu open"
+    );
+
+    // The Escape that closes the menu is spent on it; the next letter is the shell's.
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("x");
+    let mut expected = before.clone();
+    expected.extend_from_slice(b"x");
+    assert_eq!(sent_bytes(&pane, cx), expected);
+}
+
+#[gpui::test]
+async fn the_find_bar_walks_its_parts_activates_them_and_leaks_nothing(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with(&lines_with_needles(), cx);
+    click(cx, "terminal.search");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    let before = sent_bytes(&pane, cx);
+    use crate::app::terminal::SearchPart;
+
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Query,
+        "opening the bar starts on the query"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Previous,
+        "Tab walks to the previous arrow"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Next
+    );
+
+    // Enter on the Next arrow steps the match, as Enter on the query does.
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 4
+        }
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 2,
+            total: 4
+        },
+        "Enter activates the part the keyboard is on"
+    );
+
+    // Away from the query, typing is spent on the bar: the query keeps its text and
+    // the shell receives nothing.
+    cx.simulate_keystrokes("x");
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(
+        search_state_of(&pane, cx).query,
+        "needle",
+        "away from the query no key edits it"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "and nothing reaches the shell"
+    );
+
+    // Space on the case switch toggles it.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Case
+    );
+    cx.simulate_keystrokes("space");
+    assert!(
+        search_state_of(&pane, cx).case_sensitive,
+        "Space activates the switch"
+    );
+
+    // Shift+Tab walks backwards, and the walk wraps.
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Next
+    );
+    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Query,
+        "Shift+Tab walks backwards over the arrows to the query"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_part_for_test()),
+        SearchPart::Close,
+        "Shift+Tab from the query wraps to the close button"
+    );
+
+    // Enter on close closes the bar; the keys are the shell's again.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        !search_state_of(&pane, cx).open,
+        "activating the close button closes the bar"
+    );
+    cx.simulate_keystrokes("x");
+    let mut expected = before.clone();
+    expected.extend_from_slice(b"x");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        expected,
+        "after the bar closes, typing reaches the program"
+    );
+}
+
+#[gpui::test]
+async fn escape_closes_only_the_topmost_layer_one_key_at_a_time(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with(&lines_with_needles(), cx);
+    click(cx, "terminal.search");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+
+    // The menu above the bar: the first Escape closes only the menu.
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).menu_open_for_test()));
+    let before = sent_bytes(&pane, cx);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "the first Escape closes the menu"
+    );
+    assert!(
+        search_state_of(&pane, cx).open,
+        "and leaves the find bar open"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !search_state_of(&pane, cx).open,
+        "the second Escape closes the find bar"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "neither Escape reached the shell"
+    );
+    cx.simulate_keystrokes("escape");
+    let mut expected = before;
+    expected.extend_from_slice(b"\x1b");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        expected,
+        "with nothing floating, Escape is the program's"
+    );
+}
+
+#[gpui::test]
+async fn jump_to_bottom_key_returns_to_live_output_and_the_pill_shows_the_binding(
+    cx: &mut TestAppContext,
+) {
+    let mut initial = String::new();
+    for line in 0..45 {
+        initial.push_str(&format!("history-line-{line}\r\n"));
+    }
+    initial.push_str("live-bottom-prompt");
+    let (pane, cx) = pane_with(&initial, cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+
+    let center = bounds_of(cx, "terminal.row.0").center();
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    cx.simulate_event(ScrollWheelEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(5.0 * cell.height))),
+        touch_phase: gpui::TouchPhase::Started,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).display_offset()) > 0);
+    assert!(
+        cx.debug_bounds("terminal.scroll_bottom.shortcut").is_some(),
+        "the pill states the current binding"
+    );
+
+    let before = sent_bytes(&pane, cx);
+    let jump_key = if cfg!(target_os = "macos") {
+        "cmd-down"
+    } else {
+        "ctrl-shift-end"
+    };
+    cx.simulate_keystrokes(jump_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).display_offset()),
+        0,
+        "the jump-to-bottom key returns to live output"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "and writes nothing to the shell"
+    );
+}
+
+#[gpui::test]
+async fn the_blocks_keyboard_mode_consumes_every_key_until_escape(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("some output\r\n", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(true, cx));
+    });
+    cx.run_until_parked();
+    let before = sent_bytes(&pane, cx);
+
+    cx.simulate_keystrokes("x");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "while the panel holds the keyboard nothing leaks to the shell"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "and the panel keeps the keyboard"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "Escape hands the keyboard back to the grid"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "and even that Escape is not the shell's"
+    );
+}
