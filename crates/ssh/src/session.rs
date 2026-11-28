@@ -50,6 +50,15 @@ use crate::x11::{self, X11Gate, X11Notice, X11Status};
 /// the same over SSH.
 pub const TERM_VALUE: &str = "xterm-256color";
 
+/// The longest a close waits for the connection worker to confirm its end (R7).
+///
+/// The worker abandons a stalled socket a quarter of a second after the close is
+/// signalled, so a healthy confirmation arrives well inside a second. A worker
+/// that outlives the bound is stuck underneath the system, not busy: the session
+/// is disconnected locally either way, and the close says what it could not
+/// confirm instead of vanishing silently.
+const CLOSE_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The deadline the default connection policy uses for the machine part of an attempt.
 ///
 /// It is a deadline for work no one has to think about: dialling, the key exchange
@@ -368,6 +377,13 @@ pub struct RemoteSession {
     events: crate::output::Receiver<RemoteEvent>,
     size: PtySize,
     closed: bool,
+    /// The connection thread, kept so the close can wait for its goodbye instead
+    /// of firing into the dark (R7).
+    worker: Option<thread::JoinHandle<()>>,
+    /// Who the session was to, in the form error messages use: user@host:port.
+    target: String,
+    /// What the close could not confirm, in the order it happened (R7).
+    close_notes: Vec<String>,
     /// The browsable side of this connection, until a file view takes it.
     files: Option<FileLink>,
     /// The transfer side of this connection, until the window takes it.
@@ -416,7 +432,8 @@ impl RemoteSession {
         let failure_sender = events.clone();
         let stop = crate::transport::Cancel::new();
         let worker_stop = stop.clone();
-        thread::Builder::new()
+        let target = request.target();
+        let worker = thread::Builder::new()
             .name("shellune-ssh".to_owned())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -468,6 +485,9 @@ impl RemoteSession {
             events: event_rx,
             size,
             closed: false,
+            worker: Some(worker),
+            target,
+            close_notes: Vec::new(),
             files: Some(FileLink::new(file_requests, file_response_rx)),
             transfers: Some(TransferLink::new(transfer_commands, transfer_event_rx)),
             forwards: Some(forward_link),
@@ -598,6 +618,45 @@ impl RemoteSession {
         // give any more, and the failure it eventually reports is a timeout for a
         // server that answered at once.
         let _ = self.cancelled.send(());
+        // The close is not a fire into the dark: the worker answers it by ending,
+        // because ending is what its orderly disconnect finishes with. The wait is
+        // bounded - the worker itself abandons a stalled socket after a quarter of
+        // a second, so a healthy answer is fast - and a worker that outlives the
+        // bound leaves the session disconnected locally either way, with a note
+        // that names the target instead of vanishing silently (R7).
+        if let Some(worker) = self.worker.take() {
+            let deadline = std::time::Instant::now() + CLOSE_ACK_TIMEOUT;
+            loop {
+                if worker.is_finished() {
+                    if worker.join().is_err() {
+                        self.close_notes.push(format!(
+                            "the connection to {} ended in a panic while it closed",
+                            self.target
+                        ));
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    self.close_notes.push(format!(
+                        "the connection to {} did not confirm its close within {} ms; the session is disconnected locally but the worker may still be finishing",
+                        self.target,
+                        CLOSE_ACK_TIMEOUT.as_millis()
+                    ));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// What the close could not confirm, in the order it happened (R7).
+    ///
+    /// Empty means the worker ended inside the bound: the disconnect ran its
+    /// course. Anything else - a worker that outlived the bound, one that panicked -
+    /// is written here rather than hidden behind a close that looks clean.
+    #[must_use]
+    pub fn close_notes(&self) -> &[String] {
+        &self.close_notes
     }
 
     /// Whether [RemoteSession::close] was called.
@@ -1549,6 +1608,12 @@ impl ScriptedSession {
                 events: event_rx,
                 size: PtySize::default(),
                 closed: false,
+                // A scripted session has no server, so there is no worker whose
+                // goodbye the close could wait for: nothing is dialled, nothing is
+                // disconnected, and the close has nothing to confirm.
+                worker: None,
+                target: "scripted".to_owned(),
+                close_notes: Vec::new(),
                 // A scripted session has no server, so it has no browsable side and no
                 // transfer side: the window's tests supply those answers themselves.
                 files: None,
@@ -1726,6 +1791,53 @@ mod tests {
             session.commands.is_closed(),
             "worker must stop during SSH banner wait"
         );
+    }
+
+    #[test]
+    fn a_close_is_confirmed_by_the_worker_inside_the_bound() {
+        // The worker never confirms anything it does not finish: closing a session
+        // whose handshake is stuck against a silent socket still ends inside the
+        // ack bound, because the worker itself abandons the stalled socket, and
+        // the close carries no note - the disconnect ran its course (R7).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let request = ConnectRequest::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            "test",
+            AuthMethod::password("unused"),
+            PtySize::default(),
+            KnownHostKey::Unknown,
+        )
+        .with_connection_policy(
+            ConnectionPolicy::default().with_connect_timeout(Duration::from_secs(60)),
+        );
+        let mut session = RemoteSession::connect(request);
+        let started = std::time::Instant::now();
+        let _peer = loop {
+            if let Ok((peer, _)) = listener.accept() {
+                break peer;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        };
+
+        let closing = std::time::Instant::now();
+        session.close();
+
+        assert!(
+            closing.elapsed() < Duration::from_secs(3),
+            "the close itself is bounded, it took {:?}",
+            closing.elapsed()
+        );
+        assert!(
+            session.close_notes().is_empty(),
+            "a worker that answered inside the bound leaves nothing unsaid: {:?}",
+            session.close_notes()
+        );
+        // Closing again changes nothing the first close already changed.
+        session.close();
+        assert!(session.close_notes().is_empty());
     }
 
     #[test]

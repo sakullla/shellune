@@ -42,6 +42,15 @@ use crate::transfer::{self, TransferLink};
 use crate::transport::{self, Cancel, IoStream, ProxyProcess};
 use crate::x11::{self, X11Gate, X11Notice, X11Status};
 
+/// The longest a close waits for the chain worker to confirm its end (R7).
+///
+/// The worker gives an orderly disconnect one second of grace after the close is
+/// signalled, so a healthy answer arrives inside a second and a half. A worker
+/// that outlives the bound is stuck underneath the system, not busy: the chain is
+/// disconnected locally either way, and the close says what it could not confirm
+/// instead of vanishing silently.
+const CHAIN_CLOSE_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Credentials and the stored trust decision for one hop.
 ///
 /// The password or passphrase stays inside [`AuthMethod`] and is moved into the
@@ -219,6 +228,13 @@ pub struct ChainSession {
     cancel: Cancel,
     size: PtySize,
     closed: bool,
+    /// The chain thread, kept so the close can wait for its goodbye instead of
+    /// firing into the dark (R7).
+    worker: Option<thread::JoinHandle<()>>,
+    /// Who the chain was to, in the form error messages use: user@host:port.
+    target: String,
+    /// What the close could not confirm, in the order it happened (R7).
+    close_notes: Vec<String>,
     files: Option<FileLink>,
     transfers: Option<TransferLink>,
     forwards: Option<ForwardLink>,
@@ -272,7 +288,13 @@ impl ChainSession {
         };
 
         let worker_cancel = cancel.clone();
-        thread::Builder::new()
+        let target = request
+            .hosts
+            .iter()
+            .find(|host| host.id() == request.target)
+            .map(|host| format!("{}@{}:{}", host.user(), host.address(), host.port().get()))
+            .unwrap_or_else(|| "the chain target".to_owned());
+        let worker = thread::Builder::new()
             .name("shellune-ssh-chain".to_owned())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -319,6 +341,9 @@ impl ChainSession {
             cancel,
             size,
             closed: false,
+            worker: Some(worker),
+            target,
+            close_notes: Vec::new(),
             files: Some(FileLink::new(file_requests, file_response_rx)),
             transfers: Some(TransferLink::new(transfer_commands, transfer_event_rx)),
             forwards: Some(forward_link),
@@ -448,6 +473,44 @@ impl ChainSession {
         self.trust.close();
         self.proxy.close();
         let _ = self.commands.send(Command::Close);
+        // The worker answers the close by ending: its own one-second grace for an
+        // orderly disconnect bounds a healthy answer, so a worker that outlives
+        // the bound underneath it is stuck, not busy. The chain is disconnected
+        // locally either way; what must not vanish is the fact that the goodbye
+        // was never confirmed, and the note names the target (R7).
+        if let Some(worker) = self.worker.take() {
+            let deadline = std::time::Instant::now() + CHAIN_CLOSE_ACK_TIMEOUT;
+            loop {
+                if worker.is_finished() {
+                    if worker.join().is_err() {
+                        self.close_notes.push(format!(
+                            "the chained connection to {} ended in a panic while it closed",
+                            self.target
+                        ));
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    self.close_notes.push(format!(
+                        "the chained connection to {} did not confirm its close within {} ms; the session is disconnected locally but the worker may still be finishing",
+                        self.target,
+                        CHAIN_CLOSE_ACK_TIMEOUT.as_millis()
+                    ));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// What the close could not confirm, in the order it happened (R7).
+    ///
+    /// Empty means the worker ended inside the bound: every hop's disconnect ran
+    /// its course. Anything else is written here rather than hidden behind a
+    /// close that looks clean.
+    #[must_use]
+    pub fn close_notes(&self) -> &[String] {
+        &self.close_notes
     }
 
     /// Whether [`ChainSession::close`] was called.
