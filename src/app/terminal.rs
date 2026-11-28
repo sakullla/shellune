@@ -1654,7 +1654,7 @@ impl TerminalPane {
     /// the moment the pane is dropped - a tab that disappears with the reason still
     /// inside it says nothing to anyone (R7, R21).
     pub fn close(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
-        self.protocol_writes.clear();
+        self.discard_protocol_writes();
         // A paste or saved command still waiting for an answer goes with the source:
         // the flag the window's dialog reads is cleared here, so a confirm after the
         // close finds nothing to write and cannot send bytes into a closed session
@@ -1706,6 +1706,13 @@ impl TerminalPane {
     /// The pane stays exactly as it is - it still names the device and the failure - and
     /// the sentence about what remained is the one a close states.
     pub fn release_serial(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
+        self.serial.as_ref()?;
+        // Protocol answers belong to the link that was open when their queries were
+        // read. Releasing the port ends that link even when the tab stays behind for
+        // a reconnect, so neither the bytes nor their retry may cross into the next
+        // session. This runs before matching the source: a link may already be gone
+        // while its refused answer is still queued.
+        self.discard_protocol_writes();
         let Some(PaneSource::Serial(link)) = self.source.as_mut() else {
             return None;
         };
@@ -2591,7 +2598,7 @@ impl TerminalPane {
                 self.state.accepts_input()
             }
             SourceEvent::Exited(report) => {
-                self.protocol_writes.clear();
+                self.discard_protocol_writes();
                 // A paste still waiting for its answer can never be written now:
                 // confirming it would send bytes to a process that is gone, so the
                 // question ends with the session that asked it (R7).
@@ -2600,7 +2607,7 @@ impl TerminalPane {
                 false
             }
             SourceEvent::Lost(reason) => {
-                self.protocol_writes.clear();
+                self.discard_protocol_writes();
                 // The session did start; what failed is reading it. Saying it "could
                 // not be started" would send the user to fix a launch that worked, so
                 // the pane states the loss as a loss (R17). The waiting paste ends
@@ -2783,6 +2790,15 @@ impl TerminalPane {
         self.attention
     }
 
+    /// Drops protocol answers whose session has ended, together with their retry.
+    ///
+    /// Dropping the task cancels the wake-up rather than leaving a timer whose only
+    /// effect would be to inspect a queue for a dead source.
+    fn discard_protocol_writes(&mut self) {
+        self.protocol_writes.clear();
+        self.protocol_retry = None;
+    }
+
     /// Writes every pending protocol answer that the session can now take.
     ///
     /// Each queued batch is either accepted whole or left whole. The front batch is
@@ -2918,7 +2934,7 @@ impl TerminalPane {
                     // and the channel is gone, which is a loss and not a launch failure.
                     let failure = self.origin.lost_failure(error);
                     self.state = PaneState::Lost(failure);
-                    self.protocol_writes.clear();
+                    self.discard_protocol_writes();
                     cx.notify();
                     return false;
                 }
@@ -9074,6 +9090,66 @@ mod protocol_response_tests {
         assert_eq!(
             String::from_utf8_lossy(&sent),
             "\x1b]11;rgb:0e0e/1010/1414\x07"
+        );
+    }
+
+    #[cfg(test)]
+    fn scripted_serial_link() -> SerialLink {
+        let port =
+            shellune_serial::testing::fake("COM3", shellune_serial::testing::FakeSpec::new());
+        SerialLink::holding(shellune_serial::testing::session_over(
+            port,
+            shellune_serial::SerialConfig::default(),
+        ))
+    }
+
+    #[gpui::test]
+    fn a_serial_reconnect_does_not_receive_the_old_sessions_pending_colour_answer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let pane = cx.new(|cx| {
+            TerminalPane::start_serial_with(
+                scripted_serial_link(),
+                "COM3",
+                "115200 8N1, none flow control",
+                false,
+                EventTag::new(shellune_core::SessionId::new(), 0),
+                GridSize::new(80, 24),
+                shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
+                Locale::English,
+                cx,
+            )
+        });
+        pane.update(cx, |pane, cx| {
+            pane.reject_next_writes_for_test(1);
+            pane.feed_for_test(b"\x1b]10;?\x07", cx);
+            assert!(pane.protocol_writes_pending_for_test());
+
+            pane.disconnect_serial(cx);
+            assert!(
+                !pane.protocol_writes_pending_for_test(),
+                "the old link's unanswered query dies with that link"
+            );
+
+            pane.reconnect_serial_with("COM3", Ok(scripted_serial_link()), cx);
+            pane.flush_protocol_writes_for_test(cx);
+            assert!(
+                pane.sent().is_empty(),
+                "nothing from the old session is queued onto the new link"
+            );
+
+            pane.feed_for_test(b"\x1b]11;?\x07", cx);
+            pane.flush_protocol_writes_for_test(cx);
+        });
+        let sent = cx.update(|app| pane.read(app).sent().to_vec());
+        assert_eq!(
+            String::from_utf8_lossy(&sent),
+            "\x1b]11;rgb:0e0e/1010/1414\x07"
+        );
+        assert!(
+            !sent.windows(4).any(|part| part == b"\x1b]10"),
+            "the old session's foreground answer never reaches the reconnected link"
         );
     }
 
