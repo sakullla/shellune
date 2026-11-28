@@ -17,6 +17,7 @@
 //! * a snapshot is a faithful picture of the grid: hidden cells stay hidden, wide
 //!   characters occupy two columns, and a selection is reported per cell.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -391,18 +392,87 @@ pub struct LineAnchor {
     column: usize,
     /// The resize epoch the anchor was taken in. While it is still current,
     /// `stable` is read as it is; after a resize that moved rows, the anchor is
-    /// read through `origin` instead (see [`Reflow`]).
+    /// read through its logical line instead (see [`LineTable`]).
     epoch: u64,
-    /// The same row in the coordinates of the terminal's reflow origin: the grid
-    /// as it stood at the last clear, which every later resize is composed onto.
-    origin: i64,
-    /// The cell column of the row's first cell in origin coordinates, so a row
-    /// inside a re-wrapped line maps back to the row it was taken on.
-    origin_cell: usize,
+    /// The logical line the row belongs to, named as the terminal names it.
+    line: LineKey,
+    /// The row's first cell, counted from the line's first cell, so a row
+    /// inside a re-wrapped line still finds its cells.
+    cell: usize,
 }
 
-/// Where the rows of the primary grid went: in one resize, or composed over every
-/// resize since the reflow origin.
+/// A logical line as anchors name it: the epoch it was first named in and the
+/// stable line it started on in that epoch.
+///
+/// Within one epoch a line's start does not move: output only scrolls rows,
+/// which keeps their stable lines, and a line only grows at its end. The start
+/// of a line whose first rows rotated out is still its old row, below the
+/// oldest kept one ([`TerminalCore::top_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LineKey {
+    epoch: u64,
+    start: i64,
+}
+
+/// Where a logical line of the primary grid at the last resize is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedLine {
+    /// Stable line of the row that holds cell `skip` of the line at column 0:
+    /// the line's first row at the last resize. Rows rotated out since may
+    /// leave it below the oldest kept row.
+    first: i64,
+    /// Rows the line took at the last resize.
+    rows: i64,
+    /// Width of those rows.
+    cols: usize,
+    /// Cells at the start of the line that left the scrollback before or in a
+    /// resize; the rows from `first` hold the line from this cell on.
+    skip: usize,
+}
+
+/// Every logical line of the primary grid at the last resize, by the key its
+/// anchors hold.
+///
+/// The table is rebuilt at each resize from the lines of the grid before it:
+/// each line keeps the key it already had, or is named by the epoch that ends
+/// and its start then, and is carried to the line it became after the resize.
+/// Lines the resize did not keep are dropped, so the table holds at most one
+/// entry per line of the grid after the resize, and so never more than the
+/// rows the grid keeps. A line written after the last resize
+/// has no entry: its anchors are still in the current epoch and read their
+/// stable line as it is.
+#[derive(Debug, Default)]
+struct LineTable {
+    lines: HashMap<LineKey, TrackedLine>,
+    /// The key of the line whose `first` row this is.
+    by_first: HashMap<i64, LineKey>,
+}
+
+impl LineTable {
+    /// The key and the first cell of row `stable` of the line starting at
+    /// `start`: an entry when the line was there at the last resize, otherwise
+    /// a key of the current epoch at `cols` columns.
+    fn name(&self, start: i64, stable: i64, epoch: u64, cols: usize) -> (LineKey, usize) {
+        let rows_in = |from: i64| usize::try_from(stable - from).unwrap_or(0);
+        if let Some(&key) = self.by_first.get(&start)
+            && let Some(line) = self.lines.get(&key)
+        {
+            return (key, line.skip + rows_in(line.first) * line.cols.max(1));
+        }
+        (LineKey { epoch, start }, rows_in(start) * cols.max(1))
+    }
+
+    fn insert(&mut self, key: LineKey, line: TrackedLine) {
+        self.by_first.insert(line.first, key);
+        self.lines.insert(key, line);
+    }
+}
+
+/// The matched lines of one resize: the index before, the index after and the
+/// cells the resize cut from the start of the line before.
+type LineMatch = (usize, usize, usize);
+
+/// Where the rows of the primary grid went in one resize.
 ///
 /// A new width re-wraps logical lines, so rows move by different amounts and one
 /// offset cannot keep every anchor on its text. The lines are matched by their
@@ -476,35 +546,6 @@ impl ReflowRun {
         let (row, column) = rewrap(cell, new_cols, self.new_rows);
         (self.new + row, column)
     }
-
-    /// The cell that landed `offset` rows into the run's new rows at `column`.
-    fn backward(self, offset: i64, column: usize) -> (i64, usize) {
-        let Some((old_cols, new_cols)) = self.wrap else {
-            return (self.old + offset, column);
-        };
-        let cell = line_cell(offset, column, new_cols) + self.skip;
-        let (row, column) = rewrap(cell, old_cols, self.old_rows);
-        (self.old + row, column)
-    }
-
-    /// The same run without its rows above `floor` (in its new rows), which left
-    /// the scrollback. A re-wrapped line keeps its whole old rows and counts the
-    /// cells it lost in `skip`.
-    fn below(self, floor: i64) -> Self {
-        let lost = floor - self.new;
-        if lost <= 0 {
-            return self;
-        }
-        match self.wrap {
-            None => Self::shift(self.old + lost, floor, self.new_rows - lost),
-            Some((_, new_cols)) => Self {
-                new: floor,
-                new_rows: self.new_rows - lost,
-                skip: self.skip + usize::try_from(lost).unwrap_or(0) * new_cols.max(1),
-                ..self
-            },
-        }
-    }
 }
 
 /// The cell of a logical line `offset` rows into it at `cols` columns.
@@ -551,20 +592,19 @@ impl Reflow {
         }
     }
 
-    /// Matches the logical lines before and after a resize from `old_cols` to
-    /// `new_cols` columns, from the bottom up.
+    /// Matches the logical lines before and after a resize, from the bottom up.
     ///
     /// Blank lines may appear or disappear at either end and are skipped; the
     /// first line whose text differs ends the match, and rows above it are
-    /// treated as gone. That line is still matched when it is the oldest one
-    /// left and holds the end of the old line, cut on a row boundary, as a full
-    /// scrollback leaves it.
-    fn between(
-        before: &[LogicalLine],
-        after: &[LogicalLine],
-        old_cols: usize,
-        new_cols: usize,
-    ) -> Self {
+    /// treated as gone. That line is still matched when it is the oldest line
+    /// with text after the resize and holds fewer cells than the line before:
+    /// a full scrollback drops the oldest rows a resize cannot keep, and the
+    /// re-wrap fills new rows from the line's end, so the cut can fall on any
+    /// cell. What is left is always the end of the old line, from cell
+    /// `cells before - cells after` on.
+    ///
+    /// The matches come bottom-up: the last line with text first.
+    fn match_lines(before: &[LogicalLine], after: &[LogicalLine]) -> Vec<LineMatch> {
         // Blank rows below the last text (the cursor's line, the rest of the
         // screen) follow it row for row: the bottom run starts where it ends.
         // Matched from the bottom instead, the cursor's row could pair with the
@@ -574,37 +614,11 @@ impl Reflow {
             lines.len() - lines.iter().rev().take_while(|line| line.blank).count()
         };
         let (mut old, mut new) = (text(before), text(after));
-        let mut runs: Vec<ReflowRun> = Vec::new();
+        let mut matched = Vec::new();
         while old > 0 && new > 0 {
             let (was, is) = (&before[old - 1], &after[new - 1]);
             if was.hash == is.hash && was.blank == is.blank {
-                // A line keeps its cells row for row when it still takes the
-                // same rows and is one row or the width did not change.
-                let kept = was.rows == is.rows && (was.rows == 1 || old_cols == new_cols);
-                let run = ReflowRun {
-                    old: was.start,
-                    old_rows: was.rows,
-                    new: is.start,
-                    new_rows: is.rows,
-                    wrap: (!kept).then_some((old_cols, new_cols)),
-                    skip: 0,
-                };
-                match runs.last_mut() {
-                    // Collected bottom-up: merge with the run below when both move
-                    // row for row by the same distance.
-                    Some(below)
-                        if run.wrap.is_none()
-                            && below.wrap.is_none()
-                            && run.old_end() == below.old
-                            && run.new_end() == below.new =>
-                    {
-                        below.old = run.old;
-                        below.new = run.new;
-                        below.old_rows += run.old_rows;
-                        below.new_rows += run.new_rows;
-                    }
-                    _ => runs.push(run),
-                }
+                matched.push((old - 1, new - 1, 0));
                 old -= 1;
                 new -= 1;
             } else if was.blank {
@@ -612,26 +626,67 @@ impl Reflow {
             } else if is.blank {
                 new -= 1;
             } else {
-                // A full scrollback drops the oldest rows a resize cannot keep,
-                // at the old or the new width, so the oldest line left may hold
-                // only the end of the line it was, from a row boundary on.
-                let lost = was.cells.saturating_sub(is.cells);
-                let boundary = |cols: usize| lost % cols.max(1) == 0;
-                if new == 1
-                    && is.cells > 0
-                    && lost > 0
-                    && (boundary(old_cols) || boundary(new_cols))
-                {
-                    runs.push(ReflowRun {
-                        old: was.start,
-                        old_rows: was.rows,
-                        new: is.start,
-                        new_rows: is.rows,
-                        wrap: Some((old_cols, new_cols)),
-                        skip: lost,
-                    });
+                let oldest = after[..new - 1].iter().all(|line| line.blank);
+                if oldest && is.cells > 0 && was.cells > is.cells {
+                    matched.push((old - 1, new - 1, was.cells - is.cells));
                 }
                 break;
+            }
+        }
+        matched
+    }
+
+    /// The map of a resize from `old_cols` to `new_cols` columns, from the
+    /// lines [`match_lines`](Self::match_lines) matched.
+    #[cfg(test)]
+    fn between(
+        before: &[LogicalLine],
+        after: &[LogicalLine],
+        old_cols: usize,
+        new_cols: usize,
+    ) -> Self {
+        let matched = Self::match_lines(before, after);
+        Self::from_matches(before, after, &matched, old_cols, new_cols)
+    }
+
+    /// The map of a resize from `old_cols` to `new_cols` columns that moved
+    /// the `matched` lines.
+    fn from_matches(
+        before: &[LogicalLine],
+        after: &[LogicalLine],
+        matched: &[LineMatch],
+        old_cols: usize,
+        new_cols: usize,
+    ) -> Self {
+        let mut runs: Vec<ReflowRun> = Vec::new();
+        for &(old, new, lost) in matched {
+            let (was, is) = (&before[old], &after[new]);
+            // A line keeps its cells row for row when it is whole, still takes
+            // the same rows and is one row or the width did not change.
+            let kept = lost == 0 && was.rows == is.rows && (was.rows == 1 || old_cols == new_cols);
+            let run = ReflowRun {
+                old: was.start,
+                old_rows: was.rows,
+                new: is.start,
+                new_rows: is.rows,
+                wrap: (!kept).then_some((old_cols, new_cols)),
+                skip: lost,
+            };
+            match runs.last_mut() {
+                // Collected bottom-up: merge with the run below when both move
+                // row for row by the same distance.
+                Some(below)
+                    if run.wrap.is_none()
+                        && below.wrap.is_none()
+                        && run.old_end() == below.old
+                        && run.new_end() == below.new =>
+                {
+                    below.old = run.old;
+                    below.new = run.new;
+                    below.old_rows += run.old_rows;
+                    below.new_rows += run.new_rows;
+                }
+                _ => runs.push(run),
             }
         }
         runs.reverse();
@@ -701,124 +756,8 @@ impl Reflow {
         }
         run.forward(stable - run.old, column)
     }
-
-    /// The stable line and column a cell came from: the inverse of [`map`] for
-    /// every kept row. A row that appeared between matched rows (a blank that
-    /// was not there before) comes from the next kept row.
-    ///
-    /// [`map`]: Self::map
-    fn unmap(&self, stable: i64, column: usize) -> (i64, usize) {
-        let index = self.runs.partition_point(|run| run.new_end() <= stable);
-        let Some(&run) = self.runs.get(index) else {
-            return (stable, column);
-        };
-        if stable < run.new {
-            return (run.old, 0);
-        }
-        run.backward(stable - run.new, column)
-    }
-
-    /// The map that applies `self`, then `next`.
-    ///
-    /// Both maps cover every stable line and all their runs start and end on
-    /// whole logical lines of the rows between them, so a run of one meets a
-    /// run of the other either row for row or on the same re-wrapped line;
-    /// walking both in the order of those rows gives the composed runs in
-    /// order. Rows `self` sends where `next` kept nothing fall in a gap and, as
-    /// in [`map`], land on the next kept row.
-    ///
-    /// Only rows still kept line up that way: the oldest line may have lost
-    /// its first rows to the scrollback, and `next` sees only the rest of it.
-    /// `self` must be cut at that floor first ([`below_floor`]).
-    ///
-    /// [`map`]: Self::map
-    /// [`below_floor`]: Self::below_floor
-    fn then(&self, next: &Self) -> Self {
-        let mut composed = Self {
-            runs: Vec::with_capacity(self.runs.len().max(next.runs.len()) + 2),
-        };
-        let (mut i, mut j) = (0, 0);
-        while let (Some(&first), Some(&second)) = (self.runs.get(i), next.runs.get(j)) {
-            // `first` ends at `first.new_end()` and `second` starts at `second.old`
-            // in the rows between the two maps.
-            let low = first.new.max(second.old);
-            let high = first.new_end().min(second.old_end());
-            if low < high {
-                match (first.wrap, second.wrap) {
-                    (None, None) => composed.push(ReflowRun::shift(
-                        low - first.delta(),
-                        low + second.delta(),
-                        high - low,
-                    )),
-                    // A line `first` kept row for row, re-wrapped by `next`; the
-                    // line may have grown below `first` since.
-                    (None, Some(_)) if low == second.old => composed.push(ReflowRun {
-                        old: second.old - first.delta(),
-                        ..second
-                    }),
-                    // A whole line `first` re-wrapped, kept row for row by `next`.
-                    (Some(_), None) if low == first.new && high == first.new_end() => {
-                        composed.push(ReflowRun {
-                            new: first.new + second.delta(),
-                            ..first
-                        });
-                    }
-                    // One line re-wrapped by both, from its first kept row: its
-                    // cells keep their order.
-                    (Some((from, _)), Some((_, to))) if first.new == second.old => {
-                        composed.push(ReflowRun {
-                            old: first.old,
-                            old_rows: first.old_rows,
-                            new: second.new,
-                            new_rows: second.new_rows,
-                            wrap: Some((from, to)),
-                            skip: first.skip + second.skip,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            if first.new_end() <= second.old_end() {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-        if composed.runs.is_empty() {
-            return Self::identity();
-        }
-        composed
-    }
-
-    /// The same map for rows that are still kept, `floor` being the oldest.
-    ///
-    /// Every run that only holds rows above `floor` folds into one top run that
-    /// keeps them above it, so they still read as gone and do not keep runs of
-    /// their own. The run across `floor` loses the rows above it; for a
-    /// re-wrapped line, the cells on them (see [`ReflowRun::below`]).
-    fn below_floor(&self, floor: i64) -> Self {
-        let gone = self.runs.partition_point(|run| run.new_end() <= floor);
-        // The last run reaches the bottom of the range, so one is always kept.
-        let kept = &self.runs[gone.min(self.runs.len() - 1)..];
-        let mut map = Self {
-            runs: Vec::with_capacity(kept.len() + 1),
-        };
-        let first = kept[0].below(floor);
-        if first.old > REFLOW_TOP {
-            // `first.new` is at or below `floor` now.
-            map.runs.push(ReflowRun::shift(
-                REFLOW_TOP,
-                REFLOW_TOP + (floor - first.old),
-                first.old - REFLOW_TOP,
-            ));
-        }
-        map.push(first);
-        for &run in &kept[1..] {
-            map.push(run);
-        }
-        map
-    }
 }
+
 impl LineAnchor {
     /// Byte column captured with the row.
     #[must_use]
@@ -1178,16 +1117,26 @@ pub struct TerminalCore {
     cell_pixels: (f32, f32),
     /// Which screen the grid showed after the last output, to see it switch (R4).
     last_alternate: bool,
-    /// Every resize that moved rows since the reflow origin, composed into one
-    /// map, for [`LineAnchor`]s taken before them.
-    reflow: Reflow,
+    /// Where the logical lines of the last resize are now, for [`LineAnchor`]s
+    /// taken before it.
+    tracked: LineTable,
+    /// The stable line the logical line holding the oldest kept row starts on.
+    ///
+    /// Below `lines_dropped` when that row continues a wrapped row that rotated
+    /// out: the line's start does not move when its first rows leave, so an
+    /// anchor on its rows still names it by that start.
+    top_start: i64,
+    /// Whether each row of the [`Self::row_addresses`] snapshot wrapped into the
+    /// next, so the rows that rotate out still say whether the new oldest row
+    /// continues them.
+    row_wraps: Vec<bool>,
     /// The epoch new anchors are taken in: bumped by each such resize and clear.
     anchor_epoch: u64,
-    /// The epoch of the reflow origin: anchors from before it were taken on rows
-    /// that a clear removed and are read as they were taken.
+    /// The epoch of the last clear: anchors from before it were taken on rows
+    /// that the clear removed and are read as they were taken.
     origin_epoch: u64,
-    /// Every resize map since the reflow origin, one by one, with the epoch it
-    /// started: the reference the composed map is tested against.
+    /// Every resize map since the last clear, one by one, with the epoch it
+    /// started: the reference the line table is tested against.
     #[cfg(test)]
     resizes: Vec<(u64, Reflow)>,
 }
@@ -1225,7 +1174,9 @@ impl TerminalCore {
             next_image: 1,
             cell_pixels: (8.0, 16.0),
             last_alternate: false,
-            reflow: Reflow::identity(),
+            tracked: LineTable::default(),
+            top_start: 0,
+            row_wraps: Vec::new(),
             anchor_epoch: 0,
             origin_epoch: 0,
             #[cfg(test)]
@@ -1616,40 +1567,107 @@ impl TerminalCore {
     /// Moves the anchors this terminal holds through a resize, and keeps the map
     /// for [`LineAnchor`]s held elsewhere.
     fn record_reflow(&mut self, before: &[LogicalLine], after: &[LogicalLine], old_cols: usize) {
-        let reflow = Reflow::between(before, after, old_cols, self.grid.cols);
+        let matched = Reflow::match_lines(before, after);
+        let reflow = Reflow::from_matches(before, after, &matched, old_cols, self.grid.cols);
         if reflow.is_identity() {
+            // No row moved, so every line keeps its rows; a new width only
+            // changes how many cells a later row holds.
+            for line in self.tracked.lines.values_mut() {
+                line.cols = self.grid.cols;
+            }
             return;
         }
-        self.anchor_epoch += 1;
         self.blocks
             .remap_anchors(|stable, column| reflow.map(stable, column));
         for image in &mut self.images {
             image.stable = reflow.map(image.stable, image.column).0;
         }
-        // One composed map, however many resizes: an anchor of any age is read
-        // through every resize since it was taken, and the map only keeps runs
-        // for rows the scrollback still holds.
-        //
-        // Rows rotated out of the scrollback since the last resize are cut off
-        // first: `reflow` only matched the rows still kept, from the oldest one,
-        // which may be part way into a wrapped line. Rows the resize itself
-        // dropped are cut off after.
-        let floor = self.lines_dropped;
-        self.reflow = self
-            .reflow
-            .below_floor(floor)
-            .then(&reflow)
-            .below_floor(floor);
+        self.tracked = self.carry_lines(before, after, &matched, old_cols);
+        // The oldest row kept is the top of the grid now, the first row of its
+        // line after the re-wrap.
+        self.top_start = self.lines_dropped;
+        self.anchor_epoch += 1;
         #[cfg(test)]
         self.resizes.push((self.anchor_epoch, reflow));
     }
 
+    /// The line table after a resize that moved the `matched` lines.
+    ///
+    /// Each line before the resize is named as an anchor on it names it
+    /// ([`LineTable::name`], with the epoch that ends now) and carried to the
+    /// line it became, with the cells the resize cut from its start. Blank
+    /// lines below the last text follow it row for row, as in [`Reflow`]; any
+    /// other line the match did not keep is not carried, and anchors on it
+    /// read as gone.
+    fn carry_lines(
+        &self,
+        before: &[LogicalLine],
+        after: &[LogicalLine],
+        matched: &[LineMatch],
+        old_cols: usize,
+    ) -> LineTable {
+        let mut table = LineTable::default();
+        let mut carry = |old: usize, new: usize, lost: usize| {
+            let (was, is) = (&before[old], &after[new]);
+            // The oldest line may have lost its first rows to the scrollback;
+            // it still starts where it did.
+            let start = if old == 0 {
+                self.top_start.min(was.start)
+            } else {
+                was.start
+            };
+            let (key, cell) = self
+                .tracked
+                .name(start, was.start, self.anchor_epoch, old_cols);
+            table.insert(
+                key,
+                TrackedLine {
+                    first: is.start,
+                    rows: is.rows,
+                    cols: self.grid.cols,
+                    skip: cell + lost,
+                },
+            );
+        };
+        for &(old, new, lost) in matched {
+            carry(old, new, lost);
+        }
+        if let Some(&(old, new, _)) = matched.first() {
+            let below = after[new].start + after[new].rows - before[old].start - before[old].rows;
+            let mut next = new + 1;
+            for (index, was) in before.iter().enumerate().skip(old + 1) {
+                let target = was.start + below;
+                while next < after.len() && after[next].start < target {
+                    next += 1;
+                }
+                if next < after.len() && after[next].start == target {
+                    carry(index, next, 0);
+                    next += 1;
+                }
+            }
+        }
+        table
+    }
+
     /// The stable line an anchor names now, after the resizes since it was taken.
+    ///
+    /// An anchor from before the last resize is read through its logical line:
+    /// the row that holds its cell now, the line's last row for a cell past the
+    /// line's end, and a row above the oldest kept one when the cell or the
+    /// whole line left the scrollback.
     fn anchor_stable(&self, anchor: LineAnchor) -> i64 {
         if anchor.epoch == self.anchor_epoch || anchor.epoch < self.origin_epoch {
             return anchor.stable;
         }
-        self.reflow.map(anchor.origin, anchor.origin_cell).0
+        let gone = self.lines_dropped - 1;
+        let Some(line) = self.tracked.lines.get(&anchor.line) else {
+            return gone;
+        };
+        let Some(cell) = anchor.cell.checked_sub(line.skip) else {
+            return gone;
+        };
+        let row = i64::try_from(cell / line.cols.max(1)).unwrap_or(i64::MAX);
+        line.first + row.min(line.rows - 1).max(0)
     }
 
     /// The grid line of `anchor` read through every resize since it was taken,
@@ -1741,7 +1759,8 @@ impl TerminalCore {
         self.last_history = 0;
         self.row_addresses.clear();
         // Earlier anchors named rows that are gone; they are no longer carried.
-        self.reflow = Reflow::identity();
+        self.tracked = LineTable::default();
+        self.top_start = 0;
         #[cfg(test)]
         self.resizes.clear();
         self.anchor_epoch += 1;
@@ -2279,14 +2298,39 @@ impl TerminalCore {
     #[must_use]
     pub fn anchor_line(&self, line: i32, column: usize) -> LineAnchor {
         let stable = self.stable_line(line);
-        let (origin, origin_cell) = self.reflow.unmap(stable, 0);
+        let start = self.line_start(line).unwrap_or(stable);
+        let (line, cell) = self
+            .tracked
+            .name(start, stable, self.anchor_epoch, self.grid.cols);
         LineAnchor {
             stable,
             column,
             epoch: self.anchor_epoch,
-            origin,
-            origin_cell,
+            line,
+            cell,
         }
+    }
+
+    /// The stable line the logical line holding grid `line` starts on, if the
+    /// line is in the grid.
+    ///
+    /// The oldest kept row may continue a row that rotated out; its line then
+    /// starts on that row ([`Self::top_start`]).
+    fn line_start(&self, line: i32) -> Option<i64> {
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        if !(top..=grid.bottommost_line().0).contains(&line) {
+            return None;
+        }
+        let last = grid.last_column();
+        let mut start = line;
+        while start > top && grid[Line(start - 1)][last].flags.contains(Flags::WRAPLINE) {
+            start -= 1;
+        }
+        if start == top && !self.on_alternate_screen() {
+            return Some(self.top_start.min(self.stable_line(top)));
+        }
+        Some(self.stable_line(start))
     }
 
     /// Anchors a viewport row so it can be found again after streaming output
@@ -2589,9 +2633,21 @@ impl TerminalCore {
 
     fn text_between(&self, from: GridAnchor, to: GridAnchor) -> Option<String> {
         let start = self.point_of(from)?;
-        let end = self.point_of(to)?;
+        let mut end = self.point_of(to)?;
         if (end.line, end.column) < (start.line, start.column) {
             return Some(String::new());
+        }
+        // As in `line_text`: ending on a leading-wide spacer in the last column
+        // makes alacritty read the row above, which the oldest row has not.
+        // The spacer writes nothing, so ending one column short is the same text.
+        let grid = self.term.grid();
+        if end.column == grid.last_column()
+            && end.column.0 > 0
+            && grid[end.line][end.column]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            end.column -= 1;
         }
         Some(self.term.bounds_to_string(start, end))
     }
@@ -2830,7 +2886,11 @@ impl TerminalCore {
     fn measured_step(&self, bytes: &[u8]) -> (usize, usize) {
         let rows = self.screen_rows();
         let active = self.history().saturating_add(rows).max(1);
-        let limit = active - 1;
+        // No more rows than the scrollback holds, so every row that rotates out
+        // in the slice was already in the history when it was snapshotted
+        // ([`Self::note_top`]). A scrollback shorter than the screen still
+        // takes a screen of rows at a time.
+        let limit = (active - 1).min(self.scrollback.max(rows));
         let cols = self.grid.cols.max(1);
         let mut n = 0;
         let mut newlines = 0usize;
@@ -2889,29 +2949,60 @@ impl TerminalCore {
         let before_history = self.history();
         let before_alt = self.on_alternate_screen();
         let mut rows = std::mem::take(&mut self.row_addresses);
-        self.line_addrs(depth, &mut rows);
+        let mut wraps = std::mem::take(&mut self.row_wraps);
+        self.line_addrs(depth, &mut rows, &mut wraps);
         self.parser.advance(&mut self.term, &bytes[..n]);
         *bytes = &bytes[n..];
         if self.on_alternate_screen() || self.on_alternate_screen() != before_alt {
             self.row_addresses = rows;
+            self.row_wraps = wraps;
             if !self.on_alternate_screen() {
                 self.note_history();
             }
             return;
         }
         let history = self.history();
-        if history < before_history {
-            self.lines_dropped += (before_history - history) as i64;
+        let dropped = if history < before_history {
+            before_history - history
         } else if before_history == self.scrollback || history == self.scrollback {
-            self.lines_dropped += self.dropped_in_rotation(&rows) as i64;
-        }
+            self.dropped_in_rotation(&rows)
+        } else {
+            0
+        };
+        self.note_top(dropped, &wraps);
+        self.lines_dropped += dropped as i64;
         self.last_history = history;
         self.row_addresses = rows;
+        self.row_wraps = wraps;
     }
 
-    /// Addresses of the rows a scroll of at most `depth` can move onto the top.
-    fn line_addrs(&self, depth: usize, addresses: &mut Vec<usize>) {
+    /// Moves [`Self::top_start`] past `dropped` rows that left the top of the
+    /// grid, from whether each snapshotted row wrapped into the next.
+    ///
+    /// A row that rotates out was in the history when the snapshot was taken
+    /// (a slice scrolls no more rows than the scrollback holds), and history
+    /// rows do not change, so its flag is the one it left with. A row past the
+    /// snapshot is taken not to wrap.
+    fn note_top(&mut self, dropped: usize, wraps: &[bool]) {
+        if dropped == 0 {
+            return;
+        }
+        let mut start = dropped;
+        while start > 0 && wraps.get(start - 1).copied().unwrap_or(false) {
+            start -= 1;
+        }
+        // Every row up to the new oldest one wrapped into the next: it is still
+        // the line the old oldest row was on.
+        if start > 0 {
+            self.top_start = self.lines_dropped + start as i64;
+        }
+    }
+
+    /// Addresses of the rows a scroll of at most `depth` can move onto the top,
+    /// and whether each wraps into the next.
+    fn line_addrs(&self, depth: usize, addresses: &mut Vec<usize>, wraps: &mut Vec<bool>) {
         addresses.clear();
+        wraps.clear();
         let top = -i32::try_from(self.history()).unwrap_or(i32::MAX);
         let bottom = self.term.grid().bottommost_line().0;
         let depth = i32::try_from(depth).unwrap_or(i32::MAX);
@@ -2920,12 +3011,15 @@ impl TerminalCore {
             return;
         }
         let grid = self.term.grid();
+        let last = grid.last_column();
         // A row's cells, not the row itself: the grid keeps its rows in a vector
         // that a resize can rebuild, so the next scroll may move every row value
         // while each row's cell buffer stays where it was.
         addresses.extend(
             (top..=end).map(|line| std::ptr::from_ref(&grid[Line(line)][Column(0)]).addr()),
         );
+        wraps
+            .extend((top..=end).map(|line| grid[Line(line)][last].flags.contains(Flags::WRAPLINE)));
     }
 
     /// How many rows rotated off the top, from a [`Self::line_addrs`] snapshot.
@@ -2954,6 +3048,9 @@ impl TerminalCore {
         let history = self.term.grid().history_size();
         if history < self.last_history {
             self.lines_dropped += (self.last_history - history) as i64;
+            // Which rows left is not known here: the oldest row kept is taken
+            // to start its line.
+            self.top_start = self.lines_dropped;
         }
         self.last_history = history;
     }
@@ -5359,8 +5456,8 @@ mod tests {
             assert_eq!(terminal.line_of(parked), Some(hit), "step {step}");
         }
         assert!(
-            terminal.reflow.runs.len() <= 2 * terminal.logical_lines().len() + 2,
-            "the composed map keeps at most a run per kept line and its gap"
+            terminal.tracked.lines.len() <= terminal.scrollback + terminal.grid.rows,
+            "the line table keeps at most an entry per kept line"
         );
     }
 
@@ -5411,47 +5508,196 @@ mod tests {
         }
         assert!(anchors.len() > 30);
         assert!(terminal.lines_dropped > 0, "the scrollback rotated");
-        assert!(terminal.reflow.runs.len() <= 2 * terminal.logical_lines().len() + 2);
+        assert!(terminal.tracked.lines.len() <= terminal.scrollback + terminal.grid.rows);
     }
 
     #[test]
-    fn a_composed_reflow_maps_like_its_parts_in_turn() {
-        let line = |start, rows, hash| LogicalLine {
+    fn a_line_that_grows_between_resizes_keeps_its_rows() {
+        // Found in review: a line still being written (no newline yet) grows
+        // after one resize, and an anchor on a row of the grown part is read
+        // through the next resize.
+        let mut terminal = TerminalCore::new(20, 8, 100);
+        terminal.feed(b"line one\r\n");
+        // 2 + 48 = 50 cells: three rows at 20 columns, two at 25.
+        terminal.feed(format!("$ {}", "a".repeat(48)).as_bytes());
+        terminal.resize(GridSize::new(25, 8));
+        // 75 cells now: the `Q` is cell 50, the line's third row at 25 columns.
+        terminal.feed(format!("Q{}", "c".repeat(24)).as_bytes());
+        let start = terminal
+            .search_history_positions("$ aaa", SearchOptions::literal())
+            .unwrap()[0]
+            .line;
+        let q_row = start + 2;
+        assert!(terminal.line_text(Line(q_row)).starts_with('Q'));
+        let anchor = terminal.anchor_line(q_row, 0);
+        assert_eq!(terminal.line_of(anchor), Some(q_row));
+
+        // At 30 columns cell 50 is on the line's second row.
+        terminal.resize(GridSize::new(30, 8));
+        let start = terminal
+            .search_history_positions("$ aaa", SearchOptions::literal())
+            .unwrap()[0]
+            .line;
+        assert!(terminal.line_text(Line(start + 1)).contains('Q'));
+        assert_eq!(terminal.line_of(anchor), Some(start + 1));
+        assert_eq!(terminal.line_of_one_by_one(anchor), Some(start + 1));
+
+        // And it keeps that cell through more widths.
+        for cols in [7, 40, 13] {
+            terminal.resize(GridSize::new(cols, 8));
+            let start = terminal
+                .search_history_positions("$ aaa", SearchOptions::literal())
+                .unwrap()[0]
+                .line;
+            let row = start + 50 / cols as i32;
+            assert_eq!(terminal.line_of(anchor), Some(row), "at {cols} columns");
+        }
+    }
+
+    #[test]
+    fn a_resize_that_cuts_the_oldest_line_at_any_cell_matches_what_is_left() {
+        let line = |start, rows, cells, hash| LogicalLine {
             start,
             rows,
-            cells: 0,
+            cells,
             hash,
             blank: false,
         };
-        // Width 10: lines of 1, 3 and 1 rows; width 20: 1, 2, 1; width 5: 1, 5, 2.
-        let first = Reflow::between(
-            &[line(0, 1, 1), line(1, 3, 2), line(4, 1, 3)],
-            &[line(1, 1, 1), line(2, 2, 2), line(4, 1, 3)],
-            10,
-            20,
+        // 63 cells at 10 columns; the shrink to 9 keeps 35 of them (from cell
+        // 28, neither a multiple of 10 nor of 9) on four rows.
+        let before = [line(0, 7, 63, 1), line(7, 1, 3, 2)];
+        let after = [line(3, 4, 35, 9), line(7, 1, 3, 2)];
+        assert_eq!(
+            Reflow::match_lines(&before, &after),
+            vec![(1, 1, 0), (0, 0, 28)]
         );
-        let second = Reflow::between(
-            &[line(1, 1, 1), line(2, 2, 2), line(4, 1, 3)],
-            &[line(-5, 1, 1), line(-4, 5, 2), line(1, 2, 3)],
-            20,
-            5,
-        );
-        let composed = first.then(&second);
-        for stable in -3..8 {
-            for column in [0, 3, 9] {
-                let (mid, mid_column) = first.map(stable, column);
-                assert_eq!(
-                    composed.map(stable, column),
-                    second.map(mid, mid_column),
-                    "{stable}:{column}"
-                );
+        let reflow = Reflow::between(&before, &after, 10, 9);
+        // Old row 3 holds cells 30..40: cell 2 of what is left, row 3 at 9.
+        assert_eq!(reflow.map(3, 0), (3, 2));
+        // Old row 6 holds cells 60..63: cell 32, the fourth row.
+        assert_eq!(reflow.map(6, 0), (6, 5));
+        // The cells that went land above the oldest row.
+        assert!(reflow.map(1, 0).0 < 3);
+        // A changed line below the oldest one still ends the match.
+        let after = [line(3, 4, 35, 9), line(7, 1, 2, 3)];
+        assert!(Reflow::match_lines(&before, &after).is_empty());
+    }
+
+    #[test]
+    fn rows_of_the_oldest_line_cut_by_a_resize_keep_their_text() {
+        // The oldest line of a full scrollback, whole or with rows already
+        // rotated out, loses more cells when the width shrinks by one; its
+        // kept rows must still read the rows that hold their cells.
+        let mut cuts = 0;
+        let mut wrong = Vec::new();
+        for len in 20..80usize {
+            for cols in 9..16usize {
+                for (rows, rotated, fill) in
+                    [(3, 0, 1), (6, 0, 1), (3, 1, 1), (6, 2, 1), (6, 1, cols + 4)]
+                {
+                    let mut terminal = TerminalCore::new(cols, rows, 20);
+                    let body: String = (0..len - 10)
+                        .map(|index| (b'a' + (index % 25) as u8) as char)
+                        .collect();
+                    let full = format!("mark 0000 {body}");
+                    terminal.feed(format!("{full}\r\n").as_bytes());
+                    // Fill the scrollback; with `rotated`, until that many of
+                    // the line's rows rotated out, so what is left starts on
+                    // a multiple of the old width.
+                    let top_text = |terminal: &TerminalCore| {
+                        full_line_text(terminal, terminal.term.grid().topmost_line().0)
+                    };
+                    while terminal.history() < 20
+                        || (full.len() - top_text(&terminal).len().min(full.len())) < rotated * cols
+                    {
+                        if !full.ends_with(&top_text(&terminal)) {
+                            break;
+                        }
+                        terminal.feed(format!("{}\r\n", "x".repeat(fill)).as_bytes());
+                    }
+                    let kept_before = top_text(&terminal);
+                    if !full.ends_with(&kept_before) {
+                        continue;
+                    }
+                    let first = full.len() - kept_before.len();
+                    let top = terminal.term.grid().topmost_line().0;
+                    let anchors: Vec<(usize, LineAnchor)> = (0..kept_before.len().div_ceil(cols))
+                        .map(|row| {
+                            (
+                                first + row * cols,
+                                terminal.anchor_line(top + row as i32, 0),
+                            )
+                        })
+                        .collect();
+                    terminal.resize(GridSize::new(cols - 1, rows));
+                    let top = terminal.term.grid().topmost_line().0;
+                    let kept = top_text(&terminal);
+                    if !full.ends_with(&kept) || kept.len() == kept_before.len() {
+                        continue;
+                    }
+                    let cut = full.len() - kept.len();
+                    cuts += 1;
+                    for (cell, anchor) in anchors {
+                        let expected =
+                            (cell >= cut).then(|| top + ((cell - cut) / (cols - 1)) as i32);
+                        let got = terminal.line_of(anchor);
+                        if got != expected {
+                            wrong.push(format!(
+                                "{len} cells, {rotated} rows rotated, {cols} to {} columns, \
+                                 {rows} rows, kept from {cut}: cell {cell} reads {got:?}, \
+                                 expected {expected:?}",
+                                cols - 1
+                            ));
+                        }
+                    }
+                }
             }
         }
-        // Every kept row comes back to where it was taken.
-        for stable in -5..3 {
-            let (origin, cell) = composed.unmap(stable, 0);
-            assert_eq!(composed.map(origin, cell).0, stable, "{stable}");
+        assert!(cuts > 100, "only {cuts} resizes cut the oldest line");
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// The text of the logical line starting at grid `line`, trailing blanks
+    /// removed.
+    fn full_line_text(terminal: &TerminalCore, line: i32) -> String {
+        let grid = terminal.term.grid();
+        let last = grid.last_column();
+        let mut text = String::new();
+        let mut row = line;
+        loop {
+            for column in 0..grid.columns() {
+                let cell = &grid[Line(row)][Column(column)];
+                if !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    text.push(cell.c);
+                }
+            }
+            if row >= grid.bottommost_line().0
+                || !grid[Line(row)][last].flags.contains(Flags::WRAPLINE)
+            {
+                break;
+            }
+            row += 1;
         }
+        text.truncate(text.trim_end_matches([' ', '\0']).len());
+        text
+    }
+
+    #[test]
+    fn a_scraped_command_ending_on_a_wrapped_wide_character_does_not_panic() {
+        // Found in review: the command ends on the last column of the oldest
+        // row, a leading-wide spacer, and reading it made alacritty index the
+        // row above, which is not there.
+        let mut terminal = TerminalCore::new(5, 3, 10);
+        let mut bytes = osc("133;A");
+        bytes.extend(osc("133;B"));
+        bytes.extend_from_slice("abcd中x".as_bytes());
+        bytes.extend_from_slice(b"\x1b[1;5H");
+        bytes.extend(osc("133;C"));
+        terminal.feed(&bytes);
+        assert!(terminal.line_text(Line(0)).starts_with("abcd"));
     }
 
     /// A small xorshift generator, so a randomized run repeats from its seed.
@@ -5464,196 +5710,274 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0 % bound
         }
+
+        fn letters(&mut self, count: usize) -> String {
+            (0..count)
+                .map(|_| (b'a' + self.below(26) as u8) as char)
+                .collect()
+        }
     }
 
-    /// One anchor of [`reflow_stress`]: the line's number and length, the row
-    /// into the line it was taken on and the width it was taken at.
+    /// Numbered lines of [`reflow_stress`] by number: first grid line, rows and
+    /// the first cell still kept.
+    type Located = HashMap<usize, (i32, i32, usize)>;
+
+    /// Where the numbered lines of [`reflow_stress`] are, read off the grid's
+    /// text: line number to its first grid line, its rows and the first of its
+    /// cells still kept. The oldest line may have lost its start; it is found
+    /// by its end. Also returns the number of the oldest line found.
+    fn locate_lines(terminal: &TerminalCore, contents: &[String]) -> (Located, Option<usize>) {
+        let grid = terminal.term.grid();
+        let last = grid.last_column();
+        let bottom = grid.bottommost_line().0;
+        let mut found = HashMap::new();
+        let mut oldest = None;
+        let mut start = grid.topmost_line().0;
+        let mut text = String::new();
+        let mut above_blank = true;
+        for line in grid.topmost_line().0..=bottom {
+            for column in 0..grid.columns() {
+                text.push(grid[Line(line)][Column(column)].c);
+            }
+            if line < bottom && grid[Line(line)][last].flags.contains(Flags::WRAPLINE) {
+                continue;
+            }
+            let rows = line - start + 1;
+            let trimmed = text.trim_end_matches([' ', '\0']);
+            let number = trimmed
+                .strip_prefix("mark ")
+                .and_then(|rest| rest.get(..4))
+                .and_then(|digits| digits.parse::<usize>().ok())
+                .filter(|&number| contents.get(number).is_some_and(|text| text == trimmed));
+            if let Some(number) = number {
+                found.insert(number, (start, rows, 0));
+                if above_blank {
+                    oldest = Some(number);
+                }
+            } else if above_blank && trimmed.len() >= 8 {
+                let hits: Vec<usize> = (0..contents.len())
+                    .filter(|&number| {
+                        contents[number].len() > trimmed.len()
+                            && contents[number].ends_with(trimmed)
+                    })
+                    .collect();
+                if let [number] = hits[..] {
+                    found.insert(
+                        number,
+                        (start, rows, contents[number].len() - trimmed.len()),
+                    );
+                    oldest = Some(number);
+                }
+            }
+            above_blank &= trimmed.is_empty();
+            text.clear();
+            start = line + 1;
+        }
+        (found, oldest)
+    }
+
+    /// One anchor of [`reflow_stress`]: the line's number and the first cell
+    /// of the row it was taken on.
     struct StressAnchor {
-        label: String,
-        len: usize,
-        row: usize,
-        cols: usize,
+        number: usize,
+        cell: usize,
+        step: usize,
         anchor: LineAnchor,
     }
 
-    /// Interleaves output (so a full scrollback rotates), resizes and anchors
-    /// on any row of a numbered line, and after every step checks each anchor
-    /// against its text and against the resizes read one by one.
+    /// Interleaves output (complete lines, and with `growing` a line written
+    /// a piece at a time with no newline yet), resizes and anchors on any row
+    /// of a numbered line, so a full scrollback rotates and cuts lines at the
+    /// top. After every step each anchor is checked against the line's text
+    /// and against the resizes read one by one; right after every resize, so
+    /// is every row of the three oldest lines anchored just before it.
     ///
-    /// Returns the steps where an anchor went wrong, with what it read.
-    fn reflow_stress(seed: u64, scrollback: usize, wide: bool, steps: usize) -> Vec<String> {
+    /// Returns what went wrong.
+    fn reflow_stress(seed: u64, scrollback: usize, growing: bool, steps: usize) -> Vec<String> {
         let mut rng = Xorshift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut cols = 20usize;
-        let mut terminal = TerminalCore::new(cols, 6, scrollback);
-        let mut lens: Vec<usize> = Vec::new();
-        let feed = |terminal: &mut TerminalCore, lens: &mut Vec<usize>, rng: &mut Xorshift| {
-            let filler = 1 + rng.below(if wide { 90 } else { 30 }) as usize;
-            let text = format!("mark {:04} {}", lens.len(), "z".repeat(filler));
-            lens.push(text.len());
-            terminal.feed(format!("{text}\r\n").as_bytes());
-        };
-        for _ in 0..40 {
-            feed(&mut terminal, &mut lens, &mut rng);
-        }
-        // The grid line each numbered line starts on, while its first row is kept.
-        let starts = |terminal: &TerminalCore| {
-            let grid = terminal.term.grid();
-            let last = grid.last_column();
-            let mut starts = std::collections::HashMap::new();
-            let mut continued = false;
-            for line in grid.topmost_line().0..=grid.bottommost_line().0 {
-                let row = &grid[Line(line)];
-                if !continued {
-                    let label: String = (0..10.min(row.len()))
-                        .map(|column| row[Column(column)].c)
-                        .collect();
-                    starts.insert(label, line);
-                }
-                continued = row[last].flags.contains(Flags::WRAPLINE);
-            }
-            starts
-        };
-        let first_row = |terminal: &TerminalCore, label: &str| starts(terminal).get(label).copied();
+        let mut terminal = TerminalCore::new(20, 6, scrollback);
+        let mut contents: Vec<String> = Vec::new();
+        let mut open = false;
         let mut anchors: Vec<StressAnchor> = Vec::new();
         let mut wrong = Vec::new();
+        let mut oversize = Vec::new();
+        // What `anchor` should read: its line's row holding `cell` now, `None`
+        // when that cell left, unknown when the line cannot be found.
+        let expect = |terminal: &TerminalCore,
+                      found: &Located,
+                      oldest: Option<usize>,
+                      number: usize,
+                      cell: usize| {
+            let cols = terminal.grid.cols;
+            match found.get(&number) {
+                Some(&(start, rows, kept)) if cell >= kept => {
+                    let row = ((cell - kept) / cols).min(rows as usize - 1);
+                    Some(Some(start + row as i32))
+                }
+                Some(_) => Some(None),
+                None if oldest.is_some_and(|oldest| number < oldest) => Some(None),
+                None => None,
+            }
+        };
+        let mut check = |terminal: &TerminalCore,
+                         what: &str,
+                         step: usize,
+                         number: usize,
+                         cell: usize,
+                         anchor: LineAnchor,
+                         found: &Located,
+                         oldest: Option<usize>| {
+            let got = terminal.line_of(anchor);
+            let one_by_one = terminal.line_of_one_by_one(anchor);
+            let text = expect(terminal, found, oldest, number, cell);
+            if text.is_some_and(|text| text != got) || got != one_by_one {
+                wrong.push(format!(
+                    "seed {seed} scrollback {scrollback} step {step} {what}: line {number} \
+                     cell {cell} at {} columns reads {got:?}, its text {text:?}, one by one \
+                     {one_by_one:?}",
+                    terminal.grid.cols
+                ));
+            }
+        };
         for step in 0..steps {
-            match rng.below(4) {
+            match rng.below(6) {
                 0 | 1 => {
-                    cols = 8 + rng.below(40) as usize;
+                    let (found, _) = locate_lines(&terminal, &contents);
+                    let mut oldest: Vec<_> = found.iter().map(|(&n, &at)| (n, at)).collect();
+                    oldest.sort_unstable();
+                    let cols = terminal.grid.cols;
+                    let probes: Vec<(usize, usize, LineAnchor)> = oldest
+                        .into_iter()
+                        .take(3)
+                        .flat_map(|(number, (start, rows, kept))| {
+                            (0..rows)
+                                .map(move |row| (number, kept + row as usize * cols, start + row))
+                        })
+                        .filter(|&(number, cell, _)| cell < contents[number].len())
+                        .map(|(number, cell, line)| (number, cell, terminal.anchor_line(line, 0)))
+                        .collect();
+                    let epoch = terminal.anchor_epoch;
+                    let cols = 8 + rng.below(40) as usize;
                     terminal.resize(GridSize::new(cols, 3 + rng.below(8) as usize));
+                    let (found, oldest) = locate_lines(&terminal, &contents);
+                    for (number, cell, anchor) in probes {
+                        check(
+                            &terminal, "probe", step, number, cell, anchor, &found, oldest,
+                        );
+                    }
+                    // A resize that moved rows rebuilds the table from the grid.
+                    let lines = terminal.logical_lines().len();
+                    if terminal.anchor_epoch != epoch
+                        && (terminal.tracked.lines.len() > lines
+                            || terminal.tracked.by_first.len() != terminal.tracked.lines.len())
+                    {
+                        oversize.push(format!(
+                            "seed {seed} step {step}: {} tracked lines ({} by row) for {lines} \
+                             after the resize",
+                            terminal.tracked.lines.len(),
+                            terminal.tracked.by_first.len()
+                        ));
+                    }
                 }
                 2 => {
-                    for _ in 0..1 + rng.below(5) {
-                        feed(&mut terminal, &mut lens, &mut rng);
+                    for _ in 0..1 + rng.below(4) {
+                        if std::mem::take(&mut open) {
+                            terminal.feed(b"\r\n");
+                        }
+                        let fill = 1 + rng.below(70) as usize;
+                        let text = format!("mark {:04} {}", contents.len(), rng.letters(fill));
+                        terminal.feed(format!("{text}\r\n").as_bytes());
+                        contents.push(text);
+                        if rng.below(5) == 0 {
+                            terminal.feed(b"\r\n");
+                        }
+                    }
+                }
+                3 if growing => {
+                    let more = 1 + rng.below(40) as usize;
+                    if open && rng.below(3) > 0 {
+                        let more = rng.letters(more);
+                        terminal.feed(more.as_bytes());
+                        contents.last_mut().expect("a line is open").push_str(&more);
+                    } else {
+                        if open {
+                            terminal.feed(b"\r\n");
+                        }
+                        let text = format!("mark {:04} {}", contents.len(), rng.letters(more));
+                        terminal.feed(text.as_bytes());
+                        contents.push(text);
+                        open = true;
                     }
                 }
                 _ => {
-                    let count = lens.len();
-                    let index = count - 1 - rng.below(count.min(60) as u64) as usize;
-                    let label = format!("mark {index:04} ");
-                    if let Some(start) = first_row(&terminal, &label)
-                        && anchors.len() < 25
-                    {
-                        let row = rng.below(lens[index].div_ceil(cols) as u64) as usize;
-                        let anchor = terminal.anchor_line(start + row as i32, 0);
-
-                        anchors.push(StressAnchor {
-                            label,
-                            len: lens[index],
-                            row,
-                            cols,
-                            anchor,
-                        });
+                    let (found, _) = locate_lines(&terminal, &contents);
+                    let mut numbers: Vec<usize> = found.keys().copied().collect();
+                    numbers.sort_unstable();
+                    if !numbers.is_empty() && anchors.len() < 30 {
+                        let number = numbers[rng.below(numbers.len() as u64) as usize];
+                        let (start, rows, kept) = found[&number];
+                        let row = rng.below(rows as u64) as i32;
+                        let cell = kept + row as usize * terminal.grid.cols;
+                        if cell < contents[number].len() {
+                            anchors.push(StressAnchor {
+                                number,
+                                cell,
+                                step,
+                                anchor: terminal.anchor_line(start + row, 0),
+                            });
+                        }
                     }
                 }
             }
-            let now = starts(&terminal);
+            let (found, oldest) = locate_lines(&terminal, &contents);
             for taken in &anchors {
-                let got = terminal.line_of(taken.anchor);
-                let one_by_one = terminal.line_of_one_by_one(taken.anchor);
-                // While the line's first row is kept, its text says where the
-                // row is: the same cells at the width now.
-                let text = now.get(&taken.label).map(|&start| {
-                    let rows = taken.len.div_ceil(cols);
-                    let row = (taken.row * taken.cols / cols).min(rows - 1);
-                    start + row as i32
-                });
-                if text.is_some_and(|line| got != Some(line)) || got != one_by_one {
-                    wrong.push(format!(
-                        "seed {seed} scrollback {scrollback} step {step}: {} row {} at {} \
-                         columns reads {got:?}, its text {text:?}, one by one {one_by_one:?}",
-                        taken.label, taken.row, taken.cols
-                    ));
-                }
+                let what = format!("anchor of step {}", taken.step);
+                check(
+                    &terminal,
+                    &what,
+                    step,
+                    taken.number,
+                    taken.cell,
+                    taken.anchor,
+                    &found,
+                    oldest,
+                );
+            }
+            // Anchors on lines that are gone make room for new ones.
+            anchors.retain(|taken| {
+                expect(&terminal, &found, oldest, taken.number, taken.cell) != Some(None)
+            });
+            let lines = terminal.scrollback + terminal.grid.rows;
+            if terminal.tracked.lines.len() > lines {
+                oversize.push(format!(
+                    "seed {seed} step {step}: {} tracked lines for {lines} rows",
+                    terminal.tracked.lines.len()
+                ));
             }
         }
-        // Rows rotated out since the last resize still have runs until the next.
-        let kept = terminal.reflow.below_floor(terminal.lines_dropped);
-        assert!(
-            kept.runs.len() <= 2 * terminal.logical_lines().len() + 2,
-            "seed {seed}: the composed map keeps at most a run per kept line and its gap"
-        );
+        wrong.extend(oversize);
         wrong
     }
 
     #[test]
     fn a_wrapped_line_cut_by_the_scrollback_between_resizes_keeps_later_rows() {
-        // Found by a randomized run: a full scrollback rotates the first rows
-        // of a wrapped line away between two resizes, and anchors near the top
-        // of the history read rows off by one or more.
-        let wrong = reflow_stress(10, 60, false, 80);
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn a_line_cut_by_the_scrollback_maps_its_kept_rows_through_the_next_resize() {
-        let line = |start, rows, hash| LogicalLine {
-            start,
-            rows,
-            cells: 0,
-            hash,
-            blank: false,
-        };
-        // Width 10 to 20: line 3 (60 cells) takes rows 10..16, then 20..23.
-        let first = Reflow::between(
-            &[line(5, 2, 1), line(7, 3, 2), line(10, 6, 3), line(16, 1, 4)],
-            &[
-                line(17, 1, 1),
-                line(18, 2, 2),
-                line(20, 3, 3),
-                line(23, 1, 4),
-            ],
-            10,
-            20,
-        );
-        // Rows up to 21 rotate away, so line 3 keeps rows 21 and 22 (cells 20..)
-        // and the next resize (20 to 8 columns) sees only that much of it.
-        let second = Reflow::between(
-            &[line(21, 2, 33), line(23, 1, 4)],
-            &[line(21, 5, 33), line(26, 1, 4)],
-            20,
-            8,
-        );
-        let composed = first.below_floor(21).then(&second);
-        assert!(
-            composed
-                .runs
-                .windows(2)
-                .all(|pair| pair[0].old_end() <= pair[1].old && pair[0].new_end() <= pair[1].new),
-            "the runs stay in order: {:?}",
-            composed.runs
-        );
-        for stable in 0..20 {
-            for column in [0, 4, 9] {
-                let (mid, mid_column) = first.map(stable, column);
-                let (now, now_column) = composed.map(stable, column);
-                if mid < 21 {
-                    assert!(now < 21, "{stable}:{column} left with its row, reads {now}");
-                } else {
-                    assert_eq!(
-                        (now, now_column),
-                        second.map(mid, mid_column),
-                        "{stable}:{column}"
-                    );
-                }
-            }
+        // Found by randomized runs: a full scrollback rotates the first rows
+        // of a wrapped line away between two resizes, or a resize cuts the
+        // oldest line part way into a row (seeds 17, 42 and 93 at 20 lines).
+        let mut wrong = reflow_stress(10, 60, false, 80);
+        for seed in [17, 42, 93] {
+            wrong.extend(reflow_stress(seed, 20, false, 200));
         }
-        // Line 3's row 12 holds cells 20..30, the first kept: cell 0 at 8 columns.
-        assert_eq!(composed.map(12, 0), (21, 0));
-        // Line 3's row 14 at column 5 is cell 45, row 2 at 20 columns; 25 cells
-        // into what is kept, which is row 3 at 8 columns.
-        assert_eq!(composed.map(14, 5), (24, 1));
-        for stable in 21..27 {
-            let (origin, cell) = composed.unmap(stable, 0);
-            assert_eq!(composed.map(origin, cell).0, stable, "{stable}");
-        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     }
 
     fn reflow_stress_seeds(seeds: std::ops::RangeInclusive<u64>, steps: usize) {
         let mut wrong = Vec::new();
         for seed in seeds {
-            for (scrollback, wide) in [(60, false), (25, true), (200, true), (120, false)] {
-                wrong.extend(reflow_stress(seed, scrollback, wide, steps));
+            for scrollback in [20, 60, 150] {
+                for growing in [false, true] {
+                    wrong.extend(reflow_stress(seed, scrollback, growing, steps));
+                }
             }
         }
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
@@ -5661,17 +5985,17 @@ mod tests {
 
     #[test]
     fn anchors_keep_their_rows_under_random_output_rotation_and_resizes() {
-        // Seeds 32 and 44 once found a cursor row without a run and a line cut
-        // by the resize itself.
-        reflow_stress_seeds(30..=45, 160);
+        reflow_stress_seeds(1..=8, 200);
     }
 
-    /// The same as the run above over more seeds, which takes a minute.
+    /// The same as the run above over more seeds, which takes a few minutes
+    /// (about a minute with `--release`).
     #[test]
     #[ignore = "slow: run with --ignored"]
     fn anchors_keep_their_rows_under_many_random_runs() {
-        reflow_stress_seeds(1..=200, 160);
+        reflow_stress_seeds(1..=200, 200);
     }
+
     /// One whole command without the pause [`feed_block`] takes for a duration.
     fn quick_block(terminal: &mut TerminalCore, command: &str, output: &str, end: Option<&str>) {
         let mut bytes = osc("133;A");
