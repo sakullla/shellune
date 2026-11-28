@@ -1214,16 +1214,26 @@ pub trait Elevated: Styled + Sized {
 
 impl<T: Styled + Sized> Elevated for T {}
 
-/// A terminal colour in the current palette.
+/// A terminal colour in `appearance`, without reading the window being drawn.
+///
+/// Keeping this pure lets a pane snapshot its palette when it is created: colour
+/// queries then answer for that pane even before its first frame or while another
+/// window is being drawn on the same thread.
 #[must_use]
-pub fn terminal_color(color: u32) -> u32 {
-    match terminal_appearance() {
+pub fn terminal_color_in(color: u32, appearance: Appearance) -> u32 {
+    match appearance {
         Appearance::Dark => color,
         Appearance::Light => light::TERMINAL
             .iter()
             .find(|(dark, _)| *dark == color)
             .map_or(color, |(_, light)| *light),
     }
+}
+
+/// A terminal colour in the current palette.
+#[must_use]
+pub fn terminal_color(color: u32) -> u32 {
+    terminal_color_in(color, terminal_appearance())
 }
 
 /// The light terminal's colour for a dark default, for the renderer's tests.

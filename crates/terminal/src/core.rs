@@ -28,6 +28,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Flags, LineLength};
+use alacritty_terminal::term::color::COUNT as COLOR_COUNT;
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{CursorShape, Processor, Rgb, StdSyncHandler};
 use regex::{Regex, RegexBuilder};
@@ -115,6 +116,54 @@ impl TerminalEffects {
     #[must_use]
     pub fn has_background_notice(&self) -> bool {
         self.bell || self.commands_finished > 0
+    }
+}
+
+/// The default palette exactly as one terminal window shows it.
+///
+/// Colour queries are answered from this snapshot rather than by asking the window
+/// at parse time: a query can arrive before the first frame, and two panes drawn in
+/// different schemes must still answer for themselves. Entries 0-255 are the indexed
+/// palette; entries 256, 257 and 258 are foreground, background and cursor, matching
+/// the indices the escape parser reports for OSC 10, 11 and 12.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownPalette {
+    colors: [Rgb; 259],
+}
+
+impl Default for ShownPalette {
+    fn default() -> Self {
+        let mut colors = [Rgb::default(); 259];
+        for (index, color) in colors.iter_mut().take(256).enumerate() {
+            *color = palette::indexed(index as u8);
+        }
+        use alacritty_terminal::vte::ansi::NamedColor;
+        colors[NamedColor::Foreground as usize] = palette::FOREGROUND;
+        colors[NamedColor::Background as usize] = palette::BACKGROUND;
+        colors[NamedColor::Cursor as usize] = palette::CURSOR;
+        Self { colors }
+    }
+}
+
+impl ShownPalette {
+    /// The default palette with every entry passed through `map`.
+    ///
+    /// This is how a light terminal carries the app's light mapping into the core:
+    /// the snapshot is concrete before any program can ask, and setting a colour is
+    /// independent of whatever palette another window or a later frame is using.
+    #[must_use]
+    pub fn mapped(mut map: impl FnMut(Rgb) -> Rgb) -> Self {
+        let mut palette = Self::default();
+        for color in &mut palette.colors {
+            *color = map(*color);
+        }
+        palette
+    }
+
+    /// The shown colour of one queryable slot.
+    #[must_use]
+    pub fn color(&self, index: usize) -> Option<Rgb> {
+        self.colors.get(index).copied()
     }
 }
 
@@ -1102,12 +1151,12 @@ pub struct TerminalCore {
     /// and then rotates.
     scrollback: usize,
     row_addresses: Vec<usize>,
-    /// How a palette colour is shown, for the answers to colour queries.
+    /// The default palette exactly as this pane shows it, for colour queries.
     ///
     /// The window may draw the grid in another palette than the one cells are
     /// resolved in (a light terminal maps every default slot); a program asking
     /// for the background must hear the colour the user sees.
-    shown: fn(Rgb) -> Rgb,
+    shown: ShownPalette,
     /// How long a command must run for its end to be reported with its text (R2).
     long_command: Option<std::time::Duration>,
     /// Images programs placed, oldest first (R4).
@@ -1168,7 +1217,7 @@ impl TerminalCore {
             last_history: 0,
             scrollback,
             row_addresses: Vec::new(),
-            shown: |color| color,
+            shown: ShownPalette::default(),
             long_command: None,
             images: Vec::new(),
             next_image: 1,
@@ -1184,9 +1233,9 @@ impl TerminalCore {
         }
     }
 
-    /// Sets how a palette colour is shown, so colour queries are answered with what
+    /// Sets the palette this pane shows, so colour queries are answered with what
     /// is on screen rather than the dark defaults.
-    pub fn set_shown_colors(&mut self, shown: fn(Rgb) -> Rgb) {
+    pub fn set_shown_palette(&mut self, shown: ShownPalette) {
         self.shown = shown;
     }
 
@@ -1195,19 +1244,13 @@ impl TerminalCore {
     /// A colour the program set itself (OSC 4/10/11/12) is returned as set; any other
     /// is the default as the window draws it.
     fn queried_color(&self, index: usize) -> Option<Rgb> {
-        use alacritty_terminal::vte::ansi::NamedColor;
         let colors = self.term.colors();
-        if let Some(set) = colors[index] {
+        if index < COLOR_COUNT
+            && let Some(set) = colors[index]
+        {
             return Some(set);
         }
-        let default = match index {
-            0..=255 => palette::indexed(index as u8),
-            i if i == NamedColor::Foreground as usize => palette::FOREGROUND,
-            i if i == NamedColor::Background as usize => palette::BACKGROUND,
-            i if i == NamedColor::Cursor as usize => palette::CURSOR,
-            _ => return None,
-        };
-        Some((self.shown)(default))
+        self.shown.color(index)
     }
 
     /// Parses a chunk of output and returns what the application must do about it.
@@ -4037,11 +4080,11 @@ mod tests {
             "the dark default background is reported"
         );
 
-        terminal.set_shown_colors(|_| Rgb {
+        terminal.set_shown_palette(ShownPalette::mapped(|_| Rgb {
             r: 0xfa,
             g: 0xfb,
             b: 0xfc,
-        });
+        }));
         let effects = terminal.feed(b"\x1b]11;?\x07");
         assert_eq!(
             String::from_utf8_lossy(&effects.writes),
@@ -4067,12 +4110,113 @@ mod tests {
     #[test]
     fn a_colour_the_program_set_is_reported_as_set() {
         let mut terminal = core();
-        terminal.set_shown_colors(|_| Rgb { r: 1, g: 1, b: 1 });
+        terminal.set_shown_palette(ShownPalette::mapped(|_| Rgb { r: 1, g: 1, b: 1 }));
         let effects = terminal.feed(b"\x1b]11;rgb:12/34/56\x07\x1b]11;?\x07");
         assert_eq!(
             String::from_utf8_lossy(&effects.writes),
             "\x1b]11;rgb:1212/3434/5656\x07"
         );
+    }
+
+    #[test]
+    fn every_default_colour_query_is_answered_from_the_snapshot() {
+        let mut terminal = core();
+        terminal.set_shown_palette(ShownPalette::mapped(|color| {
+            if color == palette::FOREGROUND {
+                Rgb {
+                    r: 0x27,
+                    g: 0x2b,
+                    b: 0x34,
+                }
+            } else if color == palette::BACKGROUND {
+                Rgb {
+                    r: 0xfa,
+                    g: 0xfb,
+                    b: 0xfc,
+                }
+            } else if color == palette::CURSOR {
+                Rgb {
+                    r: 0x27,
+                    g: 0x56,
+                    b: 0xcf,
+                }
+            } else if color == palette::ANSI[1] {
+                Rgb {
+                    r: 0xba,
+                    g: 0x35,
+                    b: 0x38,
+                }
+            } else {
+                color
+            }
+        }));
+
+        let effects = terminal.feed(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07");
+        assert_eq!(
+            String::from_utf8_lossy(&effects.writes),
+            "\x1b]10;rgb:2727/2b2b/3434\x07\
+             \x1b]11;rgb:fafa/fbfb/fcfc\x07\
+             \x1b]12;rgb:2727/5656/cfcf\x07\
+             \x1b]4;1;rgb:baba/3535/3838\x07"
+                .replace(' ', "")
+        );
+    }
+
+    #[test]
+    fn the_default_snapshot_is_the_dark_palette() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b]10;?\x07\x1b]12;?\x07\x1b]4;2;?\x07");
+        let reply = String::from_utf8_lossy(&effects.writes);
+        assert!(
+            reply.contains("\x1b]10;rgb:dddd/e0e0/e5e5\x07"),
+            "{reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b]12;rgb:8e8e/b8b8/fefe\x07"),
+            "{reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b]4;2;rgb:6b6b/c9c9/8787\x07"),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn a_colour_query_split_across_output_chunks_is_still_answered() {
+        let mut terminal = core();
+        assert!(terminal.feed(b"\x1b]11").writes.is_empty());
+        assert!(terminal.feed(b";?").writes.is_empty());
+        let effects = terminal.feed(b"\x07");
+        assert_eq!(
+            String::from_utf8_lossy(&effects.writes),
+            "\x1b]11;rgb:0e0e/1010/1414\x07"
+        );
+    }
+
+    #[test]
+    fn explicit_indexed_and_named_colours_are_not_mapped_through_the_snapshot() {
+        let mut terminal = core();
+        terminal.set_shown_palette(ShownPalette::mapped(|_| Rgb { r: 1, g: 1, b: 1 }));
+        let effects = terminal.feed(
+            b"\x1b]4;9;rgb:aa/bb/cc\x07\x1b]10;rgb:01/02/03\x07\
+              \x1b]4;9;?\x07\x1b]10;?\x07",
+        );
+        let reply = String::from_utf8_lossy(&effects.writes);
+        assert!(
+            reply.contains("\x1b]4;9;rgb:aaaa/bbbb/cccc\x07"),
+            "{reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b]10;rgb:0101/0202/0303\x07"),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn a_colour_query_outside_the_parser_palette_is_ignored_not_fatal() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b]4;999;?\x07");
+        assert!(effects.writes.is_empty());
     }
 
     #[test]

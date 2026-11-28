@@ -2998,6 +2998,7 @@ fn pane_with<'a>(
             shellune_core::EventTag::new(shellune_core::SessionId::new(), 0),
             GridSize::new(40, 10),
             shellune_terminal::DEFAULT_FONT_SIZE,
+            theme::Appearance::Dark,
             Locale::English,
             pane_cx,
         )
@@ -3161,6 +3162,7 @@ fn bare_pane(name: &str, cx: &mut gpui::Context<TerminalPane>) -> TerminalPane {
         shellune_core::EventTag::new(shellune_core::SessionId::new(), 0),
         GridSize::new(40, 10),
         shellune_terminal::DEFAULT_FONT_SIZE,
+        theme::Appearance::Dark,
         Locale::English,
         cx,
     )
@@ -3687,6 +3689,7 @@ async fn a_real_local_close_without_failures_stays_a_clean_exit(cx: &mut TestApp
             EventTag::new(SessionId::new(), 0),
             GridSize::new(40, 10),
             shellune_terminal::DEFAULT_FONT_SIZE,
+            theme::Appearance::Dark,
             Locale::English,
             pane_cx,
         )
@@ -34259,6 +34262,41 @@ fn pump_serial(view: &Entity<ShelluneView>, cx: &mut VisualTestContext, id: Sess
         });
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn a_theme_change_replaces_the_palette_used_for_colour_answers(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_terminal_scheme(theme::TerminalScheme::FollowApp, cx);
+            view.cycle_theme(cx);
+        });
+    });
+    let (link, _device, _peer) = scripted_serial();
+    let id = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the scripted serial session has a terminal");
+
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b]11;?\x07", cx));
+    });
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.cycle_theme(cx);
+        });
+    });
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b]11;?\x07", cx));
+    });
+
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    assert_eq!(
+        String::from_utf8_lossy(&sent),
+        "\x1b]11;rgb:fafa/fbfb/fcfc\x07\x1b]11;rgb:0e0e/1010/1414\x07",
+        "the answer before the change is the light background and the one after it is dark"
+    );
 }
 
 #[gpui::test]

@@ -37,8 +37,8 @@ use shellune_terminal::{
     BlockFilter, BlockStatus, CellSize, CommandBlock, CommandBlockId, CursorShape, DetectedLink,
     ExitReport, GridSize, Key, KeyModifiers, LocalSession, MouseAction,
     MouseButton as TerminalMouseButton, MouseModifiers, PtyEvent, RenderedCell, Rgb, SelectionType,
-    Side, Snapshot, TermMode, TerminalCore, TerminalEffects, encode_alternate_scroll, encode_key,
-    encode_mouse, encode_paste, encode_text, grid_for, mouse_reporting, palette,
+    ShownPalette, Side, Snapshot, TermMode, TerminalCore, TerminalEffects, encode_alternate_scroll,
+    encode_key, encode_mouse, encode_paste, encode_text, grid_for, mouse_reporting, palette,
     paste_needs_confirmation, sanitize_font_size, step_font_size,
 };
 use shellune_terminal::{
@@ -761,6 +761,15 @@ pub struct TerminalPane {
     focus_mode: std::cell::Cell<bool>,
     core: TerminalCore,
     source: Option<PaneSource>,
+    /// Protocol answers that the input budget has not accepted yet, whole and in order.
+    ///
+    /// They must stay ahead of later user input: a program uses the answer ordering to
+    /// decide which query was answered, so a key may wait or be refused but may never
+    /// overtake them.
+    protocol_writes: std::collections::VecDeque<Vec<u8>>,
+    protocol_retry: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    reject_writes: usize,
     /// What the pane is running: a program here, or a host over SSH.
     origin: PaneOrigin,
     /// The file this terminal's output is being written to, while it is (R3).
@@ -1067,23 +1076,33 @@ pub struct SearchBarState {
 
 impl TerminalPane {
     /// Wraps a local process after its PTY has opened on the background executor.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_local(
         shell: LocalShell,
         session: LocalSession,
         tag: EventTag,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
         let font_size = sanitize_font_size(font_size);
         let grid = grid.clamped();
-        let core = new_core(grid, shellune_terminal::DEFAULT_SCROLLBACK);
+        let core = new_core(
+            grid,
+            shellune_terminal::DEFAULT_SCROLLBACK,
+            terminal_appearance,
+        );
         let environment_notes = session.environment().notes().to_vec();
         let mut pane = Self {
             tag,
             core,
             source: Some(PaneSource::Local(session)),
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
             origin: PaneOrigin::Local(shell),
             state: PaneState::Live,
             #[cfg(test)]
@@ -1166,23 +1185,33 @@ impl TerminalPane {
     /// The session has already reached the remote shell, so the pane starts live:
     /// everything from here on is the same grid, selection, scrollback and input
     /// encoding a local shell uses.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_remote(
         session: RemoteSession,
         tag: EventTag,
         target: impl Into<String>,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
         let font_size = sanitize_font_size(font_size);
         let grid = grid.clamped();
         let target = target.into();
-        let core = new_core(grid, shellune_terminal::DEFAULT_SCROLLBACK);
+        let core = new_core(
+            grid,
+            shellune_terminal::DEFAULT_SCROLLBACK,
+            terminal_appearance,
+        );
         let mut pane = Self {
             tag,
             core,
             source: Some(PaneSource::Remote(session)),
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
             origin: PaneOrigin::Remote { target },
             state: PaneState::Live,
             #[cfg(test)]
@@ -1264,23 +1293,33 @@ impl TerminalPane {
     ///
     /// The target shell is already running. Later output and a later failure use the
     /// same grid as a direct session; a chain failure keeps the hop in its own text.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_chain(
         session: ChainSession,
         tag: EventTag,
         target: impl Into<String>,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
         let font_size = sanitize_font_size(font_size);
         let grid = grid.clamped();
         let target = target.into();
-        let core = new_core(grid, shellune_terminal::DEFAULT_SCROLLBACK);
+        let core = new_core(
+            grid,
+            shellune_terminal::DEFAULT_SCROLLBACK,
+            terminal_appearance,
+        );
         let mut pane = Self {
             tag,
             core,
             source: Some(PaneSource::Chain(session)),
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
             origin: PaneOrigin::Remote { target },
             state: PaneState::Live,
             #[cfg(test)]
@@ -1365,12 +1404,14 @@ impl TerminalPane {
     /// the user needs, and a tab that vanished would leave them with nothing to act on.
     /// The state is [`PaneState::Failed`], never [`PaneState::Live`], so nothing here is
     /// drawn as a connected terminal.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_serial(
         target: &SerialTarget,
         opened: Result<SerialLink, String>,
         tag: EventTag,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1382,6 +1423,7 @@ impl TerminalPane {
             tag,
             grid,
             font_size,
+            terminal_appearance,
             locale,
             cx,
         );
@@ -1421,6 +1463,7 @@ impl TerminalPane {
         tag: EventTag,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1432,6 +1475,7 @@ impl TerminalPane {
             tag,
             grid,
             font_size,
+            terminal_appearance,
             locale,
             cx,
         );
@@ -1451,6 +1495,7 @@ impl TerminalPane {
         tag: EventTag,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1458,8 +1503,16 @@ impl TerminalPane {
         let grid = grid.clamped();
         Self {
             tag,
-            core: new_core(grid, shellune_terminal::DEFAULT_SCROLLBACK),
+            core: new_core(
+                grid,
+                shellune_terminal::DEFAULT_SCROLLBACK,
+                terminal_appearance,
+            ),
             source: None,
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
             origin: PaneOrigin::Serial {
                 device: device.to_owned(),
             },
@@ -1563,6 +1616,7 @@ impl TerminalPane {
         tag: EventTag,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1574,6 +1628,7 @@ impl TerminalPane {
             tag,
             grid,
             font_size,
+            terminal_appearance,
             locale,
             cx,
         );
@@ -1599,6 +1654,7 @@ impl TerminalPane {
     /// the moment the pane is dropped - a tab that disappears with the reason still
     /// inside it says nothing to anyone (R7, R21).
     pub fn close(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
+        self.protocol_writes.clear();
         // A paste or saved command still waiting for an answer goes with the source:
         // the flag the window's dialog reads is cleared here, so a confirm after the
         // close finds nothing to write and cannot send bytes into a closed session
@@ -1784,6 +1840,7 @@ impl TerminalPane {
         tag: EventTag,
         grid: GridSize,
         font_size: f32,
+        terminal_appearance: theme::Appearance,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1791,8 +1848,12 @@ impl TerminalPane {
         let grid = grid.clamped();
         Self {
             tag,
-            core: new_core(grid, 1000),
+            core: new_core(grid, 1000, terminal_appearance),
             source: None,
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
             origin: PaneOrigin::Local(shell),
             state: PaneState::Live,
             #[cfg(test)]
@@ -1935,6 +1996,15 @@ impl TerminalPane {
         self.cell
     }
 
+    /// Snapshots the terminal palette this pane is being drawn in.
+    ///
+    /// The renderer still resolves colours for the current frame, but protocol answers
+    /// must not depend on that frame or on another pane's render pass; they read this
+    /// concrete snapshot instead.
+    pub fn set_terminal_appearance(&mut self, appearance: theme::Appearance) {
+        self.core.set_shown_palette(shown_palette(appearance));
+    }
+
     /// Switches the language of the labels the pane draws itself.
     pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
         if self.locale != locale {
@@ -2074,6 +2144,24 @@ impl TerminalPane {
     #[cfg(test)]
     pub fn sent(&self) -> &[u8] {
         &self.sent
+    }
+
+    /// Makes the next `count` session writes refuse all bytes, as a full input budget does.
+    #[cfg(test)]
+    pub fn reject_next_writes_for_test(&mut self, count: usize) {
+        self.reject_writes = count;
+    }
+
+    /// Whether protocol answers are still waiting for input capacity.
+    #[cfg(test)]
+    pub fn protocol_writes_pending_for_test(&self) -> bool {
+        !self.protocol_writes.is_empty()
+    }
+
+    /// Runs the capacity-recovery retry now.
+    #[cfg(test)]
+    pub fn flush_protocol_writes_for_test(&mut self, cx: &mut Context<Self>) {
+        self.flush_protocol_writes(cx);
     }
 
     /// Lines the view is scrolled back by.
@@ -2351,6 +2439,9 @@ impl TerminalPane {
     /// Returns whether polling should continue: a pane whose process ended stops
     /// polling instead of waking up for ever.
     fn drain_events(&mut self, cx: &mut Context<Self>) -> bool {
+        // Capacity in the input queue often returns while output is still arriving;
+        // every drain is therefore also a retry point for answers held whole.
+        self.flush_protocol_writes(cx);
         let locale = self.locale;
         let Some(source) = self.source.as_mut() else {
             return false;
@@ -2500,6 +2591,7 @@ impl TerminalPane {
                 self.state.accepts_input()
             }
             SourceEvent::Exited(report) => {
+                self.protocol_writes.clear();
                 // A paste still waiting for its answer can never be written now:
                 // confirming it would send bytes to a process that is gone, so the
                 // question ends with the session that asked it (R7).
@@ -2508,6 +2600,7 @@ impl TerminalPane {
                 false
             }
             SourceEvent::Lost(reason) => {
+                self.protocol_writes.clear();
                 // The session did start; what failed is reading it. Saying it "could
                 // not be started" would send the user to fix a launch that worked, so
                 // the pane states the loss as a loss (R17). The waiting paste ends
@@ -2541,8 +2634,15 @@ impl TerminalPane {
         };
         if !effects.writes.is_empty() {
             // A device-attribute query has to be answered or the program that asked
-            // waits for ever; the answer goes back through the same PTY.
-            self.write(&effects.writes, cx);
+            // waits for ever. The batch is kept whole: the input budget either accepts
+            // all of it or none of it, so a partial answer is never duplicated when
+            // capacity returns.
+            self.protocol_writes.push_back(effects.writes);
+            self.flush_protocol_writes(cx);
+        } else {
+            // A quiet output batch is still a chance to retry an answer whose first
+            // attempt found the input budget full.
+            self.flush_protocol_writes(cx);
         }
         if let Some(text) = effects.clipboard {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2683,22 +2783,62 @@ impl TerminalPane {
         self.attention
     }
 
-    /// Sends bytes the user produced: typed text, a key, a paste, a saved command.
+    /// Writes every pending protocol answer that the session can now take.
     ///
-    /// Two rules of a serial session live here, and both are about the user half of the
-    /// line only (R21):
+    /// Each queued batch is either accepted whole or left whole. The front batch is
+    /// retried first on every output poll and on a short timer, because input capacity
+    /// can return without the program printing anything; later batches never pass it.
+    fn flush_protocol_writes(&mut self, cx: &mut Context<Self>) {
+        while let Some(bytes) = self.protocol_writes.front().cloned() {
+            if !self.write(&bytes, cx) {
+                break;
+            }
+            let _ = self.protocol_writes.pop_front();
+        }
+        if !self.protocol_writes.is_empty() && self.state.accepts_input() {
+            self.schedule_protocol_retry(cx);
+        }
+    }
+
+    /// Retries protocol answers even when the program produces no more output.
+    fn schedule_protocol_retry(&mut self, cx: &mut Context<Self>) {
+        if self.protocol_retry.is_some() {
+            return;
+        }
+        let timer = cx.background_executor().timer(OUTPUT_POLL_INTERVAL);
+        self.protocol_retry = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.protocol_retry = None;
+                pane.flush_protocol_writes(cx);
+            });
+        }));
+    }
+
+    /// Whether user input must not be sent because protocol answers are still ahead.
+    fn protocol_input_barrier(&self) -> bool {
+        !self.protocol_writes.is_empty()
+    }
+
+    /// Sends bytes the user produced, or refuses them while older protocol answers
+    /// are still waiting.
     ///
-    /// * the chosen line ending is written for every break, so Return sends what the
-    ///   device expects;
-    /// * the local echo shows what was sent in this pane, because a device that does not
-    ///   echo would otherwise leave the user typing blind.
+    /// Refusing is deliberate rather than reordering: typing during a saturated input
+    /// queue cannot be allowed to overtake a terminal response the program is waiting
+    /// for. Normal typing is unaffected; only input produced while the input budget is
+    /// already full is refused.
     ///
-    /// What the device returns is never passed through either rule: it takes `write`
-    /// straight into the grid, so the transcript cannot gain a break the wire never
-    /// carried. The echo is drawn from this path alone, which is what keeps an echoed
-    /// byte from being read as a byte the device sent back - the pane only shows both
-    /// when both really happened, which is the case a device that also echoes produces.
+    /// Two rules of a serial session live here too, and both are about the user half
+    /// of the line only (R21): the chosen line ending is written for every break, and
+    /// local echo shows what was sent because a device that does not echo would
+    /// otherwise leave the user typing blind. What the device returns takes `write`
+    /// straight into the grid instead, so the transcript cannot gain a break the wire
+    /// never carried.
     fn write_user(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.flush_protocol_writes(cx);
+        if self.protocol_input_barrier() {
+            return;
+        }
         let Some(serial) = self.serial.as_ref() else {
             if self.write(bytes, cx) {
                 self.core.note_command_input(bytes);
@@ -2714,6 +2854,15 @@ impl TerminalPane {
         let accepted = self.write(&outgoing, cx);
         if accepted && echo {
             self.echo(&format.echo(&outgoing), cx);
+        }
+    }
+
+    /// Sends a terminal control report produced by the user (mouse or alternate
+    /// scroll) without letting it pass a waiting protocol answer.
+    fn write_control_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.flush_protocol_writes(cx);
+        if !self.protocol_input_barrier() {
+            let _ = self.write(bytes, cx);
         }
     }
 
@@ -2744,31 +2893,45 @@ impl TerminalPane {
         if bytes.is_empty() || !self.state.accepts_input() {
             return false;
         }
-        // Only a test keeps a copy of the byte stream; a release build would grow
-        // it for the life of the session.
         #[cfg(test)]
-        self.sent.extend_from_slice(bytes);
-        let locale = self.locale;
-        let Some(source) = self.source.as_mut() else {
-            return true;
-        };
-        match source.write(bytes, locale) {
-            Ok(accepted) => {
-                if !matches!(source, PaneSource::Serial(_)) && self.input_busy == accepted {
-                    self.input_busy = !accepted;
-                    cx.notify();
-                }
-                accepted
-            }
-            Err(error) => {
-                // A write that fails happened on a session that was live: the program ran
-                // and the channel is gone, which is a loss and not a launch failure.
-                let failure = self.origin.lost_failure(error);
-                self.state = PaneState::Lost(failure);
-                cx.notify();
-                false
-            }
+        if self.reject_writes > 0 {
+            self.reject_writes -= 1;
+            return false;
         }
+        let locale = self.locale;
+        let accepted = {
+            let Some(source) = self.source.as_mut() else {
+                #[cfg(test)]
+                self.sent.extend_from_slice(bytes);
+                return true;
+            };
+            match source.write(bytes, locale) {
+                Ok(accepted) => {
+                    if !matches!(source, PaneSource::Serial(_)) && self.input_busy == accepted {
+                        self.input_busy = !accepted;
+                        cx.notify();
+                    }
+                    accepted
+                }
+                Err(error) => {
+                    // A write that fails happened on a session that was live: the program ran
+                    // and the channel is gone, which is a loss and not a launch failure.
+                    let failure = self.origin.lost_failure(error);
+                    self.state = PaneState::Lost(failure);
+                    self.protocol_writes.clear();
+                    cx.notify();
+                    return false;
+                }
+            }
+        };
+        if accepted {
+            // Only a test keeps a copy of the byte stream; a release build would grow
+            // it for the life of the session. It records bytes only after the session
+            // accepted them, so a budget refusal is not mistaken for delivery.
+            #[cfg(test)]
+            self.sent.extend_from_slice(bytes);
+        }
+        accepted
     }
 
     fn reveal_input(&mut self, cx: &mut Context<Self>) {
@@ -4235,7 +4398,7 @@ impl TerminalPane {
             control: modifiers.control,
         };
         if let Some(bytes) = encode_mouse(button, action, row, column, held, mode) {
-            self.write(&bytes, cx);
+            self.write_control_input(&bytes, cx);
         }
         true
     }
@@ -4735,7 +4898,7 @@ impl TerminalPane {
         if self.core.display_offset() == 0
             && let Some(bytes) = encode_alternate_scroll(lines.clamp(-10, 10), mode)
         {
-            self.write(&bytes, cx);
+            self.write_control_input(&bytes, cx);
             return;
         }
         let before = self.core.display_offset();
@@ -7830,32 +7993,33 @@ pub fn default_log_name(label: &str, now_unix: u64) -> String {
     format!("{source}-{date}-{time}{:02}Z.log", now_unix % 60)
 }
 
-/// A terminal core that answers colour queries with the palette this window draws.
-fn new_core(grid: GridSize, scrollback: usize) -> TerminalCore {
+/// The terminal palette as concrete RGB entries, snapshotted for one pane.
+fn shown_palette(appearance: theme::Appearance) -> ShownPalette {
+    ShownPalette::mapped(|color| {
+        let value = u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b);
+        let value = theme::terminal_color_in(value, appearance);
+        Rgb {
+            r: (value >> 16) as u8,
+            g: (value >> 8) as u8,
+            b: value as u8,
+        }
+    })
+}
+
+/// A terminal core that answers colour queries with the palette this pane draws.
+fn new_core(
+    grid: GridSize,
+    scrollback: usize,
+    terminal_appearance: theme::Appearance,
+) -> TerminalCore {
     let mut core = TerminalCore::new(grid.cols, grid.rows, scrollback);
-    core.set_shown_colors(shown_color);
+    core.set_shown_palette(shown_palette(terminal_appearance));
     // Every command of at least the shortest threshold a user can choose is reported
     // with its text; the window compares it with the threshold actually chosen (R2).
     core.set_long_command_threshold(Some(Duration::from_secs(u64::from(
         crate::app::workspace::MIN_LONG_COMMAND_SECS,
     ))));
     core
-}
-
-/// A default palette colour as the terminal draws it now (dark, or its light mapping).
-///
-/// Read when a program asks (OSC 10/11/4): TUIs such as editors and coding agents pick
-/// their light or dark theme from the answer, and without one they assume a dark
-/// background and paint dark panels over a light terminal.
-fn shown_color(color: Rgb) -> Rgb {
-    let value = theme::terminal_color(
-        u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b),
-    );
-    Rgb {
-        r: (value >> 16) as u8,
-        g: (value >> 8) as u8,
-        b: value as u8,
-    }
 }
 
 fn color_of(color: Rgb) -> gpui::Rgba {
@@ -8638,6 +8802,7 @@ mod output_repaint_tests {
                 EventTag::new(shellune_core::SessionId::new(), 0),
                 GridSize::new(80, 24),
                 shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
                 Locale::English,
                 cx,
             )
@@ -8748,6 +8913,7 @@ mod completion_tests {
                 EventTag::new(shellune_core::SessionId::new(), 0),
                 GridSize::new(80, 24),
                 shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
                 Locale::English,
                 cx,
             )
@@ -8776,6 +8942,157 @@ mod completion_tests {
         assert_eq!(
             cx.update(|_, app| pane.read(app).sent().to_vec()),
             b"o hello!\t\r"
+        );
+    }
+}
+
+#[cfg(test)]
+mod protocol_response_tests {
+    use super::*;
+
+    fn pane_with_appearance(
+        appearance: theme::Appearance,
+        cx: &mut gpui::Context<TerminalPane>,
+    ) -> TerminalPane {
+        TerminalPane::without_process(
+            LocalShell::new("Test shell", "test-shell"),
+            EventTag::new(shellune_core::SessionId::new(), 0),
+            GridSize::new(80, 24),
+            shellune_terminal::DEFAULT_FONT_SIZE,
+            appearance,
+            Locale::English,
+            cx,
+        )
+    }
+
+    #[gpui::test]
+    fn colour_queries_reach_the_session_in_the_panes_own_light_palette(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let pane = cx.new(|cx| pane_with_appearance(theme::Appearance::Light, cx));
+        pane.update(cx, |pane, cx| {
+            pane.feed_for_test(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07", cx)
+        });
+        let sent = cx.update(|app| pane.read(app).sent().to_vec());
+        assert_eq!(
+            String::from_utf8_lossy(&sent),
+            "\x1b]10;rgb:2727/2b2b/3434\x07\
+             \x1b]11;rgb:fafa/fbfb/fcfc\x07\
+             \x1b]12;rgb:2727/5656/cfcf\x07"
+                .replace(' ', "")
+        );
+    }
+
+    #[gpui::test]
+    fn concurrent_panes_answer_for_their_own_snapshots(cx: &mut gpui::TestAppContext) {
+        let dark = cx.new(|cx| pane_with_appearance(theme::Appearance::Dark, cx));
+        let light = cx.new(|cx| pane_with_appearance(theme::Appearance::Light, cx));
+        for pane in [&dark, &light] {
+            pane.update(cx, |pane, cx| pane.feed_for_test(b"\x1b]11;?\x07", cx));
+        }
+        let dark_answer = cx.update(|app| dark.read(app).sent().to_vec());
+        let light_answer = cx.update(|app| light.read(app).sent().to_vec());
+        assert_eq!(
+            String::from_utf8_lossy(&dark_answer),
+            "\x1b]11;rgb:0e0e/1010/1414\x07"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&light_answer),
+            "\x1b]11;rgb:fafa/fbfb/fcfc\x07"
+        );
+    }
+
+    #[gpui::test]
+    fn a_palette_update_replaces_the_snapshot_used_by_later_answers(cx: &mut gpui::TestAppContext) {
+        let pane = cx.new(|cx| pane_with_appearance(theme::Appearance::Dark, cx));
+        pane.update(cx, |pane, cx| {
+            pane.feed_for_test(b"\x1b]11;?\x07", cx);
+            pane.set_terminal_appearance(theme::Appearance::Light);
+            pane.feed_for_test(b"\x1b]11;?\x07", cx);
+        });
+        let sent = cx.update(|app| pane.read(app).sent().to_vec());
+        assert_eq!(
+            String::from_utf8_lossy(&sent),
+            "\x1b]11;rgb:0e0e/1010/1414\x07\x1b]11;rgb:fafa/fbfb/fcfc\x07"
+        );
+    }
+
+    #[gpui::test]
+    fn a_full_input_budget_retries_whole_responses_before_later_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let pane = cx.new(|cx| pane_with_appearance(theme::Appearance::Dark, cx));
+        pane.update(cx, |pane, cx| {
+            pane.reject_next_writes_for_test(3);
+            pane.feed_for_test(b"\x1b]10;?\x07", cx);
+            pane.feed_for_test(b"\x1b]11;?\x07", cx);
+            assert!(pane.protocol_writes_pending_for_test());
+            assert!(
+                pane.sent().is_empty(),
+                "a refused write is not recorded as sent"
+            );
+
+            // This key arrives while the responses are still impossible to queue. It
+            // is refused rather than allowed to overtake either older protocol answer.
+            pane.type_text("x", cx);
+            assert!(pane.protocol_writes_pending_for_test());
+            assert!(pane.sent().is_empty());
+
+            // Capacity returns. Both responses are written once, whole and in their
+            // original order, and only then can later user input follow them.
+            pane.flush_protocol_writes_for_test(cx);
+            assert!(!pane.protocol_writes_pending_for_test());
+            pane.type_text("y", cx);
+            pane.flush_protocol_writes_for_test(cx);
+        });
+        let sent = cx.update(|app| pane.read(app).sent().to_vec());
+        let expected = "\x1b]10;rgb:dddd/e0e0/e5e5\x07\
+                        \x1b]11;rgb:0e0e/1010/1414\x07y"
+            .replace(' ', "");
+        assert_eq!(String::from_utf8_lossy(&sent), expected);
+        assert_eq!(
+            sent.windows(4).filter(|part| *part == b"\x1b]10").count(),
+            1
+        );
+        assert_eq!(
+            sent.windows(4).filter(|part| *part == b"\x1b]11").count(),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn a_refused_protocol_response_retries_without_more_output(cx: &mut gpui::TestAppContext) {
+        let pane = cx.new(|cx| pane_with_appearance(theme::Appearance::Dark, cx));
+        pane.update(cx, |pane, cx| {
+            pane.reject_next_writes_for_test(1);
+            pane.feed_for_test(b"\x1b]11;?\x07", cx);
+            assert!(pane.protocol_writes_pending_for_test());
+        });
+        cx.executor().advance_clock(OUTPUT_POLL_INTERVAL);
+        cx.run_until_parked();
+        let sent = cx.update(|app| pane.read(app).sent().to_vec());
+        assert_eq!(
+            String::from_utf8_lossy(&sent),
+            "\x1b]11;rgb:0e0e/1010/1414\x07"
+        );
+    }
+
+    #[gpui::test]
+    fn output_floods_keep_the_protocol_response_order(cx: &mut gpui::TestAppContext) {
+        let pane = cx.new(|cx| pane_with_appearance(theme::Appearance::Dark, cx));
+        pane.update(cx, |pane, cx| {
+            pane.feed_for_test(b"startup output\r\n\x1b]10;?\x07", cx);
+            pane.feed_for_test(b"\x1b[c\x1b]11;?\x07", cx);
+            pane.feed_for_test(&vec![b'x'; 64 * 1024], cx);
+        });
+        let bytes = cx.update(|app| pane.read(app).sent().to_vec());
+        let sent = String::from_utf8_lossy(&bytes).into_owned();
+        let foreground = sent.find("\x1b]10;").expect("foreground answered");
+        let attributes = sent.find("\x1b[?").expect("attributes answered");
+        let background = sent.find("\x1b]11;").expect("background answered");
+        assert!(
+            foreground < attributes && attributes < background,
+            "answers keep wire order under output flood: {sent:?}"
         );
     }
 }
@@ -8812,6 +9129,7 @@ mod selection_drag_tests {
                 EventTag::new(shellune_core::SessionId::new(), 0),
                 GridSize::new(80, 24),
                 shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
                 Locale::English,
                 cx,
             )
@@ -8898,6 +9216,7 @@ mod search_isolation_tests {
                 EventTag::new(shellune_core::SessionId::new(), 0),
                 GridSize::new(80, 24),
                 shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
                 Locale::English,
                 cx,
             )

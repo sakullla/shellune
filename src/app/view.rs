@@ -1735,9 +1735,17 @@ impl ShelluneView {
         let id = session.id();
         let tag = session.tag();
         let mode = self.workspace.layout().session_mode(id);
+        let terminal_appearance = self.terminal_appearance_now(cx);
         let pane = cx.new(|pane_cx| {
-            let mut pane =
-                TerminalPane::without_process(shell, tag, grid, font_size, locale, pane_cx);
+            let mut pane = TerminalPane::without_process(
+                shell,
+                tag,
+                grid,
+                font_size,
+                terminal_appearance,
+                locale,
+                pane_cx,
+            );
             pane.apply_presentation(mode);
             if !content.is_empty() {
                 pane.feed_for_test(content, pane_cx);
@@ -1786,6 +1794,7 @@ impl ShelluneView {
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
         let local_echo = true;
+        let terminal_appearance = self.terminal_appearance_now(cx);
         let pane = cx.new(|pane_cx| {
             TerminalPane::serial_without_device(
                 device,
@@ -1798,6 +1807,7 @@ impl ShelluneView {
                 tag,
                 grid,
                 font_size,
+                terminal_appearance,
                 locale,
                 pane_cx,
             )
@@ -1842,9 +1852,17 @@ impl ShelluneView {
         let tag = session.tag();
         let mode = self.workspace.layout().session_mode(id);
         let shell = LocalShell::new("ssh", "ssh");
+        let terminal_appearance = self.terminal_appearance_now(cx);
         let pane = cx.new(|pane_cx| {
-            let mut pane =
-                TerminalPane::without_process(shell, tag, grid, font_size, locale, pane_cx);
+            let mut pane = TerminalPane::without_process(
+                shell,
+                tag,
+                grid,
+                font_size,
+                terminal_appearance,
+                locale,
+                pane_cx,
+            );
             pane.apply_presentation(mode);
             if !content.is_empty() {
                 pane.feed_for_test(content, pane_cx);
@@ -6281,6 +6299,7 @@ impl ShelluneView {
                 if !view.workspace.session_accepts_event(tag) {
                     return;
                 }
+                let terminal_appearance = view.terminal_appearance_now(cx);
                 let pane = cx.new(|pane_cx| {
                     TerminalPane::from_serial(
                         &target,
@@ -6288,6 +6307,7 @@ impl ShelluneView {
                         tag,
                         GridSize::initial(),
                         view.workspace.local_font_size(),
+                        terminal_appearance,
                         view.workspace.locale(),
                         pane_cx,
                     )
@@ -6376,9 +6396,19 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let device = device.to_owned();
         let settings = settings.to_owned();
+        let terminal_appearance = self.terminal_appearance_now(cx);
         let pane = cx.new(|pane_cx| {
             TerminalPane::start_serial_with(
-                link, &device, &settings, local_echo, tag, grid, font_size, locale, pane_cx,
+                link,
+                &device,
+                &settings,
+                local_echo,
+                tag,
+                grid,
+                font_size,
+                terminal_appearance,
+                locale,
+                pane_cx,
             )
         });
         if self.workspace.session_connected(session.id())
@@ -12272,13 +12302,28 @@ impl ShelluneView {
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
         let mode = self.workspace.layout().session_mode(id);
+        let terminal_appearance = self.terminal_appearance_now(cx);
         let pane = cx.new(move |pane_cx| {
             let mut pane = match link {
                 AttemptLink::Remote(session) => TerminalPane::start_remote(
-                    session, tag, target, grid, font_size, locale, pane_cx,
+                    session,
+                    tag,
+                    target,
+                    grid,
+                    font_size,
+                    terminal_appearance,
+                    locale,
+                    pane_cx,
                 ),
                 AttemptLink::Chain(session) => TerminalPane::start_chain(
-                    session, tag, target, grid, font_size, locale, pane_cx,
+                    session,
+                    tag,
+                    target,
+                    grid,
+                    font_size,
+                    terminal_appearance,
+                    locale,
+                    pane_cx,
                 ),
             };
             pane.apply_presentation(mode);
@@ -13217,6 +13262,7 @@ impl ShelluneView {
                         .update(cx, |field, cx| field.set_text("", cx));
                 }
                 let mode = view.workspace.layout().session_mode(id);
+                let terminal_appearance = view.terminal_appearance_now(cx);
                 let pane = cx.new(|pane_cx| {
                     let mut pane = TerminalPane::from_local(
                         shell,
@@ -13224,6 +13270,7 @@ impl ShelluneView {
                         tag,
                         grid,
                         view.workspace.local_font_size(),
+                        terminal_appearance,
                         view.workspace.locale(),
                         pane_cx,
                     );
@@ -15482,6 +15529,20 @@ impl ShelluneView {
         self.terminal_scheme
     }
 
+    /// The terminal palette in force right now, independent of a render pass.
+    ///
+    /// Pane construction needs this before the first frame: a program may send its
+    /// startup colour queries during the 250ms probing window, and the answer must be
+    /// the palette this window will really draw rather than the thread-local default.
+    fn terminal_appearance_now(&self, cx: &gpui::App) -> theme::Appearance {
+        let system_dark = matches!(
+            cx.window_appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        self.terminal_scheme
+            .appearance(self.theme_choice.appearance(system_dark))
+    }
+
     /// Changes the terminal's palette and redraws every open terminal in it.
     pub(super) fn set_terminal_scheme(
         &mut self,
@@ -15914,8 +15975,12 @@ impl ShelluneView {
     /// Asks every terminal to draw again, so a new palette reaches the ones that are
     /// not on screen too.
     fn repaint_terminals(&self, cx: &mut Context<Self>) {
+        let terminal_appearance = self.terminal_appearance_now(cx);
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
-            pane.update(cx, |_pane, cx| cx.notify());
+            pane.update(cx, |pane, cx| {
+                pane.set_terminal_appearance(terminal_appearance);
+                cx.notify();
+            });
         }
     }
 

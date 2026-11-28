@@ -1,0 +1,44 @@
+OSC default-colour startup probe
+
+Commands: cargo run -p shellune-terminal --example osc_color_probe --release
+          cargo run -p shellune-terminal --example osc_color_probe --release -- --real-codex
+Code:     HEAD 35e3a08 plus the T7 colour-query working tree
+Machine:  Intel Core i7-9700F @ 3.00GHz, 31.9 GB RAM, Windows 11 Pro, rustc 1.99.1
+Date:     2026-11-28 21:33 local
+Codex:    codex-cli 0.172.0 was available on this machine, so the live check ran.
+
+Scope:    deterministic parser/probe check. The example feeds the Codex 0.172 startup
+          query shape through TerminalCore in the light terminal palette: OSC 10, a
+          device-attributes query, an OSC 11 sequence split across input chunks, and
+          OSC 12 and OSC 4, with ordinary output around them. The colour table in the
+          example is an independent copy of the app's dark-to-light terminal table, so
+          the PASS line checks the implementation against concrete expected answers
+          rather than against itself. The optional live mode starts the real Codex in
+          a local PTY behind the same core and palette, returns protocol answers through
+          the session input path, and scans the emitted truecolor background SGRs.
+
+--- deterministic startup-shape run ---
+probe: codex-0.172-startup-shape
+deadline-ms: 250
+elapsed-ms: 0.187
+responses: \x1b]10;rgb:2727/2b2b/3434\x1b\\x1b[?62;4;22c\x1b]11;rgb:fafa/fbfb/fcfc\x1b\\x1b]12;rgb:2727/5656/cfcf\x07\x1b]4;1;rgb:baba/3535/3838\x07
+osc10-present: true
+osc11-present: true
+osc12-present: true
+osc4-present: true
+protocol-order-osc10-da-osc11-osc12-osc4: true
+light-foreground-272b34: true
+light-background-fafbfc: true
+light-cursor-2756cf: true
+light-ansi1-ba3538: true
+within-250ms: true
+result: PASS
+
+--- live Codex 0.172.0 run ---
+real-codex-version: 0.172.0
+asked-osc10: true
+asked-osc11: true
+input-row-fallback-rgb-68-68-68: false
+light-background-sgr-seen: true
+background-sgrs: {"39;48;2;240;240;241": 2, "48;2;240;240;241": 4}
+real-codex-result: PASS
