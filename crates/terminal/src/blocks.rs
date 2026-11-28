@@ -89,6 +89,21 @@ impl BlockFilter {
     }
 }
 
+/// The lightweight list metadata of one command block (R5).
+///
+/// This deliberately carries neither the command nor the retained output: a panel
+/// can cache it for every matched row without multiplying block text, and fetch the
+/// one visible command it actually draws separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandBlockMeta {
+    /// Identity of this execution.
+    pub id: CommandBlockId,
+    /// Exit knowledge. Never invented from a process status.
+    pub status: BlockStatus,
+    /// Time from output start to command end, when both markers arrived.
+    pub duration: Option<Duration>,
+}
+
 /// One real command: the text the shell reported, its output, and what is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandBlock {
@@ -1243,6 +1258,37 @@ impl BlockBook {
         })
     }
 
+    /// List metadata of one block without copying its command or output (R5).
+    pub(crate) fn meta(&self, id: CommandBlockId) -> Option<CommandBlockMeta> {
+        if let Some(block) = self.finished_block(id) {
+            return Some(CommandBlockMeta {
+                id: block.id,
+                status: block.status,
+                duration: block.duration,
+            });
+        }
+        self.listed_open()
+            .filter(|open| open.id == id)
+            .map(|open| CommandBlockMeta {
+                id: open.id,
+                status: BlockStatus::Running,
+                duration: None,
+            })
+    }
+
+    /// The command text of one block, without touching its retained output (R5).
+    ///
+    /// Rows call this only when they are visible; the whole block remains the read
+    /// for the open details and the clipboard, where the output is actually needed.
+    pub(crate) fn command(&self, id: CommandBlockId) -> Option<String> {
+        if let Some(block) = self.finished_block(id) {
+            return Some(block.command.clone());
+        }
+        self.listed_open()
+            .filter(|open| open.id == id)
+            .map(|open| open.command.clone())
+    }
+
     /// Whether the block's command can be sent again, and why not (R2).
     pub(crate) fn rerun_check(&self, id: CommandBlockId) -> RerunCheck {
         if let Some(block) = self.finished_block(id) {
@@ -1482,6 +1528,33 @@ mod tests {
             before,
             "an eviction changes the generation"
         );
+    }
+
+    #[test]
+    fn list_metadata_and_command_reads_do_not_materialize_retained_output() {
+        let mut book = BlockBook::new();
+        let retained = "output\n".repeat(4096);
+        run(&mut book, "cargo test", &retained, 0);
+        let finished = book.finished[0].clone();
+        let meta = book
+            .meta(finished.id)
+            .expect("the finished block has metadata");
+        assert_eq!(meta.id, finished.id);
+        assert_eq!(meta.status, BlockStatus::Exited(0));
+        assert_eq!(meta.duration, finished.duration);
+        assert_eq!(
+            book.command(finished.id).as_deref(),
+            Some("cargo test"),
+            "a row can read exactly the command without asking for the block"
+        );
+
+        start(&mut book, "cargo run");
+        let running = book.open.as_ref().expect("a command is running").id;
+        assert_eq!(
+            book.meta(running).map(|meta| (meta.status, meta.duration)),
+            Some((BlockStatus::Running, None))
+        );
+        assert_eq!(book.command(running).as_deref(), Some("cargo run"));
     }
 
     #[test]

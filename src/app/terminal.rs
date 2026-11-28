@@ -30,6 +30,7 @@ use std::ops::Range;
 
 use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode};
 use shellune_ssh::{ChainEvent, ChainSession, RemoteEvent, RemoteSession, X11Status};
+use shellune_terminal::blocks::CommandBlockMeta;
 use shellune_terminal::core::{HistoryPosition, LineAnchor, SearchOptions};
 use shellune_terminal::highlight::{LinkRefusal, is_openable_http_url, osc8_target_allowed};
 use shellune_terminal::shell::ShellEnvironmentNote;
@@ -854,12 +855,17 @@ pub struct TerminalPane {
     block_list_scroll: gpui::UniformListScrollHandle,
     /// Scroll position of the details area's retained output.
     block_output_scroll: gpui::ScrollHandle,
+    /// Scroll state of the height-capped command-blocks panel.
+    block_panel_scrolling: BlockPanelScrolling,
     /// Rows built since the counter was last read, for the virtualization test (R5).
     #[cfg(test)]
     block_rows_built: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How often the id list was rebuilt, for the cache test (R5).
     #[cfg(test)]
     listed_ids_searches: std::cell::Cell<usize>,
+    /// Commands fetched by rows built since the counter was last read (R5).
+    #[cfg(test)]
+    visible_row_commands: std::cell::Cell<usize>,
     /// Openable `http(s)://` URL currently hovered while the primary modifier is held.
     hovered_link: Option<DetectedLink>,
     /// Whether the modifier that opens the hovered link is held, so a click opens it.
@@ -1121,17 +1127,39 @@ const BLOCK_FILTERS: [BlockFilter; 5] = [
 
 /// The detail actions in their Tab order.
 const BLOCK_DETAIL_ACTIONS: usize = 4;
+/// At or below this pane width the four detail actions are separate scroll children:
+/// even when their labels wrap, a single row can be taller than the capped panel.
+const BLOCK_DETAIL_ACTION_STACK_WIDTH: f32 = 520.0;
 
-/// What one virtualized row needs, snapshotted when the id list is built (R5).
+/// What one virtualized row needs before it is visible, snapshotted when the id
+/// list is built (R5).
 ///
-/// The output is not here on purpose: a row never draws it, and copying it into
-/// every row would multiply the retained tails the book keeps bounded.
-#[derive(Clone, Debug)]
-struct BlockRowData {
-    id: CommandBlockId,
-    status: BlockStatus,
+/// Neither the command nor the output is here on purpose: caching either for every
+/// matched block would multiply text the book keeps bounded. A row fetches only its
+/// command when the virtualized list actually builds that row.
+type BlockRowData = CommandBlockMeta;
+
+/// One row the virtualized list is actually building: its cached metadata, the
+/// command fetched only for this visible row, and how the keyboard/details mark it.
+struct VisibleBlockRow<'a> {
+    row: &'a BlockRowData,
     command: String,
-    duration: Option<std::time::Duration>,
+    selected: bool,
+    details_open: bool,
+}
+
+/// The height-capped panel's scroll state. Detail sections are direct children of
+/// that scroll element so keyboard focus can use their measured child bounds (R4).
+struct BlockPanelScrolling {
+    panel: gpui::ScrollHandle,
+}
+
+impl BlockPanelScrolling {
+    fn new() -> Self {
+        Self {
+            panel: gpui::ScrollHandle::new(),
+        }
+    }
 }
 
 /// The cached id list of the block panel, keyed by everything that rebuilds it
@@ -1332,10 +1360,13 @@ impl TerminalPane {
             listed_ids: None,
             block_list_scroll: gpui::UniformListScrollHandle::new(),
             block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
             #[cfg(test)]
             block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1457,10 +1488,13 @@ impl TerminalPane {
             listed_ids: None,
             block_list_scroll: gpui::UniformListScrollHandle::new(),
             block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
             #[cfg(test)]
             block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1581,10 +1615,13 @@ impl TerminalPane {
             listed_ids: None,
             block_list_scroll: gpui::UniformListScrollHandle::new(),
             block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
             #[cfg(test)]
             block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1796,10 +1833,13 @@ impl TerminalPane {
             listed_ids: None,
             block_list_scroll: gpui::UniformListScrollHandle::new(),
             block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
             #[cfg(test)]
             block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -2154,10 +2194,13 @@ impl TerminalPane {
             listed_ids: None,
             block_list_scroll: gpui::UniformListScrollHandle::new(),
             block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
             #[cfg(test)]
             block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -4590,6 +4633,13 @@ impl TerminalPane {
         self.listed_ids_searches.get()
     }
 
+    /// Commands fetched by visible rows since the counter was last read (R5).
+    #[cfg(test)]
+    #[must_use]
+    pub fn take_visible_row_commands_for_test(&self) -> usize {
+        self.visible_row_commands.replace(0)
+    }
+
     /// Rows built so far, without resetting the counter.
     /// The clipboard text the last copy put there, for tests.
     #[cfg(test)]
@@ -4654,6 +4704,12 @@ impl TerminalPane {
         let Some(id) = self.block_details else {
             return;
         };
+        self.run_detail_action(id, action, cx);
+    }
+
+    /// Runs the detail action by its stable index, shared by Enter and by the drawn
+    /// button so the keyboard and pointer can never disagree about the same control.
+    fn run_detail_action(&mut self, id: CommandBlockId, action: usize, cx: &mut Context<Self>) {
         match action {
             0 => self.copy_block_part(id, CopyPart::Command, cx),
             1 => self.copy_block_part(id, CopyPart::Output, cx),
@@ -4662,10 +4718,34 @@ impl TerminalPane {
         }
     }
 
+    /// Brings one drawn detail action into the height-capped panel. In a narrow pane
+    /// every action is its own direct scroll child; in a wide one their compact row is
+    /// the child. Either way `scroll_to_item` uses measured bounds during prepaint
+    /// rather than a frame callback the keyboard cannot depend on (ADR-6).
+    fn scroll_detail_action_into_view(&self, action: usize) {
+        // Search bar (when open), header, rows region and detail container come first.
+        // A wide pane then has one action-row child; a narrow pane has one child per
+        // action in keyboard order.
+        let action_index = usize::from(self.search_open)
+            + 3
+            + if self.detail_actions_stack() {
+                action
+            } else {
+                0
+            };
+        self.block_panel_scrolling
+            .panel
+            .scroll_to_item(action_index);
+    }
+
     /// The sections Tab walks, in order; the detail actions exist only while a
     /// block's details are open (ADR-6).
     fn step_blocks_section(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let details = self.block_details.is_some();
+        // A tombstone is visible after eviction, but it has no live copy or rerun
+        // controls, so it is not a keyboard detail layer.
+        let details = self
+            .block_details
+            .is_some_and(|id| self.core.command_block_meta(id).is_some());
         let sections: &[BlocksPart] = if details {
             &[BlocksPart::Filters, BlocksPart::Rows, BlocksPart::Detail(0)]
         } else {
@@ -4689,6 +4769,13 @@ impl TerminalPane {
             (at + len - 1) % len
         };
         self.blocks_part = sections[next];
+        if let BlocksPart::Detail(action) = self.blocks_part {
+            // Details open under a height-capped list, and a long command can wrap
+            // for several lines in a narrow pane. Entering the actions scrolls the
+            // button that owns the ring into the panel instead of putting that ring
+            // nowhere the user can see (R4, ADR-6).
+            self.scroll_detail_action_into_view(action);
+        }
         cx.notify();
     }
 
@@ -4792,6 +4879,7 @@ impl TerminalPane {
                         (action + BLOCK_DETAIL_ACTIONS - 1) % BLOCK_DETAIL_ACTIONS
                     };
                     self.blocks_part = BlocksPart::Detail(next);
+                    self.scroll_detail_action_into_view(next);
                 }
                 "enter" | "space" if !event.is_held => {
                     self.activate_detail_action(cx);
@@ -6530,7 +6618,7 @@ impl TerminalPane {
                     );
                     let selector = format!("serial.port.{index}");
                     row = row.child(
-                        components::compact_button(label, components::Variant::Ghost, metrics)
+                        components::compact_button("", components::Variant::Ghost, metrics)
                             .h(metrics.hit_target())
                             .px(metrics.scale(spacing::TIGHT))
                             .id(SharedString::from(selector.clone()))
@@ -7714,6 +7802,16 @@ impl TerminalPane {
     /// search switches. An unchanged key reuses the same rows, so output that does
     /// not touch the blocks costs no list work at all.
     fn refresh_listed_ids(&mut self) {
+        // An evicted block keeps a tombstone open, but its four live detail actions
+        // do not exist anymore. Never leave the keyboard on controls that are not
+        // drawn; the rows are the visible owner it falls back to (R2, ADR-6).
+        if matches!(self.blocks_part, BlocksPart::Detail(_))
+            && self
+                .block_details
+                .is_some_and(|id| self.core.command_block_meta(id).is_none())
+        {
+            self.blocks_part = BlocksPart::Rows;
+        }
         let generation = self.core.block_generation();
         let keyed = self.listed_ids.as_ref().is_some_and(|cached| {
             cached.generation == generation
@@ -7733,14 +7831,8 @@ impl TerminalPane {
         let rows = result.map(|ids| {
             std::sync::Arc::new(
                 ids.iter()
-                    .filter_map(|id| self.core.command_block(*id))
-                    .map(|block| BlockRowData {
-                        id: block.id,
-                        status: block.status,
-                        command: block.command.clone(),
-                        duration: block.duration,
-                    })
-                    .collect::<Vec<_>>(),
+                    .filter_map(|id| self.core.command_block_meta(*id))
+                    .collect::<Vec<BlockRowData>>(),
             )
         });
         self.listed_ids = Some(ListedIds {
@@ -7758,6 +7850,16 @@ impl TerminalPane {
         } else if self.block_row >= count {
             self.block_row = count - 1;
         }
+    }
+
+    /// The command text one visible virtualized row draws. This is intentionally
+    /// not part of the cached list: only a row GPUI actually builds pays for its
+    /// command, and no row ever asks for the retained output (R5).
+    fn command_for_visible_block_row(&self, id: CommandBlockId) -> String {
+        #[cfg(test)]
+        self.visible_row_commands
+            .set(self.visible_row_commands.get() + 1);
+        self.core.command_block_command(id).unwrap_or_default()
     }
 
     /// Rows in the cached list, or none before the first refresh or when the query
@@ -7834,6 +7936,7 @@ impl TerminalPane {
             .flex_col()
             .id("terminal.blocks")
             .overflow_y_scroll()
+            .track_scroll(&self.block_panel_scrolling.panel)
             .p(metrics.scale(spacing::TIGHT))
             .gap(metrics.scale(spacing::HAIRLINE))
             .bg(theme::swatch(shell_palette::CHROME))
@@ -7854,6 +7957,47 @@ impl TerminalPane {
             panel = panel
                 .child(self.block_header(metrics, strings, cx))
                 .child(self.block_rows_region(metrics, strings, cx));
+            // The details are direct children of this height-capped scroll panel.
+            // Keyboard focus can therefore ask the scroll handle for their real
+            // child slot synchronously during prepaint; nesting them inside the row
+            // region would make that slot invisible to the handle (R4).
+            if let Some(id) = self.block_details {
+                panel = if let Some(block) = self.core.command_block(id) {
+                    let mut panel = panel.child(self.block_details_view(&block, metrics, strings));
+                    let output_label = if block.output_omitted {
+                        strings.terminal_block_copy_output_retained
+                    } else {
+                        strings.terminal_block_copy_output
+                    };
+                    let both_label = if block.output_omitted {
+                        strings.terminal_block_copy_both_retained
+                    } else {
+                        strings.terminal_block_copy_both
+                    };
+                    let labels = [
+                        strings.terminal_block_copy_command,
+                        output_label,
+                        both_label,
+                        strings.terminal_block_rerun,
+                    ];
+                    if self.detail_actions_stack() {
+                        for (action, label) in labels.into_iter().enumerate() {
+                            panel = panel.child(
+                                self.block_detail_action_view(id, action, label, metrics, cx),
+                            );
+                        }
+                    } else {
+                        panel = panel.child(self.block_detail_actions_row(id, labels, metrics, cx));
+                    }
+                    if let Some(output) = self.block_details_output_view(&block, metrics, strings) {
+                        panel.child(output)
+                    } else {
+                        panel
+                    }
+                } else {
+                    panel.child(self.gone_block_details_view(id, metrics, strings))
+                };
+            }
         }
         panel
     }
@@ -7967,7 +8111,7 @@ impl TerminalPane {
         let built = Some(built);
         let row_rows = rows.clone();
         let scroll = self.block_list_scroll.clone();
-        let list = uniform_list("terminal.blocks.rows", count, move |range, _window, _cx| {
+        let list = uniform_list("terminal.blocks.rows", count, move |range, _window, cx| {
             if let Some(counter) = &built {
                 counter.fetch_add(range.len(), std::sync::atomic::Ordering::Relaxed);
             }
@@ -7976,10 +8120,19 @@ impl TerminalPane {
                 let Some(row) = row_rows.get(index) else {
                     continue;
                 };
+                // Only a row GPUI actually builds reads its command. The cached list
+                // is metadata alone, so scrolling past hundreds of evicted or invisible
+                // rows never copies their commands or retained output (R5).
+                let command = weak
+                    .read_with(cx, |pane, _| pane.command_for_visible_block_row(row.id))
+                    .unwrap_or_default();
                 items.push(block_row_element(
-                    row,
-                    selected == Some(index),
-                    details == Some(row.id),
+                    VisibleBlockRow {
+                        row,
+                        command,
+                        selected: selected == Some(index),
+                        details_open: details == Some(row.id),
+                    },
                     row_height,
                     &weak,
                     metrics,
@@ -7992,69 +8145,88 @@ impl TerminalPane {
         .h(list_height)
         .w_full()
         .debug_selector(|| "terminal.blocks.rows".to_owned());
-        let mut region = region.child(
+        region.child(
             div()
                 .flex_none()
                 .h(list_height)
                 .w_full()
                 .overflow_hidden()
                 .child(list),
-        );
-        // The details sit under the list, outside its fixed row height: the full
-        // command, the retained output in its own scroll, and the actions (R2).
-        if let Some(id) = self.block_details
-            && let Some(block) = self.core.command_block(id)
-        {
-            region = region.child(self.block_details_view(&block, metrics, strings, cx));
-        }
-        region
+        )
     }
 
-    /// One block's details: the full command, the retained output, what is known
-    /// about the end, and the copy and rerun actions (R2).
+    /// The tombstone of details whose block has fallen out of the bounded book (R2).
     ///
-    /// The rerun lives here and nowhere else, so sending a command again always
-    /// passes the reading of the whole command first. When it cannot run the button
-    /// is drawn disabled with the reason beside it, not hidden: a control that
+    /// The copies are gone with the text, so they are not drawn as dead controls and
+    /// the keyboard has no detail-action layer here. Rerun stays visible but disabled
+    /// with the real reason: hiding the end of an open details view would look as if
+    /// the panel itself had vanished.
+    fn gone_block_details_view(
+        &self,
+        id: CommandBlockId,
+        metrics: Metrics,
+        strings: &crate::app::copy::Strings,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .pt(metrics.scale(spacing::HAIRLINE))
+            .border_t_1()
+            .border_color(theme::swatch(shell_palette::BORDER))
+            .debug_selector(move || format!("terminal.block.detail.{}", id.get()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .debug_selector(|| "terminal.block.detail.status".to_owned())
+                    .child(
+                        components::compact_button_with_state(
+                            strings.terminal_block_rerun,
+                            components::Variant::Secondary,
+                            components::ControlState::Disabled,
+                            metrics,
+                        )
+                        .id("terminal.block.detail.rerun")
+                        .debug_selector(|| "terminal.block.detail.rerun".to_owned()),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                            .child(SharedString::from(strings.terminal_rerun_gone.to_owned())),
+                    ),
+            )
+    }
+
+    /// The heading of one block's details: the full command, what is known about
+    /// the end, and its duration. The actions and retained output are separate
+    /// scroll-panel children so the focused action can be measured and reached (R2).
+    ///
+    /// The rerun lives in these details and nowhere else, so sending a command again
+    /// always passes the reading of the whole command first. When it cannot run the
+    /// button is drawn disabled with the reason beside it, not hidden: a control that
     /// vanishes teaches nothing.
     fn block_details_view(
         &self,
         block: &CommandBlock,
         metrics: Metrics,
         strings: &crate::app::copy::Strings,
-        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let id = block.id;
-        let ring = |action: usize| -> Vec<BoxShadow> {
-            if self.blocks_focused && self.blocks_part == BlocksPart::Detail(action) {
-                vec![BoxShadow {
-                    color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55).into(),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(SEARCH_FOCUS_HALO),
-                }]
-            } else {
-                Vec::new()
-            }
-        };
         let status = block_status_label(block.status, strings);
         let tone = block_tone(block.status);
         let duration = match block.duration {
             Some(duration) => duration_label(Some(duration)),
             None => strings.terminal_duration_unknown.to_owned(),
         };
-        let output_label = if block.output_omitted {
-            strings.terminal_block_copy_output_retained
-        } else {
-            strings.terminal_block_copy_output
-        };
-        let both_label = if block.output_omitted {
-            strings.terminal_block_copy_both_retained
-        } else {
-            strings.terminal_block_copy_both
-        };
-        let rerun_reason = self.rerun_block_reason(id);
-        let mut details = div()
+        div()
             .flex()
             .flex_col()
             .flex_none()
@@ -8073,91 +8245,191 @@ impl TerminalPane {
                     .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
                     .debug_selector(|| "terminal.block.detail.command".to_owned())
                     .child(SharedString::from(block.command.clone())),
-            );
-        // The end of the command and its actions share one wrapping row straight under
-        // the command itself: the panel is height-capped and a long output scrolls
-        // inside its own region, so the copy and rerun entries must be reached without
-        // scrolling past that output first (R2).
-        let rerun_reason_text = rerun_reason;
-        details = details.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "terminal.block.detail.status".to_owned())
-                .child(components::chip(status, tone, metrics))
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                        .child(SharedString::from(duration)),
-                )
-                .child(
-                    components::compact_button(
-                        strings.terminal_block_copy_command,
-                        components::Variant::Ghost,
-                        metrics,
-                    )
-                    .shadow(ring(0))
-                    .id("terminal.block.detail.copy_command")
-                    .debug_selector(|| "terminal.block.detail.copy_command".to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.copy_block_part(id, CopyPart::Command, cx);
-                    })),
-                )
-                .child(
-                    components::compact_button(output_label, components::Variant::Ghost, metrics)
-                        .shadow(ring(1))
-                        .id("terminal.block.detail.copy_output")
-                        .debug_selector(|| "terminal.block.detail.copy_output".to_owned())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.copy_block_part(id, CopyPart::Output, cx);
-                        })),
-                )
-                .child(
-                    components::compact_button(both_label, components::Variant::Ghost, metrics)
-                        .shadow(ring(2))
-                        .id("terminal.block.detail.copy_both")
-                        .debug_selector(|| "terminal.block.detail.copy_both".to_owned())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.copy_block_part(id, CopyPart::Both, cx);
-                        })),
-                )
-                .child({
-                    let button = components::compact_button_with_state(
-                        strings.terminal_block_rerun,
-                        components::Variant::Secondary,
-                        if rerun_reason.is_some() {
-                            components::ControlState::Disabled
-                        } else {
-                            components::ControlState::Resting
-                        },
-                        metrics,
-                    )
-                    .shadow(ring(3))
-                    .id("terminal.block.detail.rerun")
-                    .debug_selector(|| "terminal.block.detail.rerun".to_owned());
-                    if rerun_reason.is_some() {
-                        button
-                    } else {
-                        button.on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.rerun_block(id, cx);
-                        }))
-                    }
-                })
-                .when_some(rerun_reason_text, |row, reason| {
-                    row.child(
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .debug_selector(|| "terminal.block.detail.status".to_owned())
+                    .child(components::chip(status, tone, metrics))
+                    .child(
                         div()
-                            .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                            .child(SharedString::from(reason.to_owned())),
-                    )
-                }),
-        );
+                            .child(SharedString::from(duration)),
+                    ),
+            )
+    }
+
+    /// The control of one detail action. The same control is either one measured
+    /// scroll child in a narrow pane or part of the single wrapping row in a wide one.
+    fn block_detail_action_control(
+        &self,
+        id: CommandBlockId,
+        action: usize,
+        label: &'static str,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = self.blocks_focused && self.blocks_part == BlocksPart::Detail(action);
+        let ring = if selected {
+            vec![BoxShadow {
+                color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55).into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(SEARCH_FOCUS_HALO),
+            }]
+        } else {
+            Vec::new()
+        };
+        let rerun_reason = if action == 3 {
+            self.rerun_block_reason(id)
+        } else {
+            None
+        };
+        let button = if action == 3 {
+            components::compact_button_with_state(
+                "",
+                components::Variant::Secondary,
+                if rerun_reason.is_some() {
+                    components::ControlState::Disabled
+                } else {
+                    components::ControlState::Resting
+                },
+                metrics,
+            )
+        } else {
+            components::compact_button("", components::Variant::Ghost, metrics)
+        };
+        let control = detail_action_button(button, label, metrics)
+            .shadow(ring)
+            .id(match action {
+                0 => "terminal.block.detail.copy_command",
+                1 => "terminal.block.detail.copy_output",
+                2 => "terminal.block.detail.copy_both",
+                _ => "terminal.block.detail.rerun",
+            })
+            .debug_selector(|| {
+                match action {
+                    0 => "terminal.block.detail.copy_command",
+                    1 => "terminal.block.detail.copy_output",
+                    2 => "terminal.block.detail.copy_both",
+                    _ => "terminal.block.detail.rerun",
+                }
+                .to_owned()
+            });
+        if rerun_reason.is_some() {
+            control
+        } else {
+            control.on_click(cx.listener(move |this, _event, _window, cx| {
+                this.run_detail_action(id, action, cx);
+            }))
+        }
+    }
+
+    /// Whether the detail actions need one measured scroll child each. Below this
+    /// width a wrapping row of all four can itself be taller than the height-capped
+    /// panel; there, aligning the row cannot make the focused button visible (R4).
+    fn detail_actions_stack(&self) -> bool {
+        self.viewport
+            .is_none_or(|viewport| viewport.size.width <= px(BLOCK_DETAIL_ACTION_STACK_WIDTH))
+    }
+
+    /// One detail action as its own direct child of the panel scroll element.
+    ///
+    /// A wrapping row of all four buttons can be taller than the 180px-capped panel in
+    /// a narrow pane. Making each action a measured scroll child lets the keyboard
+    /// bring exactly the focused control into view instead of aligning only the row's
+    /// bottom and leaving the earlier actions clipped above it (R4).
+    fn block_detail_action_view(
+        &self,
+        id: CommandBlockId,
+        action: usize,
+        label: &'static str,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let control = self.block_detail_action_control(id, action, label, metrics, cx);
+        let rerun_reason = if action == 3 {
+            self.rerun_block_reason(id)
+        } else {
+            None
+        };
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(control)
+            .when_some(rerun_reason, |row, reason| {
+                row.child(
+                    div()
+                        .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                        .child(SharedString::from(reason.to_owned())),
+                )
+            })
+    }
+
+    /// The four detail actions in one wrapping row for a pane wide enough that the
+    /// row itself fits inside the height-capped panel. Keeping the row here preserves
+    /// the compact details layout instead of spending four vertical entries everywhere.
+    fn block_detail_actions_row(
+        &self,
+        id: CommandBlockId,
+        labels: [&'static str; BLOCK_DETAIL_ACTIONS],
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT));
+        for (action, label) in labels.into_iter().enumerate() {
+            row = row.child(self.block_detail_action_control(id, action, label, metrics, cx));
+        }
+        row.when_some(self.rerun_block_reason(id), |row, reason| {
+            row.child(
+                div()
+                    .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                    .child(SharedString::from(reason.to_owned())),
+            )
+        })
+    }
+
+    /// The optional truncation note and retained output under a detail's command and
+    /// actions. They are separate scroll-panel children so the action container above
+    /// them remains the child the keyboard scrolls into view (R4).
+    fn block_details_output_view(
+        &self,
+        block: &CommandBlock,
+        metrics: Metrics,
+        strings: &crate::app::copy::Strings,
+    ) -> Option<gpui::Div> {
+        if !block.output_omitted && block.output.is_empty() {
+            return None;
+        }
+        let mut output = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.scale(spacing::HAIRLINE));
         if block.output_omitted {
-            details = details.child(
+            output = output.child(
                 div()
                     .debug_selector(|| "terminal.block.detail.omitted".to_owned())
                     .text_size(metrics.caption_size())
@@ -8168,7 +8440,7 @@ impl TerminalPane {
             );
         }
         if !block.output.is_empty() {
-            details = details.child(
+            output = output.child(
                 div()
                     .id("terminal.block.detail.output")
                     .debug_selector(|| "terminal.block.detail.output".to_owned())
@@ -8183,7 +8455,7 @@ impl TerminalPane {
                     .child(SharedString::from(block.output.clone())),
             );
         }
-        details
+        Some(output)
     }
 
     /// The find bar: the query, where it is, and the switches that narrow it.
@@ -10149,22 +10421,26 @@ fn filter_name(filter: BlockFilter, strings: &crate::app::copy::Strings) -> &'st
 /// outside the render borrow; the action is the same `toggle_block_details` the
 /// keyboard's Enter activates, so the two paths cannot diverge (ADR-5).
 fn block_row_element(
-    row: &BlockRowData,
-    selected: bool,
-    details_open: bool,
+    visible: VisibleBlockRow<'_>,
     row_height: Pixels,
     weak: &WeakEntity<TerminalPane>,
     metrics: Metrics,
     strings: &crate::app::copy::Strings,
 ) -> gpui::Stateful<gpui::Div> {
+    let VisibleBlockRow {
+        row,
+        command,
+        selected,
+        details_open,
+    } = visible;
     let id = row.id;
     let status = block_status_label(row.status, strings);
     let tone = block_tone(row.status);
     let duration = duration_label(row.duration);
-    let command = if row.command.is_empty() {
+    let command = if command.is_empty() {
         status.clone()
     } else {
-        row.command.clone()
+        command
     };
     let weak_row = weak.clone();
     let weak_details = weak.clone();
@@ -10197,6 +10473,11 @@ fn block_row_element(
         .debug_selector(move || format!("terminal.block.{}", id.get()))
         .on_click(toggle)
         .child(components::chip(status, tone, metrics))
+        // Running is marked by shape as well as words: colour and the label alone
+        // would disappear for a reader who cannot use either cue (R2).
+        .when(matches!(row.status, BlockStatus::Running), |row| {
+            row.child(components::loading_indicator(metrics))
+        })
         .child(
             div()
                 .flex_1()
@@ -10230,6 +10511,35 @@ fn block_row_element(
                 cx.stop_propagation();
                 let _ = weak_details.update(cx, |pane, cx| pane.toggle_block_details(id, cx));
             }),
+        )
+}
+
+/// A detail action that can use the width of a narrow pane honestly.
+///
+/// Compact controls are normally fixed-height and never shrink. Detail labels such
+/// as "Copy command and retained output" are wider than a 180px pane, so these
+/// buttons may instead wrap their whole label onto another line; clipping the label
+/// or pushing it past the panel would make the action unreadable (R4).
+fn detail_action_button(button: gpui::Div, label: &str, metrics: Metrics) -> gpui::Div {
+    // A compact button's text leaf has no flex item of its own that can shrink inside
+    // the button row, so the caller builds the frame with an empty leaf and this
+    // wrapper supplies the real label as a shrinkable flex item. The zero gap keeps
+    // that empty leaf from offsetting the label.
+    button
+        .flex_initial()
+        .min_w(px(64.0))
+        .max_w_full()
+        .h_auto()
+        .min_h(metrics.compact_control_height())
+        .whitespace_normal()
+        .gap(px(0.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_center()
+                .child(SharedString::from(label.to_owned())),
         )
 }
 

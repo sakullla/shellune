@@ -56934,12 +56934,55 @@ async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut T
 }
 
 #[gpui::test]
+async fn a_running_block_row_carries_a_shape_mark_as_well_as_text(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(
+        &pane,
+        cx,
+        &[
+            ("echo finished", "done", "133;D;0"),
+            ("echo running", "still running", ""),
+        ],
+    );
+    redraw(cx);
+    let finished = bounds_of(cx, "terminal.block.1");
+    let running = bounds_of(cx, "terminal.block.2");
+    let mark = cx
+        .debug_bounds("state.loading.motion")
+        .or_else(|| cx.debug_bounds("state.loading.still"))
+        .expect("the running row draws the non-text activity mark");
+    assert!(
+        mark.center().x >= running.left()
+            && mark.center().x <= running.right()
+            && mark.center().y >= running.top()
+            && mark.center().y <= running.bottom(),
+        "the activity mark is inside the running row: {mark:?} in {running:?}"
+    );
+    assert!(
+        !(mark.center().y >= finished.top() && mark.center().y <= finished.bottom()),
+        "the finished row does not share the running mark: {mark:?} in {finished:?}"
+    );
+}
+
+#[gpui::test]
 async fn copy_parts_put_exactly_their_range_on_the_clipboard(cx: &mut TestAppContext) {
     let (pane, cx) = pane_with("", cx);
     feed_blocks(&pane, cx, &[("echo hello", "first\nsecond", "133;D;0")]);
     click(cx, "terminal.block.details.1");
     redraw(cx);
     let retained = cx.update(|_window, app| pane.read(app).command_blocks()[0].output.clone());
+    let command_bounds = bounds_of(cx, "terminal.block.detail.copy_command");
+    let output_bounds = bounds_of(cx, "terminal.block.detail.copy_output");
+    let both_bounds = bounds_of(cx, "terminal.block.detail.copy_both");
+    let overlap = |a: gpui::Bounds<Pixels>, b: gpui::Bounds<Pixels>| {
+        a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
+    };
+    assert!(
+        !overlap(command_bounds, output_bounds)
+            && !overlap(output_bounds, both_bounds)
+            && !overlap(command_bounds, both_bounds),
+        "the detail actions must not overlap: {command_bounds:?} {output_bounds:?} {both_bounds:?}"
+    );
 
     click(cx, "terminal.block.detail.copy_command");
     assert_eq!(
@@ -57039,6 +57082,11 @@ async fn every_filter_combines_with_the_search_query(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("state.loading.motion").is_some()
+            || cx.debug_bounds("state.loading.still").is_some(),
+        "a running row carries a shaped in-flight mark, not text alone"
+    );
     let count =
         |cx: &mut VisualTestContext| cx.update(|_window, app| pane.read(app).search_state().blocks);
     assert_eq!(count(cx), 4, "all blocks are listed unfiltered");
@@ -57092,15 +57140,28 @@ async fn the_empty_state_names_its_cause_and_clears_it(cx: &mut TestAppContext) 
         0,
         "the filter keeps the one recorded block out"
     );
+
+    // GPUI keeps debug bounds of a selector after it leaves the tree, so a row that
+    // was drawn before the filter cannot prove anything by still being reported.
+    // Add a second success while the failed filter is active: it has never been
+    // painted, therefore its first bounds after Clear are a discriminating witness.
+    feed_blocks(&pane, cx, &[("echo beta", "beta out", "133;D;0")]);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.block.2").is_none(),
+        "the new row was never painted while the filter kept it out"
+    );
     click(cx, "terminal.blocks.clear");
     cx.run_until_parked();
-    // Debug bounds accumulate over frames, so neither the empty state leaving nor the
-    // rows returning can be read back from them; the listed count is the honest
-    // witness, and the rows' drawing is covered by the row tests.
+    redraw(cx);
     assert_eq!(
         cx.update(|_window, app| pane.read(app).search_state().blocks),
-        1,
+        2,
         "clearing the conditions lists the blocks again"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.2").is_some(),
+        "and the row that could not have stale bounds is really drawn"
     );
 }
 
@@ -57455,6 +57516,188 @@ async fn a_refused_rerun_write_shows_no_success_and_a_multi_line_rerun_waits(
 }
 
 #[gpui::test]
+async fn detail_actions_are_visible_and_keyboard_reachable_in_a_180px_panel(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.simulate_resize(size(px(180.0), px(480.0)));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let command = (0..24)
+        .map(|index| format!("argument{index:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!("echo {command}");
+    let long_output = (0..300)
+        .map(|line| format!("output line {line}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let mut blocks = vec![];
+    for index in 0..8 {
+        blocks.push((
+            if index == 0 { command.as_str() } else { "true" },
+            if index == 0 {
+                long_output.as_str()
+            } else {
+                "output"
+            },
+            "133;D;0",
+        ));
+    }
+    feed_blocks(&pane, cx, &blocks);
+    redraw(cx);
+    let (_, _, blocks_key, _, _) = interface_keys();
+
+    // Rows fill most of the 180px-high capped panel and the long command wraps in
+    // the 180px-wide pane. Tab must put the keyboard on actions that are scrolled
+    // into view, not on a ring clipped below the panel.
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    redraw(cx);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    redraw(cx);
+    redraw(cx);
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(0),
+        "Tab reaches the detail actions"
+    );
+    let panel = bounds_of(cx, "terminal.blocks");
+    assert!(
+        panel.size.height <= px(181.0),
+        "the fixture really is the height-capped panel: {panel:?}"
+    );
+    for (index, selector) in [
+        "terminal.block.detail.copy_command",
+        "terminal.block.detail.copy_output",
+        "terminal.block.detail.copy_both",
+        "terminal.block.detail.rerun",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            redraw(cx);
+            redraw(cx);
+        }
+        assert_eq!(
+            blocks_part_of(&pane, cx),
+            crate::app::terminal::BlocksPart::Detail(index),
+            "the keyboard can walk to {selector}"
+        );
+        let action = bounds_of(cx, selector);
+        assert!(
+            action.left() >= panel.left() - px(0.5)
+                && action.right() <= panel.right() + px(0.5)
+                && action.top() >= panel.top() - px(0.5)
+                && action.bottom() <= panel.bottom() + px(0.5),
+            "{selector} is clipped or outside the narrow panel while focused: {action:?} in {panel:?}"
+        );
+        if index == 2 {
+            assert!(
+                action.size.height > px(28.0),
+                "the longest retained-output label wraps instead of clipping at one line: {action:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+async fn evicted_details_show_a_gone_disabled_rerun_and_leave_no_blind_keyboard_actions(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    feed_blocks(&pane, cx, &[("echo evicted", "evicted", "133;D;0")]);
+    redraw(cx);
+    let first = cx.update(|_window, app| pane.read(app).command_blocks()[0].id);
+    let (_, _, blocks_key, _, _) = interface_keys();
+
+    // Put the keyboard deep inside the live detail actions before eviction.
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(3),
+        "the keyboard was on the live rerun action before eviction"
+    );
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.block.detail.rerun_reason")
+            .is_none(),
+        "the ready live rerun had no reason before eviction, so the later reason cannot be stale"
+    );
+
+    // The bounded finished-block book evicts the open block. It must become a
+    // tombstone rather than disappearing or retaining invisible keyboard controls.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let mut bytes = Vec::new();
+            for index in 0..1000 {
+                bytes.extend(block_bytes(&format!("true {index}"), "ok", "133;D;0"));
+            }
+            pane.feed_for_test(&bytes, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_ne!(
+        cx.update(|_window, app| pane.read(app).command_blocks()[0].id),
+        first,
+        "the originally open block was evicted"
+    );
+    assert_eq!(
+        details_open_for(&pane, cx),
+        Some(first),
+        "the open details stay as the tombstone of the same execution"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.rerun").is_some(),
+        "rerun remains visible"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.rerun_reason")
+            .is_some(),
+        "with its Gone reason beside it"
+    );
+    assert_ne!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(3),
+        "the keyboard is not left on detail actions that are no longer drawn"
+    );
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Rows,
+        "it falls back to the visible row layer"
+    );
+
+    let before = sent_bytes(&pane, cx);
+    click(cx, "terminal.block.detail.rerun");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "the visible tombstone rerun is disabled rather than activating Gone text"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "Enter cannot activate an invisible rerun"
+    );
+}
+
+#[gpui::test]
 async fn the_blocks_keyboard_walk_reaches_every_layer_and_escape_steps_back(
     cx: &mut TestAppContext,
 ) {
@@ -57615,13 +57858,27 @@ async fn a_thousand_blocks_build_only_the_visible_rows_and_cache_the_id_list(
     let count = cx.update(|_window, app| pane.read(app).search_state().blocks);
     assert!(count > 100, "the blocks are recorded: {count}");
 
-    // One frame builds a viewport's worth of rows, not the list.
-    cx.update(|_window, app| pane.read(app).take_block_rows_built_for_test());
+    // One frame builds a viewport's worth of rows, not the list, and only those
+    // rows fetch their command text. The cached list itself is metadata alone: no
+    // invisible command or retained output is materialized for a frame (R5).
+    cx.update(|_window, app| {
+        let _ = pane.read(app).take_block_rows_built_for_test();
+        let _ = pane.read(app).take_visible_row_commands_for_test();
+    });
     redraw(cx);
-    let built = cx.update(|_window, app| pane.read(app).take_block_rows_built_for_test());
+    let (built, commands) = cx.update(|_window, app| {
+        (
+            pane.read(app).take_block_rows_built_for_test(),
+            pane.read(app).take_visible_row_commands_for_test(),
+        )
+    });
     assert!(
         built > 0 && built < 60,
         "one frame builds the visible rows only, not {count}: {built}"
+    );
+    assert!(
+        commands > 0 && commands <= built,
+        "only built rows fetch a command, not all {count}: {commands} for {built} rows"
     );
 
     // Output that does not touch the blocks leaves the id list cached.

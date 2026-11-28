@@ -36,8 +36,8 @@ use shellune_core::TerminalMode;
 use smol_str::SmolStr;
 
 use crate::blocks::{
-    BlockBook, BlockFilter, CommandBlock, CommandBlockId, GridAnchor, IntegrationEvent,
-    IntegrationSplitter, OutputTail, RerunCheck, Segment, WorkingDirectory,
+    BlockBook, BlockFilter, CommandBlock, CommandBlockId, CommandBlockMeta, GridAnchor,
+    IntegrationEvent, IntegrationSplitter, OutputTail, RerunCheck, Segment, WorkingDirectory,
 };
 use crate::metrics::GridSize;
 use crate::palette;
@@ -2217,9 +2217,26 @@ impl TerminalCore {
     }
 
     /// One block by id, finished or running; `None` once it has been evicted.
+    ///
+    /// This clones the retained output as well as the command. Use it only where
+    /// that output is really consumed - the open details or a copy action - and use
+    /// [`TerminalCore::command_block_meta`] or [`TerminalCore::command_block_command`]
+    /// for list rows (R5).
     #[must_use]
     pub fn command_block(&self, id: CommandBlockId) -> Option<CommandBlock> {
         self.blocks.get(id)
+    }
+
+    /// Lightweight list metadata of one block, without copying its text (R5).
+    #[must_use]
+    pub fn command_block_meta(&self, id: CommandBlockId) -> Option<CommandBlockMeta> {
+        self.blocks.meta(id)
+    }
+
+    /// The command text of one block, without touching its retained output (R5).
+    #[must_use]
+    pub fn command_block_command(&self, id: CommandBlockId) -> Option<String> {
+        self.blocks.command(id)
     }
 
     /// Blocks whose command or output matches `query`, limited by `filter`.
