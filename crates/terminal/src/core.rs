@@ -26,7 +26,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{CursorShape, Processor, Rgb, StdSyncHandler};
 use regex::{Regex, RegexBuilder};
@@ -426,6 +426,9 @@ struct ReflowRun {
     /// `None` when the rows move one for one and keep their columns; otherwise
     /// one logical line whose cells were re-wrapped from `.0` to `.1` columns.
     wrap: Option<(usize, usize)>,
+    /// Cells at the start of a re-wrapped line that left the scrollback: the new
+    /// rows hold the line from this cell on. Zero for a run that holds it whole.
+    skip: usize,
 }
 
 /// The ends of the stable-line range a [`Reflow`] covers, far from any real row
@@ -441,6 +444,7 @@ impl ReflowRun {
             new,
             new_rows: rows,
             wrap: None,
+            skip: 0,
         }
     }
 
@@ -458,11 +462,18 @@ impl ReflowRun {
     }
 
     /// Where the cell at `offset` rows into the run and `column` lands.
+    ///
+    /// A cell among the `skip` cells that left the scrollback lands on the row
+    /// above the run, which is above the oldest row kept.
     fn forward(self, offset: i64, column: usize) -> (i64, usize) {
         let Some((old_cols, new_cols)) = self.wrap else {
             return (self.new + offset, column);
         };
-        let (row, column) = rewrap(offset, column, old_cols, new_cols, self.new_rows);
+        let cell = line_cell(offset, column, old_cols);
+        let Some(cell) = cell.checked_sub(self.skip) else {
+            return (self.new - 1, 0);
+        };
+        let (row, column) = rewrap(cell, new_cols, self.new_rows);
         (self.new + row, column)
     }
 
@@ -471,16 +482,39 @@ impl ReflowRun {
         let Some((old_cols, new_cols)) = self.wrap else {
             return (self.old + offset, column);
         };
-        let (row, column) = rewrap(offset, column, new_cols, old_cols, self.old_rows);
+        let cell = line_cell(offset, column, new_cols) + self.skip;
+        let (row, column) = rewrap(cell, old_cols, self.old_rows);
         (self.old + row, column)
+    }
+
+    /// The same run without its rows above `floor` (in its new rows), which left
+    /// the scrollback. A re-wrapped line keeps its whole old rows and counts the
+    /// cells it lost in `skip`.
+    fn below(self, floor: i64) -> Self {
+        let lost = floor - self.new;
+        if lost <= 0 {
+            return self;
+        }
+        match self.wrap {
+            None => Self::shift(self.old + lost, floor, self.new_rows - lost),
+            Some((_, new_cols)) => Self {
+                new: floor,
+                new_rows: self.new_rows - lost,
+                skip: self.skip + usize::try_from(lost).unwrap_or(0) * new_cols.max(1),
+                ..self
+            },
+        }
     }
 }
 
-/// The row and column a cell of one logical line takes at another width, the
-/// text being the same: `offset` rows at `from` columns hold the same number of
-/// cells as the result at `to` columns. A cell past the last row clamps to it.
-fn rewrap(offset: i64, column: usize, from: usize, to: usize, rows: i64) -> (i64, usize) {
-    let cell = usize::try_from(offset).unwrap_or(0) * from.max(1) + column;
+/// The cell of a logical line `offset` rows into it at `cols` columns.
+fn line_cell(offset: i64, column: usize, cols: usize) -> usize {
+    usize::try_from(offset).unwrap_or(0) * cols.max(1) + column
+}
+
+/// The row and column `cell` of one logical line takes at `to` columns, the
+/// line holding `rows` rows there. A cell past the last row clamps to it.
+fn rewrap(cell: usize, to: usize, rows: i64) -> (i64, usize) {
     let cols = to.max(1);
     let last = usize::try_from(rows - 1).unwrap_or(0);
     let (row, column) = if cell / cols > last {
@@ -496,6 +530,8 @@ struct LogicalLine {
     /// Stable line of its first row.
     start: i64,
     rows: i64,
+    /// Cells up to the last one that is not blank, counted row by row.
+    cells: usize,
     hash: u64,
     blank: bool,
 }
@@ -520,14 +556,24 @@ impl Reflow {
     ///
     /// Blank lines may appear or disappear at either end and are skipped; the
     /// first line whose text differs ends the match, and rows above it are
-    /// treated as gone.
+    /// treated as gone. That line is still matched when it is the oldest one
+    /// left and holds the end of the old line, cut on a row boundary, as a full
+    /// scrollback leaves it.
     fn between(
         before: &[LogicalLine],
         after: &[LogicalLine],
         old_cols: usize,
         new_cols: usize,
     ) -> Self {
-        let (mut old, mut new) = (before.len(), after.len());
+        // Blank rows below the last text (the cursor's line, the rest of the
+        // screen) follow it row for row: the bottom run starts where it ends.
+        // Matched from the bottom instead, the cursor's row could pair with the
+        // last blank row, leaving the rows between with no run when output
+        // lands on them.
+        let text = |lines: &[LogicalLine]| {
+            lines.len() - lines.iter().rev().take_while(|line| line.blank).count()
+        };
+        let (mut old, mut new) = (text(before), text(after));
         let mut runs: Vec<ReflowRun> = Vec::new();
         while old > 0 && new > 0 {
             let (was, is) = (&before[old - 1], &after[new - 1]);
@@ -541,6 +587,7 @@ impl Reflow {
                     new: is.start,
                     new_rows: is.rows,
                     wrap: (!kept).then_some((old_cols, new_cols)),
+                    skip: 0,
                 };
                 match runs.last_mut() {
                     // Collected bottom-up: merge with the run below when both move
@@ -565,6 +612,25 @@ impl Reflow {
             } else if is.blank {
                 new -= 1;
             } else {
+                // A full scrollback drops the oldest rows a resize cannot keep,
+                // at the old or the new width, so the oldest line left may hold
+                // only the end of the line it was, from a row boundary on.
+                let lost = was.cells.saturating_sub(is.cells);
+                let boundary = |cols: usize| lost % cols.max(1) == 0;
+                if new == 1
+                    && is.cells > 0
+                    && lost > 0
+                    && (boundary(old_cols) || boundary(new_cols))
+                {
+                    runs.push(ReflowRun {
+                        old: was.start,
+                        old_rows: was.rows,
+                        new: is.start,
+                        new_rows: is.rows,
+                        wrap: Some((old_cols, new_cols)),
+                        skip: lost,
+                    });
+                }
                 break;
             }
         }
@@ -655,13 +721,18 @@ impl Reflow {
     /// The map that applies `self`, then `next`.
     ///
     /// Both maps cover every stable line and all their runs start and end on
-    /// whole logical lines, so a run of one meets a run of the other either row
-    /// for row or on the same re-wrapped line; walking both in the order of the
-    /// rows between them gives the composed runs in order. Rows `self` sends
-    /// where `next` kept nothing fall in a gap and, as in [`map`], land on the
-    /// next kept row.
+    /// whole logical lines of the rows between them, so a run of one meets a
+    /// run of the other either row for row or on the same re-wrapped line;
+    /// walking both in the order of those rows gives the composed runs in
+    /// order. Rows `self` sends where `next` kept nothing fall in a gap and, as
+    /// in [`map`], land on the next kept row.
+    ///
+    /// Only rows still kept line up that way: the oldest line may have lost
+    /// its first rows to the scrollback, and `next` sees only the rest of it.
+    /// `self` must be cut at that floor first ([`below_floor`]).
     ///
     /// [`map`]: Self::map
+    /// [`below_floor`]: Self::below_floor
     fn then(&self, next: &Self) -> Self {
         let mut composed = Self {
             runs: Vec::with_capacity(self.runs.len().max(next.runs.len()) + 2),
@@ -679,24 +750,29 @@ impl Reflow {
                         low + second.delta(),
                         high - low,
                     )),
-                    // A line `first` kept row for row, re-wrapped by `next`.
+                    // A line `first` kept row for row, re-wrapped by `next`; the
+                    // line may have grown below `first` since.
                     (None, Some(_)) if low == second.old => composed.push(ReflowRun {
                         old: second.old - first.delta(),
                         ..second
                     }),
-                    // A line `first` re-wrapped, kept row for row by `next`.
-                    (Some(_), None) if low == first.new => composed.push(ReflowRun {
-                        new: first.new + second.delta(),
-                        ..first
-                    }),
-                    // One line re-wrapped by both: its cells keep their order.
-                    (Some((from, _)), Some((_, to))) => {
+                    // A whole line `first` re-wrapped, kept row for row by `next`.
+                    (Some(_), None) if low == first.new && high == first.new_end() => {
+                        composed.push(ReflowRun {
+                            new: first.new + second.delta(),
+                            ..first
+                        });
+                    }
+                    // One line re-wrapped by both, from its first kept row: its
+                    // cells keep their order.
+                    (Some((from, _)), Some((_, to))) if first.new == second.old => {
                         composed.push(ReflowRun {
                             old: first.old,
                             old_rows: first.old_rows,
                             new: second.new,
                             new_rows: second.new_rows,
                             wrap: Some((from, to)),
+                            skip: first.skip + second.skip,
                         });
                     }
                     _ => {}
@@ -714,26 +790,35 @@ impl Reflow {
         composed
     }
 
-    /// Folds every run that only holds rows above `floor` into the top run, so
-    /// rows that left the scrollback do not keep runs of their own. Rows above
-    /// the folded runs still map above `floor`, and so still read as gone.
-    fn fold_above(&mut self, floor: i64) {
+    /// The same map for rows that are still kept, `floor` being the oldest.
+    ///
+    /// Every run that only holds rows above `floor` folds into one top run that
+    /// keeps them above it, so they still read as gone and do not keep runs of
+    /// their own. The run across `floor` loses the rows above it; for a
+    /// re-wrapped line, the cells on them (see [`ReflowRun::below`]).
+    fn below_floor(&self, floor: i64) -> Self {
         let gone = self.runs.partition_point(|run| run.new_end() <= floor);
-        // Keep at least one run, and always the last one that covers the bottom.
-        let gone = gone.min(self.runs.len().saturating_sub(1));
-        if gone < 2 {
-            return;
+        // The last run reaches the bottom of the range, so one is always kept.
+        let kept = &self.runs[gone.min(self.runs.len() - 1)..];
+        let mut map = Self {
+            runs: Vec::with_capacity(kept.len() + 1),
+        };
+        let first = kept[0].below(floor);
+        if first.old > REFLOW_TOP {
+            // `first.new` is at or below `floor` now.
+            map.runs.push(ReflowRun::shift(
+                REFLOW_TOP,
+                REFLOW_TOP + (floor - first.old),
+                first.old - REFLOW_TOP,
+            ));
         }
-        let last = self.runs[gone - 1];
-        let top = ReflowRun::shift(
-            REFLOW_TOP,
-            REFLOW_TOP + (last.new_end() - last.old_end()),
-            last.old_end() - REFLOW_TOP,
-        );
-        self.runs.splice(0..gone, [top]);
+        map.push(first);
+        for &run in &kept[1..] {
+            map.push(run);
+        }
+        map
     }
 }
-
 impl LineAnchor {
     /// Byte column captured with the row.
     #[must_use]
@@ -1101,6 +1186,10 @@ pub struct TerminalCore {
     /// The epoch of the reflow origin: anchors from before it were taken on rows
     /// that a clear removed and are read as they were taken.
     origin_epoch: u64,
+    /// Every resize map since the reflow origin, one by one, with the epoch it
+    /// started: the reference the composed map is tested against.
+    #[cfg(test)]
+    resizes: Vec<(u64, Reflow)>,
 }
 
 impl TerminalCore {
@@ -1139,6 +1228,8 @@ impl TerminalCore {
             reflow: Reflow::identity(),
             anchor_epoch: 0,
             origin_epoch: 0,
+            #[cfg(test)]
+            resizes: Vec::new(),
         }
     }
 
@@ -1477,19 +1568,25 @@ impl TerminalCore {
         let mut spaces = 0usize;
         let mut blank = true;
         let mut start = top;
+        // Cells so far and up to the last one that is not blank; the padding a
+        // wide character leaves at the end of a row is not a cell of the text.
+        let (mut count, mut cells) = (0usize, 0usize);
         for line in top..=bottom {
             let row = &grid[Line(line)];
             for cell in row {
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
+                if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                count += 1;
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    cells = count;
                     continue;
                 }
                 if cell.c == ' ' || cell.c == '\0' {
                     spaces += 1;
                     continue;
                 }
+                cells = count;
                 for _ in 0..spaces {
                     hash = (hash ^ u64::from(b' ')).wrapping_mul(FNV_PRIME);
                 }
@@ -1503,9 +1600,11 @@ impl TerminalCore {
             lines.push(LogicalLine {
                 start: self.stable_line(start),
                 rows: i64::from(line - start + 1),
+                cells,
                 hash,
                 blank,
             });
+            (count, cells) = (0, 0);
             hash = FNV_OFFSET;
             spaces = 0;
             blank = true;
@@ -1530,9 +1629,19 @@ impl TerminalCore {
         // One composed map, however many resizes: an anchor of any age is read
         // through every resize since it was taken, and the map only keeps runs
         // for rows the scrollback still holds.
-        let mut composed = self.reflow.then(&reflow);
-        composed.fold_above(self.lines_dropped);
-        self.reflow = composed;
+        //
+        // Rows rotated out of the scrollback since the last resize are cut off
+        // first: `reflow` only matched the rows still kept, from the oldest one,
+        // which may be part way into a wrapped line. Rows the resize itself
+        // dropped are cut off after.
+        let floor = self.lines_dropped;
+        self.reflow = self
+            .reflow
+            .below_floor(floor)
+            .then(&reflow)
+            .below_floor(floor);
+        #[cfg(test)]
+        self.resizes.push((self.anchor_epoch, reflow));
     }
 
     /// The stable line an anchor names now, after the resizes since it was taken.
@@ -1541,6 +1650,21 @@ impl TerminalCore {
             return anchor.stable;
         }
         self.reflow.map(anchor.origin, anchor.origin_cell).0
+    }
+
+    /// The grid line of `anchor` read through every resize since it was taken,
+    /// one by one: what [`line_of`](Self::line_of) must agree with.
+    #[cfg(test)]
+    fn line_of_one_by_one(&self, anchor: LineAnchor) -> Option<i32> {
+        let mut at = (anchor.stable, 0);
+        if anchor.epoch >= self.origin_epoch {
+            for (epoch, reflow) in &self.resizes {
+                if *epoch > anchor.epoch {
+                    at = reflow.map(at.0, at.1);
+                }
+            }
+        }
+        self.line_from_stable(at.0)
     }
 
     /// The working directory the shell last reported with OSC 7 (R15).
@@ -1618,6 +1742,8 @@ impl TerminalCore {
         self.row_addresses.clear();
         // Earlier anchors named rows that are gone; they are no longer carried.
         self.reflow = Reflow::identity();
+        #[cfg(test)]
+        self.resizes.clear();
         self.anchor_epoch += 1;
         self.origin_epoch = self.anchor_epoch;
     }
@@ -2471,11 +2597,135 @@ impl TerminalCore {
     }
 
     fn line_text(&self, line: Line) -> String {
+        let grid = self.term.grid();
         let start = Point::new(line, Column(0));
-        let end = Point::new(line, self.term.grid().last_column());
+        let mut last = grid.last_column();
+        // A row ending in a leading-wide spacer is a wide character that
+        // wrapped. For such a row alacritty's `line_to_string` appends column 0
+        // of the row *above* (`line - 1`), which is another row's character, and
+        // panics on the oldest row, where there is no row above. The spacer
+        // itself writes nothing, so stopping one column short gives the row's
+        // own text.
+        if last.0 > 0
+            && grid[line][last]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            last -= 1;
+        }
+        let end = Point::new(line, last);
         let mut text = self.term.bounds_to_string(start, end);
         text.truncate(text.trim_end_matches(['\n', '\r']).len());
         text
+    }
+
+    /// Per grid column of `line`, the byte range it contributes to that line's
+    /// search text (the same text [`TerminalCore::search_history_positions`]
+    /// matches). Empty for tab-fill blanks and wide/leading-wide spacers.
+    ///
+    /// `line` is the grid line a [`HistoryPosition`] carries: 0 is the top row of
+    /// the live screen and negative lines are scrollback. The search text is one
+    /// grid row; a wrapped row is not joined to the next, so a hit never spans two
+    /// rows and its `column..column + length` indexes these ranges directly. The
+    /// vector has one entry per grid column; a line outside the grid gives an
+    /// empty vector.
+    ///
+    /// The ranges are contiguous from byte 0. A cell holding a tab is the one byte
+    /// `'\t'`; the blanks a tab skipped over until the next tab stop, or the next
+    /// non-blank cell, contribute nothing; a hidden (SGR 8) cell contributes its
+    /// real character and its zero-width characters, as the search text does.
+    /// Columns past the end of the row's content are empty at the end offset, so
+    /// the ranges always end at the text's length. A hit can start or end inside
+    /// a cell's range when the pattern stops before that cell's zero-width
+    /// characters; map a byte to the cell whose range contains it.
+    #[must_use]
+    pub fn line_cell_offsets(&self, line: i32) -> Vec<Range<usize>> {
+        let grid = self.term.grid();
+        if !(grid.topmost_line().0..=grid.bottommost_line().0).contains(&line) {
+            return Vec::new();
+        }
+        let line = Line(line);
+        let row = &grid[line];
+        let columns = grid.columns();
+        let length = row.line_length().0.min(columns);
+        let blank = |column: usize| {
+            let cell = &row[Column(column)];
+            cell.c == ' '
+                && !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        };
+        let mut offsets = Vec::with_capacity(columns);
+        let mut offset = 0;
+        let mut tab_mode = false;
+        let mut column = 0;
+        // The walk is alacritty's `line_to_string`, which builds the search text.
+        while column < length {
+            if tab_mode && blank(column) {
+                // The blanks after a tab are skipped up to the first tab stop.
+                // The stops are private to `Term`, and programs move them with
+                // HTS and TBC, so ask the text itself: the prefix through a
+                // skipped blank is no longer than the bytes already emitted, and
+                // the first stop is the first column whose prefix grows.
+                let run_end = (column..length)
+                    .find(|&next| !blank(next))
+                    .unwrap_or(length);
+                let (mut low, mut high) = (column, run_end);
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if self.prefix_text_len(line, middle) > offset {
+                        high = middle;
+                    } else {
+                        low = middle + 1;
+                    }
+                }
+                offsets.extend((column..low).map(|_| offset..offset));
+                column = low;
+                if column < run_end {
+                    tab_mode = false;
+                }
+                continue;
+            }
+            let cell = &row[Column(column)];
+            // A spacer with tab mode still on can only be the row's last cell
+            // (a leading-wide spacer); it emits nothing whichever way the stop
+            // goes, so the mode it leaves behind is never read.
+            if tab_mode && cell.c != ' ' {
+                tab_mode = false;
+            }
+            if cell.c == '\t' {
+                tab_mode = true;
+            }
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                offsets.push(offset..offset);
+            } else {
+                let width = cell.c.len_utf8()
+                    + cell
+                        .zerowidth()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| c.len_utf8())
+                        .sum::<usize>();
+                offsets.push(offset..offset + width);
+                offset += width;
+            }
+            column += 1;
+        }
+        offsets.resize(columns, offset..offset);
+        offsets
+    }
+
+    /// Bytes of the search text of `line` through `column`, as alacritty writes it.
+    fn prefix_text_len(&self, line: Line, column: usize) -> usize {
+        self.term
+            .bounds_to_string(
+                Point::new(line, Column(0)),
+                Point::new(line, Column(column)),
+            )
+            .len()
     }
 
     fn screen_rows(&self) -> usize {
@@ -5169,6 +5419,7 @@ mod tests {
         let line = |start, rows, hash| LogicalLine {
             start,
             rows,
+            cells: 0,
             hash,
             blank: false,
         };
@@ -5203,6 +5454,224 @@ mod tests {
         }
     }
 
+    /// A small xorshift generator, so a randomized run repeats from its seed.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+    }
+
+    /// One anchor of [`reflow_stress`]: the line's number and length, the row
+    /// into the line it was taken on and the width it was taken at.
+    struct StressAnchor {
+        label: String,
+        len: usize,
+        row: usize,
+        cols: usize,
+        anchor: LineAnchor,
+    }
+
+    /// Interleaves output (so a full scrollback rotates), resizes and anchors
+    /// on any row of a numbered line, and after every step checks each anchor
+    /// against its text and against the resizes read one by one.
+    ///
+    /// Returns the steps where an anchor went wrong, with what it read.
+    fn reflow_stress(seed: u64, scrollback: usize, wide: bool, steps: usize) -> Vec<String> {
+        let mut rng = Xorshift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut cols = 20usize;
+        let mut terminal = TerminalCore::new(cols, 6, scrollback);
+        let mut lens: Vec<usize> = Vec::new();
+        let feed = |terminal: &mut TerminalCore, lens: &mut Vec<usize>, rng: &mut Xorshift| {
+            let filler = 1 + rng.below(if wide { 90 } else { 30 }) as usize;
+            let text = format!("mark {:04} {}", lens.len(), "z".repeat(filler));
+            lens.push(text.len());
+            terminal.feed(format!("{text}\r\n").as_bytes());
+        };
+        for _ in 0..40 {
+            feed(&mut terminal, &mut lens, &mut rng);
+        }
+        // The grid line each numbered line starts on, while its first row is kept.
+        let starts = |terminal: &TerminalCore| {
+            let grid = terminal.term.grid();
+            let last = grid.last_column();
+            let mut starts = std::collections::HashMap::new();
+            let mut continued = false;
+            for line in grid.topmost_line().0..=grid.bottommost_line().0 {
+                let row = &grid[Line(line)];
+                if !continued {
+                    let label: String = (0..10.min(row.len()))
+                        .map(|column| row[Column(column)].c)
+                        .collect();
+                    starts.insert(label, line);
+                }
+                continued = row[last].flags.contains(Flags::WRAPLINE);
+            }
+            starts
+        };
+        let first_row = |terminal: &TerminalCore, label: &str| starts(terminal).get(label).copied();
+        let mut anchors: Vec<StressAnchor> = Vec::new();
+        let mut wrong = Vec::new();
+        for step in 0..steps {
+            match rng.below(4) {
+                0 | 1 => {
+                    cols = 8 + rng.below(40) as usize;
+                    terminal.resize(GridSize::new(cols, 3 + rng.below(8) as usize));
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(5) {
+                        feed(&mut terminal, &mut lens, &mut rng);
+                    }
+                }
+                _ => {
+                    let count = lens.len();
+                    let index = count - 1 - rng.below(count.min(60) as u64) as usize;
+                    let label = format!("mark {index:04} ");
+                    if let Some(start) = first_row(&terminal, &label)
+                        && anchors.len() < 25
+                    {
+                        let row = rng.below(lens[index].div_ceil(cols) as u64) as usize;
+                        let anchor = terminal.anchor_line(start + row as i32, 0);
+
+                        anchors.push(StressAnchor {
+                            label,
+                            len: lens[index],
+                            row,
+                            cols,
+                            anchor,
+                        });
+                    }
+                }
+            }
+            let now = starts(&terminal);
+            for taken in &anchors {
+                let got = terminal.line_of(taken.anchor);
+                let one_by_one = terminal.line_of_one_by_one(taken.anchor);
+                // While the line's first row is kept, its text says where the
+                // row is: the same cells at the width now.
+                let text = now.get(&taken.label).map(|&start| {
+                    let rows = taken.len.div_ceil(cols);
+                    let row = (taken.row * taken.cols / cols).min(rows - 1);
+                    start + row as i32
+                });
+                if text.is_some_and(|line| got != Some(line)) || got != one_by_one {
+                    wrong.push(format!(
+                        "seed {seed} scrollback {scrollback} step {step}: {} row {} at {} \
+                         columns reads {got:?}, its text {text:?}, one by one {one_by_one:?}",
+                        taken.label, taken.row, taken.cols
+                    ));
+                }
+            }
+        }
+        // Rows rotated out since the last resize still have runs until the next.
+        let kept = terminal.reflow.below_floor(terminal.lines_dropped);
+        assert!(
+            kept.runs.len() <= 2 * terminal.logical_lines().len() + 2,
+            "seed {seed}: the composed map keeps at most a run per kept line and its gap"
+        );
+        wrong
+    }
+
+    #[test]
+    fn a_wrapped_line_cut_by_the_scrollback_between_resizes_keeps_later_rows() {
+        // Found by a randomized run: a full scrollback rotates the first rows
+        // of a wrapped line away between two resizes, and anchors near the top
+        // of the history read rows off by one or more.
+        let wrong = reflow_stress(10, 60, false, 80);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_line_cut_by_the_scrollback_maps_its_kept_rows_through_the_next_resize() {
+        let line = |start, rows, hash| LogicalLine {
+            start,
+            rows,
+            cells: 0,
+            hash,
+            blank: false,
+        };
+        // Width 10 to 20: line 3 (60 cells) takes rows 10..16, then 20..23.
+        let first = Reflow::between(
+            &[line(5, 2, 1), line(7, 3, 2), line(10, 6, 3), line(16, 1, 4)],
+            &[
+                line(17, 1, 1),
+                line(18, 2, 2),
+                line(20, 3, 3),
+                line(23, 1, 4),
+            ],
+            10,
+            20,
+        );
+        // Rows up to 21 rotate away, so line 3 keeps rows 21 and 22 (cells 20..)
+        // and the next resize (20 to 8 columns) sees only that much of it.
+        let second = Reflow::between(
+            &[line(21, 2, 33), line(23, 1, 4)],
+            &[line(21, 5, 33), line(26, 1, 4)],
+            20,
+            8,
+        );
+        let composed = first.below_floor(21).then(&second);
+        assert!(
+            composed
+                .runs
+                .windows(2)
+                .all(|pair| pair[0].old_end() <= pair[1].old && pair[0].new_end() <= pair[1].new),
+            "the runs stay in order: {:?}",
+            composed.runs
+        );
+        for stable in 0..20 {
+            for column in [0, 4, 9] {
+                let (mid, mid_column) = first.map(stable, column);
+                let (now, now_column) = composed.map(stable, column);
+                if mid < 21 {
+                    assert!(now < 21, "{stable}:{column} left with its row, reads {now}");
+                } else {
+                    assert_eq!(
+                        (now, now_column),
+                        second.map(mid, mid_column),
+                        "{stable}:{column}"
+                    );
+                }
+            }
+        }
+        // Line 3's row 12 holds cells 20..30, the first kept: cell 0 at 8 columns.
+        assert_eq!(composed.map(12, 0), (21, 0));
+        // Line 3's row 14 at column 5 is cell 45, row 2 at 20 columns; 25 cells
+        // into what is kept, which is row 3 at 8 columns.
+        assert_eq!(composed.map(14, 5), (24, 1));
+        for stable in 21..27 {
+            let (origin, cell) = composed.unmap(stable, 0);
+            assert_eq!(composed.map(origin, cell).0, stable, "{stable}");
+        }
+    }
+
+    fn reflow_stress_seeds(seeds: std::ops::RangeInclusive<u64>, steps: usize) {
+        let mut wrong = Vec::new();
+        for seed in seeds {
+            for (scrollback, wide) in [(60, false), (25, true), (200, true), (120, false)] {
+                wrong.extend(reflow_stress(seed, scrollback, wide, steps));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn anchors_keep_their_rows_under_random_output_rotation_and_resizes() {
+        // Seeds 32 and 44 once found a cursor row without a run and a line cut
+        // by the resize itself.
+        reflow_stress_seeds(30..=45, 160);
+    }
+
+    /// The same as the run above over more seeds, which takes a minute.
+    #[test]
+    #[ignore = "slow: run with --ignored"]
+    fn anchors_keep_their_rows_under_many_random_runs() {
+        reflow_stress_seeds(1..=200, 160);
+    }
     /// One whole command without the pause [`feed_block`] takes for a duration.
     fn quick_block(terminal: &mut TerminalCore, command: &str, output: &str, end: Option<&str>) {
         let mut bytes = osc("133;A");
@@ -5340,5 +5809,228 @@ mod tests {
             id,
             "a block after a clear never reuses an old id"
         );
+    }
+
+    /// Line 0's search text, its cell ranges, and the hits of `query` on it.
+    fn offsets_and_hits(
+        terminal: &TerminalCore,
+        line: i32,
+        query: &str,
+    ) -> (String, Vec<Range<usize>>, Vec<usize>) {
+        let text = terminal.line_text(Line(line));
+        let offsets = terminal.line_cell_offsets(line);
+        let hits = terminal
+            .search_history_positions(query, SearchOptions::default())
+            .expect("a literal query compiles")
+            .into_iter()
+            .filter(|hit| hit.line == line)
+            .map(|hit| hit.column)
+            .collect();
+        (text, offsets, hits)
+    }
+
+    /// The grid column whose range starts at `byte` and is not empty.
+    fn cell_at(offsets: &[Range<usize>], byte: usize) -> Option<usize> {
+        offsets
+            .iter()
+            .position(|range| range.start == byte && !range.is_empty())
+    }
+
+    /// The ranges tile the text from 0 and each covers exactly its cell.
+    fn assert_offsets_cover(terminal: &TerminalCore, line: i32) {
+        let text = terminal.line_text(Line(line));
+        let offsets = terminal.line_cell_offsets(line);
+        assert_eq!(offsets.len(), terminal.term.grid().columns());
+        let mut end = 0;
+        let mut rebuilt = String::new();
+        for (column, range) in offsets.iter().enumerate() {
+            assert_eq!(range.start, end, "line {line} column {column} {text:?}");
+            end = range.end;
+            if !range.is_empty() {
+                let cell = &terminal.term.grid()[Line(line)][Column(column)];
+                let mut own = String::from(cell.c);
+                own.extend(cell.zerowidth().into_iter().flatten());
+                assert_eq!(&text[range.clone()], own, "line {line} column {column}");
+            }
+            rebuilt.push_str(&text[range.clone()]);
+        }
+        assert_eq!(rebuilt, text, "line {line}");
+    }
+
+    #[test]
+    fn a_hit_after_a_tab_maps_to_the_cells_it_was_found_in() {
+        let mut terminal = TerminalCore::new(20, 3, 10);
+        terminal.feed(b"x\tab ab");
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "ab");
+        assert_eq!(text, "x\tab ab");
+        assert_eq!(hits, vec![2, 5]);
+        assert_eq!(cell_at(&offsets, 2), Some(8));
+        assert_eq!(cell_at(&offsets, 5), Some(11));
+        assert_eq!(offsets[1], 1..2, "the tab cell is the one byte '\\t'");
+        assert!(offsets[2..8].iter().all(|range| range == &(2..2)));
+        assert_offsets_cover(&terminal, 0);
+    }
+
+    #[test]
+    fn a_real_space_at_a_tab_stop_after_a_tab_is_its_own_cell() {
+        let mut terminal = TerminalCore::new(20, 3, 10);
+        terminal.feed(b"x\t b\r\ny\t\x1b[2Cb");
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "b");
+        assert_eq!(text, "x\t b");
+        assert_eq!(offsets[8], 2..3, "the space at the stop is emitted");
+        assert_eq!(cell_at(&offsets, hits[0]), Some(9));
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 1, "b");
+        assert_eq!(text, "y\t  b", "blanks after the stop are kept");
+        assert_eq!(offsets[8], 2..3);
+        assert_eq!(offsets[9], 3..4);
+        assert_eq!(cell_at(&offsets, hits[0]), Some(10));
+        assert_offsets_cover(&terminal, 0);
+        assert_offsets_cover(&terminal, 1);
+    }
+
+    #[test]
+    fn tab_stops_a_program_set_decide_which_blanks_are_skipped() {
+        let mut terminal = TerminalCore::new(20, 3, 10);
+        // Only column 3 is a stop: the tab at column 1 lands there and the two
+        // blanks from the stop on are text; the default stops would skip them.
+        terminal.feed(b"\x1b[3g\x1b[4G\x1bH\rx\t\x1b[2Cb");
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "b");
+        assert_eq!(text, "x\t  b");
+        assert_eq!(offsets[2], 2..2);
+        assert_eq!(offsets[3], 2..3);
+        assert_eq!(cell_at(&offsets, hits[0]), Some(5));
+        assert_offsets_cover(&terminal, 0);
+
+        // Clearing the default stop at column 8 makes the tab skip past it.
+        let mut terminal = TerminalCore::new(20, 3, 10);
+        terminal.feed(b"\x1b[9G\x1b[g\rx\t\x1b[4Db");
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "b");
+        assert_eq!(text, "x\tb");
+        assert!(offsets[2..12].iter().all(|range| range == &(2..2)));
+        assert_eq!(cell_at(&offsets, hits[0]), Some(12));
+        assert_offsets_cover(&terminal, 0);
+    }
+
+    #[test]
+    fn a_wide_character_owns_its_first_cell_and_its_spacer_is_empty() {
+        let mut terminal = TerminalCore::new(5, 3, 10);
+        terminal.feed("a中b\r\nabcd中".as_bytes());
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "b");
+        assert_eq!(text, "a中b");
+        assert_eq!(offsets[1], 1..4);
+        assert_eq!(offsets[2], 4..4);
+        assert_eq!(cell_at(&offsets, hits[0]), Some(3));
+        assert_offsets_cover(&terminal, 0);
+
+        // "abcd" fills four columns; the wide character wraps and leaves a
+        // leading-wide spacer in the last column, which owns no bytes.
+        let offsets = terminal.line_cell_offsets(1);
+        assert_eq!(offsets[4], 4..4);
+        assert_offsets_cover(&terminal, 1);
+        assert_offsets_cover(&terminal, 2);
+        let (_, offsets, hits) = offsets_and_hits(&terminal, 2, "中");
+        assert_eq!(cell_at(&offsets, hits[0]), Some(0));
+    }
+
+    #[test]
+    fn the_oldest_row_ending_in_a_wrapped_wide_character_is_searchable() {
+        // alacritty appends column 0 of the row above such a row and panics on
+        // the oldest row, which has none.
+        let mut terminal = TerminalCore::new(5, 3, 10);
+        terminal.feed("abcd中x".as_bytes());
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "d");
+        assert_eq!(text, "abcd");
+        assert_eq!(offsets[4], 4..4);
+        assert_eq!(cell_at(&offsets, hits[0]), Some(3));
+        let (text, _, hits) = offsets_and_hits(&terminal, 1, "x");
+        assert_eq!(text, "中x");
+        assert_eq!(hits, vec![3]);
+    }
+
+    #[test]
+    fn a_hidden_cell_keeps_its_real_multibyte_character() {
+        let mut terminal = TerminalCore::new(20, 3, 10);
+        terminal.feed("a\x1b[8mé中e\u{301}\x1b[0mb".as_bytes());
+        let (text, offsets, hits) = offsets_and_hits(&terminal, 0, "b");
+        assert_eq!(text, "aé中e\u{301}b");
+        assert_eq!(offsets[1], 1..3);
+        assert_eq!(offsets[2], 3..6);
+        assert_eq!(offsets[3], 6..6);
+        assert_eq!(offsets[4], 6..9, "a zero-width mark stays with its cell");
+        assert_eq!(cell_at(&offsets, hits[0]), Some(5));
+        assert_offsets_cover(&terminal, 0);
+    }
+
+    #[test]
+    fn a_line_outside_the_grid_has_no_offsets() {
+        let terminal = TerminalCore::new(20, 3, 10);
+        assert!(terminal.line_cell_offsets(3).is_empty());
+        assert!(terminal.line_cell_offsets(-1).is_empty());
+        assert_eq!(terminal.line_cell_offsets(0), vec![0..0; 20]);
+    }
+
+    #[test]
+    fn cell_ranges_reproduce_every_hit_offset_of_a_mixed_fixture() {
+        let pieces: [&[u8]; 16] = [
+            b"a",
+            b"ab",
+            b" ",
+            b"\t",
+            b"\t\t",
+            "中".as_bytes(),
+            "é".as_bytes(),
+            "e\u{301}".as_bytes(),
+            b"\x1b[8m",
+            b"\x1b[0m",
+            b"\x1bH",
+            b"\x1b[g",
+            b"\x1b[3g",
+            b"\x1b[3C",
+            b"\r\n",
+            b"\x1b[2D",
+        ];
+        for seed in 1..=40_u64 {
+            let mut terminal = TerminalCore::new(17, 6, 30);
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut bytes = Vec::new();
+            for _ in 0..400 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                bytes.extend_from_slice(pieces[(state % 16) as usize]);
+            }
+            // A full reset on every eighth seed restores the default stops.
+            if seed % 8 == 0 {
+                bytes.extend_from_slice(b"\x1bc");
+                bytes.extend_from_slice(&bytes.clone()[..200]);
+            }
+            terminal.feed(&bytes);
+            let grid = terminal.term.grid();
+            for line in grid.topmost_line().0..=grid.bottommost_line().0 {
+                assert_offsets_cover(&terminal, line);
+            }
+            for query in ["a", "ab", "\t", "中", "é", " a", "b\t"] {
+                let hits = terminal
+                    .search_history_positions(query, SearchOptions::default())
+                    .expect("a literal query compiles");
+                for hit in hits {
+                    let offsets = terminal.line_cell_offsets(hit.line);
+                    let end = hit.column + hit.length;
+                    assert!(
+                        cell_at(&offsets, hit.column).is_some(),
+                        "seed {seed} {hit:?}"
+                    );
+                    // A hit may end before a cell's zero-width marks (a tab
+                    // that a combining mark followed), so the last cell is the
+                    // one whose range holds the hit's last byte.
+                    assert!(
+                        offsets
+                            .iter()
+                            .any(|range| range.start < end && end <= range.end),
+                        "seed {seed} {hit:?}"
+                    );
+                }
+            }
+        }
     }
 }
