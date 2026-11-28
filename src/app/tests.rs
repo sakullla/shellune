@@ -2430,6 +2430,9 @@ fn rendered_strings(strings: &Strings) -> Vec<(&'static str, &'static str)> {
             terminal_search,
             terminal_search_empty,
             terminal_search_invalid,
+            terminal_search_updating,
+            terminal_search_evicted,
+            terminal_search_unavailable,
             terminal_search_next,
             terminal_search_previous,
             terminal_search_case,
@@ -4463,14 +4466,17 @@ async fn a_full_screen_program_hides_the_bar_and_gives_it_back(cx: &mut TestAppC
 
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| {
-            pane.feed_for_test(b"\x1b[?1049h\x1b[Hinside", cx)
+            pane.feed_for_test(b"\x1b[?1049h\x1b[Hinside needle needle", cx)
         });
     });
     cx.run_until_parked();
     assert_eq!(
         search_state_of(&pane, cx).note,
-        SearchNote::Empty,
-        "the full-screen grid is not the history that matched"
+        SearchNote::Updating {
+            position: 1,
+            total: 1
+        },
+        "the full-screen grid is not scanned: the primary count waits, marked as not current"
     );
     cx.simulate_input("q");
     assert_eq!(
@@ -4488,6 +4494,455 @@ async fn a_full_screen_program_hides_the_bar_and_gives_it_back(cx: &mut TestAppC
             total: 1
         },
         "leaving the full-screen program finds the earlier history again"
+    );
+}
+
+/// The parked reader is not moved by a full-screen program coming and going: the
+/// count is brought up to date, the rows on screen stay (R1).
+#[gpui::test]
+async fn leaving_a_full_screen_program_recounts_without_moving_the_reader(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with(&parked_history(), cx);
+    click(cx, "terminal.search");
+    cx.simulate_input("mark-");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).visible_text().first().cloned()),
+        Some("mark-alpha".to_owned()),
+        "locating the first mark puts it on top"
+    );
+    // The reader scrolls away from the match.
+    let center = bounds_of(cx, "terminal.viewport").center();
+    cx.simulate_event(ScrollWheelEvent {
+        position: center,
+        delta: ScrollDelta::Lines(point(0.0, -5.0)),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+    });
+    cx.run_until_parked();
+    let reading = cx.update(|_window, app| pane.read(app).visible_text());
+    assert_ne!(reading.first().map(String::as_str), Some("mark-alpha"));
+
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(b"\x1b[?1049h\x1b[Hmark-inside mark-inside", cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\x1b[?1049l", cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 3
+        },
+        "the primary history is counted again, and the full-screen text never was"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).visible_text()),
+        reading,
+        "coming back does not jump to the match: the reader keeps their rows"
+    );
+}
+
+#[gpui::test]
+async fn the_find_bar_opens_on_the_selection_the_last_query_or_nothing(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("alpha needle\r\nbeta needle\r\nneedle gamma", cx);
+
+    // A new pane opens on an empty query.
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    let first = search_state_of(&pane, cx);
+    assert!(first.open && first.focused);
+    assert_eq!(first.query, "", "the first opening has no query to recall");
+    assert_eq!(first.note, SearchNote::Silent);
+
+    cx.simulate_input("needle");
+    cx.simulate_keystrokes("alt-c");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 3
+        }
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(!search_state_of(&pane, cx).open);
+
+    // Reopening with nothing selected recalls the query and its switches, and counts
+    // again.
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    let reopened = search_state_of(&pane, cx);
+    assert_eq!(reopened.query, "needle", "the last query comes back");
+    assert!(reopened.case_sensitive, "and so does its case switch");
+    assert!(!reopened.regex);
+    assert_eq!(
+        reopened.note,
+        SearchNote::Position {
+            position: 1,
+            total: 3
+        },
+        "the places are counted again on opening"
+    );
+    assert!(cx.debug_bounds("terminal.search.position").is_some());
+    cx.simulate_keystrokes("escape");
+
+    // A selection on the primary screen becomes the query, selected so typing
+    // replaces it; the switches stay as they were.
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.select_for_test((1, 0), (1, 3), cx)));
+    cx.run_until_parked();
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    let seeded = search_state_of(&pane, cx);
+    assert_eq!(seeded.query, "beta", "the selection is the query");
+    assert!(seeded.case_sensitive);
+    assert_eq!(
+        seeded.note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        },
+        "the selected text is the current match"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_selection_for_test()),
+        Some(0.."beta".len()),
+        "the seeded query is selected"
+    );
+    cx.simulate_input("gamma");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).query,
+        "gamma",
+        "typing replaces the seeded query"
+    );
+
+    // The clear control still empties the query.
+    click(cx, "terminal.search.clear");
+    let cleared = search_state_of(&pane, cx);
+    assert_eq!(cleared.query, "");
+    assert_eq!(cleared.note, SearchNote::Silent);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        Vec::<u8>::new(),
+        "opening, recalling and seeding the query never reach the shell"
+    );
+}
+
+#[gpui::test]
+async fn a_multi_line_selection_becomes_the_query_a_paste_of_it_would(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("alpha needle\r\nbeta needle\r\nother", cx);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.select_for_test((0, 6), (1, 3), cx)));
+    cx.run_until_parked();
+    let selected = cx
+        .update(|_window, app| pane.read(app).selection_text_for_test())
+        .expect("two rows are selected");
+    assert!(
+        selected.contains('\n'),
+        "the selection spans a line break: {selected:?}"
+    );
+
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    let seeded = search_state_of(&pane, cx).query;
+    assert!(
+        !seeded.contains('\n') && seeded.starts_with("needle") && seeded.ends_with("beta"),
+        "the selection is made one line: {seeded:?}"
+    );
+
+    click(cx, "terminal.search.clear");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
+    cx.dispatch_action(crate::app::actions::TerminalPaste);
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).query,
+        seeded,
+        "pasting the same text into the bar gives the same query"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        Vec::<u8>::new()
+    );
+}
+
+#[gpui::test]
+async fn output_during_a_search_is_counted_on_a_schedule_and_keeps_the_reader(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with(&parked_history(), cx);
+    let center = bounds_of(cx, "terminal.viewport").center();
+    cx.simulate_event(ScrollWheelEvent {
+        position: center,
+        delta: ScrollDelta::Lines(point(0.0, 3.0)),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+    });
+    cx.run_until_parked();
+    let reading = cx.update(|_window, app| pane.read(app).visible_text());
+
+    click(cx, "terminal.search");
+    cx.simulate_input("mark-");
+    cx.run_until_parked();
+    let top = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).visible_text().first().cloned())
+    };
+    assert_eq!(top(cx), Some("mark-alpha".to_owned()));
+    let live = |cx: &mut VisualTestContext, bytes: &[u8]| {
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.feed_live_for_test(bytes, cx)));
+        cx.run_until_parked();
+    };
+
+    // The first output since the bar opened is counted at once.
+    live(cx, b"\r\nmark-one");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 4
+        }
+    );
+    // More output inside the interval waits, and the bar says so.
+    live(cx, b"\r\nmark-two");
+    live(cx, b"\r\nmark-three");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Updating {
+            position: 1,
+            total: 4
+        },
+        "the last count is shown as not current"
+    );
+    assert!(cx.debug_bounds("terminal.search.updating").is_some());
+
+    assert_eq!(
+        top(cx),
+        Some("mark-alpha".to_owned()),
+        "output does not move the reader"
+    );
+
+    // The interval passes with no more output: the waiting count is made.
+    cx.executor()
+        .advance_clock(crate::app::terminal::OUTPUT_SEARCH_INTERVAL);
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 6
+        },
+        "the count converges on every mark that arrived"
+    );
+
+    // Output and a window resize together: the resize recounts, the reader stays.
+    live(cx, b"\r\nmark-four");
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 7
+        },
+        "the resize brings the count up to date"
+    );
+    assert_eq!(
+        top(cx),
+        Some("mark-alpha".to_owned()),
+        "the resize leaves the reader on the mark"
+    );
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        top(cx),
+        reading.first().cloned(),
+        "closing puts the anchored row back on top"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        Vec::<u8>::new()
+    );
+}
+
+#[gpui::test]
+async fn each_search_boundary_reads_differently(cx: &mut TestAppContext) {
+    const NOTES: [&str; 5] = [
+        "terminal.search.position",
+        "terminal.search.empty",
+        "terminal.search.error",
+        "terminal.search.evicted",
+        "terminal.search.updating",
+    ];
+    // GPUI keeps the debug bounds of earlier frames, so only a part that has never been
+    // drawn can be shown absent; the state each note is drawn from is checked instead.
+    let only = |cx: &mut VisualTestContext, shown: Option<&'static str>| {
+        if let Some(shown) = shown {
+            assert!(cx.debug_bounds(shown).is_some(), "{shown} is drawn");
+        } else {
+            for note in NOTES {
+                assert!(
+                    cx.debug_bounds(note).is_none(),
+                    "{note} drawn with no query"
+                );
+            }
+        }
+    };
+    let (pane, cx) = pane_with("", cx);
+    let mut history = String::from("target-old");
+    for index in 0..20 {
+        history.push_str(&format!("\r\nfiller {index}"));
+    }
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(history.as_bytes(), cx))
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal.search.unavailable").is_none());
+    assert!(
+        cx.update(|_window, app| pane.read(app).search_button_tip_for_test())
+            .starts_with(ENGLISH.terminal_search),
+        "on the primary screen the button offers search"
+    );
+
+    // An empty query claims nothing.
+    click(cx, "terminal.search");
+    assert_eq!(search_state_of(&pane, cx).note, SearchNote::Silent);
+    only(cx, None);
+
+    // Nothing matched.
+    cx.simulate_input("absent");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&pane, cx).note, SearchNote::Empty);
+    only(cx, Some("terminal.search.empty"));
+
+    // A broken expression keeps its query for fixing.
+    click(cx, "terminal.search.clear");
+    cx.simulate_keystrokes("alt-r");
+    cx.simulate_input("tar(get");
+    cx.run_until_parked();
+    let broken = search_state_of(&pane, cx);
+    assert!(matches!(broken.note, SearchNote::Invalid(_)), "{broken:?}");
+    assert_eq!(broken.query, "tar(get", "the query stays to be corrected");
+    only(cx, Some("terminal.search.error"));
+
+    // The match the reader was on falls out of the kept history.
+    click(cx, "terminal.search.clear");
+    cx.simulate_keystrokes("alt-r");
+    cx.simulate_input("target");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
+    let mut flood = String::new();
+    for index in 0..1100 {
+        flood.push_str(&format!("\r\nflood {index}"));
+    }
+    flood.push_str("\r\ntarget-new");
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.feed_for_test(flood.as_bytes(), cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Evicted {
+            position: 1,
+            total: 1
+        },
+        "the dropped match is reported, not silently swapped for another"
+    );
+    only(cx, Some("terminal.search.evicted"));
+    // Stepping still works and is the reader moving on.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
+    only(cx, Some("terminal.search.position"));
+
+    // A full-screen program: no bar, a button that says why, keys for the program.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"\x1b[?1049h\x1b[Hinside", cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).shows_blocks_for_test()),
+        "the bar is not drawn over a full-screen program"
+    );
+    assert!(cx.debug_bounds("terminal.search.unavailable").is_some());
+    let before = search_state_of(&pane, cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_button_tip_for_test()),
+        ENGLISH.terminal_search_unavailable,
+        "the button's tooltip says why search cannot run"
+    );
+    click(cx, "terminal.search");
+    assert_eq!(
+        search_state_of(&pane, cx),
+        before,
+        "clicking the unavailable button does nothing"
+    );
+    assert!(!cx.update(|_window, app| pane.read(app).shows_blocks_for_test()));
+    cx.simulate_input("q");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        b"q".to_vec(),
+        "the keys belong to the program"
+    );
+}
+
+#[gpui::test]
+async fn the_palette_offers_terminal_search_only_where_the_bar_can_open(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a shell is on screen");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the shell has a terminal");
+    let offered = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(palette_keystroke());
+        cx.run_until_parked();
+        let titles = cx.update(|_window, app| view.read(app).palette_titles());
+        titles.iter().any(|title| title == ENGLISH.terminal_search)
+    };
+
+    feed_session(cx, &view, id, b"\x1b[?1049h");
+    assert!(
+        !offered(cx),
+        "a full-screen program has no history to search"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    feed_session(cx, &view, id, b"\x1b[?1049l");
+    assert!(offered(cx), "the primary screen offers search again");
+    // The palette was built on the primary screen; the program takes the screen
+    // before the entry runs, and the entry asks the same check again.
+    feed_session(cx, &view, id, b"\x1b[?1049h");
+    cx.simulate_input("search this terminal");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).palette_selected_title())
+            .as_deref(),
+        Some(ENGLISH.terminal_search)
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).search_state().open),
+        "an entry chosen after the screen changed does not open a bar"
     );
 }
 

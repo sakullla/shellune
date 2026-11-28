@@ -66,6 +66,12 @@ pub const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(12);
 /// the deadline between batches so keyboard and window events still get a turn.
 const SSH_DRAIN_BUDGET: Duration = Duration::from_millis(8);
 
+/// The least time between two recounts of the find bar's matches caused by output.
+///
+/// A continuous log stream must not rescan all scrollback on every chunk; edits to the
+/// query still recount at once (R5).
+pub const OUTPUT_SEARCH_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How close two measured lengths of the bar must be, in pixels, to count as the
 /// same: layout rounding moves an edge by a fraction of a pixel between frames, and
 /// that must not ask for another frame.
@@ -808,7 +814,18 @@ pub struct TerminalPane {
     input_busy: bool,
     output_repaint: OutputRepaint,
     output_search_at: Option<std::time::Instant>,
+    /// Output reached the grid while the bar was open and has not been counted yet.
+    ///
+    /// Every output path only sets this; the count follows at most once per
+    /// [`OUTPUT_SEARCH_INTERVAL`], and the bar says "updating" until it does, so a
+    /// stale count is never shown as the current one (R1, R5).
     output_search_pending: bool,
+    /// The deferred recount for output that arrived outside the poll loop, which
+    /// waits on the source's own wakeup and would otherwise leave it pending.
+    search_flush: Option<gpui::Task<()>>,
+    /// The match the reader was on was dropped by the scrollback limit during a
+    /// recount. Cleared when the reader moves on or changes the query.
+    search_evicted: bool,
     search_hits: Vec<HistoryPosition>,
     /// Index of the match the viewport was last put on, counted from zero.
     search_at: usize,
@@ -916,6 +933,15 @@ impl TerminalShortcuts {
     }
 }
 
+/// Text made into a find-bar query: line breaks have no meaning in a query, so each
+/// line is kept and they are joined by a space.
+///
+/// A paste into the bar and a selection that opens it go through this one rule, so the
+/// same text always becomes the same query (R1).
+fn single_line_query(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join(" ")
+}
+
 /// What a pane's reader waits on between drains.
 enum Ready {
     Ssh(shellune_ssh::OutputReady),
@@ -962,6 +988,21 @@ pub enum SearchNote {
     },
     /// The query matched nothing.
     Empty,
+    /// Output arrived that has not been counted yet; the numbers are the last count.
+    Updating {
+        /// One-based position among the last counted matches, zero when none.
+        position: usize,
+        /// How many places matched at the last count.
+        total: usize,
+    },
+    /// The match the reader was on has been dropped by the scrollback limit; the
+    /// numbers are what is still kept.
+    Evicted {
+        /// One-based position among the kept matches, zero when none is left.
+        position: usize,
+        /// How many kept places match.
+        total: usize,
+    },
     /// The expression could not be read; the reason is the engine's own words.
     Invalid(String),
 }
@@ -1058,6 +1099,8 @@ impl TerminalPane {
             output_repaint: OutputRepaint::default(),
             output_search_at: None,
             output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
             search_hits: Vec::new(),
             search_at: 0,
             search_mark: None,
@@ -1155,6 +1198,8 @@ impl TerminalPane {
             output_repaint: OutputRepaint::default(),
             output_search_at: None,
             output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
             search_hits: Vec::new(),
             search_at: 0,
             search_mark: None,
@@ -1251,6 +1296,8 @@ impl TerminalPane {
             output_repaint: OutputRepaint::default(),
             output_search_at: None,
             output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
             search_hits: Vec::new(),
             search_at: 0,
             search_mark: None,
@@ -1434,6 +1481,8 @@ impl TerminalPane {
             output_repaint: OutputRepaint::default(),
             output_search_at: None,
             output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
             search_hits: Vec::new(),
             search_at: 0,
             search_mark: None,
@@ -1499,10 +1548,9 @@ impl TerminalPane {
             serial.set_note_with_tone(note, Tone::Warning);
         }
         if !content.is_empty() {
-            let was_alternate = pane.alternate_screen();
             let effects = pane.core.feed(content);
             pane.apply_effects(effects, cx);
-            pane.recount_after_output(was_alternate);
+            pane.recount_after_output();
         }
         pane
     }
@@ -1746,6 +1794,8 @@ impl TerminalPane {
             output_repaint: OutputRepaint::default(),
             output_search_at: None,
             output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
             search_hits: Vec::new(),
             search_at: 0,
             search_mark: None,
@@ -1772,15 +1822,43 @@ impl TerminalPane {
     /// Feeds bytes as if the shell had produced them.
     #[cfg(any(test, feature = "ui-capture"))]
     pub fn feed_for_test(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        let was_alternate = self.alternate_screen();
         self.record_output(bytes);
         let effects = self.core.feed(bytes);
         if !bytes.is_empty() && !self.alternate_screen() && self.core.display_offset() > 0 {
             self.unseen_output = true;
         }
         self.apply_effects(effects, cx);
-        self.recount_after_output(was_alternate);
+        self.recount_after_output();
         cx.notify();
+    }
+
+    /// Feeds bytes through the path a live session's output takes: the count of an
+    /// open find bar is deferred and coalesced instead of recomputed per chunk.
+    #[cfg(test)]
+    pub fn feed_live_for_test(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let tag = self.tag;
+        self.adopt_events(tag, vec![SourceEvent::Data(bytes.to_vec())], cx);
+    }
+
+    /// Selects from one viewport cell to another, both included, as a drag would.
+    #[cfg(test)]
+    pub fn select_for_test(
+        &mut self,
+        from: (usize, usize),
+        to: (usize, usize),
+        cx: &mut Context<Self>,
+    ) {
+        self.core
+            .begin_selection(from.0, from.1, Side::Left, SelectionType::Simple);
+        self.core.extend_selection(to.0, to.1, Side::Right);
+        cx.notify();
+    }
+
+    /// The text the current selection holds, as a copy would take it.
+    #[cfg(test)]
+    #[must_use]
+    pub fn selection_text_for_test(&self) -> Option<String> {
+        self.core.selection_text()
     }
 
     /// The session process this pane shows.
@@ -2100,7 +2178,7 @@ impl TerminalPane {
                 }
                 let started = std::time::Instant::now();
                 let result = this.update(cx, |pane, cx| {
-                    (pane.drain_events(cx), pane.output_search_pending)
+                    (pane.drain_events(cx), pane.search_recount_waiting())
                 });
                 let Ok((true, pending)) = result else { break };
                 search_pending = pending;
@@ -2150,8 +2228,62 @@ impl TerminalPane {
         for event in coalesce_output(events) {
             self.handle_event(event, cx);
         }
+        // The batch is applied; its output is counted on the same schedule as the
+        // poll loop's, and a session that ended here is counted at once.
+        let ended = !self.state.accepts_input();
+        if self.settle_output_search(ended, cx) {
+            self.schedule_search_flush(cx);
+        }
         cx.notify();
         true
+    }
+
+    /// Counts the output that arrived while the bar was open, if it is time to.
+    ///
+    /// `force` counts at once: the session ended, the screen switched or the stream
+    /// went quiet, and a deferred count would leave the final output uncounted. Returns
+    /// whether output is still waiting to be counted.
+    fn settle_output_search(&mut self, force: bool, cx: &mut Context<Self>) -> bool {
+        if !self.output_search_pending {
+            return false;
+        }
+        if !self.search_open {
+            self.output_search_pending = false;
+            return false;
+        }
+        let now = cx.background_executor().now();
+        let due = self
+            .output_search_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= OUTPUT_SEARCH_INTERVAL);
+        if !(force || due) {
+            return true;
+        }
+        self.refresh_search(false);
+        self.output_search_at = Some(now);
+        cx.notify();
+        self.output_search_pending
+    }
+
+    /// Counts the waiting output once the interval has passed, for output that arrived
+    /// outside the poll loop: that loop may be asleep on the source's wakeup.
+    fn schedule_search_flush(&mut self, cx: &mut Context<Self>) {
+        if self.search_flush.is_some() || !self.output_search_pending {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let wait = self.output_search_at.map_or(Duration::ZERO, |at| {
+            OUTPUT_SEARCH_INTERVAL.saturating_sub(now.saturating_duration_since(at))
+        });
+        let timer = cx.background_executor().timer(wait);
+        self.search_flush = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.search_flush = None;
+                // Still waiting means the screen is the full-screen program's, whose
+                // grid is not searched; the switch back counts it.
+                pane.settle_output_search(true, cx);
+            });
+        }));
     }
 
     /// Applies every event that arrived since the last poll.
@@ -2235,17 +2367,10 @@ impl TerminalPane {
         // A continuous log stream must not rescan all scrollback every 12 ms.
         // User edits/navigation still refresh immediately. Flush the pending scan
         // on a quiet poll or exit too, so the final output is never left stale.
-        let search_due = self
-            .output_search_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
-        if self.output_search_pending
-            && (search_due || !live || self.alternate_screen() != was_alternate)
-        {
-            self.recount_after_output(was_alternate);
-            self.output_search_pending = false;
-            self.output_search_at = Some(std::time::Instant::now());
-            cx.notify();
-        }
+        self.settle_output_search(
+            !changed || !live || self.alternate_screen() != was_alternate,
+            cx,
+        );
         if changed {
             if streaming_text && !self.alternate_screen() {
                 self.repaint_ssh_output(output_bytes, cx);
@@ -2306,7 +2431,12 @@ impl TerminalPane {
                     self.unseen_output = true;
                 }
                 self.apply_effects(effects, cx);
-                self.recount_after_output(was_alternate);
+                // Counted on the coalesced schedule, like the poll loop's output: a
+                // batch of many chunks must not rescan the scrollback once per chunk.
+                self.output_search_pending |= self.search_open;
+                if self.alternate_screen() != was_alternate {
+                    self.settle_output_search(true, cx);
+                }
                 self.state.accepts_input()
             }
             SourceEvent::Exited(report) => {
@@ -2536,7 +2666,11 @@ impl TerminalPane {
         self.record_output(bytes);
         let effects = self.core.feed(bytes);
         self.apply_effects(effects, cx);
-        self.recount_after_output(was_alternate);
+        self.output_search_pending |= self.search_open;
+        let switched = self.alternate_screen() != was_alternate;
+        if self.settle_output_search(switched, cx) {
+            self.schedule_search_flush(cx);
+        }
         cx.notify();
     }
 
@@ -2592,6 +2726,8 @@ impl TerminalPane {
         self.menu_link = None;
         if self.search_open {
             self.search_scroll = None;
+            // The user emptied the history; nothing was dropped behind their back.
+            self.search_mark = None;
             self.refresh_search(false);
         }
         cx.notify();
@@ -3000,7 +3136,7 @@ impl TerminalPane {
             if let Some(text) = item.text().filter(|text| !text.is_empty()) {
                 // Line breaks have no meaning in a query: a pasted block becomes one
                 // line, exactly as a single-line field would take it.
-                let query = text.lines().collect::<Vec<_>>().join(" ");
+                let query = single_line_query(&text);
                 self.append_search_query(&query, cx);
             }
             // Image-only or empty clipboards are ignored while the find bar owns the
@@ -3280,8 +3416,18 @@ impl TerminalPane {
 
     /// Whether the search bar can open: a full-screen program owns its screen, so the
     /// palette offers no search there rather than an entry that does nothing.
+    ///
+    /// This is the one check every entry asks: the bar's button, the context menu, the
+    /// palette and the shortcut (R1).
     pub(crate) fn can_search(&self) -> bool {
         !self.alternate_screen()
+    }
+
+    /// Whether counted output is still owed to an open bar on a screen that is
+    /// searched. The full-screen program's grid is never searched, so output waiting
+    /// there does not keep the poll loop awake.
+    fn search_recount_waiting(&self) -> bool {
+        self.output_search_pending && self.can_search()
     }
 
     /// Whether the alternate screen is up. Tests use this; the view reads the same flag.
@@ -3315,7 +3461,7 @@ impl TerminalPane {
     /// the query without discarding it; pressing it while the query already holds focus
     /// closes the bar.
     pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.alternate_screen() {
+        if !self.can_search() {
             return;
         }
         if self.search_open {
@@ -3480,15 +3626,42 @@ impl TerminalPane {
         self.search_selection = None;
         self.marked = None;
         self.search_focused = true;
+        self.search_evicted = false;
         self.refresh_search(false);
         window.focus(&self.focus);
         cx.notify();
     }
 
+    /// Opens the bar (R1).
+    ///
+    /// A non-empty selection on the primary screen becomes the query, made one line by
+    /// the rule a paste into the bar uses, and is selected so typing replaces it. With
+    /// nothing selected the bar opens on the last query and switches of this pane, so
+    /// reopening finds the same places again; a new pane starts with an empty query.
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
         self.search_focused = true;
         self.search_selection = None;
+        self.search_evicted = false;
+        let selected = if self.can_search() {
+            self.core
+                .selection_text()
+                .map(|text| single_line_query(&text))
+                .filter(|query| !query.is_empty())
+        } else {
+            None
+        };
+        if let Some(query) = selected {
+            self.search_query = query;
+            // The current match is the one the selection is on, or the next after it.
+            self.search_mark = self.core.selection_range().map(|range| {
+                self.core
+                    .anchor_line(range.start.line.0, range.start.column.0)
+            });
+            if !self.search_query.is_empty() {
+                self.search_selection = Some(0..self.search_query.len());
+            }
+        }
         self.search_cursor = self.search_query.len();
         // The top row, taken before anything scrolls, so closing puts the reader
         // back on the line they were reading rather than at the bottom of a live
@@ -3501,17 +3674,22 @@ impl TerminalPane {
     }
 
     /// Closes the bar, restores the scroll position and gives the keyboard back.
+    ///
+    /// The query and the switches stay with the pane for the next opening; only what
+    /// was counted is dropped, so nothing stale is drawn or recounted while the bar is
+    /// shut (R1).
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
         self.search_focused = false;
-        self.search_query.clear();
-        self.search_cursor = 0;
         self.search_selection = None;
         self.marked = None;
         self.search_hits = Vec::new();
         self.search_at = 0;
         self.search_mark = None;
         self.search_error = None;
+        self.search_evicted = false;
+        self.output_search_pending = false;
+        self.search_flush = None;
         match self.search_scroll.take() {
             Some(anchor) => self.scroll_to_offset(self.core.offset_of(anchor)),
             None => self.core.scroll_to_bottom(),
@@ -3537,6 +3715,18 @@ impl TerminalPane {
     /// open only recounts, so the numbers stay true without moving the viewport the
     /// reader is looking at.
     fn refresh_search(&mut self, reveal: bool) {
+        // A full-screen program's grid is not this pane's history: nothing on it is
+        // scanned. What was counted on the primary screen stays, marked as waiting,
+        // and the switch back counts again (R1).
+        if self.alternate_screen() {
+            self.output_search_pending = self.search_open;
+            return;
+        }
+        self.output_search_pending = false;
+        if reveal {
+            // The reader moved on: an earlier eviction is no longer news.
+            self.search_evicted = false;
+        }
         // Resolved after the grid has moved. Comparing the line number saved
         // before a scroll with the numbers after it skips the hit: those numbers
         // are more negative, so the old line now belongs to a later match.
@@ -3545,6 +3735,10 @@ impl TerminalPane {
                 .line_of(anchor)
                 .map(|line| (line, anchor.column()))
         });
+        if self.search_mark.is_some() && previous.is_none() && !self.search_query.is_empty() {
+            // The row the current match was on left the scrollback.
+            self.search_evicted = true;
+        }
         self.search_hits = Vec::new();
         self.search_at = 0;
         self.search_error = None;
@@ -3693,14 +3887,15 @@ impl TerminalPane {
     /// Counts the matches again after the grid changed.
     ///
     /// The viewport is left where the reader put it: a search that jumped on every
-    /// chunk of output would fight the person reading the screen. A change between
-    /// the primary and the full-screen grid is the exception — the matches belong to
-    /// the screen that has just come back, so the reader is put back on one.
-    fn recount_after_output(&mut self, was_alternate: bool) {
+    /// chunk of output would fight the person reading the screen. Coming back from a
+    /// full-screen program is no exception: the reader's parked row is kept and only
+    /// the numbers are brought up to date (R1).
+    #[cfg(any(test, feature = "ui-capture"))]
+    fn recount_after_output(&mut self) {
         if !self.search_open {
             return;
         }
-        self.refresh_search(self.alternate_screen() != was_alternate);
+        self.refresh_search(false);
     }
 
     /// Counts the matches again after the grid was re-wrapped by a resize.
@@ -3731,6 +3926,7 @@ impl TerminalPane {
         let current = i32::try_from(self.search_at).unwrap_or(0);
         let next = (current + step).rem_euclid(count);
         self.search_at = usize::try_from(next).unwrap_or(0);
+        self.search_evicted = false;
         self.note_search_hit();
         self.reveal_current();
         cx.notify();
@@ -3770,15 +3966,19 @@ impl TerminalPane {
         if let Some(error) = &self.search_error {
             return SearchNote::Invalid(error.clone());
         }
-        let total = self.search_hits.len();
-        if total > 0 {
-            return SearchNote::Position {
-                position: self.search_at + 1,
-                total,
-            };
-        }
         if self.search_query.is_empty() {
-            SearchNote::Silent
+            return SearchNote::Silent;
+        }
+        let total = self.search_hits.len();
+        let position = if total > 0 { self.search_at + 1 } else { 0 };
+        if self.output_search_pending {
+            return SearchNote::Updating { position, total };
+        }
+        if self.search_evicted {
+            return SearchNote::Evicted { position, total };
+        }
+        if total > 0 {
+            SearchNote::Position { position, total }
         } else {
             SearchNote::Empty
         }
@@ -4465,7 +4665,7 @@ impl TerminalPane {
         let strings = self.locale.strings();
         let viewport = window.viewport_size();
         let can_copy = self.core.has_selection();
-        let can_search = !self.alternate_screen();
+        let can_search = self.can_search();
         let can_clear = !self.alternate_screen();
         let can_snippets = self.state.accepts_input();
         let can_paste = if self.search_captures_keyboard() {
@@ -6122,17 +6322,57 @@ impl TerminalPane {
         strings: &crate::app::copy::Strings,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        // The same check as every other entry: a full-screen program's screen has no
+        // history to search, so the button is drawn unavailable with the reason in its
+        // tooltip, and a click does nothing (R1).
+        if !self.can_search() {
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(metrics.hit_target())
+                .h(metrics.hit_target())
+                .rounded(px(radius::MEDIUM))
+                .child(crate::app::icons::icon(
+                    Icon::Search,
+                    metrics.small_icon_size(),
+                    theme::swatch(shell_palette::DISABLED_TEXT),
+                ))
+                .id("terminal.search")
+                .debug_selector(|| "terminal.search".to_owned())
+                .child(div().debug_selector(|| "terminal.search.unavailable".to_owned()))
+                .tooltip(components::tooltip(SharedString::from(
+                    self.search_button_tip(strings),
+                )));
+        }
         components::icon_only_button(Icon::Search, metrics)
             .w(metrics.hit_target())
             .h(metrics.hit_target())
             .id("terminal.search")
             .debug_selector(|| "terminal.search".to_owned())
             .tooltip(components::tooltip(SharedString::from(
-                Self::with_shortcut(strings.terminal_search, &self.shortcuts.search),
+                self.search_button_tip(strings),
             )))
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.toggle_search(window, cx);
             }))
+    }
+
+    /// The search button's tooltip: the action and its key, or why it cannot run.
+    fn search_button_tip(&self, strings: &crate::app::copy::Strings) -> String {
+        if self.can_search() {
+            Self::with_shortcut(strings.terminal_search, &self.shortcuts.search)
+        } else {
+            strings.terminal_search_unavailable.to_owned()
+        }
+    }
+
+    /// The search button's tooltip text, for tests that read what a person reads.
+    #[cfg(test)]
+    #[must_use]
+    pub fn search_button_tip_for_test(&self) -> String {
+        self.search_button_tip(self.locale.strings())
     }
 
     /// What the shell could not be given at startup, in the pane's language (R14, R15).
@@ -6326,6 +6566,41 @@ impl TerminalPane {
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(shell_palette::TEXT_MUTED))
                     .child(SharedString::from(strings.terminal_search_empty.to_owned())),
+            ),
+            // The last count stays readable, and the word and the in-flight mark say it
+            // is not the current one yet (R5).
+            SearchNote::Updating { position, total } => Some(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .debug_selector(|| "terminal.search.updating".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                    .when(total > 0, |note| {
+                        note.child(SharedString::from(format!("{position} / {total}")))
+                    })
+                    .child(components::loading_indicator(metrics))
+                    .child(SharedString::from(
+                        strings.terminal_search_updating.to_owned(),
+                    )),
+            ),
+            SearchNote::Evicted { position, total } => Some(
+                div()
+                    .min_w_0()
+                    .debug_selector(|| "terminal.search.evicted".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .child(SharedString::from(if total > 0 {
+                        format!(
+                            "{} \u{00B7} {position} / {total}",
+                            strings.terminal_search_evicted
+                        )
+                    } else {
+                        strings.terminal_search_evicted.to_owned()
+                    })),
             ),
             SearchNote::Invalid(reason) => Some(
                 div()
@@ -8851,6 +9126,104 @@ mod search_isolation_tests {
             "search bar controls must scale with theme::metrics(): {regular_height:?} vs {comfortable_height:?}"
         );
         theme::set_zoom(theme::Zoom::Regular);
+    }
+
+    #[gpui::test]
+    async fn waiting_output_is_counted_on_an_edit_a_close_and_the_end_of_the_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = test_pane(cx);
+        feed_scrollback(&pane, cx);
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| pane.open_search(window, cx));
+        });
+        cx.simulate_input("history-line-07");
+        cx.run_until_parked();
+        let note = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| pane.read(app).search_state().note)
+        };
+        let live = |cx: &mut gpui::VisualTestContext, bytes: &[u8]| {
+            cx.update(|_, app| pane.update(app, |pane, cx| pane.feed_live_for_test(bytes, cx)));
+            cx.run_until_parked();
+        };
+        let waiting = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| pane.read(app).output_search_pending)
+        };
+        assert_eq!(
+            note(cx),
+            SearchNote::Position {
+                position: 1,
+                total: 10
+            }
+        );
+
+        live(cx, b"history-line-07x\r\n");
+        assert_eq!(
+            note(cx),
+            SearchNote::Position {
+                position: 1,
+                total: 11
+            },
+            "the first output is counted at once"
+        );
+        live(cx, b"history-line-07y\r\n");
+        assert!(waiting(cx), "the next chunk inside the interval waits");
+        assert!(matches!(note(cx), SearchNote::Updating { total: 11, .. }));
+
+        // An edit counts at once, so no old batch is left to write over the new query.
+        cx.simulate_input("y");
+        cx.run_until_parked();
+        assert!(!waiting(cx));
+        assert_eq!(
+            note(cx),
+            SearchNote::Position {
+                position: 1,
+                total: 1
+            }
+        );
+
+        // Closing drops what was waiting; reopening counts afresh.
+        live(cx, b"history-line-07y\r\n");
+        assert!(waiting(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!waiting(cx), "a closed bar owes no count");
+        assert!(cx.update(|_, app| pane.read(app).search_flush.is_none()));
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| pane.open_search(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            note(cx),
+            SearchNote::Position {
+                position: 1,
+                total: 2
+            },
+            "the reopened bar counts the output that arrived while it was shut"
+        );
+
+        // The session ends with output still waiting: the last batch is counted.
+        live(cx, b"history-line-07y\r\n");
+        assert!(waiting(cx));
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                let tag = pane.tag();
+                pane.adopt_events(tag, vec![SourceEvent::Exited(ExitReport::Clean)], cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(!waiting(cx), "the end of the session settles the count");
+        assert_eq!(
+            note(cx),
+            SearchNote::Position {
+                position: 1,
+                total: 3
+            }
+        );
+        assert_eq!(
+            cx.update(|_, app| pane.read(app).sent().to_vec()),
+            Vec::<u8>::new()
+        );
     }
 
     #[gpui::test]

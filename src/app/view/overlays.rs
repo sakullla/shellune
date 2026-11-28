@@ -1230,7 +1230,11 @@ impl ShelluneView {
             Command::ToggleFocusMode => self.toggle_focus_mode(window, cx),
             Command::ToggleSidebar => self.toggle_rail(cx),
             Command::SearchTerminal(id) => {
-                if let Some(pane) = self.pane_for(id).cloned() {
+                // The palette was built when it opened; the screen may have changed to a
+                // full-screen program since, so the run asks the same check again.
+                if let Some(pane) = self.pane_for(id).cloned()
+                    && pane.read(cx).can_search()
+                {
                     pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
                 }
             }

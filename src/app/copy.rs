@@ -1197,6 +1197,12 @@ pub struct Strings {
     pub terminal_search_empty: &'static str,
     /// Shown when a query cannot be read as a regular expression.
     pub terminal_search_invalid: &'static str,
+    /// Shown beside the count while output that arrived has not been counted yet.
+    pub terminal_search_updating: &'static str,
+    /// Shown when the match the reader was on was dropped by the scrollback limit.
+    pub terminal_search_evicted: &'static str,
+    /// Why search cannot open while a full-screen program owns the screen.
+    pub terminal_search_unavailable: &'static str,
     /// Moves to the next history match.
     pub terminal_search_next: &'static str,
     /// Moves to the previous history match.
@@ -1841,6 +1847,9 @@ pub static ENGLISH: Strings = Strings {
     terminal_search: "Search this terminal",
     terminal_search_empty: "No matches in this terminal",
     terminal_search_invalid: "Invalid regular expression",
+    terminal_search_updating: "Updating",
+    terminal_search_evicted: "The match you were on left the scrollback",
+    terminal_search_unavailable: "Search is unavailable while a full-screen program is running",
     terminal_search_next: "Next match",
     terminal_search_previous: "Previous match",
     terminal_search_case: "Match case",
@@ -2437,6 +2446,9 @@ pub static CHINESE: Strings = Strings {
     terminal_search: "搜索这个终端",
     terminal_search_empty: "这个终端里没有匹配",
     terminal_search_invalid: "正则表达式无效",
+    terminal_search_updating: "正在更新",
+    terminal_search_evicted: "所在的匹配已移出回滚记录",
+    terminal_search_unavailable: "全屏程序运行时无法搜索历史",
     terminal_search_next: "下一个匹配",
     terminal_search_previous: "上一个匹配",
     terminal_search_case: "区分大小写",
