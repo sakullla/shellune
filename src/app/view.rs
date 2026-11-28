@@ -24611,14 +24611,16 @@ impl Render for ShelluneView {
                 // Escape closes what floats above the terminal, whichever control has
                 // the keys: a menu or a dialog belongs to the shell, and the program
                 // in the terminal must not receive an Escape that was meant for it.
-                // The active pane's own layers - its menus, its find bar, the command
-                // blocks panel - answer before the window's floating layers, one key
-                // one layer, and the window's modal dialogs have already answered
-                // above, so they keep their priority (ADR-5). With nothing floating
-                // the key goes on to the program, untouched.
+                // The window's own floating layers answer first - the palette, the
+                // session menus and the dialogs are drawn over the pane's layers, so
+                // they are the ones the key is meant for - and only then the active
+                // pane's menus, its command blocks and its find bar, one key one
+                // layer (ADR-5). The modal dialogs have already answered above and
+                // keep their priority either way. With nothing floating the key goes
+                // on to the program, untouched.
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && (this.dismiss_pane_overlay(window, cx) || this.dismiss_floating(window, cx))
+                    && (this.dismiss_floating(window, cx) || this.dismiss_pane_overlay(window, cx))
                 {
                     cx.stop_propagation();
                     return;

@@ -1651,10 +1651,10 @@ pub fn menu_entry_selected(
                 .child(
                     div()
                         .absolute()
-                        .left(px(1.0))
-                        .top(px(4.0))
-                        .bottom(px(4.0))
-                        .w(px(2.0))
+                        .left(px(0.0))
+                        .top(metrics.scale(spacing::HAIRLINE))
+                        .bottom(metrics.scale(spacing::HAIRLINE))
+                        .w(metrics.scale(spacing::HALF))
                         .rounded_full()
                         .bg(accent)
                         .debug_selector(move || format!("{selector}.selected")),

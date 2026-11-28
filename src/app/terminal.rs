@@ -3147,18 +3147,15 @@ impl TerminalPane {
         }
         let keystroke = &event.keystroke;
         // The physical menu key and Shift+F10 open the right-click menu at the cursor
-        // row, on the primary screen only: a full-screen program owns its keys, and
-        // there they reach it unchanged (ADR-4).
+        // row - but only further down, once every floating owner has had its say:
+        // an open menu answers above, and the blocks panel and the find bar consume
+        // every key while they hold the keyboard, so the menu key can never stack a
+        // second layer over them (ADR-5).
         let menu_key_pressed = (keystroke.key == "menu"
             && keystroke.modifiers.number_of_modifiers() == 0)
             || (keystroke.key == "f10"
                 && keystroke.modifiers.shift
                 && keystroke.modifiers.number_of_modifiers() == 1);
-        if !self.alternate_screen() && menu_key_pressed {
-            self.open_context_menu_at_cursor(cx);
-            cx.stop_propagation();
-            return;
-        }
         // The command blocks panel, while it holds the keyboard, consumes every key:
         // Escape steps back to the grid and nothing else may leak to the shell. The
         // panel's own walk is the command-block task's; this mode only guarantees the
@@ -3409,6 +3406,22 @@ impl TerminalPane {
                     return;
                 }
             }
+        }
+
+        // The physical menu key and Shift+F10 open the right-click menu at the
+        // cursor row on the primary screen only, and only while no floating layer
+        // is up: a full-screen program owns its keys, where they reach it unchanged
+        // (ADR-4), and an open find bar - even one that does not hold the keyboard -
+        // is a layer the key is spent on rather than a surface a menu stacks over
+        // (ADR-5).
+        if !self.alternate_screen() && menu_key_pressed {
+            if self.search_open {
+                cx.stop_propagation();
+                return;
+            }
+            self.open_context_menu_at_cursor(cx);
+            cx.stop_propagation();
+            return;
         }
 
         // The terminal's own clipboard and search keys arrive as actions, so the
@@ -3851,6 +3864,19 @@ impl TerminalPane {
         self.core.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Whether a floating layer of this pane owns the keyboard outright (ADR-5):
+    /// an open menu, or the command blocks panel while it holds the keyboard.
+    ///
+    /// This is the one question every shortcut action and every text-input path
+    /// asks before it acts. GPUI dispatches a key binding's action before the
+    /// bubble-phase key listener that owns the menus, so a guard that lived only
+    /// in `handle_key` would still let Ctrl+V paste into the shell behind an open
+    /// menu. The find bar is not here on purpose: paste and copy have a defined
+    /// meaning in its query, so they are the owner's own keys rather than leaks.
+    fn overlay_owns_keyboard(&self) -> bool {
+        self.menu.is_some() || self.more_menu.is_some() || self.blocks_focused
+    }
+
     /// Whether the search bar can open: a full-screen program owns its screen, so the
     /// palette offers no search there rather than an entry that does nothing.
     ///
@@ -4265,10 +4291,14 @@ impl TerminalPane {
 
     /// Opens the "more" menu from the keyboard at the bar's end, first enabled
     /// command preselected (ADR-4).
+    ///
+    /// A pane that carries the session's half of the bar draws no "more" button -
+    /// the session's menu holds these tools for the pointer - but the keyboard
+    /// shortcut still opens this menu here, because it is the one menu whose rows
+    /// the pane's own keys walk (ADR-5). The alternative, the window's session
+    /// menu, is a pointer surface without a keyboard cursor, so a chord that opened
+    /// it would strand a keyboard user in a menu they cannot walk.
     fn open_tools_menu(&mut self, cx: &mut Context<Self>) {
-        if self.bar_has_slot.get() {
-            return;
-        }
         let Some(bounds) = self.viewport else {
             return;
         };
@@ -6659,13 +6689,14 @@ impl TerminalPane {
         entries
     }
 
-    /// The bar's own "more" menu, in a pane that does not carry the session's half:
-    /// every tool of the pane but search (ADR-7).
+    /// The bar's own "more" menu: every tool of the pane but search (ADR-7).
+    ///
+    /// The pointer can only open it in a pane that does not carry the session's
+    /// half, because that pane is the one whose bar draws the button. The keyboard
+    /// shortcut opens it in either, so a slotted pane's tools stay in reach of the
+    /// keys too (ADR-4).
     fn more_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let position = self.more_menu?;
-        if self.bar_has_slot.get() {
-            return None;
-        }
         let metrics = theme::metrics();
         let viewport = window.viewport_size();
         let menu = components::menu_card("terminal.more.menu", metrics)
@@ -8445,10 +8476,16 @@ impl TerminalPane {
             // branches, so the settings page can rebind or unbind them: an unbound
             // combination falls through to the program below.
             .on_action(cx.listener(|this, _: &TerminalSearch, window, cx| {
+                // A floating owner spends the chord on itself first (ADR-5).
+                if this.overlay_owns_keyboard() {
+                    cx.stop_propagation();
+                    return;
+                }
                 // A full-screen program owns the screen: its contents are not history
                 // and must not be searched (R1). The bar refuses to open there itself,
                 // so no other entry point can open one either, and the chord is the
-                // program's key: it falls through instead of being swallowed.
+                // program's key: it falls through instead of being swallowed, the way
+                // ADR-4 hands a full-screen program every key it reads.
                 if !this.can_search() {
                     cx.propagate();
                     return;
@@ -8460,8 +8497,16 @@ impl TerminalPane {
             // takes the key while something is selected, and then drops the
             // highlight, so the next Ctrl+C is the program's interrupt again, as in
             // other terminals. With nothing to copy, the key falls through to the
-            // program untouched.
+            // program untouched - the one combination whose bytes are exactly what
+            // the unbound key would send.
             .on_action(cx.listener(|this, _: &TerminalCopy, _window, cx| {
+                // A menu or the blocks panel owns every key while it is open: the
+                // action dispatch runs before the key listener that would consume
+                // the chord, so the guard has to live here (ADR-5).
+                if this.overlay_owns_keyboard() {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.copy_selection_from_key(cx) {
                     cx.stop_propagation();
                 } else {
@@ -8469,6 +8514,12 @@ impl TerminalPane {
                 }
             }))
             .on_action(cx.listener(|this, _: &TerminalPaste, window, cx| {
+                // The same ownership first: behind an open menu or the blocks panel
+                // a paste would land in a shell the user cannot see (ADR-5).
+                if this.overlay_owns_keyboard() {
+                    cx.stop_propagation();
+                    return;
+                }
                 // An empty clipboard has nothing to paste: the key is the program's
                 // (Ctrl+V is "insert the next key literally" in a shell).
                 if cx.read_from_clipboard().is_none() {
@@ -8479,36 +8530,44 @@ impl TerminalPane {
                 cx.stop_propagation();
             }))
             // The keyboard path's own actions (ADR-4): they only change what the
-            // window draws - nothing here writes to the program - so a full-screen
-            // program, which owns its screen and its keys, is handed the combination
-            // instead.
+            // window draws - nothing here writes to the program. Where they cannot
+            // act - a full-screen program's screen, a blocks panel with no blocks -
+            // the chord is spent rather than propagated: propagation would encode a
+            // different key into the shell (Ctrl+Shift+M would arrive as Return),
+            // and a combination the interface claimed must never reach the program
+            // as input it did not type (R3).
             .on_action(cx.listener(|this, _: &TerminalJumpBottom, _window, cx| {
-                if this.alternate_screen() {
-                    cx.propagate();
+                if this.overlay_owns_keyboard() || this.alternate_screen() {
+                    cx.stop_propagation();
                     return;
                 }
                 this.reveal_input(cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &TerminalContextMenu, _window, cx| {
-                if this.alternate_screen() {
-                    cx.propagate();
+                // No menu over a floating layer: the key is spent on the owner, as
+                // the physical menu key is (ADR-5).
+                if this.overlay_owns_keyboard() || this.alternate_screen() || this.search_open {
+                    cx.stop_propagation();
                     return;
                 }
                 this.open_context_menu_at_cursor(cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &TerminalToolsMenu, _window, cx| {
-                if this.alternate_screen() || this.bar_has_slot.get() {
-                    cx.propagate();
+                if this.overlay_owns_keyboard() || this.alternate_screen() {
+                    cx.stop_propagation();
                     return;
                 }
                 this.open_tools_menu(cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &TerminalFocusBlocks, _window, cx| {
-                if this.alternate_screen() || !this.core.shows_command_blocks() {
-                    cx.propagate();
+                if this.overlay_owns_keyboard()
+                    || this.alternate_screen()
+                    || !this.core.shows_command_blocks()
+                {
+                    cx.stop_propagation();
                     return;
                 }
                 this.blocks_focused = true;
@@ -9324,6 +9383,14 @@ impl EntityInputHandler for TerminalPane {
         // A commit replaces any composition with its final text, so the pending
         // marker is dropped before the text is sent.
         self.marked = None;
+        // A floating owner spends even committed text on itself: an input method
+        // does not know a menu or the blocks panel holds the keyboard, so this
+        // path needs the same guard the key path has, or a commit would land in a
+        // shell the user cannot see (ADR-5).
+        if self.overlay_owns_keyboard() {
+            cx.notify();
+            return;
+        }
         if self.search_captures_keyboard() {
             self.append_search_query(text, cx);
             return;
@@ -9350,7 +9417,11 @@ impl EntityInputHandler for TerminalPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !new_text.is_empty() && !self.search_captures_keyboard() && self.state.accepts_input() {
+        if !new_text.is_empty()
+            && !self.search_captures_keyboard()
+            && !self.overlay_owns_keyboard()
+            && self.state.accepts_input()
+        {
             self.reveal_input(cx);
         }
         // Composition is shown next to the caret but nothing is sent until the

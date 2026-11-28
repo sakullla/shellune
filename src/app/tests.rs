@@ -2619,12 +2619,13 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 4
             + 2
             + 2
-            + 3,
+            + 7,
         "three pages and the settings comma, next and previous, zoom, new shell, language \
          and dismiss; the palette, close tab, reconnect, next and previous tab; one jump per \
          tab digit; split right and split down, zoom pane, focus mode, focus, resize and move in \
          four directions, move tab left and right; the keyboard's upload and download; \
-         and the three terminal actions (search, copy, paste)"
+         and the seven terminal actions (search, copy, paste, jump to bottom, context menu, \
+         tools menu, focus blocks)"
     );
 }
 
@@ -56585,33 +56586,37 @@ async fn escape_closes_only_the_topmost_layer_one_key_at_a_time(cx: &mut TestApp
     cx.simulate_input("needle");
     cx.run_until_parked();
     cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-
-    // The menu above the bar: the first Escape closes only the menu.
-    cx.simulate_keystrokes("shift-f10");
-    cx.run_until_parked();
-    assert!(cx.update(|_window, app| pane.read(app).menu_open_for_test()));
     let before = sent_bytes(&pane, cx);
 
-    cx.simulate_keystrokes("escape");
+    // The find bar holds the keyboard, so the menu key is spent on it rather than
+    // stacking a menu over it (ADR-5): the layers unwind one Escape at a time.
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert!(
         !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
-        "the first Escape closes the menu"
+        "no menu stacks over the bar that holds the keyboard"
     );
-    assert!(
-        search_state_of(&pane, cx).open,
-        "and leaves the find bar open"
-    );
+
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(
         !search_state_of(&pane, cx).open,
-        "the second Escape closes the find bar"
+        "the first Escape closes the find bar"
+    );
+    // The menu is a layer of its own: one Escape for it, and none of them the shell's.
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).menu_open_for_test()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "the next Escape closes the menu"
     );
     assert_eq!(
         sent_bytes(&pane, cx),
         before,
-        "neither Escape reached the shell"
+        "no Escape reached the shell while anything floated"
     );
     cx.simulate_keystrokes("escape");
     let mut expected = before;
@@ -56702,5 +56707,322 @@ async fn the_blocks_keyboard_mode_consumes_every_key_until_escape(cx: &mut TestA
         sent_bytes(&pane, cx),
         before,
         "and even that Escape is not the shell's"
+    );
+}
+
+/// The interface chords of the keyboard path, the way each platform writes them.
+fn interface_keys() -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    // (tools menu, context menu, focus blocks, jump to bottom, paste)
+    if cfg!(target_os = "macos") {
+        (
+            "cmd-shift-.",
+            "cmd-shift-m",
+            "cmd-shift-b",
+            "cmd-down",
+            "cmd-v",
+        )
+    } else {
+        (
+            "ctrl-shift-.",
+            "ctrl-shift-m",
+            "ctrl-shift-b",
+            "ctrl-shift-end",
+            "ctrl-v",
+        )
+    }
+}
+
+#[gpui::test]
+async fn the_tools_menu_key_opens_a_keyboard_navigable_menu_in_a_real_session_layout(
+    cx: &mut TestAppContext,
+) {
+    // A real window, a real session on screen: the active terminal carries the
+    // session's half of the bar, which is exactly the layout where the shortcut
+    // used to open nothing at all.
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a shell is on screen");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the shell has a terminal");
+    assert!(
+        cx.debug_bounds("session.more").is_some(),
+        "the bar carries the session's half: the layout under test is the real one"
+    );
+    let (tools_key, ..) = interface_keys();
+    let before = cx.update(|_window, app| pane.read(app).sent().to_vec());
+
+    cx.simulate_keystrokes(tools_key);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the more menu opens from its shortcut in a slotted pane too"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(1),
+        "the first enabled row is preselected, so the arrows have a defined row"
+    );
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(4),
+        "the walk skips the disabled Copy row and the divider"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        Some(1),
+        "and back"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        before,
+        "the walk writes nothing to the shell"
+    );
+
+    // Enter activates the row once: the presentation switch flips.
+    let mode_before = cx.update(|_window, app| pane.read(app).presentation());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_ne!(
+        cx.update(|_window, app| pane.read(app).presentation()),
+        mode_before,
+        "Enter activates the row the cursor is on"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "Escape closes the menu again"
+    );
+}
+
+#[gpui::test]
+async fn an_unavailable_interface_key_is_spent_instead_of_written_to_the_shell(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("some output\r\n", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let (tools_key, context_key, blocks_key, jump_key, _) = interface_keys();
+
+    // On the primary screen with no command blocks reported, the blocks chord
+    // cannot act - and must not become the shell's Ctrl+B either.
+    cx.simulate_keystrokes(blocks_key);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        Vec::<u8>::new(),
+        "an unavailable chord is spent, not encoded as a key it is not"
+    );
+
+    // On a full-screen program's screen none of the interface chords may act, and
+    // none may fall through to the program: Ctrl+Shift+M would arrive as Return,
+    // Ctrl+Shift+B as Ctrl+B and Ctrl+Shift+End as End - none of them the key the
+    // user pressed (R3).
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"\x1b[?1049h\x1b[Hinside", cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).alternate_for_test()));
+    cx.simulate_keystrokes(context_key);
+    cx.simulate_keystrokes(tools_key);
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes(jump_key);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        Vec::<u8>::new(),
+        "no interface chord reaches the program as input it did not type"
+    );
+    assert!(
+        !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "and no menu opens over the full-screen program"
+    );
+
+    // Plain keys are still the program's there, so the screen keeps its own keys.
+    cx.simulate_input("q");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        b"q".to_vec(),
+        "only the claimed combinations are spent"
+    );
+
+    // Back on the primary screen the same chords act again, still without writing.
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049l", cx)));
+    cx.run_until_parked();
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes(tools_key);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the tools menu opens once the screen is the pane's again"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(jump_key);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "the acting shortcuts write nothing either"
+    );
+}
+
+#[gpui::test]
+async fn a_floating_owner_spends_the_paste_key_and_the_ime_commit(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("some output\r\n", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let (_, _, _, _, paste_key) = interface_keys();
+    cx.write_to_clipboard(ClipboardItem::new_string("echo pasted".to_owned()));
+
+    // An open menu owns the keyboard, Ctrl+V included: the real clipboard paste
+    // must not land in the shell behind it (ADR-5).
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).menu_open_for_test()));
+    cx.simulate_keystrokes(paste_key);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        Vec::<u8>::new(),
+        "the paste key is spent on the menu, not written to the shell"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "and the menu is still the owner"
+    );
+    // A committed input-method text is spent the same way.
+    cx.simulate_input("echo committed");
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        Vec::<u8>::new(),
+        "an IME commit does not leak past the owner either"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| pane.read(app).menu_open_for_test()));
+
+    // The command blocks panel owns the keyboard just the same.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(true, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(paste_key);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        Vec::<u8>::new(),
+        "the paste key is spent on the blocks panel too"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // With no owner left the same key pastes, so the guard is the owner's and not
+    // a paste that never runs.
+    cx.simulate_keystrokes(paste_key);
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        b"echo pasted".to_vec(),
+        "once the owner is gone the paste reaches the shell"
+    );
+}
+
+#[gpui::test]
+async fn escape_closes_the_window_layer_before_the_pane_layer(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a shell is on screen");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the shell has a terminal");
+
+    // The pane's find bar first, then the palette over it: the palette is the
+    // window's floating layer and is drawn above the bar, so it is the one Escape
+    // is meant for.
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).search_state().open));
+    cx.simulate_keystrokes(palette_keystroke());
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).palette_open()));
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).palette_open()),
+        "the first Escape closes the palette, the topmost layer"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).search_state().open),
+        "and the find bar underneath stays open"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).search_state().open),
+        "the second Escape reaches the pane's own layer"
+    );
+}
+
+#[gpui::test]
+async fn the_menu_key_is_spent_on_the_floating_owner_instead_of_stacking_a_menu(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("needle\r\n", cx);
+
+    // The find bar holds the keyboard: Shift+F10 is spent on it, not a menu over it.
+    click(cx, "terminal.search");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "no context menu stacks over the find bar"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // The blocks panel the same.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(true, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "no context menu stacks over the blocks panel"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // On the primary screen with nothing floating the same key opens the menu.
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).menu_open_for_test()),
+        "the menu key opens the menu once nothing floats"
     );
 }
