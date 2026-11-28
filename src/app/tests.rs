@@ -47,8 +47,8 @@ use crate::app::product;
 use crate::app::remote::{MethodChoice, RemotePanel, RemoteStatus};
 use crate::app::serial::{DeviceChoice, PortScan, SerialLink};
 use crate::app::terminal::{
-    PaneState, SELECTION_DRAG_THRESHOLD, SearchNote, SnippetOffer, SourceEvent, TerminalAttention,
-    TerminalPane, TerminalShortcuts,
+    PaneOrigin, PaneState, SELECTION_DRAG_THRESHOLD, SearchNote, SnippetOffer, SourceEvent,
+    TerminalAttention, TerminalPane, TerminalShortcuts, close_state,
 };
 use crate::app::theme::{
     self, BODY_CONTRAST_FLOOR, GRAPHIC_CONTRAST_FLOOR, Metrics, Motion, Tone, Zoom, palette,
@@ -3627,6 +3627,99 @@ async fn closing_a_session_cancels_its_waiting_paste_and_confirms_nothing(cx: &m
         before,
         "no answer reaches the closed session"
     );
+}
+
+#[test]
+fn a_close_with_notes_is_not_reported_as_a_clean_exit() {
+    // The mapping every local close passes through: notes the close recorded are
+    // things that did not end, so the pane states the loss through the existing
+    // failure path instead of a clean exit (R7).
+    let origin = PaneOrigin::Local(LocalShell::new("Test shell", "test-shell"));
+    assert_eq!(
+        close_state(&origin, &[]),
+        PaneState::Exited {
+            report: ExitReport::Clean
+        },
+        "a close without notes stays the clean exit it always was"
+    );
+
+    let notes = vec![
+        "the shell's children are not covered by the close: the shell refused to join the kill-on-close job"
+            .to_owned(),
+        "a terminal thread did not stop within the close timeout and was left detached".to_owned(),
+    ];
+    let state = close_state(&origin, &notes);
+    let PaneState::Lost(SessionFailure::LocalShellIoFailed { shell, reason }) = &state else {
+        panic!("a close with notes must not be a clean exit: {state:?}");
+    };
+    assert_eq!(shell, "test-shell", "the failure names the program");
+    assert!(
+        reason.contains("kill-on-close job") && reason.contains("did not stop"),
+        "every note reaches the reason: {reason}"
+    );
+    assert!(
+        state.failure().is_some(),
+        "the existing failure path reads the close failure back"
+    );
+    assert!(
+        !state.accepts_input(),
+        "a closed pane takes no more input either way"
+    );
+}
+
+#[gpui::test]
+async fn a_real_local_close_without_failures_stays_a_clean_exit(cx: &mut TestAppContext) {
+    // The end-to-end plumbing behind the mapping: a real shell on a real PTY, closed
+    // through the pane's own close, with the notes the close really produced. On a
+    // machine where the tree teardown works the close is clean - and any machine
+    // where it is not must say so here rather than hide it.
+    let program = if cfg!(windows) { "cmd.exe" } else { "sh" };
+    let shell = LocalShell::new("Test shell", program);
+    let Ok(session) = shellune_terminal::LocalSession::spawn(&shell, GridSize::new(40, 10), None)
+    else {
+        return;
+    };
+    let spawn_notes = session.close_notes().to_vec();
+    let pane = cx.new(|pane_cx| {
+        TerminalPane::from_local(
+            shell,
+            session,
+            EventTag::new(SessionId::new(), 0),
+            GridSize::new(40, 10),
+            shellune_terminal::DEFAULT_FONT_SIZE,
+            Locale::English,
+            pane_cx,
+        )
+    });
+    let harness_pane = pane.clone();
+    let (_harness, cx) = cx.add_window_view(move |_window, _cx| PaneHarness { pane: harness_pane });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| matches!(pane.read(app).state(), PaneState::Live)),
+        "the real shell is running before the close"
+    );
+
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.close(cx);
+        });
+    });
+
+    let state = cx.update(|_window, app| pane.read(app).state().clone());
+    if spawn_notes.is_empty() {
+        assert_eq!(
+            state,
+            PaneState::Exited {
+                report: ExitReport::Clean
+            },
+            "a close that ended everything reads as the clean exit it is"
+        );
+    } else {
+        assert!(
+            matches!(state, PaneState::Lost(_)),
+            "spawn already knew the tree was not covered ({spawn_notes:?}), so the close must not read clean: {state:?}"
+        );
+    }
 }
 
 #[gpui::test]

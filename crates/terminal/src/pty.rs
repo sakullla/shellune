@@ -51,7 +51,11 @@ const EXIT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 /// The process is killed before the wait starts, so a thread that still has not
 /// returned after this long is stuck in the system, not busy: the close reports
 /// that instead of blocking the window forever or claiming a clean shutdown.
-const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// The bound is sized by what a healthy teardown really costs: a Windows console
+/// host takes about three seconds to end after its client died and the pseudo
+/// console was closed, and the reader cannot leave its pipe before the host does -
+/// a tighter bound would report that ordinary latency as a stuck thread.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a shell could not be started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,11 +320,14 @@ pub struct LocalSession {
     #[cfg(windows)]
     job: Option<tree::JobObject>,
     /// The writer and reader threads this session owns, joined at the close.
-    threads: Vec<JoinHandle<()>>,
+    threads: Vec<(&'static str, JoinHandle<()>)>,
     /// The waiter thread, joined before the master is dropped: the shell's death is
     /// what lets a Windows console host end, and closing the pseudo console while
     /// the shell still runs can block the closer instead (R7).
     waiter: Option<JoinHandle<()>>,
+    /// The thread dropping the master, started early so the console close runs
+    /// alongside the thread joins instead of eating their time.
+    master_drop: Option<JoinHandle<()>>,
     /// What the close could not do, in the order it happened.
     close_notes: Vec<String>,
 }
@@ -450,8 +457,9 @@ impl LocalSession {
             pid,
             #[cfg(windows)]
             job,
-            threads: vec![writer_thread, reader_thread],
+            threads: vec![("writer", writer_thread), ("reader", reader_thread)],
             waiter: Some(waiter_thread),
+            master_drop: None,
             close_notes,
         })
     }
@@ -587,28 +595,33 @@ impl LocalSession {
         }
         self.writer.take();
         self.events.take(); // Wake a reader/waiter blocked on the full queue.
-        // The waiter comes first: the shell's death is what makes a Windows console
-        // host end, and the reader's end is what proves the host has flushed and
-        // gone. Dropping the master closes the pseudo console, a call that has
-        // deadlocked on Windows when the host was still alive, so it runs on a
-        // thread of its own inside the same bound: if even that does not return,
-        // the close says what was left behind instead of hanging the window (R7).
+        // Dropping the master closes the pseudo console, a call that has deadlocked
+        // on Windows when the host was still tearing down, so it runs on a thread
+        // of its own - and it starts before any join, so the slowest close in the
+        // system runs alongside the faster ones instead of eating their time (R7).
+        // The waiter is joined next, because the shell's death is what lets a
+        // Windows console host end; then the writer and reader; the master drop
+        // is joined last inside the same bound. Whatever does not return in time
+        // is named in the close notes instead of hanging the window.
         let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        self.start_master_drop();
         if let Some(waiter) = self.waiter.take() {
-            self.join_one(waiter, deadline);
+            self.join_one("waiter", waiter, deadline);
         }
-        self.drop_master(deadline);
         self.join_threads(deadline);
+        if let Some(dropper) = self.master_drop.take() {
+            self.join_one("master close", dropper, deadline);
+        }
     }
 
-    /// Closes the master's side of the PTY, bounded.
+    /// Starts closing the master's side of the PTY on a thread of its own.
     ///
     /// On Windows this is the pseudo-console close the reader may be waiting for;
     /// on Unix it hangs the line up. The drop moves onto its own thread because the
-    /// console close can block in the system when the host is still tearing down:
-    /// a master that does not come back inside the bound is leaked, not waited for
-    /// forever, and the note records that the console may have stayed behind.
-    fn drop_master(&mut self, deadline: Instant) {
+    /// console close can block in the system when the host is still tearing down,
+    /// and it starts alongside the other joins so its slowness overlaps theirs
+    /// instead of consuming the shared close budget ahead of them.
+    fn start_master_drop(&mut self) {
         let Some(master) = self.master.take() else {
             return;
         };
@@ -617,26 +630,11 @@ impl LocalSession {
             .spawn(move || {
                 drop(master);
             });
-        let Ok(handle) = dropper else {
-            self.close_notes
-                .push("the thread that closes the terminal device could not be started".to_owned());
-            return;
-        };
-        // A panic while dropping is not interesting here: it would have unwound
-        // into the closing session either way. Only the deadline matters.
-        loop {
-            if handle.is_finished() {
-                let _ = handle.join();
-                return;
-            }
-            if Instant::now() >= deadline {
-                self.close_notes.push(
-                    "the terminal device did not close within the close timeout and may be left open"
-                        .to_owned(),
-                );
-                return;
-            }
-            thread::sleep(Duration::from_millis(2));
+        match dropper {
+            Ok(handle) => self.master_drop = Some(handle),
+            Err(_) => self
+                .close_notes
+                .push("the thread that closes the terminal device could not be started".to_owned()),
         }
     }
 
@@ -698,8 +696,8 @@ impl LocalSession {
     /// detached rather than joined forever, and the close keeps the note that
     /// says the session did not come apart cleanly.
     fn join_threads(&mut self, deadline: Instant) {
-        for handle in std::mem::take(&mut self.threads) {
-            self.join_one(handle, deadline);
+        for (name, handle) in std::mem::take(&mut self.threads) {
+            self.join_one(name, handle, deadline);
         }
     }
 
@@ -708,20 +706,20 @@ impl LocalSession {
     /// A thread that has not returned when the deadline passes is stuck inside the
     /// system; it is detached rather than joined forever, and the note says the
     /// session did not come apart cleanly instead of passing as a clean shutdown.
-    fn join_one(&mut self, handle: JoinHandle<()>, deadline: Instant) {
+    fn join_one(&mut self, name: &'static str, handle: JoinHandle<()>, deadline: Instant) {
         loop {
             if handle.is_finished() {
                 if handle.join().is_err() {
-                    self.close_notes
-                        .push("a terminal thread panicked while the session closed".to_owned());
+                    self.close_notes.push(format!(
+                        "the {name} thread panicked while the session closed"
+                    ));
                 }
                 return;
             }
             if Instant::now() >= deadline {
-                self.close_notes.push(
-                    "a terminal thread did not stop within the close timeout and was left detached"
-                        .to_owned(),
-                );
+                self.close_notes.push(format!(
+                    "the {name} thread did not stop within the close timeout and was left detached"
+                ));
                 return;
             }
             thread::sleep(Duration::from_millis(2));
@@ -1490,6 +1488,55 @@ mod tests {
             session.close_notes()
         );
         assert!(session.waiter.is_none() && session.threads.is_empty());
+    }
+
+    #[test]
+    fn an_immediate_close_joins_every_thread() {
+        // A session closed the moment it starts is the sharpest timing the close
+        // must survive: the shell and its console host are mid-startup while the
+        // teardown already runs. Repeated so a rare race cannot hide.
+        for round in 0..10 {
+            let (program, command) = idle_shell();
+            let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+                .expect("a system shell is available");
+            session.close();
+            assert!(
+                !session
+                    .close_notes()
+                    .iter()
+                    .any(|note| note.contains("did not stop") || note.contains("detached")),
+                "round {round}: an immediate close still joins every thread: {:?}",
+                session.close_notes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_settled_shells_close_joins_every_thread() {
+        // The shell is given time to start and print its prompt before the close,
+        // the way a user closing a running tab finds it: the console host is fully
+        // up when the teardown begins.
+        for round in 0..3 {
+            let (program, command) = idle_shell();
+            let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+                .expect("a system shell is available");
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) {
+                if !session.drain().is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            session.close();
+            assert!(
+                !session
+                    .close_notes()
+                    .iter()
+                    .any(|note| note.contains("did not stop") || note.contains("detached")),
+                "round {round}: a settled shell's close joins every thread: {:?}",
+                session.close_notes()
+            );
+        }
     }
 
     #[test]

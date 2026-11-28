@@ -499,18 +499,52 @@ impl PaneSource {
         }
     }
 
-    fn close(&mut self) {
+    /// Closes the source and returns what the close could not do (R7).
+    ///
+    /// Only the local session keeps such notes: it is the one transport whose close
+    /// can fail to end what it owns - a shell outside its kill-on-close job, a
+    /// process group that was not the shell's own, a thread that outlived its
+    /// timeout. The remote transports close through their own state machines, and
+    /// the serial line reports its remainder through `CloseReport` instead.
+    fn close(&mut self) -> Vec<String> {
         match self {
-            Self::Local(session) => session.close(),
-            Self::Remote(session) => session.close(),
-            Self::Chain(session) => session.close(),
+            Self::Local(session) => {
+                session.close();
+                session.close_notes().to_vec()
+            }
+            Self::Remote(session) => {
+                session.close();
+                Vec::new()
+            }
+            Self::Chain(session) => {
+                session.close();
+                Vec::new()
+            }
             // A serial port is released through `SerialLink::close`, which reports what
             // the close achieved: the pane states a port it could not release instead of
             // pretending the device is free.
             Self::Serial(link) => {
                 let _ = link.close();
+                Vec::new()
             }
         }
+    }
+}
+
+/// The state a pane is left in when the user closes it (R7).
+///
+/// Clean only when the close really was: every note the close recorded is something
+/// that did not end - a process tree the job never covered, a thread that outlived
+/// its timeout - and a close with such a note must not read as a shell that simply
+/// exited. The failure path is the one a lost session already uses, so the reason
+/// is visible the same way whether the pane stays on screen or is read back later.
+pub(crate) fn close_state(origin: &PaneOrigin, notes: &[String]) -> PaneState {
+    if notes.is_empty() {
+        PaneState::Exited {
+            report: ExitReport::Clean,
+        }
+    } else {
+        PaneState::Lost(origin.lost_failure(notes.join("; ")))
     }
 }
 
@@ -1577,20 +1611,19 @@ impl TerminalPane {
             cx.drop_image(image, None);
         }
         let mut closed = None;
+        let mut notes = Vec::new();
         match self.source.as_mut() {
             Some(PaneSource::Serial(link)) => {
                 let report = link.close();
                 closed = self.keep_close_note(&report);
             }
-            Some(source) => source.close(),
+            Some(source) => notes = source.close(),
             None => {}
         }
         self.source = None;
         self.stop_polling(cx);
         if self.state.accepts_input() {
-            self.state = PaneState::Exited {
-                report: ExitReport::Clean,
-            };
+            self.state = close_state(&self.origin, &notes);
         }
         cx.notify();
         closed
