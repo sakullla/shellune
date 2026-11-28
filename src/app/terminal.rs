@@ -6486,6 +6486,13 @@ impl TerminalPane {
         self.more_menu.is_some()
     }
 
+    /// Opens the bar's "more" menu the way the keyboard shortcut does, for a test
+    /// of the layers Escape walks.
+    #[cfg(test)]
+    pub fn open_tools_menu_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_tools_menu(cx);
+    }
+
     /// "Reset font size (14px)", in the pane's language.
     fn font_reset_label(&self) -> String {
         crate::app::copy::fill(

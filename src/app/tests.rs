@@ -43934,6 +43934,107 @@ async fn split_pane_terminal_receives_escape_ctrl_c_and_ctrl_l(cx: &mut TestAppC
     );
 }
 
+/// Escape's order is the layers' order whichever control holds the keyboard: a pane
+/// menu answers before the banner and the toasts underneath it. The menu here sits
+/// in the split pane that does not hold the keyboard - a pointer click on its "more"
+/// button opens it without moving the focus - and the keyboard is outside every
+/// terminal, so the notice.dismiss action answers the key before any listener can
+/// (ADR-5, ADR-6).
+#[gpui::test]
+async fn escape_closes_an_inactive_split_pane_menu_before_the_toast_under_it(
+    cx: &mut TestAppContext,
+) {
+    let Some((view, cx, inactive, active)) = split_tab(cx) else {
+        return;
+    };
+    let inactive_pane = cx
+        .update(|_window, app| view.read(app).pane_of(inactive).cloned())
+        .expect("the inactive split pane has a terminal");
+    assert_ne!(
+        Some(inactive),
+        cx.update(|_window, app| view.read(app).active_session()),
+        "the menu opens in the pane the layout does not focus"
+    );
+    let _ = active;
+
+    cx.update(|_window, app| {
+        inactive_pane.update(app, |pane, cx| pane.open_tools_menu_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| inactive_pane.read(app).more_menu_open_for_test()),
+        "the more menu is open in the inactive pane"
+    );
+
+    // A toast floats under every pane layer: the key is meant for the menu first.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.copy_text("copied-under-the-menu".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        1,
+        "the toast is up before the key is pressed"
+    );
+
+    let root = cx.update(|_window, app| view.read(app).root_focus().clone());
+    cx.update(|window, _app| window.focus(&root));
+    cx.run_until_parked();
+
+    press_key(cx, "escape");
+    assert!(
+        !cx.update(|_window, app| inactive_pane.read(app).more_menu_open_for_test()),
+        "Escape closes the inactive pane's menu before anything under it"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        1,
+        "the toast answers only after the menu above it is closed"
+    );
+
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        0,
+        "with the menu gone the next Escape reaches the toast"
+    );
+}
+
+/// The same walk with nothing underneath: the key is not spent on an empty layer.
+/// Before the pane walk covered the whole tab, an Escape with no banner or toast up
+/// was consumed by the notice action and closed nothing, leaving the menu open.
+#[gpui::test]
+async fn escape_with_no_banner_still_closes_an_inactive_split_pane_menu(cx: &mut TestAppContext) {
+    let Some((view, cx, inactive, _active)) = split_tab(cx) else {
+        return;
+    };
+    let inactive_pane = cx
+        .update(|_window, app| view.read(app).pane_of(inactive).cloned())
+        .expect("the inactive split pane has a terminal");
+
+    cx.update(|_window, app| {
+        inactive_pane.update(app, |pane, cx| pane.open_tools_menu_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        0,
+        "nothing floats under the menu in this walk"
+    );
+
+    let root = cx.update(|_window, app| view.read(app).root_focus().clone());
+    cx.update(|window, _app| window.focus(&root));
+    cx.run_until_parked();
+
+    press_key(cx, "escape");
+    assert!(
+        !cx.update(|_window, app| inactive_pane.read(app).more_menu_open_for_test()),
+        "Escape closes the menu rather than being spent on nothing"
+    );
+}
+
 #[gpui::test]
 #[ignore = "opt-in RDP/VNC test"]
 async fn desktop_controls_dock_top_center_keep_expand_handle_visible_and_block_passthrough(

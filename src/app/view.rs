@@ -16102,18 +16102,29 @@ impl ShelluneView {
     /// covering it. Escape runs this whether or not the terminal holds the keys: a
     /// menu is the shell's surface, and the program must not receive an Escape that
     /// was meant for it. With nothing floating the key goes on to the program.
-    /// Asks the visible terminal panes of the active session to close their topmost
-    /// layer, and says whether one did (ADR-5). At most one pane can hold the
-    /// keyboard, so at most one pane has a layer to close; the first one that does
-    /// ends the walk.
+    /// Asks the visible terminal panes of the tab on screen to close their topmost
+    /// layer, and says whether one did (ADR-5). A menu or a find bar does not follow
+    /// the keyboard: a split pane that never had the focus can still hold the layer
+    /// the key is meant for, so every session the tab draws is walked, not only the
+    /// active one. The focused pane answers first, because its layer is the one the
+    /// user is most likely walking; one key closes one layer. When a pane is zoomed
+    /// it is the only one on screen, so only it answers.
     fn dismiss_pane_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.active else {
+        let sessions = self.visible_pane_sessions();
+        if sessions.is_empty() {
             return false;
-        };
-        let panes: Vec<Entity<TerminalPane>> = self
+        }
+        let mut entries: Vec<&OpenPane> = self
             .panes
             .iter()
-            .filter(|open| open.tag.session == session)
+            .filter(|open| sessions.contains(&open.tag.session))
+            .filter(|open| open.content.terminal().is_some())
+            .collect();
+        // The pane the keyboard is in answers first: its layer is the one being
+        // walked, so it is the topmost of the panes on screen.
+        entries.sort_by_key(|open| usize::from(Some(open.tag.session) != self.active));
+        let panes: Vec<Entity<TerminalPane>> = entries
+            .iter()
             .filter_map(|open| open.content.terminal().cloned())
             .collect();
         for pane in panes {
@@ -16125,12 +16136,40 @@ impl ShelluneView {
         false
     }
 
+    /// The sessions whose terminal panes the window is drawing: every leaf of the
+    /// active tab, or only the zoomed pane while one fills the tab (ADR-5).
+    fn visible_pane_sessions(&self) -> Vec<SessionId> {
+        let Some(tab) = self.workspace.layout().active_tab() else {
+            return Vec::new();
+        };
+        let mut sessions = Vec::new();
+        if let Some(zoomed) = tab.zoomed() {
+            if let Some(node) = find_layout_node(tab.root(), zoomed) {
+                collect_leaf_sessions(node, &mut sessions);
+            }
+        } else {
+            collect_leaf_sessions(tab.root(), &mut sessions);
+        }
+        sessions
+    }
+
     /// Closes whatever floats above the page, one layer at a time, and says whether
     /// anything was closed. The window's own layers answer first; the banner and the
     /// toasts are the lowest layer of all, below even a pane's menu, so they live in
     /// their own step (ADR-5, ADR-6).
     fn dismiss_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.dismiss_window_overlay(window, cx) || self.dismiss_notice_layer(window, cx)
+    }
+
+    /// Escape's one order, whichever control holds the keyboard: the window's modal
+    /// and floating layers first, then the menus, command blocks and find bars of
+    /// the panes on screen, and only then the banner and the toasts, which sit under
+    /// everything else. Walking the window's layers whole would close a banner
+    /// underneath a pane menu the key was meant for (ADR-5, ADR-6).
+    fn dismiss_escape_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.dismiss_window_overlay(window, cx)
+            || self.dismiss_pane_overlay(window, cx)
+            || self.dismiss_notice_layer(window, cx)
     }
 
     /// The banner over an ended or reconnecting terminal and the toasts: the lowest
@@ -24641,9 +24680,7 @@ impl Render for ShelluneView {
                 // a pane menu the key was meant for (ADR-5, ADR-6).
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && (this.dismiss_window_overlay(window, cx)
-                        || this.dismiss_pane_overlay(window, cx)
-                        || this.dismiss_notice_layer(window, cx))
+                    && this.dismiss_escape_layers(window, cx)
                 {
                     cx.stop_propagation();
                     return;
@@ -24703,9 +24740,13 @@ impl Render for ShelluneView {
                 this.toggle_locale(cx);
             }))
             .on_action(cx.listener(|this, _: &DismissNotice, window, cx| {
-                // Escape closes whatever floats first: the palette, a menu, then the
-                // notice.
-                if !this.dismiss_floating(window, cx) {
+                // The action answers before any key listener, so it has to walk the
+                // layers in Escape's one order itself: the window's floating layers,
+                // then the pane menus and find bars of the whole tab on screen, then
+                // the banner and the toasts. Skipping the panes here would close a
+                // banner underneath a menu the key was meant for, or spend the key
+                // on nothing while the menu stays open (ADR-5, ADR-6).
+                if !this.dismiss_escape_layers(window, cx) {
                     this.workspace.dismiss_notice();
                     cx.notify();
                 }
@@ -25638,6 +25679,35 @@ pub fn saved_zoom() -> theme::Zoom {
                 .find(|zoom| zoom_percent(*zoom) == percent)
         })
         .unwrap_or_default()
+}
+
+/// The sessions held by the leaves of one pane-tree node, in tree order.
+fn collect_leaf_sessions(node: &crate::app::layout::Node, out: &mut Vec<SessionId>) {
+    match node {
+        crate::app::layout::Node::Leaf(leaf) => {
+            if let Some(session) = leaf.session() {
+                out.push(session);
+            }
+        }
+        crate::app::layout::Node::Split { first, second, .. } => {
+            collect_leaf_sessions(first, out);
+            collect_leaf_sessions(second, out);
+        }
+    }
+}
+
+/// The node of one pane inside a pane tree, when the tree holds it.
+fn find_layout_node(
+    node: &crate::app::layout::Node,
+    pane: shellune_core::PaneId,
+) -> Option<&crate::app::layout::Node> {
+    match node {
+        crate::app::layout::Node::Leaf(leaf) if leaf.id() == pane => Some(node),
+        crate::app::layout::Node::Leaf(_) => None,
+        crate::app::layout::Node::Split { first, second, .. } => {
+            find_layout_node(first, pane).or_else(|| find_layout_node(second, pane))
+        }
+    }
 }
 
 /// The theme the preferences file records, or the default when it records none.
