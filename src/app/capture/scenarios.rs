@@ -891,9 +891,13 @@ fn show_desktop_toolbar_cursor(
     if let Some(pane) = view.desktop_of(id).cloned() {
         pane.update(cx, |pane, cx| {
             // Off the default, so the readout shows its number rather than the fit
-            // icon and the shot covers both texts of the zoom state.
+            // icon and the shot covers both texts of the zoom state. One step right
+            // puts the cursor on the readout itself, so the ring and the number the
+            // fixture names are the same control; the zoom-in end behind it is the
+            // bar's one disabled control.
             pane.zoom_in(cx);
             pane.reveal_toolbar_cursor(cx);
+            pane.advance_toolbar_cursor_for_capture(cx);
         });
     }
     Ok(())

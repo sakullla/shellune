@@ -683,6 +683,7 @@ impl DesktopPane {
         if next != self.zoom {
             self.zoom = next;
             self.pan = (0.0, 0.0);
+            self.repair_toolbar_cursor(cx);
             cx.notify();
         }
     }
@@ -693,6 +694,7 @@ impl DesktopPane {
         if next != self.zoom {
             self.zoom = next;
             self.pan = (0.0, 0.0);
+            self.repair_toolbar_cursor(cx);
             cx.notify();
         }
     }
@@ -794,18 +796,85 @@ impl DesktopPane {
         let Some(cursor) = self.toolbar_cursor else {
             return;
         };
-        // A control that lost its enabled state since the cursor landed on it -
-        // a zoom step that reached its end - holds no place, so movement starts
-        // from the nearest enabled one before it.
-        let position = enabled
+        if enabled.is_empty() {
+            return;
+        }
+        let next = match enabled.iter().position(|control| *control == cursor) {
+            Some(position) => {
+                let last = enabled.len().saturating_sub(1) as i32;
+                enabled[(position as i32 + delta).clamp(0, last) as usize]
+            }
+            // A control that lost its enabled state since the cursor landed on it -
+            // a zoom step that reached its end - holds no place, so the move lands
+            // on the nearest enabled control in the move's direction rather than
+            // skipping past it from the bar's first control.
+            None => {
+                let order = |control: ToolbarControl| {
+                    ToolbarControl::ORDER
+                        .iter()
+                        .position(|candidate| *candidate == control)
+                        .unwrap_or(0)
+                };
+                let at = order(cursor);
+                if delta >= 0 {
+                    enabled
+                        .iter()
+                        .copied()
+                        .find(|control| order(*control) > at)
+                        .unwrap_or(enabled[enabled.len() - 1])
+                } else {
+                    enabled
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|control| order(*control) < at)
+                        .unwrap_or(enabled[0])
+                }
+            }
+        };
+        if next != cursor {
+            self.toolbar_cursor = Some(next);
+            cx.notify();
+        }
+    }
+
+    /// Keeps the keyboard cursor on a control that can be activated: a zoom step
+    /// that reaches its end disables the control under the cursor, so the cursor
+    /// walks on to the next enabled control down the bar - or back to the nearest
+    /// one behind it at the bar's end - instead of resting on a dead control (R2).
+    fn repair_toolbar_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(cursor) = self.toolbar_cursor else {
+            return;
+        };
+        if self.toolbar_control_enabled(cursor) {
+            return;
+        }
+        let enabled = self.enabled_toolbar_controls();
+        let at = ToolbarControl::ORDER
             .iter()
             .position(|control| *control == cursor)
-            .unwrap_or_else(|| enabled.iter().position(|_| true).unwrap_or(0));
-        let last = enabled.len().saturating_sub(1) as i32;
-        let next = (position as i32 + delta).clamp(0, last) as usize;
-        if enabled.get(next) != Some(&cursor) {
-            self.toolbar_cursor = enabled.get(next).copied().or(Some(cursor));
-            cx.notify();
+            .unwrap_or(0);
+        let next = ToolbarControl::ORDER
+            .iter()
+            .skip(at + 1)
+            .find(|control| enabled.contains(control))
+            .or_else(|| {
+                ToolbarControl::ORDER
+                    .iter()
+                    .take(at)
+                    .rev()
+                    .find(|control| enabled.contains(control))
+            });
+        match next {
+            Some(control) if *control != cursor => {
+                self.toolbar_cursor = Some(*control);
+                cx.notify();
+            }
+            None => {
+                self.toolbar_cursor = None;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -841,6 +910,13 @@ impl DesktopPane {
     pub fn reveal_toolbar_cursor(&mut self, cx: &mut Context<Self>) {
         self.reveal_controls(cx);
         self.enter_toolbar_cursor(cx);
+    }
+
+    /// Steps the toolbar keyboard cursor one control to the right, for the capture
+    /// scenarios, which cannot simulate the keystroke that does it.
+    #[cfg(feature = "ui-capture")]
+    pub fn advance_toolbar_cursor_for_capture(&mut self, cx: &mut Context<Self>) {
+        self.move_toolbar_cursor(1, cx);
     }
 
     /// The one action behind a toolbar control, shared by the click handler and
@@ -939,6 +1015,7 @@ impl DesktopPane {
         if next != self.zoom {
             self.zoom = next;
             self.pan = (0.0, 0.0);
+            self.repair_toolbar_cursor(cx);
             cx.notify();
         }
     }
@@ -948,6 +1025,7 @@ impl DesktopPane {
         if !self.zoom.is_fit() || self.pan != (0.0, 0.0) {
             self.zoom = DesktopZoom::Fit;
             self.pan = (0.0, 0.0);
+            self.repair_toolbar_cursor(cx);
             cx.notify();
         }
     }
@@ -2234,9 +2312,11 @@ impl DesktopPane {
                 }
                 "enter" | "space" => {
                     // A held key repeats the event, not the action: one press is one
-                    // activation, the way one click is.
+                    // activation, the way one click is. A disabled control - a zoom
+                    // step at its end - does not activate, the way its click does not.
                     if !event.is_held
                         && let Some(control) = self.toolbar_cursor
+                        && self.toolbar_control_enabled(control)
                     {
                         self.activate_toolbar_control(control, window, cx);
                     }
@@ -2636,6 +2716,18 @@ impl DesktopPane {
         ))
     }
 
+    /// The press every toolbar control shows while the pointer holds it down: the
+    /// fill deepens a step and the bottom edge thickens inside the control's fixed
+    /// frame, so the press is read from the control's shape - the same thickened
+    /// edge the labelled buttons wear - and not from a tint alone. The frame is a
+    /// fixed square or a fixed height, so the edge never moves a neighbour.
+    fn toolbar_press_style(style: gpui::StyleRefinement) -> gpui::StyleRefinement {
+        style
+            .bg(theme::swatch(palette::SURFACE_PRESSED))
+            .border_b_2()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+    }
+
     /// The keyboard cursor's ring around one toolbar control: always bordered so
     /// the control does not shift by a pixel when the cursor arrives, with only
     /// the cursor's own control wearing the focus colour (R2).
@@ -2707,9 +2799,11 @@ impl DesktopPane {
                         strings.desktop_zoom_out
                     )))
                     .when(self.zoom.zoomed_out() != self.zoom, |button| {
-                        button.on_click(cx.listener(|this, _event, window, cx| {
-                            this.activate_toolbar_control(ToolbarControl::ZoomOut, window, cx)
-                        }))
+                        button
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.activate_toolbar_control(ToolbarControl::ZoomOut, window, cx)
+                            }))
+                            .active(Self::toolbar_press_style)
                     }),
             ))
             // The readout is the switch between the two steps it names: pressing
@@ -2741,7 +2835,8 @@ impl DesktopPane {
                 }))
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.activate_toolbar_control(ToolbarControl::ZoomToggle, window, cx)
-                })),
+                }))
+                .active(Self::toolbar_press_style),
             ))
             .child(ring(
                 ToolbarControl::ZoomIn,
@@ -2756,15 +2851,25 @@ impl DesktopPane {
                         strings.desktop_zoom_in
                     )))
                     .when(self.zoom.zoomed_in() != self.zoom, |button| {
-                        button.on_click(cx.listener(|this, _event, window, cx| {
-                            this.activate_toolbar_control(ToolbarControl::ZoomIn, window, cx)
-                        }))
+                        button
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.activate_toolbar_control(ToolbarControl::ZoomIn, window, cx)
+                            }))
+                            .active(Self::toolbar_press_style)
                     }),
             ))
             .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
             .child(ring(
                 ToolbarControl::SpecialKeys,
                 components::toggle_icon_button(Icon::Key, self.special_keys_open, metrics)
+                    // A switch that is on keeps the pressed edge the momentary press
+                    // only borrows: the thickened bottom edge inside the fixed square
+                    // is the held-down shape, so the state is read without colour.
+                    .when(self.special_keys_open, |button| {
+                        button
+                            .border_b_2()
+                            .border_color(theme::swatch(palette::ACCENT))
+                    })
                     .id(SharedString::from("desktop.special_keys"))
                     .debug_selector(|| "desktop.special_keys".to_owned())
                     .tooltip(components::tooltip(format!(
@@ -2773,7 +2878,8 @@ impl DesktopPane {
                     )))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.activate_toolbar_control(ToolbarControl::SpecialKeys, window, cx)
-                    })),
+                    }))
+                    .active(Self::toolbar_press_style),
             ))
             .child(ring(
                 ToolbarControl::Screenshot,
@@ -2783,7 +2889,8 @@ impl DesktopPane {
                     .tooltip(components::tooltip(strings.desktop_screenshot))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.activate_toolbar_control(ToolbarControl::Screenshot, window, cx)
-                    })),
+                    }))
+                    .active(Self::toolbar_press_style),
             ))
             .child(ring(
                 ToolbarControl::Reconnect,
@@ -2793,7 +2900,8 @@ impl DesktopPane {
                     .tooltip(components::tooltip(strings.desktop_reconnect))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.activate_toolbar_control(ToolbarControl::Reconnect, window, cx)
-                    })),
+                    }))
+                    .active(Self::toolbar_press_style),
             ))
             .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
             .child(ring(
@@ -2811,7 +2919,8 @@ impl DesktopPane {
                 .tooltip(components::tooltip(format!("{fullscreen} (F11)")))
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.activate_toolbar_control(ToolbarControl::Fullscreen, window, cx)
-                })),
+                }))
+                .active(Self::toolbar_press_style),
             ))
             // Folding the bar away is the pane's own control, so a remote screen is
             // left alone once the person has said they do not want the bar over it.
@@ -2824,7 +2933,8 @@ impl DesktopPane {
                     .tooltip(components::tooltip(strings.desktop_hide_controls))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.activate_toolbar_control(ToolbarControl::Collapse, window, cx)
-                    })),
+                    }))
+                    .active(Self::toolbar_press_style),
             ));
         // The bar is this window's control, not part of the picture: it shows the
         // ordinary arrow even while the picture underneath hides its pointer. The

@@ -55910,6 +55910,158 @@ async fn desktop_toolbar_keyboard_cursor_reaches_controls_activates_once_and_ret
 }
 
 #[gpui::test]
+async fn desktop_toolbar_cursor_leaves_disabled_zoom_endpoints_and_never_activates_them(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let (link, _log) = ScriptedLink::new(live_desktop_events());
+    let id = mount_scripted_desktop(&view, cx, &desktop_record("kbd-endpoints"), link);
+    let pane = cx
+        .update(|_window, app| view.read(app).desktop_of(id).cloned())
+        .expect("desktop mounted");
+    let cursor = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).toolbar_cursor_selector_for_test())
+    };
+    let zoom = |cx: &mut VisualTestContext| cx.update(|_window, app| pane.read(app).zoom());
+
+    // One step above the ladder's floor: zoom-out still reaches Fit, so the cursor
+    // can land on it before the press that disables it.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.zoom_in(cx);
+            for _ in 0..4 {
+                pane.zoom_out(cx);
+            }
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        zoom(cx),
+        crate::app::desktop::DesktopZoom::Percent(50),
+        "the ladder sits at 50% before the endpoint press"
+    );
+
+    // Fold the bar and focus the pane, the keyboard-only starting state.
+    hover(cx, "desktop.body");
+    cx.run_until_parked();
+    click(cx, "desktop.controls.collapse");
+    cx.run_until_parked();
+    cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+    cx.run_until_parked();
+
+    // At 50% every control except nothing is enabled, so the cursor starts on
+    // zoom-out itself.
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.out"),
+        "at 50% the zoom-out control is enabled and takes the cursor"
+    );
+
+    // The press that reaches Fit disables the control under the cursor: the cursor
+    // walks on to the zoom readout instead of resting on the dead endpoint.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        zoom(cx),
+        crate::app::desktop::DesktopZoom::Fit,
+        "Enter activates zoom-out one last time"
+    );
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.fit"),
+        "the cursor leaves the disabled zoom-out endpoint for the next enabled control"
+    );
+
+    // Right from the readout steps to zoom-in: the walk did not skip past the
+    // readout, and the disabled zoom-out is never a stop in either direction.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.in"),
+        "Right after the endpoint press does not skip the zoom readout"
+    );
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(cursor(cx), Some("desktop.zoom.fit"), "Left steps back");
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.fit"),
+        "Home lands on the first enabled control, skipping the disabled zoom-out"
+    );
+
+    // The other end: zoom-in from Fit is the ladder's top in one press, so the
+    // control disables itself under the cursor and the cursor walks on down the bar.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(cursor(cx), Some("desktop.zoom.in"));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        zoom(cx),
+        crate::app::desktop::DesktopZoom::Percent(200),
+        "zoom-in from Fit reaches the ladder's top"
+    );
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.special_keys"),
+        "the cursor leaves the disabled zoom-in endpoint for the next enabled control"
+    );
+
+    // Enter and Space now press the control the cursor actually rests on, never the
+    // disabled endpoint: the zoom stays at its top while the menu answers.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        zoom(cx),
+        crate::app::desktop::DesktopZoom::Percent(200),
+        "Enter cannot activate the disabled zoom-in endpoint"
+    );
+    assert!(
+        cx.debug_bounds("desktop.special_keys.menu").is_some(),
+        "Enter presses the enabled control the cursor moved to"
+    );
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(
+        zoom(cx),
+        crate::app::desktop::DesktopZoom::Percent(200),
+        "Space cannot activate the disabled zoom-in endpoint either"
+    );
+
+    // Left and Right cross the disabled zoom-in without stopping on it.
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.fit"),
+        "Left skips the disabled zoom-in endpoint"
+    );
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.special_keys"),
+        "Right skips the disabled zoom-in endpoint"
+    );
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.out"),
+        "at 200% zoom-out is enabled again and Home reaches it"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 async fn desktop_toolbar_stays_within_a_narrow_window_in_both_languages(cx: &mut TestAppContext) {
     for (language, name) in [(Locale::English, "en"), (Locale::Chinese, "zh")] {
         let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
