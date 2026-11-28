@@ -24,7 +24,7 @@ use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
     EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollWheelEvent,
-    SharedString, Size, UTF16Selection, Window, canvas, div, point, px,
+    SharedString, Size, UTF16Selection, WeakEntity, Window, canvas, div, point, px, uniform_list,
 };
 use std::ops::Range;
 
@@ -34,12 +34,12 @@ use shellune_terminal::core::{HistoryPosition, LineAnchor, SearchOptions};
 use shellune_terminal::highlight::{LinkRefusal, is_openable_http_url, osc8_target_allowed};
 use shellune_terminal::shell::ShellEnvironmentNote;
 use shellune_terminal::{
-    BlockFilter, BlockStatus, CellSize, CommandBlock, CommandBlockId, CursorShape, DetectedLink,
-    ExitReport, GridSize, Key, KeyModifiers, LocalSession, MouseAction,
-    MouseButton as TerminalMouseButton, MouseModifiers, PtyEvent, RenderedCell, Rgb, SelectionType,
-    ShownPalette, Side, Snapshot, TermMode, TerminalCore, TerminalEffects, encode_alternate_scroll,
-    encode_key, encode_mouse, encode_paste, encode_text, grid_for, mouse_reporting, palette,
-    paste_needs_confirmation, sanitize_font_size, step_font_size,
+    BlockFilter, BlockStatus, CellSize, CommandBlock, CommandBlockId, CopyPart, CursorShape,
+    DetectedLink, ExitReport, GridSize, Key, KeyModifiers, LocalSession, MouseAction,
+    MouseButton as TerminalMouseButton, MouseModifiers, PtyEvent, RenderedCell, RerunCheck, Rgb,
+    SelectionType, ShownPalette, Side, Snapshot, TermMode, TerminalCore, TerminalEffects,
+    encode_alternate_scroll, encode_key, encode_mouse, encode_paste, encode_text, grid_for,
+    mouse_reporting, palette, paste_needs_confirmation, sanitize_font_size, step_font_size,
 };
 use shellune_terminal::{
     FinishedCommand, LinkKind, LogFormat, LogReport, ProgramNotice, SessionLog,
@@ -99,6 +99,17 @@ const SEARCH_FIELD_MAX_WIDTH: f32 = 360.0;
 
 /// The soft ring outside the search query field while it has the keyboard.
 const SEARCH_FOCUS_HALO: f32 = 2.0;
+
+/// Height of one command block row, in logical pixels before zoom. The row list is
+/// virtualized at this fixed height, so the cost of a frame follows the viewport,
+/// not the block count (R5).
+const BLOCK_ROW_HEIGHT: f32 = 30.0;
+
+/// The tallest the virtualized block rows grow before the list scrolls inside itself.
+const BLOCK_LIST_MAX_HEIGHT: f32 = 150.0;
+
+/// The tallest the details area's retained output grows before it scrolls locally.
+const BLOCK_OUTPUT_MAX_HEIGHT: f32 = 96.0;
 
 /// The gap between the scroll position thumb and the grid's right edge.
 const SCROLL_THUMB_INSET: f32 = 2.0;
@@ -829,6 +840,26 @@ pub struct TerminalPane {
     /// Whether the command blocks panel holds the keyboard (ADR-6). Entered through
     /// the `terminal.focus_blocks` action; Escape hands the keyboard back to the grid.
     blocks_focused: bool,
+    /// The section of the blocks panel the keyboard is on (ADR-6).
+    blocks_part: BlocksPart,
+    /// The filter the keyboard is on while [`BlocksPart::Filters`] is active.
+    block_filter_cursor: usize,
+    /// The selected row of the block list, an index into the cached id list.
+    block_row: usize,
+    /// The block whose details are open, when one is.
+    block_details: Option<CommandBlockId>,
+    /// The cached block id list; rebuilt only when its key changes (R5).
+    listed_ids: Option<ListedIds>,
+    /// Scroll position of the virtualized block rows.
+    block_list_scroll: gpui::UniformListScrollHandle,
+    /// Scroll position of the details area's retained output.
+    block_output_scroll: gpui::ScrollHandle,
+    /// Rows built since the counter was last read, for the virtualization test (R5).
+    #[cfg(test)]
+    block_rows_built: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How often the id list was rebuilt, for the cache test (R5).
+    #[cfg(test)]
+    listed_ids_searches: std::cell::Cell<usize>,
     /// Openable `http(s)://` URL currently hovered while the primary modifier is held.
     hovered_link: Option<DetectedLink>,
     /// Whether the modifier that opens the hovered link is held, so a click opens it.
@@ -1063,6 +1094,57 @@ pub enum SearchPart {
     Close,
 }
 
+/// One stop of the command blocks panel's keyboard order (ADR-6).
+///
+/// The order is the filters, then the row list, then the detail actions of an open
+/// block. Tab walks the sections, the arrows walk inside one, and Escape steps back
+/// out of the details towards the grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlocksPart {
+    /// On the filter row; the number is the filter the keyboard is on.
+    #[default]
+    Filters,
+    /// On the row list; the row is [`TerminalPane::block_row`].
+    Rows,
+    /// On the detail actions: copy command, copy output, copy both, rerun.
+    Detail(usize),
+}
+
+/// The five filters in their drawn order, so a key can walk them.
+const BLOCK_FILTERS: [BlockFilter; 5] = [
+    BlockFilter::All,
+    BlockFilter::Running,
+    BlockFilter::Unknown,
+    BlockFilter::Failed,
+    BlockFilter::ExitedZero,
+];
+
+/// The detail actions in their Tab order.
+const BLOCK_DETAIL_ACTIONS: usize = 4;
+
+/// What one virtualized row needs, snapshotted when the id list is built (R5).
+///
+/// The output is not here on purpose: a row never draws it, and copying it into
+/// every row would multiply the retained tails the book keeps bounded.
+#[derive(Clone, Debug)]
+struct BlockRowData {
+    id: CommandBlockId,
+    status: BlockStatus,
+    command: String,
+    duration: Option<std::time::Duration>,
+}
+
+/// The cached id list of the block panel, keyed by everything that rebuilds it
+/// (R5): while blocks, query, filter and switches are unchanged the same rows are
+/// drawn without touching the block book again.
+struct ListedIds {
+    generation: u64,
+    query: String,
+    filter: BlockFilter,
+    options: SearchOptions,
+    rows: Result<std::sync::Arc<Vec<BlockRowData>>, shellune_terminal::core::SearchFailure>,
+}
+
 /// One row of a pane menu: a divider, a stated-not-pressed row, or a command (ADR-5).
 ///
 /// The keyboard cursor indexes into the row list, so its position is also the child
@@ -1243,6 +1325,17 @@ impl TerminalPane {
             menu_scroll: gpui::ScrollHandle::new(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1357,6 +1450,17 @@ impl TerminalPane {
             menu_scroll: gpui::ScrollHandle::new(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1470,6 +1574,17 @@ impl TerminalPane {
             menu_scroll: gpui::ScrollHandle::new(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -1674,6 +1789,17 @@ impl TerminalPane {
             menu_scroll: gpui::ScrollHandle::new(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -2021,6 +2147,17 @@ impl TerminalPane {
             menu_scroll: gpui::ScrollHandle::new(),
             more_scroll: gpui::ScrollHandle::new(),
             blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
             hovered_link: None,
             link_armed: false,
             last_hover_position: None,
@@ -3157,13 +3294,10 @@ impl TerminalPane {
                 && keystroke.modifiers.shift
                 && keystroke.modifiers.number_of_modifiers() == 1);
         // The command blocks panel, while it holds the keyboard, consumes every key:
-        // Escape steps back to the grid and nothing else may leak to the shell. The
-        // panel's own walk is the command-block task's; this mode only guarantees the
-        // keyboard has a defined, leak-free owner (ADR-6).
+        // Escape steps back towards the grid one layer at a time and nothing else
+        // may leak to the shell (ADR-6).
         if self.blocks_focused {
-            if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
-                self.blocks_focused = false;
-            }
+            self.blocks_key(event, window, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3208,10 +3342,20 @@ impl TerminalPane {
             }
             // Tab and Shift+Tab walk the bar's parts: the query, the two match
             // arrows, the switches, the clear control while there is something to
-            // clear, and the close button (ADR-6).
+            // clear, and the close button (ADR-6). Past the close control the walk
+            // continues into the command blocks panel when there is one: the panel
+            // is the bar's own list, so its keyboard order follows the bar's.
             if keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform
             {
-                self.step_search_part(!modifiers.shift, cx);
+                if !modifiers.shift
+                    && self.search_part == SearchPart::Close
+                    && self.core.shows_command_blocks()
+                {
+                    self.search_focused = false;
+                    self.enter_blocks(cx);
+                } else {
+                    self.step_search_part(!modifiers.shift, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -3827,20 +3971,47 @@ impl TerminalPane {
         self.core.command_blocks()
     }
 
-    /// Sends one block's command as a new execution.
+    /// Why a block's rerun is not offered, in the pane's language; `None` when the
+    /// command can be sent again (R2).
     ///
-    /// The recorded block is not edited. A later integration marker, if the shell
-    /// emits one, becomes a separate block.
+    /// The session's own state comes first: a disconnected or exited session cannot
+    /// take input whatever the block says, and the reason the user reads is the one
+    /// that actually gates the write.
+    #[must_use]
+    pub fn rerun_block_reason(&self, id: CommandBlockId) -> Option<&'static str> {
+        let strings = self.locale.strings();
+        if !self.state.accepts_input() {
+            return Some(strings.terminal_rerun_not_live);
+        }
+        match self.core.rerun_check(id) {
+            RerunCheck::Ready(_) => None,
+            RerunCheck::Running => Some(strings.terminal_rerun_running),
+            RerunCheck::Empty => Some(strings.terminal_rerun_empty),
+            RerunCheck::Gone => Some(strings.terminal_rerun_gone),
+        }
+    }
+
+    /// Sends one block's command as a new execution (R2).
+    ///
+    /// The command goes through the same staging a saved command does: trailing line
+    /// breaks are dropped, a plain single line is written once with exactly one
+    /// carriage return, and a multi-line or control-character command waits for the
+    /// paste confirmation, where cancelling writes nothing. The recorded block is
+    /// not edited; a later integration marker, if the shell emits one, becomes a
+    /// separate block. No success is reported — the shell's own markers are the
+    /// only honest report — and a buffer that is full or a write that fails take the
+    /// input paths every other write takes.
     pub fn rerun_block(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
-        let Some(command) = self.core.rerun_command(id) else {
+        if self.rerun_block_reason(id).is_some() {
+            return;
+        }
+        let RerunCheck::Ready(command) = self.core.rerun_check(id) else {
             return;
         };
-        let mut bytes = encode_text(&command);
-        if !bytes.ends_with(b"\r") {
-            bytes.push(b'\r');
-        }
-        self.write_input(&bytes, cx);
-        cx.notify();
+        // What the staging answers is not reported: a waiting confirmation speaks
+        // for itself, and a written command is reported by the shell's own markers,
+        // never by a success message the terminal would be inventing (R2).
+        let _ = self.stage_snippet(&command, true, cx);
     }
 
     fn write_paste(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -3905,6 +4076,13 @@ impl TerminalPane {
     #[must_use]
     pub fn shows_blocks_for_test(&self) -> bool {
         !self.alternate_screen() && (self.search_open || self.core.shows_command_blocks())
+    }
+
+    /// Whether shell integration stopped being trustworthy, for tests (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn integration_failed_for_test(&self) -> bool {
+        self.core.integration_failed()
     }
 
     /// How many command blocks this terminal has recorded, for the tests that check a
@@ -4322,7 +4500,14 @@ impl TerminalPane {
             return true;
         }
         if self.blocks_focused {
-            self.blocks_focused = false;
+            // The same one layer the panel's own Escape steps back: the detail
+            // actions to the rows, the rows past an open detail close it, and only
+            // then the grid (ADR-5).
+            match self.blocks_part {
+                BlocksPart::Detail(_) => self.blocks_part = BlocksPart::Rows,
+                BlocksPart::Rows if self.block_details.is_some() => self.block_details = None,
+                _ => self.blocks_focused = false,
+            }
             cx.notify();
             return true;
         }
@@ -4366,6 +4551,254 @@ impl TerminalPane {
     #[cfg(test)]
     pub fn set_blocks_focused_for_test(&mut self, focused: bool, cx: &mut Context<Self>) {
         self.blocks_focused = focused;
+        cx.notify();
+    }
+
+    /// The blocks panel section the keyboard is on, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn blocks_part_for_test(&self) -> BlocksPart {
+        self.blocks_part
+    }
+
+    /// The selected block row, for tests that walk the list by key.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_row_for_test(&self) -> usize {
+        self.block_row
+    }
+
+    /// The block whose details are open, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_details_for_test(&self) -> Option<CommandBlockId> {
+        self.block_details
+    }
+
+    /// Rows the virtualized list has built since the counter was last read (R5).
+    #[cfg(test)]
+    #[must_use]
+    pub fn take_block_rows_built_for_test(&self) -> usize {
+        self.block_rows_built
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How often the block id list was rebuilt, for the cache test (R5).
+    #[cfg(test)]
+    #[must_use]
+    pub fn listed_ids_searches_for_test(&self) -> usize {
+        self.listed_ids_searches.get()
+    }
+
+    /// Rows built so far, without resetting the counter.
+    /// The clipboard text the last copy put there, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn last_copy_for_test(&self) -> Option<&str> {
+        self.last_copy.as_deref()
+    }
+
+    /// Enters the blocks panel's keyboard mode on the filter row (ADR-6). The walk
+    /// starts where the current condition is: the filter that is active.
+    fn enter_blocks(&mut self, cx: &mut Context<Self>) {
+        self.blocks_focused = true;
+        self.block_filter_cursor = BLOCK_FILTERS
+            .iter()
+            .position(|filter| *filter == self.block_filter)
+            .unwrap_or(0);
+        self.blocks_part = BlocksPart::Filters;
+        cx.notify();
+    }
+
+    /// Opens a block's details, or closes them when they are open (R2). The details
+    /// are the one place a rerun can be started, so the command is read in full
+    /// before it is sent again.
+    fn toggle_block_details(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
+        self.block_details = if self.block_details == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
+        cx.notify();
+    }
+
+    /// Applies one of the five filters, from its click or from the keyboard.
+    fn set_block_filter(&mut self, filter: BlockFilter, cx: &mut Context<Self>) {
+        if self.block_filter != filter {
+            self.block_filter = filter;
+            cx.notify();
+        }
+    }
+
+    /// Drops the query and the filter so every block is listed again: the one
+    /// action the empty state offers (R2).
+    fn clear_block_conditions(&mut self, cx: &mut Context<Self>) {
+        self.block_filter = BlockFilter::All;
+        self.block_filter_cursor = 0;
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_cursor = 0;
+            self.search_selection = None;
+            self.search_evicted = false;
+            self.refresh_search(false);
+        }
+        cx.notify();
+    }
+
+    /// The detail action the keyboard is on, activated once: the same copy or rerun
+    /// its click runs (ADR-6).
+    fn activate_detail_action(&mut self, cx: &mut Context<Self>) {
+        let BlocksPart::Detail(action) = self.blocks_part else {
+            return;
+        };
+        let Some(id) = self.block_details else {
+            return;
+        };
+        match action {
+            0 => self.copy_block_part(id, CopyPart::Command, cx),
+            1 => self.copy_block_part(id, CopyPart::Output, cx),
+            2 => self.copy_block_part(id, CopyPart::Both, cx),
+            _ => self.rerun_block(id, cx),
+        }
+    }
+
+    /// The sections Tab walks, in order; the detail actions exist only while a
+    /// block's details are open (ADR-6).
+    fn step_blocks_section(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let details = self.block_details.is_some();
+        let sections: &[BlocksPart] = if details {
+            &[BlocksPart::Filters, BlocksPart::Rows, BlocksPart::Detail(0)]
+        } else {
+            &[BlocksPart::Filters, BlocksPart::Rows]
+        };
+        let at = sections
+            .iter()
+            .position(|part| {
+                matches!(
+                    (part, &self.blocks_part),
+                    (BlocksPart::Filters, BlocksPart::Filters)
+                        | (BlocksPart::Rows, BlocksPart::Rows)
+                        | (BlocksPart::Detail(_), BlocksPart::Detail(_))
+                )
+            })
+            .unwrap_or(0);
+        let len = sections.len();
+        let next = if forward {
+            (at + 1) % len
+        } else {
+            (at + len - 1) % len
+        };
+        self.blocks_part = sections[next];
+        cx.notify();
+    }
+
+    /// One key while the command blocks panel holds the keyboard (ADR-6). Every key
+    /// is consumed by the caller: the filters, the rows and the detail actions each
+    /// answer their own keys, Escape steps back one layer, and nothing is written
+    /// to the shell behind the panel.
+    fn blocks_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modified =
+            keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform;
+        if modified {
+            return;
+        }
+        let shift = keystroke.modifiers.shift;
+        // Escape steps back exactly one layer: the detail actions to the rows, the
+        // rows past an open detail first close it, and the list hands the keyboard
+        // back to the grid (ADR-6).
+        if keystroke.key == "escape" && !shift {
+            match self.blocks_part {
+                BlocksPart::Detail(_) => self.blocks_part = BlocksPart::Rows,
+                BlocksPart::Rows if self.block_details.is_some() => self.block_details = None,
+                _ => self.blocks_focused = false,
+            }
+            cx.notify();
+            return;
+        }
+        self.refresh_listed_ids();
+        let rows = self.listed_row_count();
+        match self.blocks_part {
+            BlocksPart::Filters => match keystroke.key.as_str() {
+                "left" | "right" => {
+                    let len = BLOCK_FILTERS.len();
+                    let at = self.block_filter_cursor.min(len - 1);
+                    let next = if keystroke.key == "left" {
+                        (at + len - 1) % len
+                    } else {
+                        (at + 1) % len
+                    };
+                    self.block_filter_cursor = next;
+                    // Moving is choosing: the filter row is a row of radio switches,
+                    // not a menu that arms a choice for Enter.
+                    let filter = BLOCK_FILTERS[next];
+                    self.set_block_filter(filter, cx);
+                }
+                "enter" | "space" if !event.is_held => {
+                    let filter =
+                        BLOCK_FILTERS[self.block_filter_cursor.min(BLOCK_FILTERS.len() - 1)];
+                    self.set_block_filter(filter, cx);
+                }
+                "down" if rows > 0 => {
+                    self.blocks_part = BlocksPart::Rows;
+                    self.block_list_scroll
+                        .scroll_to_item(self.block_row, gpui::ScrollStrategy::Center);
+                }
+                "tab" => self.step_blocks_section(!shift, cx),
+                _ => {}
+            },
+            BlocksPart::Rows => match keystroke.key.as_str() {
+                "up" | "down" if rows > 0 => {
+                    let len = rows;
+                    let at = self.block_row.min(len - 1);
+                    self.block_row = if keystroke.key == "up" {
+                        (at + len - 1) % len
+                    } else {
+                        (at + 1) % len
+                    };
+                    self.block_list_scroll
+                        .scroll_to_item(self.block_row, gpui::ScrollStrategy::Center);
+                }
+                "home" if rows > 0 => {
+                    self.block_row = 0;
+                    self.block_list_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                }
+                "end" if rows > 0 => {
+                    self.block_row = rows - 1;
+                    self.block_list_scroll
+                        .scroll_to_item(rows - 1, gpui::ScrollStrategy::Center);
+                }
+                "enter" | "space" if !event.is_held => {
+                    if let Some(id) = self.selected_block_id() {
+                        self.toggle_block_details(id, cx);
+                    }
+                }
+                "tab" => self.step_blocks_section(!shift, cx),
+                _ => {}
+            },
+            BlocksPart::Detail(action) => match keystroke.key.as_str() {
+                // Inside the detail actions Tab walks the actions themselves: copy
+                // command, copy output, copy both, rerun (ADR-6).
+                "tab" | "left" | "right" => {
+                    let forward = if keystroke.key == "tab" {
+                        !shift
+                    } else {
+                        keystroke.key == "right"
+                    };
+                    let next = if forward {
+                        (action + 1) % BLOCK_DETAIL_ACTIONS
+                    } else {
+                        (action + BLOCK_DETAIL_ACTIONS - 1) % BLOCK_DETAIL_ACTIONS
+                    };
+                    self.blocks_part = BlocksPart::Detail(next);
+                }
+                "enter" | "space" if !event.is_held => {
+                    self.activate_detail_action(cx);
+                }
+                _ => {}
+            },
+        }
         cx.notify();
     }
 
@@ -4883,7 +5316,10 @@ impl TerminalPane {
             case_sensitive: self.search_options.case_sensitive,
             regex: self.search_options.regex,
             note: self.search_note(),
-            blocks: self.listed_blocks().len(),
+            blocks: self
+                .core
+                .search_block_ids(&self.search_query, self.block_filter, self.search_options)
+                .map_or(0, |ids| ids.len()),
         }
     }
 
@@ -4910,14 +5346,16 @@ impl TerminalPane {
         }
     }
 
-    fn copy_block(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
-        let Some(text) = self
-            .core
-            .copy_block_text(id)
-            .filter(|text| !text.is_empty())
-        else {
+    /// Copies exactly one part of one block to the clipboard (R2).
+    ///
+    /// Nothing is added or cut: the output part is the retained tail and nothing
+    /// else, whether or not earlier output was dropped, because the clipboard is no
+    /// place to discover that what looks like the whole output is not.
+    fn copy_block_part(&mut self, id: CommandBlockId, part: CopyPart, cx: &mut Context<Self>) {
+        let Some(block) = self.core.command_block(id) else {
             return;
         };
+        let text = block.copy_part(part);
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         self.last_copy = Some(text);
         cx.notify();
@@ -7271,14 +7709,73 @@ impl TerminalPane {
         }
     }
 
-    /// The blocks the list shows for the current query, filter and switches.
-    ///
-    /// A query that cannot be read leaves no rows: the bar says why, so the list
-    /// never pretends the terminal holds nothing.
-    fn listed_blocks(&self) -> Vec<CommandBlock> {
-        self.core
-            .search_blocks(&self.search_query, self.block_filter, self.search_options)
-            .unwrap_or_default()
+    /// Rebuilds the cached block id list when anything it is keyed by changed (R5):
+    /// the blocks themselves (their generation), the query, the filter or the
+    /// search switches. An unchanged key reuses the same rows, so output that does
+    /// not touch the blocks costs no list work at all.
+    fn refresh_listed_ids(&mut self) {
+        let generation = self.core.block_generation();
+        let keyed = self.listed_ids.as_ref().is_some_and(|cached| {
+            cached.generation == generation
+                && cached.query == self.search_query
+                && cached.filter == self.block_filter
+                && cached.options == self.search_options
+        });
+        if keyed {
+            return;
+        }
+        #[cfg(test)]
+        self.listed_ids_searches
+            .set(self.listed_ids_searches.get() + 1);
+        let result =
+            self.core
+                .search_block_ids(&self.search_query, self.block_filter, self.search_options);
+        let rows = result.map(|ids| {
+            std::sync::Arc::new(
+                ids.iter()
+                    .filter_map(|id| self.core.command_block(*id))
+                    .map(|block| BlockRowData {
+                        id: block.id,
+                        status: block.status,
+                        command: block.command.clone(),
+                        duration: block.duration,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+        self.listed_ids = Some(ListedIds {
+            generation,
+            query: self.search_query.clone(),
+            filter: self.block_filter,
+            options: self.search_options,
+            rows,
+        });
+        // A row the cursor names may be gone under the new key; clamp rather than
+        // point past the list.
+        let count = self.listed_row_count();
+        if count == 0 {
+            self.block_row = 0;
+        } else if self.block_row >= count {
+            self.block_row = count - 1;
+        }
+    }
+
+    /// Rows in the cached list, or none before the first refresh or when the query
+    /// cannot be read.
+    fn listed_row_count(&self) -> usize {
+        self.listed_ids
+            .as_ref()
+            .and_then(|cached| cached.rows.as_ref().ok())
+            .map_or(0, |rows| rows.len())
+    }
+
+    /// The selected row's block, when the rows are listed.
+    fn selected_block_id(&self) -> Option<CommandBlockId> {
+        self.listed_ids
+            .as_ref()
+            .and_then(|cached| cached.rows.as_ref().ok())
+            .and_then(|rows| rows.get(self.block_row))
+            .map(|row| row.id)
     }
 
     fn search_dodges_bottom(&self) -> bool {
@@ -7296,13 +7793,13 @@ impl TerminalPane {
     /// in both: the numbers come from the real scrollback, the rows from the blocks
     /// whose command or output matches with the same switches.
     fn block_overlay(
-        &self,
+        &mut self,
         metrics: Metrics,
         bar_height: Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.refresh_listed_ids();
         let strings = self.locale.strings();
-        let blocks = self.listed_blocks();
         let dodge_bottom = self.search_dodges_bottom();
         let bottom_inset = if self.focus_mode.get() {
             metrics.hit_target() + metrics.scale(spacing::BASE)
@@ -7350,14 +7847,343 @@ impl TerminalPane {
             )
             .when(self.search_open, |panel| {
                 panel.child(self.search_bar(metrics, cx))
-            })
-            .when(self.core.shows_command_blocks(), |panel| {
-                panel.child(self.block_header(metrics, strings, cx))
             });
-        for block in blocks {
-            panel = panel.child(self.block_row(&block, metrics, strings, cx));
+        // Rows belong to a working integration only: a failed one is reported by the
+        // bar's note and nothing else, and classic mode draws no headerless rows (R2).
+        if self.core.shows_command_blocks() {
+            panel = panel
+                .child(self.block_header(metrics, strings, cx))
+                .child(self.block_rows_region(metrics, strings, cx));
         }
         panel
+    }
+
+    /// What the block list shows under the header: the rows, the one reason an
+    /// expression could not be read, or the empty state that names its cause (R2).
+    fn block_rows_region(
+        &self,
+        metrics: Metrics,
+        strings: &'static crate::app::copy::Strings,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let region = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .debug_selector(|| "terminal.blocks.region".to_owned());
+        let Some(cached) = self.listed_ids.as_ref() else {
+            return region;
+        };
+        let rows = match &cached.rows {
+            // An unusable expression is not an empty list: the reason is drawn in the
+            // expression engine's own words, the same way the find bar draws it, so a
+            // broken pattern is never mistaken for "nothing ran" (R2).
+            Err(failure) => {
+                return region.child(
+                    div()
+                        .debug_selector(|| "terminal.blocks.error".to_owned())
+                        .text_size(metrics.caption_size())
+                        .text_color(Tone::Danger.text())
+                        .child(SharedString::from(format!(
+                            "{}: {}",
+                            strings.terminal_search_invalid, failure.reason
+                        ))),
+                );
+            }
+            Ok(rows) => rows.clone(),
+        };
+        if rows.is_empty() {
+            // Zero rows under a query or a filter say which condition keeps them out
+            // and offer to drop both; zero rows under no conditions at all simply
+            // have nothing to say yet (R2).
+            let queried = !self.search_query.is_empty();
+            let filtered = self.block_filter != BlockFilter::All;
+            if !queried && !filtered {
+                return region;
+            }
+            let filter_label = filter_name(self.block_filter, strings);
+            let cause = match (queried, filtered) {
+                (true, true) => crate::app::copy::fill(
+                    strings.terminal_blocks_cause_both,
+                    &[("query", &self.search_query), ("filter", filter_label)],
+                ),
+                (true, false) => crate::app::copy::fill(
+                    strings.terminal_blocks_cause_query,
+                    &[("query", &self.search_query)],
+                ),
+                _ => crate::app::copy::fill(
+                    strings.terminal_blocks_cause_filter,
+                    &[("filter", filter_label)],
+                ),
+            };
+            let message =
+                crate::app::copy::fill(strings.terminal_blocks_empty, &[("cause", &cause)]);
+            return region.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .debug_selector(|| "terminal.blocks.empty".to_owned())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                            .child(SharedString::from(message)),
+                    )
+                    .child(
+                        components::compact_button(
+                            strings.terminal_blocks_clear,
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .id("terminal.blocks.clear")
+                        .debug_selector(|| "terminal.blocks.clear".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.clear_block_conditions(cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+
+        // The rows are virtualized at one fixed height: the list element builds row
+        // elements only for the range the viewport can show, so a thousand recorded
+        // commands cost the frame of a handful (R5).
+        let row_height = metrics.scale(BLOCK_ROW_HEIGHT);
+        let count = rows.len();
+        let list_height = (row_height * count as f32).min(metrics.scale(BLOCK_LIST_MAX_HEIGHT));
+        let selected =
+            (self.blocks_focused && self.blocks_part == BlocksPart::Rows).then_some(self.block_row);
+        let details = self.block_details;
+        let weak: WeakEntity<Self> = cx.entity().downgrade();
+        #[cfg(test)]
+        let built = self.block_rows_built.clone();
+        #[cfg(not(test))]
+        let built: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> = None;
+        #[cfg(test)]
+        let built = Some(built);
+        let row_rows = rows.clone();
+        let scroll = self.block_list_scroll.clone();
+        let list = uniform_list("terminal.blocks.rows", count, move |range, _window, _cx| {
+            if let Some(counter) = &built {
+                counter.fetch_add(range.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut items = Vec::with_capacity(range.len());
+            for index in range {
+                let Some(row) = row_rows.get(index) else {
+                    continue;
+                };
+                items.push(block_row_element(
+                    row,
+                    selected == Some(index),
+                    details == Some(row.id),
+                    row_height,
+                    &weak,
+                    metrics,
+                    strings,
+                ));
+            }
+            items
+        })
+        .track_scroll(scroll)
+        .h(list_height)
+        .w_full()
+        .debug_selector(|| "terminal.blocks.rows".to_owned());
+        let mut region = region.child(
+            div()
+                .flex_none()
+                .h(list_height)
+                .w_full()
+                .overflow_hidden()
+                .child(list),
+        );
+        // The details sit under the list, outside its fixed row height: the full
+        // command, the retained output in its own scroll, and the actions (R2).
+        if let Some(id) = self.block_details
+            && let Some(block) = self.core.command_block(id)
+        {
+            region = region.child(self.block_details_view(&block, metrics, strings, cx));
+        }
+        region
+    }
+
+    /// One block's details: the full command, the retained output, what is known
+    /// about the end, and the copy and rerun actions (R2).
+    ///
+    /// The rerun lives here and nowhere else, so sending a command again always
+    /// passes the reading of the whole command first. When it cannot run the button
+    /// is drawn disabled with the reason beside it, not hidden: a control that
+    /// vanishes teaches nothing.
+    fn block_details_view(
+        &self,
+        block: &CommandBlock,
+        metrics: Metrics,
+        strings: &crate::app::copy::Strings,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let id = block.id;
+        let ring = |action: usize| -> Vec<BoxShadow> {
+            if self.blocks_focused && self.blocks_part == BlocksPart::Detail(action) {
+                vec![BoxShadow {
+                    color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(SEARCH_FOCUS_HALO),
+                }]
+            } else {
+                Vec::new()
+            }
+        };
+        let status = block_status_label(block.status, strings);
+        let tone = block_tone(block.status);
+        let duration = match block.duration {
+            Some(duration) => duration_label(Some(duration)),
+            None => strings.terminal_duration_unknown.to_owned(),
+        };
+        let output_label = if block.output_omitted {
+            strings.terminal_block_copy_output_retained
+        } else {
+            strings.terminal_block_copy_output
+        };
+        let both_label = if block.output_omitted {
+            strings.terminal_block_copy_both_retained
+        } else {
+            strings.terminal_block_copy_both
+        };
+        let rerun_reason = self.rerun_block_reason(id);
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .pt(metrics.scale(spacing::HAIRLINE))
+            .border_t_1()
+            .border_color(theme::swatch(shell_palette::BORDER))
+            .debug_selector(move || format!("terminal.block.detail.{}", id.get()))
+            // The command in full, wrapped rather than cut: a rerun is decided here,
+            // and a decision taken on a truncated command is taken on a lie (R2).
+            .child(
+                div()
+                    .whitespace_normal()
+                    .font_family(monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                    .debug_selector(|| "terminal.block.detail.command".to_owned())
+                    .child(SharedString::from(block.command.clone())),
+            );
+        // The end of the command and its actions share one wrapping row straight under
+        // the command itself: the panel is height-capped and a long output scrolls
+        // inside its own region, so the copy and rerun entries must be reached without
+        // scrolling past that output first (R2).
+        let rerun_reason_text = rerun_reason;
+        details = details.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .debug_selector(|| "terminal.block.detail.status".to_owned())
+                .child(components::chip(status, tone, metrics))
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                        .child(SharedString::from(duration)),
+                )
+                .child(
+                    components::compact_button(
+                        strings.terminal_block_copy_command,
+                        components::Variant::Ghost,
+                        metrics,
+                    )
+                    .shadow(ring(0))
+                    .id("terminal.block.detail.copy_command")
+                    .debug_selector(|| "terminal.block.detail.copy_command".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.copy_block_part(id, CopyPart::Command, cx);
+                    })),
+                )
+                .child(
+                    components::compact_button(output_label, components::Variant::Ghost, metrics)
+                        .shadow(ring(1))
+                        .id("terminal.block.detail.copy_output")
+                        .debug_selector(|| "terminal.block.detail.copy_output".to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.copy_block_part(id, CopyPart::Output, cx);
+                        })),
+                )
+                .child(
+                    components::compact_button(both_label, components::Variant::Ghost, metrics)
+                        .shadow(ring(2))
+                        .id("terminal.block.detail.copy_both")
+                        .debug_selector(|| "terminal.block.detail.copy_both".to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.copy_block_part(id, CopyPart::Both, cx);
+                        })),
+                )
+                .child({
+                    let button = components::compact_button_with_state(
+                        strings.terminal_block_rerun,
+                        components::Variant::Secondary,
+                        if rerun_reason.is_some() {
+                            components::ControlState::Disabled
+                        } else {
+                            components::ControlState::Resting
+                        },
+                        metrics,
+                    )
+                    .shadow(ring(3))
+                    .id("terminal.block.detail.rerun")
+                    .debug_selector(|| "terminal.block.detail.rerun".to_owned());
+                    if rerun_reason.is_some() {
+                        button
+                    } else {
+                        button.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.rerun_block(id, cx);
+                        }))
+                    }
+                })
+                .when_some(rerun_reason_text, |row, reason| {
+                    row.child(
+                        div()
+                            .debug_selector(|| "terminal.block.detail.rerun_reason".to_owned())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                            .child(SharedString::from(reason.to_owned())),
+                    )
+                }),
+        );
+        if block.output_omitted {
+            details = details.child(
+                div()
+                    .debug_selector(|| "terminal.block.detail.omitted".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .child(SharedString::from(
+                        strings.terminal_block_omitted.to_owned(),
+                    )),
+            );
+        }
+        if !block.output.is_empty() {
+            details = details.child(
+                div()
+                    .id("terminal.block.detail.output")
+                    .debug_selector(|| "terminal.block.detail.output".to_owned())
+                    .flex_none()
+                    .max_h(metrics.scale(BLOCK_OUTPUT_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.block_output_scroll)
+                    .whitespace_normal()
+                    .font_family(monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                    .child(SharedString::from(block.output.clone())),
+            );
+        }
+        details
     }
 
     /// The find bar: the query, where it is, and the switches that narrow it.
@@ -7887,104 +8713,102 @@ impl TerminalPane {
             .on_click(cx.listener(move |this, _event, _window, cx| toggle(this, cx)))
     }
 
-    /// The block list's own row: how the list is filtered, and the switch that
-    /// changes it.
+    /// The block list's own header: the five filters as directly selectable
+    /// switches (R2).
+    ///
+    /// The active one carries the accent edge, the tint and the heavier weight, so
+    /// the current condition is read off the header itself rather than remembered;
+    /// the keyboard's filter is ringed while the panel holds the keyboard.
     fn block_header(
         &self,
         metrics: Metrics,
         strings: &crate::app::copy::Strings,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let filter_label = match self.block_filter {
-            BlockFilter::All => strings.terminal_filter_all,
-            BlockFilter::Running => strings.terminal_filter_running,
-            BlockFilter::Unknown => strings.terminal_filter_unknown,
-            BlockFilter::Failed => strings.terminal_filter_failed,
-            BlockFilter::ExitedZero => strings.terminal_filter_zero,
-        };
-        div()
+        let mut header = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "terminal.blocks.header".to_owned())
-            .child(
-                components::compact_button(filter_label, components::Variant::Ghost, metrics)
-                    .id("terminal.blocks.filter")
-                    .debug_selector(|| "terminal.blocks.filter".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.block_filter = this.block_filter.cycle();
-                        cx.notify();
-                    })),
-            )
-    }
-
-    fn block_row(
-        &self,
-        block: &CommandBlock,
-        metrics: Metrics,
-        strings: &crate::app::copy::Strings,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let id = block.id;
-        let status = block_status_label(block.status, strings);
-        let tone = block_tone(block.status);
-        let duration = duration_label(block.duration);
-        let command = if block.command.is_empty() {
-            status.clone()
-        } else {
-            block.command.clone()
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(move || format!("terminal.block.{}", id.get()))
-            .child(components::chip(status, tone, metrics))
-            .child(
+            .debug_selector(|| "terminal.blocks.header".to_owned());
+        for (index, filter) in BLOCK_FILTERS.iter().enumerate() {
+            let filter = *filter;
+            let on = self.block_filter == filter;
+            let ringed = self.blocks_focused
+                && self.blocks_part == BlocksPart::Filters
+                && self.block_filter_cursor == index;
+            let on_bg = theme::swatch(shell_palette::ACCENT_TINT);
+            let on_border = theme::swatch(shell_palette::ACCENT);
+            let on_text = theme::swatch(shell_palette::ACCENT_ON_TINT);
+            let key = match filter {
+                BlockFilter::All => "all",
+                BlockFilter::Running => "running",
+                BlockFilter::Unknown => "unknown",
+                BlockFilter::Failed => "failed",
+                BlockFilter::ExitedZero => "zero",
+            };
+            header = header.child(
                 div()
-                    .flex_1()
+                    .id(SharedString::from(format!("terminal.blocks.filter.{key}")))
+                    .debug_selector(move || format!("terminal.blocks.filter.{key}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .min_h(metrics.hit_target())
+                    .px(metrics.scale(spacing::SNUG))
+                    .rounded(px(radius::MEDIUM))
+                    .border_1()
+                    .text_size(metrics.caption_size())
+                    .cursor_pointer()
+                    .when(on, |pill| {
+                        pill.bg(on_bg)
+                            .border_color(on_border)
+                            .text_color(on_text)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!on, |pill| {
+                        pill.border_color(theme::clear())
+                            .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                    })
+                    .when(ringed, |pill| {
+                        pill.shadow(vec![BoxShadow {
+                            color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55)
+                                .into(),
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(SEARCH_FOCUS_HALO),
+                        }])
+                    })
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!(
+                                    "terminal.blocks.filter.{key}.{}",
+                                    if on { "on" } else { "off" }
+                                )
+                            })
+                            .child(filter_name(filter, strings)),
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_block_filter(filter, cx);
+                    })),
+            );
+        }
+        // The rest of the current condition: an active query narrows the same rows,
+        // so it is stated beside the filters rather than only inside the bar (R2).
+        if !self.search_query.is_empty() {
+            header = header.child(
+                div()
                     .min_w_0()
                     .truncate()
+                    .debug_selector(|| "terminal.blocks.condition".to_owned())
                     .font_family(monospace_family())
                     .text_size(metrics.caption_size())
-                    .child(SharedString::from(command)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.caption_size())
                     .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                    .child(SharedString::from(duration)),
-            )
-            .child(
-                components::compact_button(
-                    strings.terminal_block_copy,
-                    components::Variant::Ghost,
-                    metrics,
-                )
-                .id(SharedString::from(format!(
-                    "terminal.block.copy.{}",
-                    id.get()
-                )))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.copy_block(id, cx);
-                })),
-            )
-            .child(
-                components::compact_button(
-                    strings.terminal_block_rerun,
-                    components::Variant::Secondary,
-                    metrics,
-                )
-                .id(SharedString::from(format!(
-                    "terminal.block.rerun.{}",
-                    id.get()
-                )))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.rerun_block(id, cx);
-                })),
-            )
+                    .child(SharedString::from(self.search_query.clone())),
+            );
+        }
+        header
     }
 
     /// An interactive proportional scrollbar along the right edge when history exists.
@@ -8577,8 +9401,7 @@ impl TerminalPane {
                     cx.stop_propagation();
                     return;
                 }
-                this.blocks_focused = true;
-                cx.notify();
+                this.enter_blocks(cx);
                 cx.stop_propagation();
             }))
     }
@@ -9303,6 +10126,113 @@ pub(crate) fn ports_line(serial: &SerialPane, locale: Locale) -> String {
         }
     }
 }
+/// A filter's name in the pane's language.
+fn filter_name(filter: BlockFilter, strings: &crate::app::copy::Strings) -> &'static str {
+    match filter {
+        BlockFilter::All => strings.terminal_filter_all,
+        BlockFilter::Running => strings.terminal_filter_running,
+        BlockFilter::Unknown => strings.terminal_filter_unknown,
+        BlockFilter::Failed => strings.terminal_filter_failed,
+        BlockFilter::ExitedZero => strings.terminal_filter_zero,
+    }
+}
+
+/// One row of the virtualized block list (R2, R5).
+///
+/// A row is the status mark and its text, the one-line command summary, the known
+/// duration and the details entry - nothing more: the copy and rerun actions live
+/// in the details, where the whole command is read before it is copied or sent
+/// again. The row itself and its details entry are the same toggle, so the pointer
+/// has one target rather than two that disagree.
+///
+/// The click goes through the weak entity because the virtualized list builds rows
+/// outside the render borrow; the action is the same `toggle_block_details` the
+/// keyboard's Enter activates, so the two paths cannot diverge (ADR-5).
+fn block_row_element(
+    row: &BlockRowData,
+    selected: bool,
+    details_open: bool,
+    row_height: Pixels,
+    weak: &WeakEntity<TerminalPane>,
+    metrics: Metrics,
+    strings: &crate::app::copy::Strings,
+) -> gpui::Stateful<gpui::Div> {
+    let id = row.id;
+    let status = block_status_label(row.status, strings);
+    let tone = block_tone(row.status);
+    let duration = duration_label(row.duration);
+    let command = if row.command.is_empty() {
+        status.clone()
+    } else {
+        row.command.clone()
+    };
+    let weak_row = weak.clone();
+    let weak_details = weak.clone();
+    let toggle = move |_event: &gpui::ClickEvent, _window: &mut Window, cx: &mut App| {
+        let _ = weak_row.update(cx, |pane, cx| pane.toggle_block_details(id, cx));
+    };
+    div()
+        .id(SharedString::from(format!(
+            "terminal.block.row.{}",
+            id.get()
+        )))
+        .flex()
+        .items_center()
+        .gap(metrics.scale(spacing::TIGHT))
+        .w_full()
+        .min_w_0()
+        .h(row_height)
+        .overflow_hidden()
+        .cursor_pointer()
+        .when(selected, |row| {
+            row.bg(theme::swatch_over(
+                shell_palette::ACCENT_TINT,
+                shell_palette::CHROME,
+            ))
+        })
+        .when(details_open, |row| {
+            row.border_l_2()
+                .border_color(theme::swatch(shell_palette::ACCENT))
+        })
+        .debug_selector(move || format!("terminal.block.{}", id.get()))
+        .on_click(toggle)
+        .child(components::chip(status, tone, metrics))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(monospace_family())
+                .text_size(metrics.caption_size())
+                .child(SharedString::from(command)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                .child(SharedString::from(duration)),
+        )
+        .child(
+            components::compact_button(
+                strings.terminal_block_details,
+                components::Variant::Ghost,
+                metrics,
+            )
+            .id(SharedString::from(format!(
+                "terminal.block.details.{}",
+                id.get()
+            )))
+            .debug_selector(move || format!("terminal.block.details.{}", id.get()))
+            .on_click(move |_event, _window, cx| {
+                // The row under the button is the same toggle; a click must not
+                // reach it, or the details would open and close in one press.
+                cx.stop_propagation();
+                let _ = weak_details.update(cx, |pane, cx| pane.toggle_block_details(id, cx));
+            }),
+        )
+}
+
 fn block_status_label(status: BlockStatus, strings: &crate::app::copy::Strings) -> String {
     match status {
         BlockStatus::Running => strings.terminal_block_running.to_owned(),

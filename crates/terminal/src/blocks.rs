@@ -140,12 +140,6 @@ impl CommandBlock {
             },
         }
     }
-
-    /// Command and output as one clipboard payload: [`CopyPart::Both`].
-    #[must_use]
-    pub fn copy_text(&self) -> String {
-        self.copy_part(CopyPart::Both)
-    }
 }
 
 /// Whether a block's command can be sent again, and why not (R2).
@@ -1424,8 +1418,6 @@ mod tests {
             block.copy_part(CopyPart::Both),
             "cargo test\nok\nall passed"
         );
-        assert_eq!(block.copy_text(), block.copy_part(CopyPart::Both));
-
         let no_output = CommandBlock {
             output: String::new(),
             output_omitted: false,

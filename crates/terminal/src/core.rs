@@ -2237,12 +2237,6 @@ impl TerminalCore {
         self.blocks.search(query, filter, options)
     }
 
-    /// Command and output of one block, for the clipboard: [`crate::CopyPart::Both`].
-    #[must_use]
-    pub fn copy_block_text(&self, id: CommandBlockId) -> Option<String> {
-        self.blocks.get(id).map(|block| block.copy_text())
-    }
-
     /// Whether a block's command can be sent again, and why not (R2).
     ///
     /// Reading it does not change the block. A finished block with a command is
@@ -2252,21 +2246,6 @@ impl TerminalCore {
     #[must_use]
     pub fn rerun_check(&self, id: CommandBlockId) -> RerunCheck {
         self.blocks.rerun_check(id)
-    }
-
-    /// The command text to send for a rerun.
-    ///
-    /// Reading it does not change the block. The caller writes it as a new
-    /// execution; the shell's next markers, if any, become a new block.
-    #[must_use]
-    pub fn rerun_command(&self, id: CommandBlockId) -> Option<String> {
-        self.blocks.get(id).and_then(|block| {
-            if block.command.is_empty() {
-                None
-            } else {
-                Some(block.command)
-            }
-        })
     }
 
     /// Lines of the real grid, including scrollback, that match `query`.
@@ -4374,8 +4353,9 @@ mod tests {
         );
 
         let copied = terminal
-            .copy_block_text(block.id)
-            .expect("the block can be copied");
+            .command_block(block.id)
+            .expect("the block can be copied")
+            .copy_part(crate::CopyPart::Both);
         assert_eq!(copied, "echo hello\nhello");
         let found = terminal
             .search_blocks("hello", BlockFilter::ExitedZero, SearchOptions::literal())
@@ -4394,10 +4374,11 @@ mod tests {
             "the block output is the grid line, got {history:?}"
         );
 
-        let rerun = terminal
-            .rerun_command(block.id)
-            .expect("the command can be rerun");
-        assert_eq!(rerun, "echo hello");
+        assert_eq!(
+            terminal.rerun_check(block.id),
+            RerunCheck::Ready("echo hello".to_owned()),
+            "the command can be rerun"
+        );
         assert_eq!(
             terminal.command_blocks()[0],
             block,
@@ -4435,8 +4416,10 @@ mod tests {
             1
         );
 
-        let command = terminal.rerun_command(first.id).expect("rerun text");
-        assert_eq!(command, "false");
+        assert_eq!(
+            terminal.rerun_check(first.id),
+            RerunCheck::Ready("false".to_owned())
+        );
         feed_block(&mut terminal, "false", "again", "133;D;2");
         let blocks = terminal.command_blocks();
         assert_eq!(blocks.len(), 2, "the rerun is a second execution");
@@ -6210,11 +6193,6 @@ mod tests {
             Some(BlockStatus::Running)
         );
         assert_ne!(terminal.command_blocks(), before);
-        assert_eq!(
-            terminal.rerun_command(running).as_deref(),
-            Some("sleep 9"),
-            "the old rerun reader is still there for the panel until it moves over"
-        );
     }
 
     #[test]
@@ -6245,7 +6223,9 @@ mod tests {
             format!("seq 300\n{}", long.output)
         );
         assert_eq!(
-            terminal.copy_block_text(long.id),
+            terminal
+                .command_block(long.id)
+                .map(|block| block.copy_part(CopyPart::Both)),
             Some(long.copy_part(CopyPart::Both))
         );
         assert!(!blocks[1].output_omitted);

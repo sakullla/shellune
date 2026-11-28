@@ -1187,10 +1187,42 @@ pub struct Strings {
     pub terminal_block_unknown: &'static str,
     /// Label before a reported exit code.
     pub terminal_block_exit: &'static str,
-    /// Copies one command block.
-    pub terminal_block_copy: &'static str,
+    /// Opens a command block's details.
+    pub terminal_block_details: &'static str,
+    /// Copies one block's command.
+    pub terminal_block_copy_command: &'static str,
+    /// Copies one block's retained output.
+    pub terminal_block_copy_output: &'static str,
+    /// Copies one block's retained output, named as retained because part was dropped.
+    pub terminal_block_copy_output_retained: &'static str,
+    /// Copies one block's command and output.
+    pub terminal_block_copy_both: &'static str,
+    /// Copies one block's command and retained output, named as retained.
+    pub terminal_block_copy_both_retained: &'static str,
+    /// Note above a block's retained output: earlier output is not kept.
+    pub terminal_block_omitted: &'static str,
     /// Runs the block's command again, as a new execution.
     pub terminal_block_rerun: &'static str,
+    /// Why a rerun is not offered: the command is still running.
+    pub terminal_rerun_running: &'static str,
+    /// Why a rerun is not offered: the block recorded no command text.
+    pub terminal_rerun_empty: &'static str,
+    /// Why a rerun is not offered: the block is no longer kept.
+    pub terminal_rerun_gone: &'static str,
+    /// Why a rerun is not offered: the session cannot take input.
+    pub terminal_rerun_not_live: &'static str,
+    /// The duration of a block whose end marker never paired with its start.
+    pub terminal_duration_unknown: &'static str,
+    /// Empty block list: nothing matches the stated cause.
+    pub terminal_blocks_empty: &'static str,
+    /// Empty-list cause: the query, quoted.
+    pub terminal_blocks_cause_query: &'static str,
+    /// Empty-list cause: the filter, named.
+    pub terminal_blocks_cause_filter: &'static str,
+    /// Empty-list cause: the query and the filter together.
+    pub terminal_blocks_cause_both: &'static str,
+    /// Drops the query and the filter so every block is listed again.
+    pub terminal_blocks_clear: &'static str,
     /// Opens search of this terminal's history and command blocks.
     pub terminal_search: &'static str,
     /// Shown when a search matches nothing in this terminal.
@@ -1842,8 +1874,24 @@ pub static ENGLISH: Strings = Strings {
     terminal_block_running: "Running",
     terminal_block_unknown: "Unknown",
     terminal_block_exit: "Exit",
-    terminal_block_copy: "Copy block",
+    terminal_block_details: "Details",
+    terminal_block_copy_command: "Copy command",
+    terminal_block_copy_output: "Copy output",
+    terminal_block_copy_output_retained: "Copy retained output",
+    terminal_block_copy_both: "Copy command and output",
+    terminal_block_copy_both_retained: "Copy command and retained output",
+    terminal_block_omitted: "Earlier output is not kept; this is the retained tail.",
     terminal_block_rerun: "Run again",
+    terminal_rerun_running: "The command is still running",
+    terminal_rerun_empty: "The block recorded no command",
+    terminal_rerun_gone: "The block is no longer kept",
+    terminal_rerun_not_live: "The session cannot take input",
+    terminal_duration_unknown: "unknown",
+    terminal_blocks_empty: "No command blocks match {cause}.",
+    terminal_blocks_cause_query: "the query \u{201C}{query}\u{201D}",
+    terminal_blocks_cause_filter: "the \u{201C}{filter}\u{201D} filter",
+    terminal_blocks_cause_both: "the query \u{201C}{query}\u{201D} and the \u{201C}{filter}\u{201D} filter",
+    terminal_blocks_clear: "Clear conditions",
     terminal_search: "Search this terminal",
     terminal_search_empty: "No matches in this terminal",
     terminal_search_invalid: "Invalid regular expression",
@@ -2441,8 +2489,24 @@ pub static CHINESE: Strings = Strings {
     terminal_block_running: "进行中",
     terminal_block_unknown: "未知",
     terminal_block_exit: "退出码",
-    terminal_block_copy: "复制此块",
+    terminal_block_details: "详情",
+    terminal_block_copy_command: "复制命令",
+    terminal_block_copy_output: "复制输出",
+    terminal_block_copy_output_retained: "复制保留的输出",
+    terminal_block_copy_both: "复制命令和输出",
+    terminal_block_copy_both_retained: "复制命令和保留的输出",
+    terminal_block_omitted: "更早的输出没有保留，这里显示的是保留下来的末尾。",
     terminal_block_rerun: "重新运行",
+    terminal_rerun_running: "命令仍在运行",
+    terminal_rerun_empty: "此块没有记录命令",
+    terminal_rerun_gone: "此块已不再保留",
+    terminal_rerun_not_live: "会话无法接收输入",
+    terminal_duration_unknown: "未知",
+    terminal_blocks_empty: "没有符合{cause}的命令块。",
+    terminal_blocks_cause_query: "查询“{query}”",
+    terminal_blocks_cause_filter: "筛选“{filter}”",
+    terminal_blocks_cause_both: "查询“{query}”和筛选“{filter}”",
+    terminal_blocks_clear: "清除条件",
     terminal_search: "搜索这个终端",
     terminal_search_empty: "这个终端里没有匹配",
     terminal_search_invalid: "正则表达式无效",

@@ -31,7 +31,9 @@ use shellune_storage::{
     WORKSPACE_FILE_NAME, WorkspaceStore,
 };
 use shellune_terminal::shell::ShellEnvironmentNote;
-use shellune_terminal::{BlockStatus, ExitReport, GridSize, TermMode, encode_paste};
+use shellune_terminal::{
+    BlockStatus, CommandBlockId, ExitReport, GridSize, TermMode, encode_paste,
+};
 
 use crate::app::actions::{
     CycleTextSize, GoToForwards, GoToHosts, GoToLocalShells, GoToSessions, GoToSettings,
@@ -2425,8 +2427,24 @@ fn rendered_strings(strings: &Strings) -> Vec<(&'static str, &'static str)> {
             terminal_block_running,
             terminal_block_unknown,
             terminal_block_exit,
-            terminal_block_copy,
+            terminal_block_details,
+            terminal_block_copy_command,
+            terminal_block_copy_output,
+            terminal_block_copy_output_retained,
+            terminal_block_copy_both,
+            terminal_block_copy_both_retained,
+            terminal_block_omitted,
             terminal_block_rerun,
+            terminal_rerun_running,
+            terminal_rerun_empty,
+            terminal_rerun_gone,
+            terminal_rerun_not_live,
+            terminal_duration_unknown,
+            terminal_blocks_empty,
+            terminal_blocks_cause_query,
+            terminal_blocks_cause_filter,
+            terminal_blocks_cause_both,
+            terminal_blocks_clear,
             terminal_search,
             terminal_search_empty,
             terminal_search_invalid,
@@ -56808,6 +56826,824 @@ async fn the_blocks_keyboard_mode_consumes_every_key_until_escape(cx: &mut TestA
         sent_bytes(&pane, cx),
         before,
         "and even that Escape is not the shell's"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The command blocks panel (T4, ADR-7/ADR-8)
+// ---------------------------------------------------------------------------
+
+/// The marker bytes of one command: input, output and - unless `end` is empty - the
+/// end marker. An empty `end` leaves the command running.
+fn block_bytes(command: &str, output: &str, end: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend(osc_bytes("133;B"));
+    bytes.extend(command.as_bytes());
+    bytes.extend(osc_bytes("133;C"));
+    bytes.extend(b"\r\n");
+    bytes.extend(output.as_bytes());
+    bytes.extend(b"\r\n");
+    if !end.is_empty() {
+        bytes.extend(osc_bytes(end));
+    }
+    bytes
+}
+
+/// Feeds the marker bytes of several commands in one go.
+fn feed_blocks(
+    pane: &Entity<TerminalPane>,
+    cx: &mut VisualTestContext,
+    blocks: &[(&str, &str, &str)],
+) {
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Integrated, cx);
+            let mut bytes = Vec::new();
+            for (command, output, end) in blocks {
+                bytes.extend(block_bytes(command, output, end));
+            }
+            pane.feed_for_test(&bytes, cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn details_open_for(
+    pane: &Entity<TerminalPane>,
+    cx: &mut VisualTestContext,
+) -> Option<CommandBlockId> {
+    cx.update(|_window, app| pane.read(app).block_details_for_test())
+}
+
+fn blocks_part_of(
+    pane: &Entity<TerminalPane>,
+    cx: &mut VisualTestContext,
+) -> crate::app::terminal::BlocksPart {
+    cx.update(|_window, app| pane.read(app).blocks_part_for_test())
+}
+
+#[gpui::test]
+async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(&pane, cx, &[("echo hello", "hello", "133;D;0")]);
+    assert!(
+        cx.debug_bounds("terminal.block.1").is_some(),
+        "the finished command is a row"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.details.1").is_some(),
+        "the row carries a details entry"
+    );
+    assert_eq!(details_open_for(&pane, cx), None);
+
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    assert!(
+        details_open_for(&pane, cx).is_some(),
+        "the details entry opens the block"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.command").is_some(),
+        "the full command is drawn"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.output").is_some(),
+        "the retained output is drawn"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.status").is_some(),
+        "the status, exit and duration line is drawn"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.copy_command")
+            .is_some()
+            && cx
+                .debug_bounds("terminal.block.detail.copy_output")
+                .is_some()
+            && cx.debug_bounds("terminal.block.detail.copy_both").is_some()
+            && cx.debug_bounds("terminal.block.detail.rerun").is_some(),
+        "the three copy ranges and the rerun are the detail actions"
+    );
+
+    click(cx, "terminal.block.details.1");
+    assert_eq!(
+        details_open_for(&pane, cx),
+        None,
+        "the same entry closes the details again"
+    );
+}
+
+#[gpui::test]
+async fn copy_parts_put_exactly_their_range_on_the_clipboard(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(&pane, cx, &[("echo hello", "first\nsecond", "133;D;0")]);
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    let retained = cx.update(|_window, app| pane.read(app).command_blocks()[0].output.clone());
+
+    click(cx, "terminal.block.detail.copy_command");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned)),
+        Some("echo hello".to_owned()),
+        "copy command is exactly the command"
+    );
+    click(cx, "terminal.block.detail.copy_output");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned)),
+        Some(retained.clone()),
+        "copy output is exactly the retained output, nothing added or cut"
+    );
+    click(cx, "terminal.block.detail.copy_both");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned)),
+        Some(format!("echo hello\n{retained}")),
+        "copy both is the command, a newline and the retained output"
+    );
+}
+
+#[gpui::test]
+async fn truncated_output_is_marked_and_copied_as_retained(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    let long: Vec<String> = (0..300).map(|line| format!("out {line}")).collect();
+    feed_blocks(&pane, cx, &[("seq 300", &long.join("\r\n"), "133;D;0")]);
+    let block = cx.update(|_window, app| pane.read(app).command_blocks()[0].clone());
+    assert!(block.output_omitted, "a long output is cut and says so");
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.block.detail.omitted").is_some(),
+        "the omission note is drawn"
+    );
+
+    click(cx, "terminal.block.detail.copy_output");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned)),
+        Some(block.output.clone()),
+        "copy output is exactly the retained tail, nothing added"
+    );
+}
+
+#[gpui::test]
+async fn long_and_multi_line_commands_are_shown_whole_in_the_details(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    let long_command = format!("echo {}", "x".repeat(300));
+    feed_blocks(
+        &pane,
+        cx,
+        &[
+            (&long_command, "done", "133;D;0"),
+            ("", "no command", "133;D;1"),
+        ],
+    );
+    let blocks = cx.update(|_window, app| pane.read(app).command_blocks());
+    assert_eq!(blocks.len(), 2);
+    assert!(
+        blocks[0].command.len() > 200,
+        "the long command is recorded whole"
+    );
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.block.detail.command").is_some(),
+        "the details draw the command in full rather than truncated"
+    );
+    // The empty command's row falls back to its status text; its details still open.
+    click(cx, "terminal.block.details.1");
+    click(cx, "terminal.block.details.2");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.block.detail.rerun_reason")
+            .is_some(),
+        "a block without command text explains why rerun is not offered"
+    );
+    let before = sent_bytes(&pane, cx);
+    assert_eq!(before, Vec::<u8>::new(), "and nothing was written for it");
+}
+
+#[gpui::test]
+async fn every_filter_combines_with_the_search_query(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(
+        &pane,
+        cx,
+        &[
+            ("echo alpha", "alpha out", "133;D;0"),
+            ("echo beta", "beta out", "133;D;2"),
+            ("echo gamma", "gamma out", "133;D"),
+        ],
+    );
+    // A running command on top of the three finished ones.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&block_bytes("echo delta", "partial", ""), cx)
+        });
+    });
+    cx.run_until_parked();
+    let count =
+        |cx: &mut VisualTestContext| cx.update(|_window, app| pane.read(app).search_state().blocks);
+    assert_eq!(count(cx), 4, "all blocks are listed unfiltered");
+
+    for (selector, expect) in [
+        ("terminal.blocks.filter.running", 1),
+        ("terminal.blocks.filter.unknown", 1),
+        ("terminal.blocks.filter.failed", 1),
+        ("terminal.blocks.filter.zero", 1),
+        ("terminal.blocks.filter.all", 4),
+    ] {
+        click(cx, selector);
+        assert_eq!(count(cx), expect, "{selector}");
+    }
+
+    // The query narrows whichever filter is active, with the same switches.
+    click(cx, "terminal.search");
+    cx.simulate_input("beta");
+    cx.run_until_parked();
+    assert_eq!(count(cx), 1, "the query narrows the unfiltered list");
+    click(cx, "terminal.blocks.filter.failed");
+    assert_eq!(count(cx), 1, "the failed block matches the query");
+    click(cx, "terminal.blocks.filter.zero");
+    assert_eq!(
+        count(cx),
+        0,
+        "the zero-exit filter keeps nothing under the query"
+    );
+    assert!(
+        cx.debug_bounds("terminal.blocks.empty").is_some(),
+        "the empty state is drawn under the combined conditions"
+    );
+}
+
+#[gpui::test]
+async fn the_empty_state_names_its_cause_and_clears_it(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(&pane, cx, &[("echo alpha", "alpha out", "133;D;0")]);
+
+    click(cx, "terminal.blocks.filter.failed");
+    assert!(
+        cx.debug_bounds("terminal.blocks.empty").is_some(),
+        "a filter with no match shows the empty state"
+    );
+    assert!(
+        cx.debug_bounds("terminal.blocks.clear").is_some(),
+        "with the action that drops the conditions"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().blocks),
+        0,
+        "the filter keeps the one recorded block out"
+    );
+    click(cx, "terminal.blocks.clear");
+    cx.run_until_parked();
+    // Debug bounds accumulate over frames, so neither the empty state leaving nor the
+    // rows returning can be read back from them; the listed count is the honest
+    // witness, and the rows' drawing is covered by the row tests.
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().blocks),
+        1,
+        "clearing the conditions lists the blocks again"
+    );
+}
+
+#[gpui::test]
+async fn an_invalid_regex_shows_its_reason_instead_of_an_empty_list(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    // The broken expression is typed before the first block arrives, so no frame ever
+    // paints a row: debug bounds accumulate, and an absence they report is only honest
+    // for what was never drawn.
+    click(cx, "terminal.search");
+    cx.simulate_keystrokes("alt-r");
+    cx.simulate_input("need(le");
+    cx.run_until_parked();
+    feed_blocks(&pane, cx, &[("echo alpha", "alpha out", "133;D;0")]);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.blocks.error").is_some(),
+        "the expression's own reason is drawn in the block list too"
+    );
+    assert!(
+        cx.debug_bounds("terminal.blocks.empty").is_none(),
+        "a broken pattern is never drawn as an empty result"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.1").is_none(),
+        "and no rows pretend to be the answer"
+    );
+}
+
+#[gpui::test]
+async fn a_failed_integration_and_the_classic_mode_draw_no_block_rows(cx: &mut TestAppContext) {
+    // The frame's debug bounds accumulate, so absence is only honest for what was
+    // never drawn: both panes here fail or stay classic before the first frame.
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Integrated, cx);
+            let mut bytes = block_bytes("echo alpha", "alpha out", "133;D;0");
+            bytes.extend(block_bytes("echo beta", "out", "133;D;notanumber"));
+            pane.feed_for_test(&bytes, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).integration_failed_for_test()),
+        "the unreadable exit field breaks the integration"
+    );
+    assert!(
+        !cx.update(|_window, app| pane.read(app).shows_blocks_for_test()),
+        "and the block panel leaves the screen"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.1").is_none(),
+        "a failed integration never draws a row"
+    );
+    assert!(
+        cx.debug_bounds("terminal.blocks.header").is_none(),
+        "and no header either"
+    );
+
+    // Classic mode with a working integration draws no rows either, while the blocks
+    // themselves stay recorded.
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Classic, cx);
+            pane.feed_for_test(&block_bytes("echo alpha", "alpha out", "133;D;0"), cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| pane.read(app).integration_failed_for_test()),
+        "the integration itself is fine here"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.1").is_none(),
+        "classic mode draws no block rows"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).command_block_count_for_test()),
+        1,
+        "the block itself is still recorded"
+    );
+}
+
+#[gpui::test]
+async fn a_mouse_rerun_writes_the_command_once_to_its_own_pane(cx: &mut TestAppContext) {
+    // Wide enough that each half-width pane still fits the details' action row on one
+    // line: a narrower pane wraps it under the panel's height cap, where the scroll
+    // reaches it - the keyboard path covers that reach, the mouse path is what this
+    // test isolates.
+    let (first, second, cx) = two_panes(cx);
+    cx.simulate_resize(size(px(1920.0), px(900.0)));
+    cx.update(|window, app| window.focus(first.read(app).focus_handle()));
+    cx.run_until_parked();
+    feed_blocks(&first, cx, &[("echo hi", "hi", "133;D;0")]);
+    redraw(cx);
+    let pane = first.clone();
+    let original = cx.update(|_window, app| pane.read(app).command_blocks()[0].clone());
+
+    click(cx, "terminal.block.details.1");
+    redraw(cx);
+    assert!(
+        details_open_for(&pane, cx).is_some(),
+        "the details entry opened the block"
+    );
+    assert!(
+        cx.debug_bounds("terminal.block.detail.rerun").is_some(),
+        "the rerun action is drawn in the open details"
+    );
+    click(cx, "terminal.block.detail.rerun");
+    cx.run_until_parked();
+    let expect = {
+        let mut bytes = encode_paste("echo hi", TermMode::empty());
+        bytes.push(b'\r');
+        bytes
+    };
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        expect,
+        "a plain single line is written once, with exactly one carriage return"
+    );
+    assert_eq!(
+        sent_bytes(&second, cx),
+        Vec::<u8>::new(),
+        "the sibling pane receives nothing"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).command_blocks()[0].clone()),
+        original,
+        "the original block is unchanged"
+    );
+}
+
+#[gpui::test]
+async fn a_keyboard_rerun_writes_the_command_exactly_once(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    feed_blocks(&pane, cx, &[("echo key", "key out", "133;D;0")]);
+    redraw(cx);
+    let (_, _, blocks_key, _, _) = interface_keys();
+
+    // Enter the panel, walk filters → rows, open the details, walk to the rerun
+    // action and press Enter once.
+    cx.simulate_keystrokes(blocks_key);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "the focus chord enters the panel"
+    );
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Filters
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Rows
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        details_open_for(&pane, cx).is_some(),
+        "Enter opens the row's details"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(0),
+        "Tab reaches the detail actions"
+    );
+    // Copy command, copy output, copy both, rerun: three steps forward.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(3)
+    );
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let once = sent_bytes(&pane, cx);
+    assert_eq!(
+        once.len(),
+        before.len() + "echo key".len() + 1,
+        "the command is written once"
+    );
+
+    // A held Enter does not activate again.
+    held_key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        once,
+        "a held Enter is ignored rather than repeating the write"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).command_blocks().len()),
+        1,
+        "no new block is invented by the write itself"
+    );
+}
+
+#[gpui::test]
+async fn rerun_reasons_cover_running_empty_and_a_session_that_cannot_take_input(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(
+        &pane,
+        cx,
+        &[("echo done", "done", "133;D;0"), ("", "nothing", "133;D;0")],
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&block_bytes("echo running", "part", ""), cx)
+        });
+    });
+    cx.run_until_parked();
+    let strings = Locale::English.strings();
+    let reason_of =
+        |pane: &Entity<TerminalPane>, cx: &mut VisualTestContext, id: CommandBlockId| {
+            cx.update(|_window, app| pane.read(app).rerun_block_reason(id).map(str::to_owned))
+        };
+    let blocks = cx.update(|_window, app| pane.read(app).command_blocks());
+    let (ready, empty, running) = (blocks[0].id, blocks[1].id, blocks[2].id);
+    assert_eq!(
+        reason_of(&pane, cx, ready),
+        None,
+        "a finished command can run again"
+    );
+    assert_eq!(
+        reason_of(&pane, cx, running).as_deref(),
+        Some(strings.terminal_rerun_running)
+    );
+    assert_eq!(
+        reason_of(&pane, cx, empty).as_deref(),
+        Some(strings.terminal_rerun_empty)
+    );
+    // The running block's rerun writes nothing either.
+    let before = sent_bytes(&pane, cx);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.rerun_block(running, cx)));
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "a running block is never written"
+    );
+
+    // A session that cannot take input states that reason whatever the block says.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.close(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).state().accepts_input()),
+        "the closed pane takes no input"
+    );
+    assert_eq!(
+        reason_of(&pane, cx, ready).as_deref(),
+        Some(strings.terminal_rerun_not_live),
+        "the session's own state is the reason now"
+    );
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.rerun_block(ready, cx)));
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "and a rerun against it writes nothing"
+    );
+}
+
+#[gpui::test]
+async fn a_refused_rerun_write_shows_no_success_and_a_multi_line_rerun_waits(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(&pane, cx, &[("echo hi", "hi", "133;D;0")]);
+    // A refused write delivers nothing and reports nothing: the one write the
+    // rerun makes is exactly the one rejection the budget holds back.
+    cx.update(|_window, app| pane.update(app, |pane, _cx| pane.reject_next_writes_for_test(1)));
+    let id = cx.update(|_window, app| pane.read(app).command_blocks()[0].id);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.rerun_block(id, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        Vec::<u8>::new(),
+        "a refused write delivers nothing"
+    );
+    assert!(
+        !cx.update(|_window, app| pane.read(app).awaits_paste_confirmation()),
+        "a plain command never waits for a confirmation"
+    );
+
+    // A command with a control character waits for the paste confirmation instead,
+    // and cancelling writes nothing.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let mut bytes = osc_bytes("133;E;echo one\\x0aecho two");
+            bytes.extend(osc_bytes("133;C"));
+            bytes.extend(b"\r\nout\r\n");
+            bytes.extend(osc_bytes("133;D;0"));
+            pane.feed_for_test(&bytes, cx);
+        });
+    });
+    cx.run_until_parked();
+    let blocks = cx.update(|_window, app| pane.read(app).command_blocks());
+    let multi = blocks[1].id;
+    assert!(
+        blocks[1].command.contains('\n'),
+        "the escaped marker decodes to a real multi-line command"
+    );
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.rerun_block(multi, cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).awaits_paste_confirmation()),
+        "a multi-line command waits for the confirmation"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).pending_paste_runs()),
+        "as a command that runs once confirmed"
+    );
+    let before = sent_bytes(&pane, cx);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.cancel_paste(cx)));
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "cancelling writes nothing at all"
+    );
+
+    // Confirming writes the command once, with one carriage return at the end.
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.rerun_block(multi, cx)));
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.confirm_paste(cx);
+        })
+    });
+    let sent = sent_bytes(&pane, cx);
+    let expect = {
+        let mut bytes = encode_paste("echo one\necho two", TermMode::empty());
+        bytes.push(b'\r');
+        bytes
+    };
+    assert_eq!(
+        sent, expect,
+        "confirming writes the whole command once, submitted by one carriage return"
+    );
+}
+
+#[gpui::test]
+async fn the_blocks_keyboard_walk_reaches_every_layer_and_escape_steps_back(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    feed_blocks(
+        &pane,
+        cx,
+        &[
+            ("echo one", "one", "133;D;0"),
+            ("echo two", "two", "133;D;0"),
+            ("echo three", "three", "133;D;2"),
+        ],
+    );
+    redraw(cx);
+    let (_, _, blocks_key, _, _) = interface_keys();
+    let before = sent_bytes(&pane, cx);
+
+    cx.simulate_keystrokes(blocks_key);
+    cx.run_until_parked();
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Filters
+    );
+    // The filters apply while the arrows walk them.
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().blocks),
+        1,
+        "the failed filter is applied by walking onto it"
+    );
+    cx.simulate_keystrokes("left");
+    cx.simulate_keystrokes("left");
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().blocks),
+        3,
+        "and back to all"
+    );
+
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Rows
+    );
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).block_row_for_test()),
+        1,
+        "the arrows select rows"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).block_row_for_test()),
+        0
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(details_open_for(&pane, cx).is_some());
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Detail(0)
+    );
+    // Enter on copy command copies the command exactly.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy_for_test().map(str::to_owned)),
+        Some("echo one".to_owned()),
+        "Enter on copy command copies exactly the command"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "the whole walk writes nothing to the shell"
+    );
+
+    // Escape steps back one layer at a time: actions → rows → close details → grid.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        blocks_part_of(&pane, cx),
+        crate::app::terminal::BlocksPart::Rows
+    );
+    assert!(
+        details_open_for(&pane, cx).is_some(),
+        "the details are still open"
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        details_open_for(&pane, cx),
+        None,
+        "the next Escape closes the details"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "still in the panel"
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(
+        !cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "the last Escape hands the keyboard back to the grid"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "and nothing ever reached the shell"
+    );
+}
+
+#[gpui::test]
+async fn the_find_bar_walks_on_into_the_blocks_panel(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    feed_blocks(&pane, cx, &[("echo one", "one", "133;D;0")]);
+    click(cx, "terminal.search");
+    cx.run_until_parked();
+    // Walk the bar's parts to the close control: query → prev → next → case → regex
+    // → close (no clear without a query).
+    for _ in 0..5 {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "Tab past the close control enters the blocks panel"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "and Escape returns the keys to the pane"
+    );
+}
+
+#[gpui::test]
+async fn a_thousand_blocks_build_only_the_visible_rows_and_cache_the_id_list(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Integrated, cx);
+            let mut bytes = Vec::new();
+            for index in 0..1000 {
+                bytes.extend(block_bytes(&format!("true {index}"), "ok", "133;D;0"));
+            }
+            pane.feed_for_test(&bytes, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let count = cx.update(|_window, app| pane.read(app).search_state().blocks);
+    assert!(count > 100, "the blocks are recorded: {count}");
+
+    // One frame builds a viewport's worth of rows, not the list.
+    cx.update(|_window, app| pane.read(app).take_block_rows_built_for_test());
+    redraw(cx);
+    let built = cx.update(|_window, app| pane.read(app).take_block_rows_built_for_test());
+    assert!(
+        built > 0 && built < 60,
+        "one frame builds the visible rows only, not {count}: {built}"
+    );
+
+    // Output that does not touch the blocks leaves the id list cached.
+    let searches = cx.update(|_window, app| pane.read(app).listed_ids_searches_for_test());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(b"plain output\r\n", cx))
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).listed_ids_searches_for_test()),
+        searches,
+        "an unchanged key never rebuilds the id list"
+    );
+
+    // A filter change is a new key and rebuilds exactly that.
+    click(cx, "terminal.blocks.filter.failed");
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).listed_ids_searches_for_test()) > searches,
+        "a changed key rebuilds the list once"
     );
 }
 
