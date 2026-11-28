@@ -3817,6 +3817,17 @@ impl TerminalPane {
     /// the end of the row is the text's end; a line outside the grid has no text.
     fn history_byte_column(&self, line: i32, column: usize) -> usize {
         let offsets = self.core.line_cell_offsets(line);
+        // A selection that starts on the trailing spacer of a wide character still
+        // holds that character: alacritty grows the selection text onto it, so the
+        // byte column is the character's own start. The spacer's empty range sits
+        // past the character's bytes, and so do the empty ranges of tab-fill
+        // blanks — those stand for no character and must not move back, which is
+        // why only a real spacer steps a column.
+        let column = if column > 0 && self.core.wide_char_spacer_at(line, column) {
+            column - 1
+        } else {
+            column
+        };
         if let Some(range) = offsets.get(column) {
             range.start
         } else {

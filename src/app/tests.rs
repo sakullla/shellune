@@ -3966,6 +3966,43 @@ async fn a_selection_past_a_tab_marks_the_hit_it_is_on(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+async fn a_selection_on_a_wide_characters_right_half_marks_its_own_hit(cx: &mut TestAppContext) {
+    // The selection starts on the trailing spacer of the first 中. Alacritty grows
+    // the selection text onto the character, so the seeded query is that character —
+    // and the hit the selection is on has to be the current one. The spacer owns no
+    // bytes of its own; mapping it past the character's bytes would land on the
+    // second 中 instead.
+    let (pane, cx) = pane_with("中 中\r\n", cx);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.select_for_test((0, 1), (0, 1), cx)));
+    cx.run_until_parked();
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    let state = search_state_of(&pane, cx);
+    assert_eq!(
+        state.query, "中",
+        "the spacer's wide character is the query"
+    );
+    assert_eq!(
+        state.note,
+        SearchNote::Position {
+            position: 1,
+            total: 2
+        },
+        "the hit the selection is on is the current match: {state:?}"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 2,
+            total: 2
+        },
+        "and the other wide character is only a step away"
+    );
+}
+
+#[gpui::test]
 async fn hits_after_a_tab_paint_the_cells_their_bytes_are_in(cx: &mut TestAppContext) {
     let (pane, cx) = pane_with("x\tab ab\r\n", cx);
     click(cx, "terminal.search");

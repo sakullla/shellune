@@ -2774,6 +2774,28 @@ impl TerminalCore {
         offsets
     }
 
+    /// Whether the cell at `column` of `line` is the trailing spacer of a wide
+    /// character.
+    ///
+    /// [`line_cell_offsets`](Self::line_cell_offsets) gives such a column the same
+    /// empty range as a tab-fill blank, but the two are not interchangeable: a
+    /// selection starting on the spacer still holds the wide character (alacritty
+    /// grows the selection text onto it), while a blank stands for no character at
+    /// all. Callers mapping a selected column to a byte offset need this to tell
+    /// them apart.
+    #[must_use]
+    pub fn wide_char_spacer_at(&self, line: i32, column: usize) -> bool {
+        let grid = self.term.grid();
+        if !(grid.topmost_line().0..=grid.bottommost_line().0).contains(&line)
+            || column >= grid.columns()
+        {
+            return false;
+        }
+        grid[Line(line)][Column(column)]
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+    }
+
     /// Bytes of the search text of `line` through `column`, as alacritty writes it.
     fn prefix_text_len(&self, line: Line, column: usize) -> usize {
         self.term
@@ -6254,6 +6276,25 @@ mod tests {
         assert_offsets_cover(&terminal, 2);
         let (_, offsets, hits) = offsets_and_hits(&terminal, 2, "中");
         assert_eq!(cell_at(&offsets, hits[0]), Some(0));
+    }
+
+    #[test]
+    fn only_a_wide_characters_trailing_spacer_is_a_spacer() {
+        let mut terminal = TerminalCore::new(20, 3, 10);
+        terminal.feed("中x\tb".as_bytes());
+        assert!(terminal.wide_char_spacer_at(0, 1), "the right half of 中");
+        assert!(
+            !terminal.wide_char_spacer_at(0, 0),
+            "the wide character itself"
+        );
+        assert!(!terminal.wide_char_spacer_at(0, 3), "the tab cell");
+        assert!(
+            !(4..8).any(|column| terminal.wide_char_spacer_at(0, column)),
+            "tab-fill blanks are empty in the offsets too, but are no spacers"
+        );
+        assert!(!terminal.wide_char_spacer_at(0, 19), "the row's end");
+        assert!(!terminal.wide_char_spacer_at(0, 20), "outside the grid");
+        assert!(!terminal.wide_char_spacer_at(3, 1), "outside the lines");
     }
 
     #[test]
