@@ -3581,6 +3581,55 @@ async fn the_paste_confirmation_is_a_dialog_over_the_terminal_and_writes_nothing
 }
 
 #[gpui::test]
+async fn closing_a_session_cancels_its_waiting_paste_and_confirms_nothing(cx: &mut TestAppContext) {
+    // A paste that is still waiting for its answer when the session closes must die
+    // with the session: the dialog leaves, the flag the window reads is cleared, and
+    // no late answer can write into the closed pane (R7).
+    let dir = TempDir::new("paste-close");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(session).cloned())
+        .expect("the session has a terminal");
+    let before = cx.update(|_w, app| pane.read(app).sent().to_vec());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.stage_paste("echo one\necho two\n", cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_w, app| view.read(app).paste_prompt_open_for_test(app)),
+        "the multi-line paste is waiting for its answer"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.close_session(session, cx));
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !cx.update(|_w, app| view.read(app).paste_prompt_open_for_test(app)),
+        "the close ends the question instead of leaving a dialog that writes nowhere"
+    );
+    assert!(
+        cx.update(|_w, app| pane.read(app).pending_paste_text().is_none()),
+        "the pane itself no longer holds the paste"
+    );
+    assert!(
+        !cx.update(|_w, app| { pane.update(app, |pane, cx| pane.confirm_paste(cx)) }),
+        "confirming after the close finds nothing to write"
+    );
+    assert_eq!(
+        cx.update(|_w, app| pane.read(app).sent().to_vec()),
+        before,
+        "no answer reaches the closed session"
+    );
+}
+
+#[gpui::test]
 async fn answering_a_paste_over_the_manager_gives_the_keyboard_back_to_it(cx: &mut TestAppContext) {
     let dir = TempDir::new("paste-manager-focus");
     seed(
@@ -11537,6 +11586,54 @@ async fn leaving_the_application_closes_every_session(cx: &mut TestAppContext) {
             session_state(cx, &view, id),
             Some(SessionState::Closed),
             "every session is closed when the application leaves"
+        );
+    }
+}
+#[gpui::test]
+async fn closing_everything_twice_changes_nothing_the_second_time(cx: &mut TestAppContext) {
+    // The window close runs close_all_sessions, and the window-closed callback runs it
+    // again; a close that is asked twice must end each session exactly once (R7).
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let Some(first) = start_local_session(cx, &view) else {
+        return;
+    };
+    let Some(second) = start_local_session(cx, &view) else {
+        return;
+    };
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.close_all_sessions(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).open_sessions())
+            .is_empty()
+    );
+
+    // The second pass - and a direct close of a session that is already gone - are
+    // no-ops: nothing is closed again, panicked or resurrected, and no other state
+    // moves.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.close_all_sessions(cx);
+            view.close_session(first, cx);
+            view.close_session(second, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).open_sessions())
+            .is_empty(),
+        "a repeated close opens nothing and closes nothing twice"
+    );
+    for id in [first, second] {
+        assert_eq!(
+            session_state(cx, &view, id),
+            Some(SessionState::Closed),
+            "the session stays closed, exactly once ended"
         );
     }
 }

@@ -1564,6 +1564,11 @@ impl TerminalPane {
     /// the moment the pane is dropped - a tab that disappears with the reason still
     /// inside it says nothing to anyone (R21).
     pub fn close(&mut self, cx: &mut Context<Self>) -> Option<SerialClose> {
+        // A paste or saved command still waiting for an answer goes with the source:
+        // the flag the window's dialog reads is cleared here, so a confirm after the
+        // close finds nothing to write and cannot send bytes into a closed session
+        // (R7). The answer the user never gave is not an answer.
+        self.set_pending_paste(None);
         // The log is written to the end of what arrived before the source goes (R3).
         drop(self.log.take());
         // Image textures live in the window's atlas, not in the pane: they are let
@@ -2451,13 +2456,19 @@ impl TerminalPane {
                 self.state.accepts_input()
             }
             SourceEvent::Exited(report) => {
+                // A paste still waiting for its answer can never be written now:
+                // confirming it would send bytes to a process that is gone, so the
+                // question ends with the session that asked it (R7).
+                self.set_pending_paste(None);
                 self.state = PaneState::Exited { report };
                 false
             }
             SourceEvent::Lost(reason) => {
                 // The session did start; what failed is reading it. Saying it "could
                 // not be started" would send the user to fix a launch that worked, so
-                // the pane states the loss as a loss (R17).
+                // the pane states the loss as a loss (R17). The waiting paste ends
+                // with it for the same reason as at the exit above.
+                self.set_pending_paste(None);
                 self.state = PaneState::Lost(self.origin.lost_failure(reason));
                 false
             }
