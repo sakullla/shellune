@@ -255,18 +255,19 @@ pub fn monospace_family() -> &'static str {
     }
 }
 
-/// What a serial line left behind when its pane stopped driving it (R21).
+/// What a close left behind, said where a person can still read it (R7, R21).
 ///
-/// A serial close is the one close whose result a person has to read: the driver may
-/// still hold the port, and frames the user typed may never have left the queue. The
-/// pane keeps the sentence on its strip, and the window shows the same words when the
-/// pane is dropped in the same breath - a tab that disappears with the reason inside it
-/// tells nobody anything.
+/// The closes whose result a person has to read share one shape: a serial driver
+/// may still hold its port, a local shell's tree or threads may not have ended,
+/// a connection worker may never have confirmed its goodbye. The pane keeps the
+/// sentence on its own surface for as long as it is drawn, and the window shows
+/// the same words when the pane is dropped in the same breath - a tab that
+/// disappears with the reason inside it tells nobody anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SerialClose {
-    /// The device the sentence is about.
-    pub device: String,
-    /// What remained: a port still held, or frames that were never sent.
+pub struct CloseNotice {
+    /// What the sentence is about: the serial device, the shell, the server.
+    pub target: String,
+    /// What remained.
     pub note: String,
 }
 
@@ -501,11 +502,11 @@ impl PaneSource {
 
     /// Closes the source and returns what the close could not do (R7).
     ///
-    /// Only the local session keeps such notes: it is the one transport whose close
-    /// can fail to end what it owns - a shell outside its kill-on-close job, a
-    /// process group that was not the shell's own, a thread that outlived its
-    /// timeout. The remote transports close through their own state machines, and
-    /// the serial line reports its remainder through `CloseReport` instead.
+    /// The local session keeps such notes for what it owns: a shell outside its
+    /// kill-on-close job, a process of its session that refused the signal, a
+    /// thread that outlived its timeout. The remote transports keep theirs for
+    /// the goodbye they could not confirm. The serial line reports its remainder
+    /// through `CloseReport` instead.
     fn close(&mut self) -> Vec<String> {
         match self {
             Self::Local(session) => {
@@ -514,11 +515,11 @@ impl PaneSource {
             }
             Self::Remote(session) => {
                 session.close();
-                Vec::new()
+                session.close_notes().to_vec()
             }
             Self::Chain(session) => {
                 session.close();
-                Vec::new()
+                session.close_notes().to_vec()
             }
             // A serial port is released through `SerialLink::close`, which reports what
             // the close achieved: the pane states a port it could not release instead of
@@ -1593,11 +1594,11 @@ impl TerminalPane {
     /// The last screen stays on display: dropping the grid on close would hide what
     /// was on it, and the pane reports that it is no longer live either way.
     ///
-    /// What a serial close left behind is returned as well as kept: the note belongs on
+    /// What the close left behind is returned as well as kept: the note belongs on
     /// the pane for as long as it is drawn, and the window needs the same sentence for
     /// the moment the pane is dropped - a tab that disappears with the reason still
-    /// inside it says nothing to anyone (R21).
-    pub fn close(&mut self, cx: &mut Context<Self>) -> Option<SerialClose> {
+    /// inside it says nothing to anyone (R7, R21).
+    pub fn close(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
         // A paste or saved command still waiting for an answer goes with the source:
         // the flag the window's dialog reads is cleared here, so a confirm after the
         // close finds nothing to write and cannot send bytes into a closed session
@@ -1625,6 +1626,16 @@ impl TerminalPane {
         if self.state.accepts_input() {
             self.state = close_state(&self.origin, &notes);
         }
+        // What the close could not end is handed back even when the pane keeps
+        // drawing its own failure: the caller that drops the pane in the same
+        // breath takes every surface the sentence could have stayed on, so the
+        // window must be able to say it instead (R7).
+        if !notes.is_empty() {
+            closed = Some(CloseNotice {
+                target: self.origin.label().to_owned(),
+                note: notes.join("; "),
+            });
+        }
         cx.notify();
         closed
     }
@@ -1638,7 +1649,7 @@ impl TerminalPane {
     ///
     /// The pane stays exactly as it is - it still names the device and the failure - and
     /// the sentence about what remained is the one a close states.
-    pub fn release_serial(&mut self, cx: &mut Context<Self>) -> Option<SerialClose> {
+    pub fn release_serial(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
         let Some(PaneSource::Serial(link)) = self.source.as_mut() else {
             return None;
         };
@@ -1737,7 +1748,7 @@ impl TerminalPane {
     /// same port fail for a reason no one can see, or lose a frame the user typed with
     /// no word about it (R17, R21). An older note is replaced, because only one line is
     /// drawn and the newest fact about the line is the true one.
-    fn keep_close_note(&mut self, report: &CloseReport) -> Option<SerialClose> {
+    fn keep_close_note(&mut self, report: &CloseReport) -> Option<CloseNotice> {
         let note = report.note.as_ref()?;
         let held = self.locale.strings().serial_still_held;
         let sentence = if report.released {
@@ -1753,8 +1764,8 @@ impl TerminalPane {
             };
             serial.set_note_with_tone(Some(sentence.clone()), tone);
         }
-        Some(SerialClose {
-            device: self.serial.as_ref().map_or_else(
+        Some(CloseNotice {
+            target: self.serial.as_ref().map_or_else(
                 || self.origin.label().to_owned(),
                 |serial| serial.device().to_owned(),
             ),

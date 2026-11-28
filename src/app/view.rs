@@ -6726,7 +6726,7 @@ impl ShelluneView {
         // The pane has this moment left the tree, so a sentence kept inside it would
         // never be read again: a port the driver still holds, and frames that never left
         // the send queue, are said while there is still a window to say them in (R21).
-        self.raise_serial_close(closed, cx);
+        self.raise_close_notice(closed, cx);
         // The connection of this session ends with its terminal, so its file view goes
         // with it instead of keeping a path and a listing that nothing backs any more.
         self.end_files(id);
@@ -6994,21 +6994,23 @@ impl ShelluneView {
         for log in log_ends {
             self.report_log_end(log, cx);
         }
-        self.raise_serial_close(closed, cx);
+        self.raise_close_notice(closed, cx);
     }
 
-    /// Says what a serial close left behind, in the corner of the window (R21).
+    /// Says what a close left behind, in the corner of the window (R7, R21).
     ///
-    /// One outlet for the two ways a serial line stops: a tab that is closed, and a
-    /// session whose device went away but whose tab stays. The words are the ones the
-    /// pane's own strip keeps, so the two never disagree about what remained.
-    fn raise_serial_close(
+    /// One outlet for every close whose result a person has to read: a serial line
+    /// that stopped, a shell whose tree or threads did not end, a connection whose
+    /// worker never confirmed the goodbye. The words are the ones the pane's own
+    /// surface keeps, so the two never disagree about what remained - and a pane
+    /// that is dropped in the same breath still leaves its reason in the window.
+    fn raise_close_notice(
         &mut self,
-        closed: Option<crate::app::terminal::SerialClose>,
+        closed: Option<crate::app::terminal::CloseNotice>,
         cx: &mut Context<Self>,
     ) {
         if let Some(close) = closed {
-            self.toast(Tone::Warning, close.note, Some(close.device), cx);
+            self.toast(Tone::Warning, close.note, Some(close.target), cx);
         }
     }
     /// Closes one session: its process, its terminal and its tab (R7).
