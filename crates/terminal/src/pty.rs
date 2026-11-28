@@ -57,6 +57,15 @@ const EXIT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 /// a tighter bound would report that ordinary latency as a stuck thread.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The longest a close waits for a thread whose end is its own (R7).
+///
+/// The writer, the waiter and the master close have nothing to wait on once the
+/// process is dead and the channels are dropped: a healthy end is milliseconds.
+/// Two seconds is therefore already a stuck thread, not a busy one - and each
+/// thread waits inside a budget of its own, so one stall cannot eat the time
+/// another thread legitimately needs.
+const THREAD_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Why a shell could not be started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellLaunchError {
@@ -210,6 +219,15 @@ pub enum PtyEvent {
 /// by everything the shell starts afterwards, so closing the job's last handle ends
 /// the tree, however deep it is. The handle is kept for the session's lifetime and
 /// dropped exactly once, at the close.
+///
+/// One race is inherent to how the shell is spawned: `portable-pty` offers no
+/// suspended creation, so between the process starting and the assignment a few
+/// instructions of the shell run outside the job. A shell that managed to spawn a
+/// child inside those microseconds would leave that child uncovered. The window is
+/// the narrowest the available interface allows - the assignment happens before
+/// `spawn_command`'s caller regains control, microseconds after the first thread
+/// runs - and closing it entirely would need a spawn primitive the PTY library
+/// does not expose.
 #[cfg(windows)]
 mod tree {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -312,10 +330,15 @@ pub struct LocalSession {
     /// What was added to the shell's own environment, and what could not be.
     environment: ShellEnvironment,
     closed: bool,
-    /// The shell's process id, for the Unix process-group teardown. Windows covers
+    /// The shell's process id, for the Unix process-tree teardown. Windows covers
     /// the tree through the job below, which needs no pid after it is created.
     #[cfg(unix)]
     pid: Option<u32>,
+    /// Linux only: the shell's start time as `/proc` read it at the spawn. A pid
+    /// that still exists at the close but was born at a different time is a
+    /// recycled pid, and nothing may be signalled in the shell's name (R7).
+    #[cfg(target_os = "linux")]
+    shell_start: Option<u64>,
     /// Windows only: the kill-on-close job holding the shell's tree (R7).
     #[cfg(windows)]
     job: Option<tree::JobObject>,
@@ -455,6 +478,8 @@ impl LocalSession {
             closed: false,
             #[cfg(unix)]
             pid,
+            #[cfg(target_os = "linux")]
+            shell_start: pid.and_then(|pid| procfs::stat(pid).map(|(_, start)| start)),
             #[cfg(windows)]
             job,
             threads: vec![("writer", writer_thread), ("reader", reader_thread)],
@@ -599,18 +624,22 @@ impl LocalSession {
         // on Windows when the host was still tearing down, so it runs on a thread
         // of its own - and it starts before any join, so the slowest close in the
         // system runs alongside the faster ones instead of eating their time (R7).
-        // The waiter is joined next, because the shell's death is what lets a
-        // Windows console host end; then the writer and reader; the master drop
-        // is joined last inside the same bound. Whatever does not return in time
-        // is named in the close notes instead of hanging the window.
-        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        // Every thread then waits inside a budget of its own, because the waits
+        // are independent: a waiter that stalls must not eat the time the reader
+        // needs for the console host's slow death. The reader alone keeps the
+        // long bound - it is the one thread whose finishing line is the host's,
+        // not its own - while the others end or are named inside the short one.
         self.start_master_drop();
         if let Some(waiter) = self.waiter.take() {
-            self.join_one("waiter", waiter, deadline);
+            self.join_one("waiter", waiter, Instant::now() + THREAD_JOIN_TIMEOUT);
         }
-        self.join_threads(deadline);
+        self.join_threads();
         if let Some(dropper) = self.master_drop.take() {
-            self.join_one("master close", dropper, deadline);
+            self.join_one(
+                "master close",
+                dropper,
+                Instant::now() + THREAD_JOIN_TIMEOUT,
+            );
         }
     }
 
@@ -641,11 +670,12 @@ impl LocalSession {
     /// Ends the shell and everything it started, per platform (R7).
     ///
     /// Windows: the kill-on-close job ends the tree when its handle is dropped.
-    /// Unix: the shell was started as a session leader, so its process group is its
-    /// own and every child it started sits in it - but only if the recorded pid is
-    /// still that group's leader. A pid that is not, either because the shell left
-    /// or because it never led a group, is not signalled: signalling it could hit a
-    /// process this session never started, and the shell alone is killed instead.
+    /// Linux: the shell leads its own session, and job control can scatter its
+    /// children across process groups but never across the session, so the session
+    /// is enumerated in `/proc` and every member signalled. Other Unix: only the
+    /// shell's own process group is signalled, and the close says that jobs the
+    /// shell put in a group of their own may have survived - a visible limitation
+    /// rather than a silent one.
     /// Returns whether the teardown plausibly ended the shell itself, so the
     /// killer's failure underneath it is not read as a shell that may live on.
     fn end_process_tree(&mut self) -> bool {
@@ -655,37 +685,114 @@ impl LocalSession {
             drop(job);
             return true;
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(pid) = self.pid {
-            // SAFETY: signal numbers and pid arithmetic are the platform's own;
-            // no memory is touched.
-            unsafe {
-                let pid = pid as libc::pid_t;
-                let leader = libc::getpgid(pid);
-                if leader == pid {
-                    // Negative pid: the whole group, which the shell leads. The
-                    // leader check above is what keeps an unrelated process out
-                    // of this signal - a recycled pid would lead a group only by
-                    // the rarest accident, and it cannot be this process's own
-                    // group, because the shell was started in a new session.
-                    if libc::kill(-pid, libc::SIGKILL) != 0 {
-                        let error = std::io::Error::last_os_error();
-                        self.close_notes.push(format!(
-                            "the shell's process group refused the signal: {error}"
-                        ));
-                        return false;
-                    }
-                    return true;
-                } else if leader > 0 {
-                    self.close_notes.push(format!(
-                        "the shell (pid {pid}) is not its process group's leader (pgid {leader}); only the shell itself was killed"
-                    ));
-                }
-                // leader < 0: the process is already gone, and so is its group.
-                return leader < 0;
-            }
+            return self.end_linux_tree(pid);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if let Some(pid) = self.pid {
+            return self.end_unix_group(pid);
         }
         false
+    }
+
+    /// Ends the shell's whole session on Linux (R7).
+    ///
+    /// Every process the shell started carries the shell's pid as its session id,
+    /// because `setpgid` cannot cross session borders: job control scatters children
+    /// across process groups, never across sessions. The scan therefore covers the
+    /// background job a group signal would miss. Two evidences keep unrelated
+    /// processes out: the shell's own pid is only trusted while `/proc` still shows
+    /// the start time the spawn recorded, and a process can only be in this session
+    /// by descending from the shell - joining another session is impossible, and
+    /// leaving needs `setsid`, which a child that did so deliberately opted out of
+    /// the shell's lifetime with. The one residue is a shell reaped so long ago
+    /// that its pid was recycled as another session's leader; the waiter reaps the
+    /// shell inside this same close, so the window barely exists, and it is the
+    /// reason the scan is preferred over the signal only when the shell's identity
+    /// is confirmed.
+    #[cfg(target_os = "linux")]
+    fn end_linux_tree(&mut self, pid: u32) -> bool {
+        if let Some((_, start)) = procfs::stat(pid) {
+            if self.shell_start.is_some_and(|recorded| recorded != start) {
+                self.close_notes.push(format!(
+                    "the shell's pid {pid} was recycled while the session ran; nothing was signalled in its name"
+                ));
+                return false;
+            }
+        }
+        let Some(members) = procfs::session_members(pid) else {
+            self.close_notes.push(
+                "the process table could not be read; only the shell itself was killed".to_owned(),
+            );
+            return false;
+        };
+        let mut ended_shell = procfs::stat(pid).is_none();
+        for member in members {
+            // SAFETY: signal numbers and pid arithmetic are the platform's own;
+            // no memory is touched.
+            let failed = unsafe { libc::kill(member as libc::pid_t, libc::SIGKILL) != 0 };
+            if failed {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    self.close_notes.push(format!(
+                        "a process of the shell's session (pid {member}) refused the signal: {error}"
+                    ));
+                }
+            }
+            if member == pid {
+                ended_shell = !failed;
+            }
+        }
+        ended_shell
+    }
+
+    /// Ends the shell's process group on the Unixes without a readable process
+    /// tree (R7).
+    ///
+    /// The shell was started as a session leader, so its process group is its own
+    /// - but only the shell's own group is signalled: a job-control shell puts
+    /// every background job in a group of its own, and without a process tree to
+    /// enumerate those jobs are out of reach here. The close says so rather than
+    /// passing as a complete teardown. The group is signalled only if the recorded
+    /// pid still leads it: a pid that does not, either because the shell left or
+    /// because it never led a group, is not signalled, because signalling it could
+    /// hit a process this session never started.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn end_unix_group(&mut self, pid: u32) -> bool {
+        // SAFETY: signal numbers and pid arithmetic are the platform's own;
+        // no memory is touched.
+        unsafe {
+            let pid = pid as libc::pid_t;
+            let leader = libc::getpgid(pid);
+            if leader == pid {
+                // Negative pid: the whole group, which the shell leads. The
+                // leader check above is what keeps an unrelated process out
+                // of this signal - a recycled pid would lead a group only by
+                // the rarest accident, and it cannot be this process's own
+                // group, because the shell was started in a new session.
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    let error = std::io::Error::last_os_error();
+                    self.close_notes.push(format!(
+                        "the shell's process group refused the signal: {error}"
+                    ));
+                    return false;
+                }
+                self.close_notes.push(
+                    "only the shell's own process group was signalled: background jobs a job-control shell puts in a group of their own cannot be seen on this platform and may survive"
+                        .to_owned(),
+                );
+                return true;
+            } else if leader > 0 {
+                self.close_notes.push(format!(
+                    "the shell (pid {pid}) is not its process group's leader (pgid {leader}); only the shell itself was killed"
+                ));
+            }
+            // leader < 0: the process is already gone, and so is its group. Its
+            // background jobs, if it had any, cannot be told apart from the rest
+            // of the system here either.
+            leader < 0
+        }
     }
 
     /// Waits for the session's own threads, bounded (R7).
@@ -695,9 +802,17 @@ impl LocalSession {
     /// not returned when the timeout ends is stuck inside the system. It is left
     /// detached rather than joined forever, and the close keeps the note that
     /// says the session did not come apart cleanly.
-    fn join_threads(&mut self, deadline: Instant) {
+    fn join_threads(&mut self) {
         for (name, handle) in std::mem::take(&mut self.threads) {
-            self.join_one(name, handle, deadline);
+            // The reader is the one thread whose end is not its own: it leaves its
+            // pipe when the console host dies, which a healthy Windows teardown
+            // takes about three seconds over. Everything else ends on its own.
+            let budget = if name == "reader" {
+                SHUTDOWN_JOIN_TIMEOUT
+            } else {
+                THREAD_JOIN_TIMEOUT
+            };
+            self.join_one(name, handle, Instant::now() + budget);
         }
     }
 
@@ -994,6 +1109,60 @@ fn spawn_waiter(
 fn is_already_gone(message: &str) -> bool {
     let lower = message.to_lowercase();
     lower.contains("no such process") || lower.contains("esrch")
+}
+
+/// The Linux view of who belongs to a shell, read out of `/proc` (R7).
+///
+/// A shell the PTY starts leads its own session, and job control is exactly the
+/// trouble: an interactive shell puts every background job in a process group of
+/// its own, so signalling the shell's group leaves those jobs alive. What job
+/// control never leaves is the session - `setpgid` cannot cross session borders -
+/// so every process the shell started, in whatever group, still carries the shell's
+/// pid as its session id. The teardown therefore enumerates the session instead of
+/// signalling one group.
+#[cfg(target_os = "linux")]
+mod procfs {
+    /// The session id and start time of one process, parsed out of `/proc/<pid>/stat`.
+    ///
+    /// The start time is the evidence against pid reuse: a pid that exists but was
+    /// born at a different time than the shell that was spawned is not the shell,
+    /// and nothing may be signalled on its behalf. Both numbers sit after the
+    /// parenthesised command name, which is the only field that may itself contain
+    /// spaces or parentheses - everything after the last closing parenthesis is
+    /// plain whitespace-separated fields, so the parse starts there.
+    pub fn stat(pid: u32) -> Option<(i64, u64)> {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = raw.rsplit_once(')')?.1;
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        // After the parenthesis the fields are state(3), ppid(4), pgrp(5),
+        // session(6) and so on; the start time is field 22, index 19 here.
+        let session = fields.get(3)?.parse().ok()?;
+        let starttime = fields.get(19)?.parse().ok()?;
+        Some((session, starttime))
+    }
+
+    /// Every pid whose session id is `sid`, the shell's own pid included.
+    ///
+    /// Unreadable entries are skipped: a process that exits during the scan, or one
+    /// the scan may not look at, cannot be a member this session started - the
+    /// shell's descendants run as the same user, so they are always readable.
+    pub fn session_members(sid: u32) -> Option<Vec<u32>> {
+        let mut members = Vec::new();
+        for entry in std::fs::read_dir("/proc").ok()? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            let Ok(pid) = text.parse::<u32>() else {
+                continue;
+            };
+            if let Some((session, _)) = stat(pid) {
+                if session == sid as i64 {
+                    members.push(pid);
+                }
+            }
+        }
+        Some(members)
+    }
 }
 
 /// Turns a spawn error into the reason the user needs.
@@ -1472,8 +1641,12 @@ mod tests {
             .expect("a system shell is available");
         let closed = Instant::now();
         session.close();
+        // Every thread waits inside a budget of its own, so the worst case is the
+        // sum, not one shared bound: waiter, writer and master close inside the
+        // short one each, the reader inside the long one.
+        let worst = SHUTDOWN_JOIN_TIMEOUT + THREAD_JOIN_TIMEOUT * 3 + Duration::from_secs(2);
         assert!(
-            closed.elapsed() < SHUTDOWN_JOIN_TIMEOUT + Duration::from_secs(2),
+            closed.elapsed() < worst,
             "the close itself is bounded, it took {:?}",
             closed.elapsed()
         );
@@ -1686,5 +1859,80 @@ mod tests {
             !alive(child_pid),
             "the shell's child outlived the close of the session that owned it"
         );
+    }
+
+    /// Linux: an interactive shell's background job sits in a process group of its
+    /// own - that is what job control is - so a group signal can never reach it.
+    /// The close enumerates the shell's session instead, which job control cannot
+    /// leave, and the job dies with the session that owned it (R7).
+    ///
+    /// The fixture is a bash with monitor mode explicitly enabled, which is the
+    /// job control an interactive shell runs with: the background `sleep` becomes
+    /// a process-group leader of its own, proven before the close, so a regression
+    /// to group signalling cannot pass this test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_ends_a_job_control_background_child_on_linux() {
+        let mut command = CommandBuilder::new("bash");
+        command.arg("-c");
+        command.arg("set -m; sleep 300 & echo CHILDPID:$!; wait");
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), "bash")
+            .expect("bash is available on Linux");
+        let child_pid = scan_for_pid(&mut session, "CHILDPID:", Duration::from_secs(10))
+            .expect("the shell reported its persistent child") as i32;
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        assert!(
+            alive(child_pid),
+            "the sleep job is running before the close"
+        );
+        // SAFETY: a bare pid query; no memory is touched.
+        let group = unsafe { libc::getpgid(child_pid) };
+        assert_eq!(
+            group, child_pid,
+            "monitor mode must put the job in a process group of its own, or this test proves nothing"
+        );
+
+        session.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(child_pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive(child_pid),
+            "a job-control background job outlived the close of the session that owned it"
+        );
+    }
+
+    /// Linux: the session scan kills by membership, so a process that is not in
+    /// the shell's session must still be there after the close - however similar
+    /// its lifetime looks (R7).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_leaves_an_unrelated_process_untouched_on_linux() {
+        let stranger = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("sleep is available on Linux");
+        let stranger_pid = stranger.id() as i32;
+        let (program, command) = idle_shell();
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+            .expect("a system shell is available");
+
+        session.close();
+
+        // SAFETY: a bare pid query; no memory is touched.
+        let alive = unsafe { libc::kill(stranger_pid, 0) == 0 };
+        assert!(
+            alive,
+            "a process the session never started died with its close"
+        );
+        // The child outlives the test either way: it is reaped or killed here so
+        // no sleep is left running.
+        // SAFETY: the pid is the one spawn returned a moment ago.
+        unsafe {
+            libc::kill(stranger_pid, libc::SIGKILL);
+        }
+        drop(stranger);
     }
 }
