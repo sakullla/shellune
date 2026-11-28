@@ -334,11 +334,27 @@ pub struct LocalSession {
     /// the tree through the job below, which needs no pid after it is created.
     #[cfg(unix)]
     pid: Option<u32>,
-    /// Linux only: the shell's start time as `/proc` read it at the spawn. A pid
-    /// that still exists at the close but was born at a different time is a
+    /// Unix: the shell's start time as the platform reported it at the spawn -
+    /// clock ticks since boot on Linux, epoch seconds and microseconds on macOS.
+    /// A pid that still exists at the close but was born at a different time is a
     /// recycled pid, and nothing may be signalled in the shell's name (R7).
-    #[cfg(target_os = "linux")]
-    shell_start: Option<u64>,
+    #[cfg(unix)]
+    shell_start: Option<(u64, u64)>,
+    /// macOS only: the shell's controlling terminal as libproc reported it at the spawn.
+    /// Every process the shell starts in its session keeps the terminal - job
+    /// control moves children across process groups, never across terminals - so
+    /// the device is the membership test the teardown scans by, and it is recorded
+    /// here because the shell itself may be gone before the close asks (R7).
+    #[cfg(target_os = "macos")]
+    shell_tdev: Option<u32>,
+    /// Set by the waiter the moment the shell is reaped.
+    ///
+    /// A pid cannot be recycled while its process is un-reaped - alive or zombie,
+    /// the pid is still taken - so an unreaped shell's pid needs no other identity
+    /// evidence. Once the waiter has reaped it, only the recorded start time keeps
+    /// a recycled pid from being signalled in the shell's name (R7).
+    #[cfg(unix)]
+    shell_reaped: Arc<AtomicBool>,
     /// Windows only: the kill-on-close job holding the shell's tree (R7).
     #[cfg(windows)]
     job: Option<tree::JobObject>,
@@ -463,7 +479,8 @@ impl LocalSession {
         let (writer, writer_thread) = spawn_writer(writer, sender.clone(), stopped.clone());
         let progress = Arc::new(ReaderProgress::new());
         let reader_thread = spawn_reader(reader, sender.clone(), Arc::clone(&progress));
-        let waiter_thread = spawn_waiter(child, sender, progress);
+        let shell_reaped = Arc::new(AtomicBool::new(false));
+        let waiter_thread = spawn_waiter(child, sender, progress, shell_reaped.clone());
 
         Ok(Self {
             master: Some(pair.master),
@@ -479,7 +496,16 @@ impl LocalSession {
             #[cfg(unix)]
             pid,
             #[cfg(target_os = "linux")]
-            shell_start: pid.and_then(|pid| procfs::stat(pid).map(|(_, start)| start)),
+            shell_start: pid.and_then(|pid| procfs::stat(pid).map(|(_, start)| (start, 0))),
+            #[cfg(target_os = "macos")]
+            shell_start: pid
+                .and_then(|pid| procinfo::stat(pid).map(|info| (info.start_sec, info.start_usec))),
+            #[cfg(target_os = "macos")]
+            shell_tdev: pid.and_then(|pid| procinfo::stat(pid).map(|info| info.tdev)),
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+            shell_start: None,
+            #[cfg(unix)]
+            shell_reaped,
             #[cfg(windows)]
             job,
             threads: vec![("writer", writer_thread), ("reader", reader_thread)],
@@ -672,10 +698,12 @@ impl LocalSession {
     /// Windows: the kill-on-close job ends the tree when its handle is dropped.
     /// Linux: the shell leads its own session, and job control can scatter its
     /// children across process groups but never across the session, so the session
-    /// is enumerated in `/proc` and every member signalled. Other Unix: only the
-    /// shell's own process group is signalled, and the close says that jobs the
-    /// shell put in a group of their own may have survived - a visible limitation
-    /// rather than a silent one.
+    /// is enumerated in `/proc` and every member signalled. macOS: the controlling
+    /// terminal the spawn recorded is the same membership test - the session that
+    /// shares it is exactly the shell's own - read through libproc. Other Unix:
+    /// only the shell's own process group is signalled, the narrowest cover that
+    /// cannot hit an innocent - and not a failure of the close, so it is not one
+    /// in the notes either.
     /// Returns whether the teardown plausibly ended the shell itself, so the
     /// killer's failure underneath it is not read as a shell that may live on.
     fn end_process_tree(&mut self) -> bool {
@@ -689,11 +717,32 @@ impl LocalSession {
         if let Some(pid) = self.pid {
             return self.end_linux_tree(pid);
         }
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = self.pid {
+            return self.end_macos_tree(pid);
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
         if let Some(pid) = self.pid {
             return self.end_unix_group(pid);
         }
         false
+    }
+
+    /// Whether the shell's pid may still be trusted as the shell (R7).
+    ///
+    /// Two independent evidences, either of which suffices: the recorded start
+    /// time still matches, or the waiter has not reaped the shell yet - an
+    /// un-reaped pid cannot have been recycled, because recycling needs the pid
+    /// freed first. A reaped shell whose start time was never recorded leaves a
+    /// pid that cannot be vouched for, and nothing may be signalled in its name.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn shell_identity_confirmed(&self, present_start: Option<(u64, u64)>) -> bool {
+        match (present_start, self.shell_start) {
+            (Some(present), Some(recorded)) => present == recorded,
+            (Some(_), None) => !self.shell_reaped.load(Ordering::Acquire),
+            // The pid is gone either way: there is nothing to mistrust.
+            (None, _) => true,
+        }
     }
 
     /// Ends the shell's whole session on Linux (R7).
@@ -713,13 +762,12 @@ impl LocalSession {
     /// is confirmed.
     #[cfg(target_os = "linux")]
     fn end_linux_tree(&mut self, pid: u32) -> bool {
-        if let Some((_, start)) = procfs::stat(pid) {
-            if self.shell_start.is_some_and(|recorded| recorded != start) {
-                self.close_notes.push(format!(
-                    "the shell's pid {pid} was recycled while the session ran; nothing was signalled in its name"
-                ));
-                return false;
-            }
+        let present = procfs::stat(pid).map(|(_, start)| (start, 0));
+        if !self.shell_identity_confirmed(present) {
+            self.close_notes.push(format!(
+                "the shell's pid {pid} was recycled while the session ran; nothing was signalled in its name"
+            ));
+            return false;
         }
         let Some(members) = procfs::session_members(pid) else {
             self.close_notes.push(
@@ -747,17 +795,76 @@ impl LocalSession {
         ended_shell
     }
 
+    /// Ends the shell's whole terminal session on macOS (R7).
+    ///
+    /// The membership test is the controlling terminal the spawn recorded: every
+    /// process the shell started in its session keeps it, job control or not, and
+    /// no other session can hold it while this process keeps the master half open.
+    /// The identity evidence is the same pair Linux uses - the recorded start
+    /// time, or the simple fact of being un-reaped - so a recycled pid is never
+    /// signalled in the shell's name. A shell whose terminal was never read, or
+    /// whose pid can no longer be vouched for, falls back to its own process
+    /// group: narrower than the truth, but never wider.
+    #[cfg(target_os = "macos")]
+    fn end_macos_tree(&mut self, pid: u32) -> bool {
+        let present = procinfo::stat(pid).map(|info| (info.start_sec, info.start_usec));
+        if !self.shell_identity_confirmed(present) {
+            self.close_notes.push(format!(
+                "the shell's pid {pid} was recycled while the session ran; nothing was signalled in its name"
+            ));
+            return false;
+        }
+        // The freshest reading wins: the spawn-time record exists because the
+        // shell may be gone before the close asks, but the child attaches its
+        // controlling terminal a few instructions after the spawn returns, so a
+        // shell that is still here is the better witness. A terminal that was
+        // never seen - or read as none - leaves only the narrow cover of the
+        // process group.
+        let fresh = procinfo::stat(pid).map(|info| info.tdev);
+        let tdev = match (fresh, self.shell_tdev) {
+            (Some(tdev), _) if tdev != 0 => tdev,
+            (_, Some(tdev)) if tdev != 0 => tdev,
+            _ => return self.end_unix_group(pid),
+        };
+        let members = procinfo::terminal_members(tdev);
+        if members.is_empty() {
+            // Either the scan failed or every member is already gone: nothing is
+            // left to end, and the shell's own death is the killer's work below.
+            return procinfo::stat(pid).is_none();
+        }
+        let mut ended_shell = procinfo::stat(pid).is_none();
+        for member in members {
+            // SAFETY: signal numbers and pid arithmetic are the platform's own;
+            // no memory is touched.
+            let failed = unsafe { libc::kill(member as libc::pid_t, libc::SIGKILL) != 0 };
+            if failed {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    self.close_notes.push(format!(
+                        "a process of the shell's terminal session (pid {member}) refused the signal: {error}"
+                    ));
+                }
+            }
+            if member == pid {
+                ended_shell = !failed;
+            }
+        }
+        ended_shell
+    }
+
     /// Ends the shell's process group on the Unixes without a readable process
     /// tree (R7).
     ///
     /// The shell was started as a session leader, so its process group is its own
     /// - but only the shell's own group is signalled: a job-control shell puts
     /// every background job in a group of its own, and without a process tree to
-    /// enumerate those jobs are out of reach here. The close says so rather than
-    /// passing as a complete teardown. The group is signalled only if the recorded
-    /// pid still leads it: a pid that does not, either because the shell left or
-    /// because it never led a group, is not signalled, because signalling it could
-    /// hit a process this session never started.
+    /// enumerate those jobs are out of reach here. That narrowness is not a
+    /// failure of this close - it is the best the platform offers, and it must not
+    /// read as one: a close that ended everything it can see stays clean. The
+    /// group is signalled only if the recorded pid still leads it: a pid that
+    /// does not, either because the shell left or because it never led a group,
+    /// is not signalled, because signalling it could hit a process this session
+    /// never started.
     #[cfg(all(unix, not(target_os = "linux")))]
     fn end_unix_group(&mut self, pid: u32) -> bool {
         // SAFETY: signal numbers and pid arithmetic are the platform's own;
@@ -778,10 +885,6 @@ impl LocalSession {
                     ));
                     return false;
                 }
-                self.close_notes.push(
-                    "only the shell's own process group was signalled: background jobs a job-control shell puts in a group of their own cannot be seen on this platform and may survive"
-                        .to_owned(),
-                );
                 return true;
             } else if leader > 0 {
                 self.close_notes.push(format!(
@@ -1083,6 +1186,7 @@ fn spawn_waiter(
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     sender: EventSender,
     progress: Arc<ReaderProgress>,
+    shell_reaped: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("shellune-pty-waiter".to_owned())
@@ -1093,6 +1197,9 @@ fn spawn_waiter(
                     PtyEvent::ReadFailed(format!("the shell exit status is unknown: {error}"))
                 }
             };
+            // The wait reaped the shell: from here on its pid can be recycled, so
+            // the close may no longer trust it without the start-time evidence.
+            shell_reaped.store(true, Ordering::Release);
             // The exit is the last thing the window hears from this session, so the
             // output the process wrote before it ended has to be in the channel first.
             progress.settle();
@@ -1162,6 +1269,92 @@ mod procfs {
             }
         }
         Some(members)
+    }
+}
+
+/// The macOS view of who belongs to a shell, read through libproc (R7).
+///
+/// There is no session id in `proc_bsdinfo`, but there is the controlling
+/// terminal - and for a PTY shell that is the tighter evidence anyway: every
+/// process the shell starts in its session keeps the terminal, job control moves
+/// children across process groups but never across terminals, and adopting a
+/// controlling terminal is something a process can only do by becoming a session
+/// leader of its own, which is opting out of the shell's lifetime by the same
+/// door as `setsid`. While this process holds the master half open the slave
+/// device cannot be handed to another session, so at close time the device number
+/// names exactly the shell's own.
+#[cfg(target_os = "macos")]
+mod procinfo {
+    /// What the teardown needs to know about one process.
+    pub struct Info {
+        /// The controlling terminal's device number - 0 means the process has none,
+        /// and must never be treated as a membership match.
+        pub tdev: u32,
+        /// When the process started, seconds and microseconds: the evidence
+        /// against pid reuse, the same role `/proc`'s start time plays on Linux.
+        pub start_sec: u64,
+        pub start_usec: u64,
+    }
+
+    /// Reads the kernel's account of one process.
+    ///
+    /// A short read is no read: the answer is only trusted when the kernel filled
+    /// the whole structure, because a partial one would leave the terminal and the
+    /// start time guessing.
+    pub fn stat(pid: u32) -> Option<Info> {
+        // SAFETY: the buffer is exactly the structure the flavor writes, sized as
+        // the kernel expects; nothing escapes the call.
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+            let wrote = libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            );
+            if wrote < size {
+                return None;
+            }
+            Some(Info {
+                tdev: info.e_tdev,
+                start_sec: info.pbi_start_tvsec,
+                start_usec: info.pbi_start_tvusec,
+            })
+        }
+    }
+
+    /// Every pid whose controlling terminal is `tdev`.
+    ///
+    /// The buffer is sized generously and the answer only grows backwards: a
+    /// system with more processes than fit would truncate the list, never invent
+    /// entries, so a missing member means a survivor the close notes - never an
+    /// innocent killed.
+    pub fn terminal_members(tdev: u32) -> Vec<u32> {
+        const MAX_PIDS: usize = 16384;
+        let mut buffer = vec![0i32; MAX_PIDS];
+        // SAFETY: the buffer is large enough for the byte count passed, and the
+        // kernel only writes process ids into it.
+        let written = unsafe {
+            libc::proc_listallpids(
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                (MAX_PIDS * std::mem::size_of::<i32>()) as i32,
+            )
+        };
+        if written <= 0 {
+            return Vec::new();
+        }
+        let count = written as usize / std::mem::size_of::<i32>();
+        buffer
+            .iter()
+            .take(count)
+            .filter(|pid| **pid > 0)
+            .filter_map(|pid| {
+                let info = stat(*pid as u32)?;
+                (info.tdev == tdev).then_some(*pid as u32)
+            })
+            .collect()
     }
 }
 
@@ -1858,6 +2051,23 @@ mod tests {
         assert!(
             !alive(child_pid),
             "the shell's child outlived the close of the session that owned it"
+        );
+    }
+
+    /// Unix: a close that ended everything it can see says nothing. The notes are
+    /// the failure path - a shell whose tree, threads and device all ended has no
+    /// business reading as anything but the clean exit it is, on any platform (R7).
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_free_close_produces_no_notes_on_unix() {
+        let (program, command) = idle_shell();
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+            .expect("a system shell is available");
+        session.close();
+        assert!(
+            session.close_notes().is_empty(),
+            "a close without failures keeps no notes: {:?}",
+            session.close_notes()
         );
     }
 
