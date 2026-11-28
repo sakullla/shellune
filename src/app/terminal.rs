@@ -9248,9 +9248,10 @@ impl Render for TerminalPane {
                 column.child(self.block_overlay(metrics, bar_height, cx))
             })
             .children(self.context_menu(window, cx))
-            .when(!focus_mode, |pane| {
-                pane.children(self.more_menu(window, cx))
-            });
+            // The tools menu is drawn in focus mode too: the keyboard shortcut opens
+            // it there, and a menu whose keys are answered must be the menu the user
+            // sees - an invisible owner would swallow every key it walks (ADR-5).
+            .children(self.more_menu(window, cx));
         theme::set_appearance(window_appearance);
         pane
     }

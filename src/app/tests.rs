@@ -56809,6 +56809,104 @@ async fn the_tools_menu_key_opens_a_keyboard_navigable_menu_in_a_real_session_la
     );
 }
 
+/// Escape unwinds the layers in their drawn order: the palette before a pane's menu,
+/// the menu before the banner underneath it, one key one layer (ADR-5, ADR-6).
+#[gpui::test]
+async fn escape_closes_the_palette_then_the_pane_menu_then_the_banner(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    lose_remote_session(&view, cx, id);
+    assert!(banner_shown(cx, &view, id));
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the ended terminal keeps its last screen");
+
+    // The palette is the window's topmost layer: Escape answers it first, and the
+    // banner underneath is not even touched.
+    cx.simulate_keystrokes(palette_keystroke());
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).palette_open()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).palette_open()),
+        "the first Escape closes the palette"
+    );
+    assert!(banner_shown(cx, &view, id), "and the banner under it stays");
+
+    // A pane menu is a layer over the banner: one Escape for the menu, one for the
+    // banner, neither skipped and neither spent on the other.
+    let (tools_key, ..) = interface_keys();
+    cx.simulate_keystrokes(tools_key);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the tools menu opens over the banner"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the next Escape closes the menu"
+    );
+    assert!(
+        banner_shown(cx, &view, id),
+        "and the banner underneath is still there: it is the lower layer"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !banner_shown(cx, &view, id),
+        "only the Escape after it closes the banner"
+    );
+}
+
+/// In focus mode the tools menu key opens a menu that is both on screen and on the
+/// keyboard: an owner the user cannot see would swallow every key it walks (ADR-5).
+#[gpui::test]
+async fn the_tools_menu_is_visible_and_walkable_in_focus_mode(cx: &mut TestAppContext) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a shell is on screen");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the shell has a terminal");
+    cx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).focus_mode()));
+
+    let (tools_key, ..) = interface_keys();
+    cx.simulate_keystrokes(tools_key);
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the tools menu opens in focus mode"
+    );
+    assert!(
+        cx.debug_bounds("terminal.more.menu").is_some(),
+        "and it is drawn: the owner of the keys is the menu the user sees"
+    );
+    let cursor = cx.update(|_window, app| pane.read(app).menu_cursor_for_test());
+    cx.simulate_keystrokes("down");
+    assert_ne!(
+        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        cursor,
+        "the arrows walk it, as in the regular layout"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "and Escape closes it"
+    );
+}
+
 #[gpui::test]
 async fn an_unavailable_interface_key_is_spent_instead_of_written_to_the_shell(
     cx: &mut TestAppContext,

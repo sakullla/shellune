@@ -16125,7 +16125,31 @@ impl ShelluneView {
         false
     }
 
+    /// Closes whatever floats above the page, one layer at a time, and says whether
+    /// anything was closed. The window's own layers answer first; the banner and the
+    /// toasts are the lowest layer of all, below even a pane's menu, so they live in
+    /// their own step (ADR-5, ADR-6).
     fn dismiss_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.dismiss_window_overlay(window, cx) || self.dismiss_notice_layer(window, cx)
+    }
+
+    /// The banner over an ended or reconnecting terminal and the toasts: the lowest
+    /// floating layer. A pane's menu or find bar answers Escape before these, because
+    /// they sit under everything the keyboard is walking (ADR-5, ADR-6).
+    fn dismiss_notice_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dismiss_active_banner(window, cx) {
+            return true;
+        }
+        if self.dismiss_latest_toast(cx) {
+            return true;
+        }
+        false
+    }
+
+    /// The window's own floating layers - the questions, the dialogs, the palette and
+    /// the menus - one layer at a time. The banner and the toasts are not here: they
+    /// are lower than a pane's overlay, which answers between these and them (ADR-5).
+    fn dismiss_window_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
         if self.closing_app && (self.transfers.any_active() || self.forwards.any_active()) {
@@ -16396,14 +16420,6 @@ impl ShelluneView {
             return true;
         }
         if self.is_security_keys_surface_visible() && self.security_close_detail(cx) {
-            return true;
-        }
-        // The banner over an ended or reconnecting terminal is the last thing Escape
-        // closes; it stays closed until its session states something else (ADR-6).
-        if self.dismiss_active_banner(window, cx) {
-            return true;
-        }
-        if self.dismiss_latest_toast(cx) {
             return true;
         }
         false
@@ -24618,9 +24634,16 @@ impl Render for ShelluneView {
                 // layer (ADR-5). The modal dialogs have already answered above and
                 // keep their priority either way. With nothing floating the key goes
                 // on to the program, untouched.
+                // The order is the layers' order: the window's modal and floating
+                // layers first, then the active pane's menu or find bar, and only
+                // then the banner and the toasts, which sit under everything else.
+                // Walking the window's layers whole would close a banner underneath
+                // a pane menu the key was meant for (ADR-5, ADR-6).
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && (this.dismiss_floating(window, cx) || this.dismiss_pane_overlay(window, cx))
+                    && (this.dismiss_window_overlay(window, cx)
+                        || this.dismiss_pane_overlay(window, cx)
+                        || this.dismiss_notice_layer(window, cx))
                 {
                     cx.stop_propagation();
                     return;
