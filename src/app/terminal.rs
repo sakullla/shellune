@@ -6618,15 +6618,21 @@ impl TerminalPane {
                     );
                     let selector = format!("serial.port.{index}");
                     row = row.child(
-                        components::compact_button("", components::Variant::Ghost, metrics)
-                            .h(metrics.hit_target())
-                            .px(metrics.scale(spacing::TIGHT))
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .tooltip(components::tooltip(SharedString::from(hint)))
-                            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                        components::compact_button(
+                            label.clone(),
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .tooltip(components::tooltip(SharedString::from(hint)))
+                        .on_click(cx.listener(
+                            move |_this, _event, _window, cx| {
                                 cx.emit(PaneRequest::SerialReconnect(Some(path.clone())));
-                            })),
+                            },
+                        )),
                     );
                 }
                 row
