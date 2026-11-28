@@ -209,6 +209,9 @@ impl Scenario {
                 (720.0, 480.0)
             }
             "home-narrow" => (860.0, 640.0),
+            // Narrower than the fitted picture, so the shot proves the toolbar
+            // stays inside the window instead of overflowing it.
+            "desktop-toolbar-narrow" => (720.0, 480.0),
             "files-split" => (1680.0, 940.0),
             _ => crate::app::DEFAULT_WINDOW_SIZE,
         };
@@ -865,6 +868,47 @@ fn show_desktop_rdp(
     // The zoom is one of the controls the shot is about, so it is off its default.
     if let Some(pane) = view.desktop_of(id).cloned() {
         pane.update(cx, |pane, cx| pane.zoom_in(cx));
+    }
+    Ok(())
+}
+
+/// An RDP session whose floating toolbar is under its keyboard cursor: the ring
+/// around the first enabled control, the icons and the numeric zoom readout in
+/// one bar, exactly where the keystroke that reveals the bar puts them.
+fn show_desktop_toolbar_cursor(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let mut events = vec![LinkEvent::State {
+        state: LinkState::Connected,
+        failure: LinkFailure::None,
+        detail: 0,
+        reason: String::new(),
+    }];
+    events.extend(desktop_regions());
+    let id = mount_desktop(view, &capture_rdp_record(), events, cx)?;
+    if let Some(pane) = view.desktop_of(id).cloned() {
+        pane.update(cx, |pane, cx| {
+            // Off the default, so the readout shows its number rather than the fit
+            // icon and the shot covers both texts of the zoom state.
+            pane.zoom_in(cx);
+            pane.reveal_toolbar_cursor(cx);
+        });
+    }
+    Ok(())
+}
+
+/// Where a toolbar cursor shot has arrived: a live picture and the cursor on a control.
+fn desktop_toolbar_cursor_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    desktop_live_ready(view, cx)?;
+    let cursor = view
+        .open_sessions()
+        .into_iter()
+        .filter_map(|id| view.desktop_of(id).cloned())
+        .find_map(|pane| pane.read(cx).toolbar_cursor_selector_for_test());
+    if cursor.is_none() {
+        return Err("no desktop surface has its toolbar cursor up".to_owned());
     }
     Ok(())
 }
@@ -3309,6 +3353,32 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_desktop_rdp,
         ready: desktop_live_ready,
+    },
+    Scenario {
+        id: "desktop-toolbar",
+        title: "远程桌面 · 工具栏键盘光标",
+        category: Category::Desktop,
+        fixture: "a display-only RDP surface one zoom step in, with the floating toolbar under its keyboard \
+                  cursor on the numeric zoom readout; no server was dialled",
+        evidence: "shows the toolbar's icons, the focus ring the keyboard cursor draws and the numeric zoom \
+                   readout in one bar; proves nothing about a real desktop's input path",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_desktop_toolbar_cursor,
+        ready: desktop_toolbar_cursor_ready,
+    },
+    Scenario {
+        id: "desktop-toolbar-narrow",
+        title: "远程桌面 · 窄窗口中的工具栏",
+        category: Category::Desktop,
+        fixture: "the same display-only RDP surface and toolbar cursor, drawn in a window narrower than the \
+                  picture it fits; no server was dialled",
+        evidence: "shows the whole toolbar inside a narrow window with its zoom readout legible; proves \
+                   nothing about resizing a live session",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_desktop_toolbar_cursor,
+        ready: desktop_toolbar_cursor_ready,
     },
     Scenario {
         id: "desktop-vnc-failed",

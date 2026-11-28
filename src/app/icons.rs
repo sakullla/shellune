@@ -132,11 +132,21 @@ pub enum Icon {
     Info,
     /// A circle with an exclamation mark: an error or danger.
     AlertCircle,
+    /// A magnifier with a plus: show the picture larger.
+    ZoomIn,
+    /// A magnifier with a minus: show the picture smaller.
+    ZoomOut,
+    /// A frame with corners pointing out: fit the picture to the window.
+    Fit,
+    /// Corners pointing inward: leave full screen.
+    FullscreenExit,
+    /// A camera: take a screenshot.
+    Camera,
 }
 
 impl Icon {
     /// Every icon, for the asset listing and the tests.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 62] = [
         Self::Terminal,
         Self::Server,
         Self::Layers,
@@ -194,6 +204,11 @@ impl Icon {
         Self::AlertTriangle,
         Self::Info,
         Self::AlertCircle,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::Fit,
+        Self::FullscreenExit,
+        Self::Camera,
     ];
 
     /// The asset path GPUI asks the source for.
@@ -256,6 +271,11 @@ impl Icon {
             Self::AlertTriangle => "icons/alert-triangle.svg",
             Self::Info => "icons/info.svg",
             Self::AlertCircle => "icons/alert-circle.svg",
+            Self::ZoomIn => "icons/zoom-in.svg",
+            Self::ZoomOut => "icons/zoom-out.svg",
+            Self::Fit => "icons/fit.svg",
+            Self::FullscreenExit => "icons/fullscreen-exit.svg",
+            Self::Camera => "icons/camera.svg",
         }
     }
 
@@ -398,6 +418,21 @@ impl Icon {
             }
             Self::AlertCircle => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><path d="M12 16h.01"/>"#
+            }
+            Self::ZoomIn => {
+                r#"<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l4.5 4.5"/><path d="M8 10.5h5"/><path d="M10.5 8v5"/>"#
+            }
+            Self::ZoomOut => {
+                r#"<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l4.5 4.5"/><path d="M8 10.5h5"/>"#
+            }
+            Self::Fit => {
+                r#"<rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M7 9.5V8h1.5"/><path d="M17 9.5V8h-1.5"/><path d="M17 14.5V16h-1.5"/><path d="M7 14.5V16h1.5"/>"#
+            }
+            Self::FullscreenExit => {
+                r#"<path d="M9 4v3.5A1.5 1.5 0 0 1 7.5 9H4"/><path d="M15 4v3.5A1.5 1.5 0 0 0 16.5 9H20"/><path d="M20 15h-3.5a1.5 1.5 0 0 0-1.5 1.5V20"/><path d="M4 15h3.5A1.5 1.5 0 0 1 9 16.5V20"/>"#
+            }
+            Self::Camera => {
+                r#"<path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2l1.5-2h6l1.5 2h2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/><circle cx="12" cy="12.5" r="3.5"/>"#
             }
         }
     }

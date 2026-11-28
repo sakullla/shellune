@@ -1,0 +1,96 @@
+{
+  "tool": "shellune-ui-capture",
+  "schema": 1,
+  "status": "ok",
+  "feature": "ui-capture",
+  "platform": "windows",
+  "mode": "full",
+  "method": "GPU back-buffer readback of a hidden GPUI window (Window::capture_frame)",
+  "window": {
+    "show": false,
+    "focus": false,
+    "activated": false
+  },
+  "method_notes": [
+    "the pixels come from the hidden window's own DirectX back buffer; the screen, the desktop and other applications are never read",
+    "the window is created with show:false and focus:false and is never activated, moved to the foreground or asked for input",
+    "a shot is accepted only after the scenario reports its state and two consecutive readbacks are byte-identical"
+  ],
+  "isolation": {
+    "hosts": "per-scenario temporary directory",
+    "trust": "per-scenario temporary directory",
+    "preferences": "per-scenario temporary directory",
+    "workspace": "per-scenario temporary directory",
+    "snippets": "per-scenario temporary directory",
+    "credentials": "MemorySecrets (in memory only)",
+    "network": "nothing dialled: no SSH connection, ProxyCommand, PTY or user command is started"
+  },
+  "evidence_boundary": [
+    "the sessions in the shots are display-only fixtures; a PNG of a page is not proof that the page works",
+    "only the Windows DirectX readback path is exercised; macOS and Linux capture is unverified",
+    "the text is rendered with the fonts installed on this machine, so a pixel comparison across machines is not meaningful",
+    "no layout selector is read: a scenario confirms arrival from the same model the render reads, not from where a pixel landed"
+  ],
+  "foreground_window": {
+    "before": 11339228,
+    "after": 11339228,
+    "unchanged": true
+  },
+  "foreground_note": null,
+  "started": "2026-11-28T17:05:18Z",
+  "elapsed_ms": 4677,
+  "scale_factor": 1.5,
+  "out": "docs/verification/ui/theme-light+only-desktop-toolbar",
+  "planned_shots": 2,
+  "captured_shots": 2,
+  "stopped": null,
+  "shots": [
+    {
+      "file": "desktop-toolbar-narrow-720x480-light.png",
+      "scenario": "desktop-toolbar-narrow",
+      "title": "远程桌面 · 窄窗口中的工具栏",
+      "category": "desktop",
+      "theme": "light",
+      "language": "en",
+      "zoom_percent": 100,
+      "logical_width": 720.0,
+      "logical_height": 480.0,
+      "physical_width": 1080,
+      "physical_height": 720,
+      "scale_factor": 1.5,
+      "dpi_percent": 150.0,
+      "bytes": 42470,
+      "distinct_colors": 431,
+      "mean_luminance": 0.828895449856774,
+      "pixel_crc32": "90567cd1",
+      "window_visible_during_capture": false,
+      "frames_drawn": 16,
+      "fixture": "the same display-only RDP surface and toolbar cursor, drawn in a window narrower than the picture it fits; no server was dialled",
+      "evidence_boundary": "shows the whole toolbar inside a narrow window with its zoom readout legible; proves nothing about resizing a live session"
+    },
+    {
+      "file": "desktop-toolbar-1120x720-light.png",
+      "scenario": "desktop-toolbar",
+      "title": "远程桌面 · 工具栏键盘光标",
+      "category": "desktop",
+      "theme": "light",
+      "language": "en",
+      "zoom_percent": 100,
+      "logical_width": 1120.0,
+      "logical_height": 720.0,
+      "physical_width": 1680,
+      "physical_height": 1080,
+      "scale_factor": 1.5,
+      "dpi_percent": 150.0,
+      "bytes": 61986,
+      "distinct_colors": 434,
+      "mean_luminance": 0.7146996122635473,
+      "pixel_crc32": "4a3c4b9f",
+      "window_visible_during_capture": false,
+      "frames_drawn": 29,
+      "fixture": "a display-only RDP surface one zoom step in, with the floating toolbar under its keyboard cursor on the numeric zoom readout; no server was dialled",
+      "evidence_boundary": "shows the toolbar's icons, the focus ring the keyboard cursor draws and the numeric zoom readout in one bar; proves nothing about a real desktop's input path"
+    }
+  ],
+  "failures": []
+}

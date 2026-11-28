@@ -44805,6 +44805,10 @@ async fn r2_desktop_toolbar_auto_hide_zero_hit_area_recovery_and_certificate_pri
         assert!(!leaked_key, "Alt+Shift+T must not send remote keystrokes");
 
         // Hide toolbar again and emit a certificate challenge: certificate card appears immediately.
+        // The restore above handed the bar's keyboard cursor the input, so the first
+        // stroke hands input back to the remote desktop and the second folds the bar.
+        cx.simulate_keystrokes("alt-shift-t");
+        cx.run_until_parked();
         cx.simulate_keystrokes("alt-shift-t");
         cx.run_until_parked();
         assert!(!cx.update(|_window, app| pane.read(app).controls_shown_for_test()));
@@ -55693,6 +55697,257 @@ async fn t6_desktop_special_keys_screenshot_handle_cancel_and_ended_overlay(
         "ended desktop session overlay includes a reconnect button"
     );
     let _ = ended_id;
+}
+
+#[gpui::test]
+async fn desktop_toolbar_keyboard_cursor_reaches_controls_activates_once_and_returns_input(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let (link, log) = ScriptedLink::new(live_desktop_events());
+    let id = mount_scripted_desktop(&view, cx, &desktop_record("kbd-desk"), link);
+    let pane = cx
+        .update(|_window, app| view.read(app).desktop_of(id).cloned())
+        .expect("desktop mounted");
+    let cursor = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).toolbar_cursor_selector_for_test())
+    };
+
+    // Start folded, the state a keyboard-only session is in, with the pane focused.
+    hover(cx, "desktop.body");
+    cx.run_until_parked();
+    click(cx, "desktop.controls.collapse");
+    cx.run_until_parked();
+    cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).controls_shown_for_test()),
+        "the bar starts folded away"
+    );
+
+    // Alt+Shift+T reveals the bar and hands its keyboard cursor the input. At the
+    // fit step the smaller control is at its end and disabled, so the first
+    // enabled control is the zoom readout.
+    let before_keys = log.lock().expect("log lock").inputs.len();
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).controls_shown_for_test()),
+        "Alt+Shift+T reveals the toolbar"
+    );
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.fit"),
+        "the cursor starts on the first enabled control"
+    );
+
+    // Right and Left step across the enabled controls; End and Home jump to the ends.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.in"),
+        "Right moves one control over"
+    );
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(cursor(cx), Some("desktop.zoom.fit"), "Left steps back");
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.controls.collapse"),
+        "End jumps to the last control"
+    );
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.zoom.fit"),
+        "Home jumps to the first enabled control, skipping the disabled zoom-out"
+    );
+
+    // Enter on the readout asks for 100%, the same action its click performs.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).zoom()),
+        crate::app::desktop::DesktopZoom::Percent(100),
+        "Enter activates the control the cursor is on"
+    );
+
+    // A held Enter repeats the event, not the action: the special keys menu opens
+    // on the first press and a held repeat does not toggle it closed again.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.special_keys"),
+        "the cursor reaches the special keys control"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("desktop.special_keys.menu").is_some(),
+        "Enter opens the special keys menu once"
+    );
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("an enter key"),
+        is_held: true,
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("desktop.special_keys.menu").is_some(),
+        "a held Enter does not repeat the activation"
+    );
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("desktop.special_keys.menu").is_none(),
+        "Space activates the same control the same way, once"
+    );
+
+    // Nothing the cursor did reached the remote desktop as a key.
+    let leaked = log.lock().expect("log lock").inputs[before_keys..]
+        .iter()
+        .any(|input| matches!(input, DesktopInput::Key { .. }));
+    assert!(
+        !leaked,
+        "the toolbar cursor never types into the remote desktop"
+    );
+
+    // Plain letters are swallowed while the cursor owns the input, and the local
+    // accelerators keep working: Alt+= zooms in even with the cursor up.
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-=");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).zoom()),
+        crate::app::desktop::DesktopZoom::Percent(150),
+        "the Alt zoom shortcuts keep working while the cursor is up"
+    );
+    let still_no_keys = log.lock().expect("log lock").inputs[before_keys..]
+        .iter()
+        .any(|input| matches!(input, DesktopInput::Key { .. }));
+    assert!(
+        !still_no_keys,
+        "a plain letter under the cursor is not typed remotely"
+    );
+
+    // Alt+Shift+T with the cursor up hands input back to the remote desktop
+    // without folding the bar: the next letter arrives remotely.
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        None,
+        "Alt+Shift+T returns input to the remote desktop"
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).controls_shown_for_test()),
+        "the bar stays shown when only the cursor leaves it"
+    );
+    let before_typing = log.lock().expect("log lock").inputs.len();
+    cx.simulate_keystrokes("b");
+    cx.run_until_parked();
+    assert!(
+        log.lock().expect("log lock").inputs[before_typing..]
+            .iter()
+            .any(|input| matches!(input, DesktopInput::Key { down: true, .. })),
+        "after the cursor leaves, a letter reaches the remote desktop again"
+    );
+
+    // With the bar shown and no cursor, Alt+Shift+T folds it away as it always
+    // has; the next press brings it back with the cursor, and Escape is the
+    // other way back to the remote desktop.
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).controls_shown_for_test()),
+        "Alt+Shift+T with the bar shown and no cursor folds it away"
+    );
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    assert!(
+        cursor(cx).is_some(),
+        "the next press brings the bar back with its cursor"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(cursor(cx), None, "Escape clears the toolbar cursor");
+    assert!(
+        cx.update(|_window, app| pane.read(app).controls_shown_for_test()),
+        "Escape leaves the bar itself shown"
+    );
+
+    // Activating the collapse control from the keyboard folds the bar away.
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).controls_shown_for_test()),
+        "the still-shown bar folds first"
+    );
+    cx.simulate_keystrokes("alt-shift-t");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(
+        cursor(cx),
+        Some("desktop.controls.collapse"),
+        "End reaches the collapse control"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).controls_collapsed_for_test()),
+        "activating the collapse control from the keyboard folds the bar"
+    );
+}
+
+#[gpui::test]
+async fn desktop_toolbar_stays_within_a_narrow_window_in_both_languages(cx: &mut TestAppContext) {
+    for (language, name) in [(Locale::English, "en"), (Locale::Chinese, "zh")] {
+        let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+        cx.simulate_resize(gpui::size(px(640.0), px(420.0)));
+        cx.run_until_parked();
+        if language == Locale::Chinese {
+            cx.dispatch_action(ToggleLanguage);
+            cx.run_until_parked();
+        }
+        let (link, _log) = ScriptedLink::new(live_desktop_events());
+        let id =
+            mount_scripted_desktop(&view, cx, &desktop_record(&format!("narrow-{name}")), link);
+
+        hover(cx, "desktop.body");
+        cx.run_until_parked();
+        // A fixed zoom, so the readout carries its number rather than the fit icon.
+        click(cx, "desktop.zoom.in");
+        cx.run_until_parked();
+        hover(cx, "desktop.body");
+        cx.run_until_parked();
+
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        let bar = bounds_of(cx, "desktop.controls");
+        assert!(
+            bar.left() >= px(0.0) && bar.right() <= viewport.width + px(1.0),
+            "{name}: the toolbar overflows the narrow window: {bar:?} in {viewport:?}"
+        );
+        let readout = bounds_of(cx, "desktop.zoom.fit");
+        assert!(
+            readout.left() >= bar.left() && readout.right() <= bar.right(),
+            "{name}: the zoom readout stays inside the bar: {readout:?} in {bar:?}"
+        );
+        assert!(
+            f32::from(readout.size.width) >= 20.0,
+            "{name}: the numeric zoom readout keeps a legible width: {readout:?}"
+        );
+        let _ = id;
+    }
 }
 
 #[gpui::test]

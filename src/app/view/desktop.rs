@@ -77,6 +77,60 @@ const ZOOM_LABEL_WIDTH: f32 = 72.0;
 /// before automatically leaving the element tree (R2).
 const CONTROLS_AUTO_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(2500);
 
+/// One control of the floating toolbar, in the left-to-right order the keyboard
+/// cursor visits them (R2).
+///
+/// The keyboard cursor is the same set the pointer sees: nothing keyboard-only,
+/// nothing pointer-only, so an activation is the same action from either side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolbarControl {
+    /// Zoom one step out.
+    ZoomOut,
+    /// The zoom readout: the switch between fitting the window and 100%.
+    ZoomToggle,
+    /// Zoom one step in.
+    ZoomIn,
+    /// The special keys menu.
+    SpecialKeys,
+    /// Copy a screenshot of the picture.
+    Screenshot,
+    /// Dial the session again.
+    Reconnect,
+    /// Enter or leave full screen.
+    Fullscreen,
+    /// Fold the bar away.
+    Collapse,
+}
+
+impl ToolbarControl {
+    /// Every control, in the bar's left-to-right order.
+    const ORDER: [Self; 8] = [
+        Self::ZoomOut,
+        Self::ZoomToggle,
+        Self::ZoomIn,
+        Self::SpecialKeys,
+        Self::Screenshot,
+        Self::Reconnect,
+        Self::Fullscreen,
+        Self::Collapse,
+    ];
+
+    /// The selector the control carries in the element tree, for the tests.
+    #[must_use]
+    pub(crate) fn selector(self) -> &'static str {
+        match self {
+            Self::ZoomOut => "desktop.zoom.out",
+            Self::ZoomToggle => "desktop.zoom.fit",
+            Self::ZoomIn => "desktop.zoom.in",
+            Self::SpecialKeys => "desktop.special_keys",
+            Self::Screenshot => "desktop.screenshot",
+            Self::Reconnect => "desktop.reconnect",
+            Self::Fullscreen => "desktop.fullscreen",
+            Self::Collapse => "desktop.controls.collapse",
+        }
+    }
+}
+
 /// Whether a certificate question is still waiting for an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CertificateQuestion {
@@ -385,6 +439,10 @@ pub struct DesktopPane {
     controls_collapsed: bool,
     /// Whether the special keys dropdown menu is currently open in the floating toolbar.
     special_keys_open: bool,
+    /// The toolbar control the keyboard cursor is on, while input belongs to the
+    /// bar instead of the remote desktop (R2). `None` hands every key to the
+    /// remote side again.
+    toolbar_cursor: Option<ToolbarControl>,
     /// Monotonic debounce token for the toolbar auto-hide timer (R2).
     controls_idle_token: u64,
     /// How many frames drew the bar over the picture, for the test that a folded bar
@@ -502,6 +560,7 @@ impl DesktopPane {
             controls_visible: cfg!(feature = "ui-capture"),
             controls_collapsed: false,
             special_keys_open: false,
+            toolbar_cursor: None,
             controls_idle_token: 0,
             #[cfg(test)]
             controls_frames: 0,
@@ -649,11 +708,13 @@ impl DesktopPane {
             let changed = !self.controls_collapsed
                 || self.controls_visible
                 || self.bar_hovered
-                || self.special_keys_open;
+                || self.special_keys_open
+                || self.toolbar_cursor.is_some();
             self.controls_collapsed = true;
             self.controls_visible = false;
             self.bar_hovered = false;
             self.special_keys_open = false;
+            self.toolbar_cursor = None;
             self.controls_idle_token = self.controls_idle_token.wrapping_add(1);
             if changed {
                 cx.notify();
@@ -676,11 +737,140 @@ impl DesktopPane {
     }
 
     /// Toggles the floating toolbar without sending any input to the remote desktop (R2).
+    ///
+    /// The stroke is also the keyboard's way onto the bar: revealing the bar hands
+    /// it the input, so a keyboard-only user reaches every control the pointer
+    /// sees. Pressed while the cursor is on the bar it hands input back to the
+    /// remote desktop; pressed with the bar shown but no cursor it folds the bar
+    /// away, as it always has.
     pub fn toggle_controls(&mut self, cx: &mut Context<Self>) {
-        if self.controls_shown() {
+        if self.toolbar_cursor.is_some() {
+            self.toolbar_cursor = None;
+            cx.notify();
+        } else if self.controls_shown() {
             self.set_controls_collapsed(true, cx);
         } else {
             self.reveal_controls(cx);
+            self.enter_toolbar_cursor(cx);
+        }
+    }
+
+    /// Whether a toolbar control can be activated right now. A zoom step at its
+    /// end is disabled, so the cursor never lands on it and a click does nothing.
+    fn toolbar_control_enabled(&self, control: ToolbarControl) -> bool {
+        match control {
+            ToolbarControl::ZoomOut => self.zoom.zoomed_out() != self.zoom,
+            ToolbarControl::ZoomIn => self.zoom.zoomed_in() != self.zoom,
+            _ => true,
+        }
+    }
+
+    /// The enabled toolbar controls, in their left-to-right order.
+    fn enabled_toolbar_controls(&self) -> Vec<ToolbarControl> {
+        ToolbarControl::ORDER
+            .into_iter()
+            .filter(|control| self.toolbar_control_enabled(*control))
+            .collect()
+    }
+
+    /// Puts the keyboard cursor on the first enabled control of the bar, keeping
+    /// the bar drawn while the cursor owns the input (R2).
+    fn enter_toolbar_cursor(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.enabled_toolbar_controls();
+        if enabled.is_empty() {
+            return;
+        }
+        self.toolbar_cursor = Some(enabled[0]);
+        // The cursor is keyboard attention, so the bar must not vanish under it:
+        // it counts the way the pointer's hover does.
+        self.controls_idle_token = self.controls_idle_token.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Moves the keyboard cursor across the enabled controls: `delta` steps along
+    /// the bar, clamped at its ends; `None` is Home or End instead.
+    fn move_toolbar_cursor(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let enabled = self.enabled_toolbar_controls();
+        let Some(cursor) = self.toolbar_cursor else {
+            return;
+        };
+        // A control that lost its enabled state since the cursor landed on it -
+        // a zoom step that reached its end - holds no place, so movement starts
+        // from the nearest enabled one before it.
+        let position = enabled
+            .iter()
+            .position(|control| *control == cursor)
+            .unwrap_or_else(|| enabled.iter().position(|_| true).unwrap_or(0));
+        let last = enabled.len().saturating_sub(1) as i32;
+        let next = (position as i32 + delta).clamp(0, last) as usize;
+        if enabled.get(next) != Some(&cursor) {
+            self.toolbar_cursor = enabled.get(next).copied().or(Some(cursor));
+            cx.notify();
+        }
+    }
+
+    /// Jumps the keyboard cursor to the first or last enabled control.
+    fn toolbar_cursor_to_end(&mut self, last: bool, cx: &mut Context<Self>) {
+        let enabled = self.enabled_toolbar_controls();
+        let target = if last {
+            enabled.last()
+        } else {
+            enabled.first()
+        };
+        if let Some(target) = target
+            && self.toolbar_cursor != Some(*target)
+        {
+            self.toolbar_cursor = Some(*target);
+            cx.notify();
+        }
+    }
+
+    /// The selector of the control the keyboard cursor is on, for the tests and
+    /// the capture's arrival check. A selector rather than the control itself:
+    /// the tests already speak in selectors, and the bar's own module stays
+    /// private.
+    #[cfg(any(test, feature = "ui-capture"))]
+    #[must_use]
+    pub fn toolbar_cursor_selector_for_test(&self) -> Option<&'static str> {
+        self.toolbar_cursor.map(ToolbarControl::selector)
+    }
+
+    /// Reveals the bar and hands its keyboard cursor the input, for the capture
+    /// scenarios, which cannot simulate the keystroke that does it.
+    #[cfg(feature = "ui-capture")]
+    pub fn reveal_toolbar_cursor(&mut self, cx: &mut Context<Self>) {
+        self.reveal_controls(cx);
+        self.enter_toolbar_cursor(cx);
+    }
+
+    /// The one action behind a toolbar control, shared by the click handler and
+    /// the keyboard cursor so either side activates it exactly the same way.
+    fn activate_toolbar_control(
+        &mut self,
+        control: ToolbarControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            ToolbarControl::ZoomOut => self.zoom_out(cx),
+            ToolbarControl::ZoomToggle => self.zoom_toggle(cx),
+            ToolbarControl::ZoomIn => self.zoom_in(cx),
+            ToolbarControl::SpecialKeys => {
+                self.special_keys_open = !self.special_keys_open;
+                if self.special_keys_open {
+                    self.controls_idle_token = self.controls_idle_token.wrapping_add(1);
+                }
+                cx.notify();
+            }
+            ToolbarControl::Screenshot => self.capture_screenshot(cx),
+            ToolbarControl::Reconnect => {
+                self.special_keys_open = false;
+                cx.emit(DesktopPaneRequest::Reconnect);
+            }
+            ToolbarControl::Fullscreen => self.toggle_fullscreen(window, cx),
+            ToolbarControl::Collapse => {
+                self.set_controls_collapsed(true, cx);
+            }
         }
     }
 
@@ -705,6 +895,7 @@ impl DesktopPane {
         if self.controls_idle_token != token
             || self.bar_hovered
             || self.special_keys_open
+            || self.toolbar_cursor.is_some()
             || !self.controls_visible
         {
             return;
@@ -1833,6 +2024,11 @@ impl DesktopPane {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus);
+        // Clicking the picture is a statement that input belongs to the remote
+        // desktop again, so the toolbar's keyboard cursor leaves with it.
+        if self.toolbar_cursor.is_some() {
+            self.toolbar_cursor = None;
+        }
         let Some((x, y)) = self.remote_point(event.position) else {
             return;
         };
@@ -2001,6 +2197,55 @@ impl DesktopPane {
             cx.stop_propagation();
             return;
         }
+        // While the toolbar's keyboard cursor owns the input, the plain navigation
+        // and activation keys drive the bar and never reach the remote side: the
+        // arrows and Home/End move across the enabled controls, Enter and Space
+        // press the control the cursor is on, and Escape hands the input back to
+        // the remote desktop (R2). The local accelerators below - F11, the Alt
+        // zoom keys, Alt+Shift+T - keep working while the cursor is up, because
+        // they are the window's own keys in either state.
+        if self.toolbar_cursor.is_some() && keystroke.modifiers == Modifiers::default() {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.toolbar_cursor = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "left" => {
+                    self.move_toolbar_cursor(-1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    self.move_toolbar_cursor(1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" => {
+                    self.toolbar_cursor_to_end(false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    self.toolbar_cursor_to_end(true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" | "space" => {
+                    // A held key repeats the event, not the action: one press is one
+                    // activation, the way one click is.
+                    if !event.is_held
+                        && let Some(control) = self.toolbar_cursor
+                    {
+                        self.activate_toolbar_control(control, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // The pane hands every key to the remote side, so the local controls that
         // belong to the pane itself are taken here, before the key table can turn
         // them into remote keys: F11 for the whole window (R18), Alt with the
@@ -2037,6 +2282,13 @@ impl DesktopPane {
                 }
                 _ => {}
             }
+        }
+        if self.toolbar_cursor.is_some() {
+            // The bar owns the keyboard while its cursor is on it: a key the local
+            // accelerators above did not claim is swallowed here rather than typed
+            // into the remote session the user is not looking at (R2).
+            cx.stop_propagation();
+            return;
         }
         if !self.can_send_input() {
             return;
@@ -2384,6 +2636,23 @@ impl DesktopPane {
         ))
     }
 
+    /// The keyboard cursor's ring around one toolbar control: always bordered so
+    /// the control does not shift by a pixel when the cursor arrives, with only
+    /// the cursor's own control wearing the focus colour (R2).
+    fn toolbar_ring(&self, control: ToolbarControl, inner: gpui::Stateful<gpui::Div>) -> gpui::Div {
+        let focused = self.toolbar_cursor == Some(control);
+        div()
+            .flex_none()
+            .border_1()
+            .rounded(px(theme::radius::MEDIUM + 1.0))
+            .border_color(if focused {
+                theme::swatch(palette::FOCUS_RING)
+            } else {
+                theme::clear()
+            })
+            .child(inner)
+    }
+
     /// The controls the pane owns: the whole window and the zoom steps (R18).
     ///
     /// Docked top-center over the picture so it stays clear of a remote window's
@@ -2392,14 +2661,17 @@ impl DesktopPane {
     /// button the user does instead of calling the method behind it.
     fn controls(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
         let strings = self.locale.strings();
-        let zoom = match self.zoom.percent() {
-            Some(percent) => format!("{percent}%"),
-            None => strings.desktop_zoom_fit.to_owned(),
-        };
+        let zoom = self.zoom.percent().map(|percent| format!("{percent}%"));
         let fullscreen = if self.fullscreen {
             strings.desktop_fullscreen_exit
         } else {
             strings.desktop_fullscreen_enter
+        };
+        // The keyboard cursor is a ring around the control it sits on: the ring is
+        // always bordered so the control does not shift by a pixel when the cursor
+        // arrives, and only the cursor's control wears the focus colour (R2).
+        let ring = |control: ToolbarControl, inner: gpui::Stateful<gpui::Div>| -> gpui::Div {
+            self.toolbar_ring(control, inner)
         };
         // The shared floating bar with the toolbar's compact buttons: the controls float
         // over a picture that is not ours, like a menu floats over the page (R6).
@@ -2420,8 +2692,11 @@ impl DesktopPane {
                 MouseButton::Left,
                 cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
             )
-            .child(
-                components::compact_button(strings.desktop_zoom_out, Variant::Ghost, metrics)
+            .child(ring(
+                ToolbarControl::ZoomOut,
+                components::icon_only_button(Icon::ZoomOut, metrics)
+                    // A step at its end is dimmed and loses its hand and its click:
+                    // the opacity is the shape of the state, not a colour hint.
                     .when(self.zoom.zoomed_out() == self.zoom, |button| {
                         button.opacity(0.45).cursor_default()
                     })
@@ -2432,31 +2707,45 @@ impl DesktopPane {
                         strings.desktop_zoom_out
                     )))
                     .when(self.zoom.zoomed_out() != self.zoom, |button| {
-                        button.on_click(cx.listener(|this, _event, _window, cx| this.zoom_out(cx)))
+                        button.on_click(cx.listener(|this, _event, window, cx| {
+                            this.activate_toolbar_control(ToolbarControl::ZoomOut, window, cx)
+                        }))
                     }),
-            )
+            ))
             // The readout is the switch between the two steps it names: pressing
             // "Fit" asks for 100% and pressing "100%" asks to fit the window again.
-            .child(
-                components::compact_button(zoom, Variant::Ghost, metrics)
-                    .flex_none()
-                    .min_w(metrics.scale(ZOOM_LABEL_WIDTH))
-                    .justify_center()
-                    .id(SharedString::from("desktop.zoom.fit"))
-                    .debug_selector(|| "desktop.zoom.fit".to_owned())
-                    .tooltip(components::tooltip(if self.zoom.is_fit() {
-                        "100%".to_owned()
-                    } else {
-                        format!(
-                            "{} (Alt+0) · {}",
-                            strings.desktop_zoom_fit,
-                            crate::app::copy::ux_for(self.locale).desktop_pan_hint
-                        )
-                    }))
-                    .on_click(cx.listener(|this, _event, _window, cx| this.zoom_toggle(cx))),
-            )
-            .child(
-                components::compact_button(strings.desktop_zoom_in, Variant::Ghost, metrics)
+            // Fitting the window is drawn as its icon; a fixed zoom keeps its
+            // number, because the number is the state and an icon could not say
+            // which step.
+            .child(ring(
+                ToolbarControl::ZoomToggle,
+                match zoom {
+                    Some(percent) => components::compact_button(percent, Variant::Ghost, metrics)
+                        .flex_none()
+                        .min_w(metrics.scale(ZOOM_LABEL_WIDTH))
+                        .justify_center(),
+                    None => components::icon_only_button(Icon::Fit, metrics),
+                }
+                .id(SharedString::from("desktop.zoom.fit"))
+                .debug_selector(|| "desktop.zoom.fit".to_owned())
+                .tooltip(components::tooltip(if self.zoom.is_fit() {
+                    // The icon alone does not say what it is: name the state, then
+                    // the step a press takes.
+                    format!("{} (Alt+0) → 100%", strings.desktop_zoom_fit)
+                } else {
+                    format!(
+                        "{} (Alt+0) · {}",
+                        strings.desktop_zoom_fit,
+                        crate::app::copy::ux_for(self.locale).desktop_pan_hint
+                    )
+                }))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.activate_toolbar_control(ToolbarControl::ZoomToggle, window, cx)
+                })),
+            ))
+            .child(ring(
+                ToolbarControl::ZoomIn,
+                components::icon_only_button(Icon::ZoomIn, metrics)
                     .when(self.zoom.zoomed_in() == self.zoom, |button| {
                         button.opacity(0.45).cursor_default()
                     })
@@ -2467,91 +2756,76 @@ impl DesktopPane {
                         strings.desktop_zoom_in
                     )))
                     .when(self.zoom.zoomed_in() != self.zoom, |button| {
-                        button.on_click(cx.listener(|this, _event, _window, cx| this.zoom_in(cx)))
+                        button.on_click(cx.listener(|this, _event, window, cx| {
+                            this.activate_toolbar_control(ToolbarControl::ZoomIn, window, cx)
+                        }))
                     }),
-            )
+            ))
             .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
-            .child(
-                components::icon_label_button(
-                    Icon::Key,
-                    strings.desktop_special_keys,
-                    if self.special_keys_open {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT))
-                .text_size(metrics.label_size())
-                .id(SharedString::from("desktop.special_keys"))
-                .debug_selector(|| "desktop.special_keys".to_owned())
-                .tooltip(components::tooltip(strings.desktop_special_keys_hint))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.special_keys_open = !this.special_keys_open;
-                    if this.special_keys_open {
-                        this.controls_idle_token = this.controls_idle_token.wrapping_add(1);
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                components::icon_only_button(Icon::Copy, metrics)
+            .child(ring(
+                ToolbarControl::SpecialKeys,
+                components::toggle_icon_button(Icon::Key, self.special_keys_open, metrics)
+                    .id(SharedString::from("desktop.special_keys"))
+                    .debug_selector(|| "desktop.special_keys".to_owned())
+                    .tooltip(components::tooltip(format!(
+                        "{} · {}",
+                        strings.desktop_special_keys, strings.desktop_special_keys_hint
+                    )))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.activate_toolbar_control(ToolbarControl::SpecialKeys, window, cx)
+                    })),
+            ))
+            .child(ring(
+                ToolbarControl::Screenshot,
+                components::icon_only_button(Icon::Camera, metrics)
                     .id(SharedString::from("desktop.screenshot"))
                     .debug_selector(|| "desktop.screenshot".to_owned())
                     .tooltip(components::tooltip(strings.desktop_screenshot))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.capture_screenshot(cx);
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.activate_toolbar_control(ToolbarControl::Screenshot, window, cx)
                     })),
-            )
-            .child(
+            ))
+            .child(ring(
+                ToolbarControl::Reconnect,
                 components::icon_only_button(Icon::Refresh, metrics)
                     .id(SharedString::from("desktop.reconnect"))
                     .debug_selector(|| "desktop.reconnect".to_owned())
                     .tooltip(components::tooltip(strings.desktop_reconnect))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.special_keys_open = false;
-                        cx.emit(DesktopPaneRequest::Reconnect);
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.activate_toolbar_control(ToolbarControl::Reconnect, window, cx)
                     })),
-            )
+            ))
             .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
-            .child(
-                components::icon_label_button(
+            .child(ring(
+                ToolbarControl::Fullscreen,
+                components::icon_only_button(
                     if self.fullscreen {
-                        Icon::Restore
+                        Icon::FullscreenExit
                     } else {
-                        Icon::Maximize
+                        Icon::Zoom
                     },
-                    fullscreen,
-                    Variant::Ghost,
                     metrics,
                 )
-                .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT))
-                .text_size(metrics.label_size())
                 .id(SharedString::from("desktop.fullscreen"))
                 .debug_selector(|| "desktop.fullscreen".to_owned())
                 .tooltip(components::tooltip(format!("{fullscreen} (F11)")))
                 .on_click(cx.listener(|this, _event, window, cx| {
-                    this.toggle_fullscreen(window, cx);
+                    this.activate_toolbar_control(ToolbarControl::Fullscreen, window, cx)
                 })),
-            )
+            ))
             // Folding the bar away is the pane's own control, so a remote screen is
             // left alone once the person has said they do not want the bar over it.
             .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
-            .child(
+            .child(ring(
+                ToolbarControl::Collapse,
                 components::icon_only_button(Icon::ChevronUp, metrics)
                     .id(SharedString::from("desktop.controls.collapse"))
                     .debug_selector(|| "desktop.controls.collapse".to_owned())
-                    .tooltip(components::tooltip(format!(
-                        "{} (Alt+Shift+T)",
-                        strings.desktop_hide_controls
-                    )))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.set_controls_collapsed(true, cx);
+                    .tooltip(components::tooltip(strings.desktop_hide_controls))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.activate_toolbar_control(ToolbarControl::Collapse, window, cx)
                     })),
-            );
+            ));
         // The bar is this window's control, not part of the picture: it shows the
         // ordinary arrow even while the picture underneath hides its pointer. The
         // buttons keep their own pointing hand, which is set on them and painted

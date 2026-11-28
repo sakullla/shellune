@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>Shellune UI capture</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0 auto; max-width: 1400px; padding: 32px 24px 64px; font: 14px/1.5 system-ui, "Segoe UI", "Noto Sans SC", sans-serif; }
+h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
+h2 { font-size: 15px; margin: 32px 0 8px; font-weight: 600; }
+.summary, .note, .meta { color: #6b6f76; }
+.summary { margin: 0 0 24px; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.chip { border: 1px solid #c9ccd1; background: transparent; color: inherit; border-radius: 3px; padding: 3px 9px; font: inherit; cursor: pointer; }
+.chip.on { border-color: #0f7f8a; color: #0f7f8a; }
+.grid { display: grid; gap: 20px; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+.card { margin: 0; border: 1px solid #d8dade; border-radius: 4px; overflow: hidden; }
+.card img { display: block; width: 100%; height: auto; background: #000; }
+figcaption { padding: 10px 12px 12px; }
+figcaption strong { font-weight: 600; }
+.meta { font-size: 12px; }
+.note { font-size: 12px; margin-top: 4px; }
+.changed { font-size: 11px; border: 1px solid #b4741b; color: #b4741b; border-radius: 3px; padding: 0 5px; margin-left: 6px; }
+ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+.hidden { display: none; }
+</style></head><body>
+<h1>Shellune UI capture</h1>
+<p class="summary">capture ok · full run · 2026-11-28T17:03:33Z · 7 shots · scale 1.5 · GPU back-buffer readback of a hidden GPUI window (Window::capture_frame)</p>
+
+<h2>过滤</h2>
+<div class="row"><button type="button" class="chip on" data-filter="scenario" data-value="*">场景</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-certificate">desktop-certificate</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-notices">desktop-notices</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-rdp">desktop-rdp</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-send-problem">desktop-send-problem</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-toolbar">desktop-toolbar</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-toolbar-narrow">desktop-toolbar-narrow</button><button type="button" class="chip" data-filter="scenario" data-value="desktop-vnc-failed">desktop-vnc-failed</button></div>
+<div class="row"><button type="button" class="chip on" data-filter="theme" data-value="*">主题</button><button type="button" class="chip" data-filter="theme" data-value="dark">dark</button></div>
+<div class="row"><button type="button" class="chip on" data-filter="size" data-value="*">尺寸</button></div>
+<div class="row"><button type="button" class="chip on" data-filter="language" data-value="*">语言</button><button type="button" class="chip" data-filter="language" data-value="en">en</button></div>
+<h2>画面</h2>
+<div class="grid" id="grid">
+<figure class="card" data-scenario="desktop-certificate" data-theme="dark" data-size="1120.0x720.0" data-language="en"><a href="desktop-certificate-1120x720-dark.png"><img loading="lazy" src="desktop-certificate-1120x720-dark.png" alt="desktop-certificate-1120x720-dark.png"></a><figcaption><strong>远程桌面 · 证书确认</strong><div class="meta">desktop-certificate · dark · 1120.0x720.0 · 100% text · en</div><div class="meta">1680x1080 px · 150.0% DPI · 88255 bytes · crc e187c9f1</div><div class="note">fixture: a display-only RDP surface whose scripted link asks whether a fixed certificate is trusted; no server was dialled</div><div class="note">does not prove: shows the question card a certificate decision is asked in, with the fingerprint and both answers; proves nothing about a real server&#x27;s certificate or the policy that checks it</div></figcaption></figure><figure class="card" data-scenario="desktop-notices" data-theme="dark" data-size="1120.0x720.0" data-language="en"><a href="desktop-notices-1120x720-dark.png"><img loading="lazy" src="desktop-notices-1120x720-dark.png" alt="desktop-notices-1120x720-dark.png"></a><figcaption><strong>远程桌面 · 剪贴板与文件夹映射提示</strong><div class="meta">desktop-notices · dark · 1120.0x720.0 · 100% text · en</div><div class="meta">1680x1080 px · 150.0% DPI · 84920 bytes · crc b57e2e3f</div><div class="note">fixture: a live display-only RDP surface whose scripted link reported a mapped folder that does not exist and a clipboard the server refused; no server was dialled</div><div class="note">does not prove: shows the notices over the picture, each said once, and the way to dismiss them; proves nothing about a real server&#x27;s clipboard channel or drive redirection</div></figcaption></figure><figure class="card" data-scenario="desktop-rdp" data-theme="dark" data-size="1120.0x720.0" data-language="en"><a href="desktop-rdp-1120x720-dark.png"><img loading="lazy" src="desktop-rdp-1120x720-dark.png" alt="desktop-rdp-1120x720-dark.png"></a><figcaption><strong>远程桌面 · RDP 画面与控件</strong><div class="meta">desktop-rdp · dark · 1120.0x720.0 · 100% text · en</div><div class="meta">1680x1080 px · 150.0% DPI · 78973 bytes · crc 9558bbea</div><div class="note">fixture: a display-only RDP surface mounted on a scripted link: four flat regions and a connected state; no server was dialled</div><div class="note">does not prove: shows the tab, the control strip and the zoom the window draws around a picture; proves nothing about a real RDP server, its frames, its input or its clipboard</div></figcaption></figure><figure class="card" data-scenario="desktop-send-problem" data-theme="dark" data-size="1120.0x720.0" data-language="en"><a href="desktop-send-problem-1120x720-dark.png"><img loading="lazy" src="desktop-send-problem-1120x720-dark.png" alt="desktop-send-problem-1120x720-dark.png"></a><figcaption><strong>远程桌面 · 输入未送达的提示条</strong><div class="meta">desktop-send-problem · dark · 1120.0x720.0 · 100% text · en</div><div class="meta">1680x1080 px · 150.0% DPI · 61635 bytes · crc d69d79f2</div><div class="note">fixture: a live display-only RDP surface with the send warning the pane draws after a send fails; no server was dialled</div><div class="note">does not prove: shows where the warning sits over a picture and that it does not replace it; proves nothing about a real input path</div></figcaption></figure><figure class="card" data-scenario="desktop-toolbar" data-theme="dark" data-size="1120.0x720.0" data-language="en"><a href="desktop-toolbar-1120x720-dark.png"><img loading="lazy" src="desktop-toolbar-1120x720-dark.png" alt="desktop-toolbar-1120x720-dark.png"></a><figcaption><strong>远程桌面 · 工具栏键盘光标</strong><div class="meta">desktop-toolbar · dark · 1120.0x720.0 · 100% text · en</div><div class="meta">1680x1080 px · 150.0% DPI · 79632 bytes · crc eaf98cc5</div><div class="note">fixture: a display-only RDP surface one zoom step in, with the floating toolbar under its keyboard cursor on the numeric zoom readout; no server was dialled</div><div class="note">does not prove: shows the toolbar&#x27;s icons, the focus ring the keyboard cursor draws and the numeric zoom readout in one bar; proves nothing about a real desktop&#x27;s input path</div></figcaption></figure><figure class="card" data-scenario="desktop-toolbar-narrow" data-theme="dark" data-size="720.0x480.0" data-language="en"><a href="desktop-toolbar-narrow-720x480-dark.png"><img loading="lazy" src="desktop-toolbar-narrow-720x480-dark.png" alt="desktop-toolbar-narrow-720x480-dark.png"></a><figcaption><strong>远程桌面 · 窄窗口中的工具栏</strong><div class="meta">desktop-toolbar-narrow · dark · 720.0x480.0 · 100% text · en</div><div class="meta">1080x720 px · 150.0% DPI · 57850 bytes · crc a523bbfd</div><div class="note">fixture: the same display-only RDP surface and toolbar cursor, drawn in a window narrower than the picture it fits; no server was dialled</div><div class="note">does not prove: shows the whole toolbar inside a narrow window with its zoom readout legible; proves nothing about resizing a live session</div></figcaption></figure><figure class="card" data-scenario="desktop-vnc-failed" data-theme="dark" data-size="1120.0x720.0" data-language="en"><a href="desktop-vnc-failed-1120x720-dark.png"><img loading="lazy" src="desktop-vnc-failed-1120x720-dark.png" alt="desktop-vnc-failed-1120x720-dark.png"></a><figcaption><strong>远程桌面 · VNC 认证失败</strong><div class="meta">desktop-vnc-failed · dark · 1120.0x720.0 · 100% text · en</div><div class="meta">1680x1080 px · 150.0% DPI · 76623 bytes · crc 729feeed</div><div class="note">fixture: a display-only VNC surface whose scripted link reports an authentication failure; no server was dialled</div><div class="note">does not prove: shows the card a refused sign-in leaves and the step it stopped on; proves nothing about a real VNC server&#x27;s handshake or security types</div></figcaption></figure>
+</div>
+<h2>证据边界</h2>
+<ul><li>the sessions in the shots are display-only fixtures; a PNG of a page is not proof that the page works</li><li>only the Windows DirectX readback path is exercised; macOS and Linux capture is unverified</li><li>the text is rendered with the fonts installed on this machine, so a pixel comparison across machines is not meaningful</li><li>no layout selector is read: a scenario confirms arrival from the same model the render reads, not from where a pixel landed</li></ul>
+<h2>隔离</h2>
+<ul><li>credentials: MemorySecrets (in memory only)</li><li>hosts: per-scenario temporary directory</li><li>network: nothing dialled: no SSH connection, ProxyCommand, PTY or user command is started</li><li>preferences: per-scenario temporary directory</li><li>snippets: per-scenario temporary directory</li><li>trust: per-scenario temporary directory</li><li>workspace: per-scenario temporary directory</li></ul>
+
+
+<script>
+const state = { scenario: "*", theme: "*", size: "*", language: "*" };
+function apply() {
+  for (const card of document.querySelectorAll(".card")) {
+    const keys = ["scenario", "theme", "size", "language"];
+    const shown = keys.every((key) => state[key] === "*" || card.dataset[key] === state[key]);
+    card.classList.toggle("hidden", !shown);
+  }
+  for (const chip of document.querySelectorAll(".chip")) {
+    chip.classList.toggle("on", state[chip.dataset.filter] === chip.dataset.value);
+  }
+}
+for (const chip of document.querySelectorAll(".chip")) {
+  chip.addEventListener("click", () => {
+    state[chip.dataset.filter] = chip.dataset.value;
+    apply();
+  });
+}
+apply();
+</script>
+</body></html>
