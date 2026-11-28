@@ -16,3 +16,19 @@ smol_str = { version = "0.2.2", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# The shell is put into a kill-on-close Job Object so that closing a session
+# ends the whole process tree, which TerminateProcess on the shell alone does
+# not. The version is the one the other workspace crates already use.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+# Closing a session signals the shell's process group; the version is the one
+# the serial crate already pins.
+libc = "0.2.191"

@@ -6634,6 +6634,7 @@ name = "shellune-terminal"
 version = "0.4.43"
 dependencies = [
  "alacritty_terminal",
+ "libc",
  "portable-pty",
  "regex",
  "serde",
@@ -6641,6 +6642,7 @@ dependencies = [
  "smol_str",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

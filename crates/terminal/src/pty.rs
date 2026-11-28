@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -45,6 +45,13 @@ const EXIT_SETTLE_QUIET: Duration = Duration::from_millis(50);
 
 /// The longest the exit report waits for the last output, however busy the PTY is.
 const EXIT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
+
+/// The longest a close waits for the session's own threads to end (R7).
+///
+/// The process is killed before the wait starts, so a thread that still has not
+/// returned after this long is stuck in the system, not busy: the close reports
+/// that instead of blocking the window forever or claiming a clean shutdown.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why a shell could not be started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,9 +195,108 @@ pub enum PtyEvent {
     ReadFailed(String),
 }
 
+/// Killing the shell's whole process tree, per platform (R7).
+///
+/// Terminating the shell alone leaves the programs it started behind: on Windows
+/// `TerminateProcess` names one process, and a Unix shell that is killed does not
+/// take its children with it. Both ends of that gap are closed here, each with the
+/// mechanism the platform offers.
+///
+/// Windows puts the shell into a kill-on-close Job Object. Membership is inherited
+/// by everything the shell starts afterwards, so closing the job's last handle ends
+/// the tree, however deep it is. The handle is kept for the session's lifetime and
+/// dropped exactly once, at the close.
+#[cfg(windows)]
+mod tree {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// A kill-on-close job that holds the shell and everything it started.
+    ///
+    /// The handle is the job's only reference this process owns: dropping it is
+    /// what kills the tree, so it is dropped only in `close`, never before.
+    pub struct JobObject(windows_sys::Win32::Foundation::HANDLE);
+
+    // The handle is only ever closed or queried, never used concurrently in a way
+    // the system would object to; the session owns it outright.
+    unsafe impl Send for JobObject {}
+    unsafe impl Sync for JobObject {}
+
+    impl JobObject {
+        /// Creates the job and puts the process `pid` into it.
+        ///
+        /// Any step can refuse - a Windows older than 8 nests no jobs, and a
+        /// process that is already in a job that forbids it cannot join another -
+        /// and the caller falls back to killing the shell alone with the reason
+        /// recorded, rather than pretending the tree is covered.
+        pub fn holding(pid: u32) -> Result<Self, String> {
+            // SAFETY: every handle is checked before use and closed exactly once,
+            // either here on failure or in `Drop`.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return Err(format!(
+                        "the job object could not be created: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let mut information: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &raw const information as *const _,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(format!(
+                        "the job object refused its kill-on-close limit: {error}"
+                    ));
+                }
+                let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if process.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(format!(
+                        "the shell process could not be opened for its job: {error}"
+                    ));
+                }
+                let assigned = AssignProcessToJobObject(job, process);
+                CloseHandle(process);
+                if assigned == 0 {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(format!(
+                        "the shell refused to join the kill-on-close job: {error}"
+                    ));
+                }
+                Ok(Self(job))
+            }
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// A running local shell attached to a PTY.
 pub struct LocalSession {
-    master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Sender<InputChunk>>,
     input_budget: InputBudget,
     stopped: Arc<AtomicBool>,
@@ -202,6 +308,21 @@ pub struct LocalSession {
     /// What was added to the shell's own environment, and what could not be.
     environment: ShellEnvironment,
     closed: bool,
+    /// The shell's process id, for the Unix process-group teardown. Windows covers
+    /// the tree through the job below, which needs no pid after it is created.
+    #[cfg(unix)]
+    pid: Option<u32>,
+    /// Windows only: the kill-on-close job holding the shell's tree (R7).
+    #[cfg(windows)]
+    job: Option<tree::JobObject>,
+    /// The writer and reader threads this session owns, joined at the close.
+    threads: Vec<JoinHandle<()>>,
+    /// The waiter thread, joined before the master is dropped: the shell's death is
+    /// what lets a Windows console host end, and closing the pseudo console while
+    /// the shell still runs can block the closer instead (R7).
+    waiter: Option<JoinHandle<()>>,
+    /// What the close could not do, in the order it happened.
+    close_notes: Vec<String>,
 }
 
 impl LocalSession {
@@ -264,6 +385,7 @@ impl LocalSession {
             .spawn_command(command)
             .map_err(|error| classify(error.as_ref(), program))?;
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let reader = pair
             .master
             .try_clone_reader()
@@ -273,6 +395,34 @@ impl LocalSession {
             .take_writer()
             .map_err(|error| classify(error.as_ref(), program))?;
 
+        // The tree teardown is set up while the shell is provably alive: a job the
+        // shell never joined would kill nothing, and finding that out at the close
+        // is too late to do anything about it.
+        #[allow(unused_mut)]
+        let mut close_notes: Vec<String> = Vec::new();
+        #[cfg(windows)]
+        let job = match pid {
+            Some(pid) => match tree::JobObject::holding(pid) {
+                Ok(job) => Some(job),
+                Err(reason) => {
+                    // The shell still ends with the session through the killer
+                    // below; what is lost is only the cover of its children, and
+                    // that is exactly what the note says.
+                    close_notes.push(format!(
+                        "the shell's children are not covered by the close: {reason}"
+                    ));
+                    None
+                }
+            },
+            None => {
+                close_notes.push(
+                    "the shell's process id is unknown; only the shell itself can be killed"
+                        .to_owned(),
+                );
+                None
+            }
+        };
+
         let (sender, receiver) = sync_channel(128);
         let ready = OutputReady::default();
         let sender = EventSender {
@@ -280,13 +430,13 @@ impl LocalSession {
             ready: ready.clone(),
         };
         let stopped = Arc::new(AtomicBool::new(false));
-        let writer = spawn_writer(writer, sender.clone(), stopped.clone());
+        let (writer, writer_thread) = spawn_writer(writer, sender.clone(), stopped.clone());
         let progress = Arc::new(ReaderProgress::new());
-        spawn_reader(reader, sender.clone(), Arc::clone(&progress));
-        spawn_waiter(child, sender, progress);
+        let reader_thread = spawn_reader(reader, sender.clone(), Arc::clone(&progress));
+        let waiter_thread = spawn_waiter(child, sender, progress);
 
         Ok(Self {
-            master: pair.master,
+            master: Some(pair.master),
             writer: Some(writer),
             input_budget: InputBudget::default(),
             stopped,
@@ -296,6 +446,13 @@ impl LocalSession {
             grid,
             environment: ShellEnvironment::default(),
             closed: false,
+            #[cfg(unix)]
+            pid,
+            #[cfg(windows)]
+            job,
+            threads: vec![writer_thread, reader_thread],
+            waiter: Some(waiter_thread),
+            close_notes,
         })
     }
 
@@ -353,7 +510,12 @@ impl LocalSession {
         if grid == self.grid {
             return Ok(());
         }
-        self.master
+        let Some(master) = self.master.as_ref() else {
+            // A closed session has no PTY any more, and its shell cannot be told
+            // anything. That is a fact about the session, not a rejected size.
+            return Err("the local terminal is closed".to_owned());
+        };
+        master
             .resize(pty_size(grid))
             .map_err(|error| error.to_string())?;
         self.grid = grid;
@@ -386,19 +548,195 @@ impl LocalSession {
         events
     }
 
-    /// Shuts the shell down.
+    /// Shuts the shell down: its process tree, its PTY and its threads (R7).
     ///
-    /// Killing is best effort: a process that already exited must not turn a clean
-    /// close into an error.
+    /// The order is the one the pieces force. The process tree is ended first -
+    /// a shell that kept running would only have to be killed after the PTY went -
+    /// then the writer is dropped so its thread can leave its queue, and the event
+    /// receiver so a thread blocked on a full channel can fail instead of waiting.
+    /// The waiter is joined next, because the shell's death is what lets a Windows
+    /// console host end; the master is dropped after it, which closes the pseudo
+    /// console a reader may be blocked inside; and the remaining threads are joined
+    /// last. Every wait is bounded: a thread that outlives the timeout is stuck in
+    /// the system, and the close says so instead of blocking the window forever or
+    /// passing as a clean shutdown.
+    ///
+    /// Killing is best effort on one point only: a process that already exited must
+    /// not turn a clean close into an error. Everything that could not be done is
+    /// kept in [`LocalSession::close_notes`]. Running `close` twice changes nothing
+    /// the first run already changed.
     pub fn close(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
         self.stopped.store(true, Ordering::Release);
-        self.events.take(); // Wake a reader/waiter blocked on the full queue.
+        let tree_covered = self.end_process_tree();
+        // Best effort underneath the tree teardown: a platform without its cover -
+        // or a shell the job never took - still loses the shell itself. When the
+        // tree teardown already ended the process, a failure here only restates
+        // that death, so it is not a note.
+        if let Err(error) = self.killer.kill() {
+            let message = error.to_string();
+            // A process that already exited is the one outcome that means the
+            // shell is gone either way; anything else is a shell that may live on.
+            if !tree_covered && !is_already_gone(&message) {
+                self.close_notes
+                    .push(format!("the shell process could not be killed: {message}"));
+            }
+        }
         self.writer.take();
-        let _ = self.killer.kill();
+        self.events.take(); // Wake a reader/waiter blocked on the full queue.
+        // The waiter comes first: the shell's death is what makes a Windows console
+        // host end, and the reader's end is what proves the host has flushed and
+        // gone. Dropping the master closes the pseudo console, a call that has
+        // deadlocked on Windows when the host was still alive, so it runs on a
+        // thread of its own inside the same bound: if even that does not return,
+        // the close says what was left behind instead of hanging the window (R7).
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        if let Some(waiter) = self.waiter.take() {
+            self.join_one(waiter, deadline);
+        }
+        self.drop_master(deadline);
+        self.join_threads(deadline);
+    }
+
+    /// Closes the master's side of the PTY, bounded.
+    ///
+    /// On Windows this is the pseudo-console close the reader may be waiting for;
+    /// on Unix it hangs the line up. The drop moves onto its own thread because the
+    /// console close can block in the system when the host is still tearing down:
+    /// a master that does not come back inside the bound is leaked, not waited for
+    /// forever, and the note records that the console may have stayed behind.
+    fn drop_master(&mut self, deadline: Instant) {
+        let Some(master) = self.master.take() else {
+            return;
+        };
+        let dropper = thread::Builder::new()
+            .name("shellune-pty-close".to_owned())
+            .spawn(move || {
+                drop(master);
+            });
+        let Ok(handle) = dropper else {
+            self.close_notes
+                .push("the thread that closes the terminal device could not be started".to_owned());
+            return;
+        };
+        // A panic while dropping is not interesting here: it would have unwound
+        // into the closing session either way. Only the deadline matters.
+        loop {
+            if handle.is_finished() {
+                let _ = handle.join();
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.close_notes.push(
+                    "the terminal device did not close within the close timeout and may be left open"
+                        .to_owned(),
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Ends the shell and everything it started, per platform (R7).
+    ///
+    /// Windows: the kill-on-close job ends the tree when its handle is dropped.
+    /// Unix: the shell was started as a session leader, so its process group is its
+    /// own and every child it started sits in it - but only if the recorded pid is
+    /// still that group's leader. A pid that is not, either because the shell left
+    /// or because it never led a group, is not signalled: signalling it could hit a
+    /// process this session never started, and the shell alone is killed instead.
+    /// Returns whether the teardown plausibly ended the shell itself, so the
+    /// killer's failure underneath it is not read as a shell that may live on.
+    fn end_process_tree(&mut self) -> bool {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            // The drop is the kill: the job object ends every process inside it.
+            drop(job);
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            // SAFETY: signal numbers and pid arithmetic are the platform's own;
+            // no memory is touched.
+            unsafe {
+                let pid = pid as libc::pid_t;
+                let leader = libc::getpgid(pid);
+                if leader == pid {
+                    // Negative pid: the whole group, which the shell leads. The
+                    // leader check above is what keeps an unrelated process out
+                    // of this signal - a recycled pid would lead a group only by
+                    // the rarest accident, and it cannot be this process's own
+                    // group, because the shell was started in a new session.
+                    if libc::kill(-pid, libc::SIGKILL) != 0 {
+                        let error = std::io::Error::last_os_error();
+                        self.close_notes.push(format!(
+                            "the shell's process group refused the signal: {error}"
+                        ));
+                        return false;
+                    }
+                    return true;
+                } else if leader > 0 {
+                    self.close_notes.push(format!(
+                        "the shell (pid {pid}) is not its process group's leader (pgid {leader}); only the shell itself was killed"
+                    ));
+                }
+                // leader < 0: the process is already gone, and so is its group.
+                return leader < 0;
+            }
+        }
+        false
+    }
+
+    /// Waits for the session's own threads, bounded (R7).
+    ///
+    /// Everything the threads could be waiting on is already gone - the process,
+    /// the writer's queue, the event channel, the master - so a thread that has
+    /// not returned when the timeout ends is stuck inside the system. It is left
+    /// detached rather than joined forever, and the close keeps the note that
+    /// says the session did not come apart cleanly.
+    fn join_threads(&mut self, deadline: Instant) {
+        for handle in std::mem::take(&mut self.threads) {
+            self.join_one(handle, deadline);
+        }
+    }
+
+    /// Joins one thread, bounded by `deadline`.
+    ///
+    /// A thread that has not returned when the deadline passes is stuck inside the
+    /// system; it is detached rather than joined forever, and the note says the
+    /// session did not come apart cleanly instead of passing as a clean shutdown.
+    fn join_one(&mut self, handle: JoinHandle<()>, deadline: Instant) {
+        loop {
+            if handle.is_finished() {
+                if handle.join().is_err() {
+                    self.close_notes
+                        .push("a terminal thread panicked while the session closed".to_owned());
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.close_notes.push(
+                    "a terminal thread did not stop within the close timeout and was left detached"
+                        .to_owned(),
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What the close could not do, in the order it happened (R7).
+    ///
+    /// Empty means the tree, the PTY and the threads all ended: anything else -
+    /// a shell outside its kill-on-close job, a process group that was not the
+    /// shell's own, a thread that outlived its timeout - is written here rather
+    /// than hidden behind a close that looks clean.
+    #[must_use]
+    pub fn close_notes(&self) -> &[String] {
+        &self.close_notes
     }
 
     /// Whether [`LocalSession::close`] was called.
@@ -568,9 +906,9 @@ fn spawn_writer(
     mut writer: Box<dyn Write + Send>,
     events: EventSender,
     stopped: Arc<AtomicBool>,
-) -> Sender<InputChunk> {
+) -> (Sender<InputChunk>, JoinHandle<()>) {
     let (sender, receiver) = channel::<InputChunk>();
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("shellune-pty-writer".to_owned())
         .spawn(move || {
             while let Ok(chunk) = receiver.recv() {
@@ -584,14 +922,14 @@ fn spawn_writer(
             }
         })
         .expect("the PTY writer thread can be created");
-    sender
+    (sender, handle)
 }
 
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     sender: EventSender,
     progress: Arc<ReaderProgress>,
-) {
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("shellune-pty-reader".to_owned())
         .spawn(move || {
@@ -625,14 +963,14 @@ fn spawn_reader(
             }
             progress.done.store(true, Ordering::Release);
         })
-        .expect("the PTY reader thread can be created");
+        .expect("the PTY reader thread can be created")
 }
 
 fn spawn_waiter(
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     sender: EventSender,
     progress: Arc<ReaderProgress>,
-) {
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("shellune-pty-waiter".to_owned())
         .spawn(move || {
@@ -647,7 +985,17 @@ fn spawn_waiter(
             progress.settle();
             let _ = sender.send(event);
         })
-        .expect("the PTY waiter thread can be created");
+        .expect("the PTY waiter thread can be created")
+}
+
+/// Whether a kill failure only means the process had already exited.
+///
+/// There is no typed error for this on either platform: Unix reports ESRCH and
+/// Windows a system message, so the check reads what the system wrote. Anything
+/// that does not match is a real failure and stays one.
+fn is_already_gone(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("no such process") || lower.contains("esrch")
 }
 
 /// Turns a spawn error into the reason the user needs.
@@ -790,7 +1138,7 @@ mod tests {
         let (entered, waiting) = channel();
         let (release, gate) = channel();
         let (events, _receiver) = sync_channel(1);
-        let writer = spawn_writer(
+        let (writer, _thread) = spawn_writer(
             Box::new(BlockedWriter {
                 entered,
                 release: gate,
@@ -1091,5 +1439,205 @@ mod tests {
         );
         assert_eq!(exit, Some(ExitReport::Clean));
         session.close();
+    }
+
+    /// A shell that stays open until it is killed: `cmd.exe` alone on Windows,
+    /// an interactive `sh` elsewhere. Both wait on input forever.
+    fn idle_shell() -> (&'static str, CommandBuilder) {
+        if cfg!(windows) {
+            let command = CommandBuilder::new("cmd.exe");
+            ("cmd.exe", command)
+        } else {
+            let command = CommandBuilder::new("sh");
+            ("sh", command)
+        }
+    }
+
+    #[test]
+    fn close_is_idempotent_and_rejoins_nothing_twice() {
+        let (program, command) = idle_shell();
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+            .expect("a system shell is available");
+        session.close();
+        assert!(session.is_closed());
+        let notes = session.close_notes().to_vec();
+        // A second close changes nothing: no notes are added, no threads rejoined.
+        session.close();
+        assert_eq!(session.close_notes(), notes.as_slice());
+        assert!(session.threads.is_empty(), "the threads were taken once");
+    }
+
+    #[test]
+    fn close_ends_a_shell_that_would_otherwise_wait_forever() {
+        let (program, command) = idle_shell();
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+            .expect("a system shell is available");
+        let closed = Instant::now();
+        session.close();
+        assert!(
+            closed.elapsed() < SHUTDOWN_JOIN_TIMEOUT + Duration::from_secs(2),
+            "the close itself is bounded, it took {:?}",
+            closed.elapsed()
+        );
+        // The threads were joined, not abandoned: nothing the session owned is
+        // still running behind the closed terminal.
+        assert!(
+            !session
+                .close_notes()
+                .iter()
+                .any(|note| note.contains("did not stop") || note.contains("detached")),
+            "an idle shell's threads end inside the close: {:?}",
+            session.close_notes()
+        );
+        assert!(session.waiter.is_none() && session.threads.is_empty());
+    }
+
+    #[test]
+    fn close_after_the_shell_exited_on_its_own_is_clean() {
+        let (program, command) = echo_program();
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), program)
+            .expect("a system shell is available");
+        let (_, exit) = collect_until_exit(&mut session);
+        assert_eq!(exit, Some(ExitReport::Clean));
+        session.close();
+        assert!(
+            !session
+                .close_notes()
+                .iter()
+                .any(|note| note.contains("could not be killed")),
+            "a shell that already left is not a kill failure: {:?}",
+            session.close_notes()
+        );
+    }
+
+    /// Reads output until the shell prints `marker` followed by digits, answering
+    /// cursor position queries the way a terminal does so a ConPTY shell's output
+    /// is not held back. Returns the digits as a pid.
+    fn scan_for_pid(session: &mut LocalSession, marker: &str, timeout: Duration) -> Option<u32> {
+        const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+        let deadline = Instant::now() + timeout;
+        let mut output = Vec::new();
+        let mut answered = 0;
+        while Instant::now() < deadline {
+            for event in session.drain() {
+                if let PtyEvent::Data(bytes) = event {
+                    output.extend_from_slice(&bytes);
+                }
+            }
+            let text = String::from_utf8_lossy(&output);
+            if let Some(at) = text.find(marker) {
+                let digits: String = text[at + marker.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if !digits.is_empty() {
+                    return digits.parse::<u32>().ok();
+                }
+            }
+            let asked = output
+                .windows(CURSOR_QUERY.len())
+                .filter(|window| *window == CURSOR_QUERY)
+                .count();
+            while answered < asked {
+                session
+                    .write(b"\x1b[1;1R")
+                    .expect("the PTY accepts the cursor position answer");
+                answered += 1;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Windows: the whole tree ends with the close, not only the shell (R7).
+    ///
+    /// The fixture is a `cmd.exe` shell that is told to start a persistent child -
+    /// a `ping` that never ends on its own - and to echo that child's pid. The close
+    /// is the only thing that ends the child, which the test proves by asking the
+    /// system for the process afterwards: a handle that cannot be opened is a
+    /// process that is gone.
+    #[cfg(windows)]
+    #[test]
+    fn close_ends_the_shells_persistent_children_on_windows() {
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // PowerShell is the shell, started with the fixture as its command line so
+        // nothing has to be typed into it: it starts a persistent child - a `ping`
+        // that never ends on its own - prints the child's pid and then waits
+        // forever. Only the close ends either of them.
+        let mut command = CommandBuilder::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-Command",
+            "$p = Start-Process ping.exe -ArgumentList '-t','127.0.0.1' -WindowStyle Hidden -PassThru; echo \"CHILDPID:$($p.Id)\"; Start-Sleep -Seconds 300",
+        ]);
+        let mut session =
+            LocalSession::spawn_command(command, GridSize::initial(), "powershell.exe")
+                .expect("powershell.exe is part of the system image");
+        let child_pid = scan_for_pid(&mut session, "CHILDPID:", Duration::from_secs(20))
+            .expect("the shell reported its persistent child");
+        let alive = |pid: u32| -> bool {
+            // SAFETY: the handle is checked, used for one query and closed.
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if process.is_null() {
+                    return false;
+                }
+                let mut code = 0u32;
+                let ok = GetExitCodeProcess(process, &mut code);
+                windows_sys::Win32::Foundation::CloseHandle(process);
+                ok != 0 && code == 259 // STILL_ACTIVE
+            }
+        };
+        assert!(
+            alive(child_pid),
+            "the ping child is running before the close"
+        );
+
+        session.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(child_pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive(child_pid),
+            "the shell's child outlived the close of the session that owned it"
+        );
+    }
+
+    /// Unix: the shell leads its own process group, and the close signals the
+    /// group, so a child the shell started dies with it (R7). The controlled child
+    /// is a `sleep` the shell itself reports the pid of; nothing outside the group
+    /// is ever signalled, which the leader check in `end_process_tree` is for.
+    #[cfg(unix)]
+    #[test]
+    fn close_ends_the_shells_process_group_on_unix() {
+        let command = CommandBuilder::new("sh");
+        let mut session = LocalSession::spawn_command(command, GridSize::initial(), "sh")
+            .expect("sh is available on Unix");
+        session
+            .write(b"sleep 300 & echo CHILDPID:$!\n")
+            .expect("the shell accepts the command");
+        let child_pid = scan_for_pid(&mut session, "CHILDPID:", Duration::from_secs(10))
+            .expect("the shell reported its persistent child") as i32;
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        assert!(
+            alive(child_pid),
+            "the sleep child is running before the close"
+        );
+
+        session.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(child_pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive(child_pid),
+            "the shell's child outlived the close of the session that owned it"
+        );
     }
 }
