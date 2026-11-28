@@ -12740,6 +12740,20 @@ impl ShelluneView {
         let Some(target) = target else {
             return;
         };
+        // A dial a tunnel asked for stays a pure forward here too, as it does on the
+        // real path in `connect`: the script stands in for the transport only. An
+        // attempt that was already dialled as forward-only keeps its flag when it is
+        // scripted again.
+        let forward_only = std::mem::take(&mut self.forward_only_dial)
+            || self
+                .attempts
+                .iter()
+                .any(|attempt| attempt.id == id && attempt.forward_only);
+        let pending_rules = if forward_only {
+            std::mem::take(&mut self.pending_forward_rules)
+        } else {
+            Vec::new()
+        };
         self.attempts.retain(|attempt| attempt.id != id);
         self.attempts.push(Attempt {
             id,
@@ -12752,8 +12766,8 @@ impl ShelluneView {
             asking_hop: None,
             target,
             ephemeral,
-            forward_only: false,
-            pending_rules: Vec::new(),
+            forward_only,
+            pending_rules,
         });
         self.scripted.retain(|(session, _)| *session != id);
         self.scripted.push((id, scripted));

@@ -91,9 +91,14 @@ impl ShelluneView {
         self.open_tool(super::shell::Tool::Forwards, cx);
     }
 
-    /// Shows the global page after a pure-forward connection is up. Nothing new is bound here.
+    /// Shows the dialog after a pure-forward connection is up. Nothing new is bound here.
+    ///
+    /// The scope the user was looking at stays: a tunnel started from one host's list
+    /// keeps that list on screen instead of jumping to every host. Only an explicit
+    /// scope or filter action — the global entry, a host chip, the clear-filters
+    /// button — changes which hosts are listed.
     pub(super) fn present_forwards(&mut self, cx: &mut Context<Self>) {
-        self.show_forwards_scope(ForwardScope::All, cx);
+        self.show_forwards_scope(self.forwards.scope(), cx);
     }
 
     pub(super) fn open_forward_editor(&mut self, cx: &mut Context<Self>) {
@@ -1608,6 +1613,12 @@ impl ShelluneView {
     pub fn note_forward_carrier_lost_for_test(&mut self, id: ForwardId, cx: &mut Context<Self>) {
         self.forwards.note_carrier_lost_for_test(id);
         cx.notify();
+    }
+
+    /// Which hosts the forward dialog is listing, for a test.
+    #[cfg(test)]
+    pub fn forward_scope_for_test(&self) -> ForwardScope {
+        self.forwards.scope()
     }
 
     /// Number of forward rules matching the current scope, status filter, and search query, for a test.

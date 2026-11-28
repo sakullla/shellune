@@ -54886,6 +54886,407 @@ async fn t5_forwards_label_search_filters_save_and_start_action_error_and_inline
     );
 }
 
+/// Starts a tunnel that has no carrier yet from one host's chip in the global list:
+/// the dial connects, and the list stays on that host instead of jumping to every
+/// host. Only the explicit chips change which hosts are listed afterwards.
+#[gpui::test]
+async fn starting_a_tunnel_from_one_hosts_list_keeps_that_host_on_screen(cx: &mut TestAppContext) {
+    let dir = TempDir::new("forward-start-keeps-scope");
+    let host_a = stored_host("vmrack", "10.0.0.10", 22, "ops", None);
+    let host_b = stored_host("nc-de-root", "10.0.0.20", 22, "root", None);
+    seed(&dir.store(), vec![host_a.clone(), host_b.clone()]);
+    let mut book = ForwardBook::new();
+    for (host, port) in [(&host_a, 46101), (&host_b, 46102)] {
+        book.insert(ForwardRule::local(
+            host.id(),
+            Endpoint::loopback(port).expect("listen"),
+            Endpoint::new("127.0.0.1", 5901).expect("target"),
+        ))
+        .expect("insert rule");
+    }
+    ForwardStore::at(dir.store().root())
+        .save(&book)
+        .expect("save forwards");
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    focus_root(&view, cx);
+    cx.dispatch_action(GoToForwards);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        crate::app::forwarding::ForwardScope::All,
+        "the global entry lists every host"
+    );
+
+    // Pick the host chip that belongs to the second host, the way the user does.
+    let wanted = crate::app::forwarding::ForwardScope::Host(host_b.id());
+    let tab = (0..2)
+        .map(|index| -> &'static str {
+            Box::leak(format!("forwards.host_filter.{index}").into_boxed_str())
+        })
+        .find(|selector| {
+            click(cx, selector);
+            cx.update(|_window, app| view.read(app).forward_scope_for_test()) == wanted
+        })
+        .expect("the second host has its own chip");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_visible_count_for_test(app)),
+        1,
+        "the host chip lists that host's tunnel only"
+    );
+
+    // No connection carries the tunnel yet, so starting it dials the host.
+    click(cx, "forwards.start.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.pump_remote_once(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .any(|session| matches!(session.state(), SessionState::Connected))
+        }),
+        "the dial for the tunnel connected"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Forwards),
+        "the forwarding dialog is still open after the connection is up"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        wanted,
+        "the host the tunnel was started from stays selected ({tab}), not every host"
+    );
+    assert!(
+        cx.debug_bounds("forwards.row.0").is_some(),
+        "the tunnel that was started is still on screen"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_visible_count_for_test(app)),
+        1,
+        "the scoped list still shows exactly that host's tunnel"
+    );
+
+    // Only an explicit action changes the scope: the All chip is one.
+    click(cx, "forwards.host_filter.all");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        crate::app::forwarding::ForwardScope::All,
+        "choosing All explicitly lists every host again"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_visible_count_for_test(app)),
+        2
+    );
+    click(cx, tab);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        wanted,
+        "choosing the host chip explicitly narrows the list again"
+    );
+}
+
+/// A host in a group opens its forwarding page through the same host menu: the scope
+/// is that host (the forwarding dialog has no group scope of its own), and a tunnel
+/// started there keeps it once the connection is up.
+#[gpui::test]
+async fn starting_a_tunnel_from_a_grouped_hosts_forwards_page_keeps_that_host(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("forward-start-grouped-host");
+    let host = stored_host("prod-db", "10.0.0.30", 22, "ops", Some("Prod"));
+    seed(&dir.store(), vec![host.clone()]);
+    let mut book = ForwardBook::new();
+    book.insert(ForwardRule::local(
+        host.id(),
+        Endpoint::loopback(46103).expect("listen"),
+        Endpoint::new("127.0.0.1", 5432).expect("target"),
+    ))
+    .expect("insert rule");
+    ForwardStore::at(dir.store().root())
+        .save(&book)
+        .expect("save forwards");
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    right_click(cx, "hosts.row.0");
+    click(cx, "host.menu.forwards");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        crate::app::forwarding::ForwardScope::Host(host.id()),
+        "a host's own menu opens the page scoped to that host"
+    );
+
+    click(cx, "forwards.start.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.pump_remote_once(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .any(|session| matches!(session.state(), SessionState::Connected))
+        }),
+        "the dial for the tunnel connected"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        crate::app::forwarding::ForwardScope::Host(host.id()),
+        "the host context survives the connection the tunnel asked for"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Forwards),
+        "the forwarding dialog is still open"
+    );
+    assert!(
+        cx.debug_bounds("forwards.row.0").is_some(),
+        "the tunnel row is still on screen"
+    );
+}
+
+/// Starting a second tunnel on a host whose connection already carries a running
+/// tunnel takes the ready path — no new dial — and the scope never moves.
+#[gpui::test]
+async fn starting_a_tunnel_whose_carrier_already_runs_keeps_the_scope(cx: &mut TestAppContext) {
+    let dir = TempDir::new("forward-start-ready-keeps-scope");
+    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    seed(&dir.store(), vec![host.clone()]);
+    let rule_running = ForwardRule::local(
+        host.id(),
+        Endpoint::loopback(46111).expect("listen"),
+        Endpoint::new("10.0.0.8", 80).expect("target"),
+    );
+    let rule_ready = ForwardRule::local(
+        host.id(),
+        Endpoint::loopback(46112).expect("listen"),
+        Endpoint::new("10.0.0.9", 80).expect("target"),
+    );
+    let ready_id = rule_ready.id();
+    let mut book = ForwardBook::new();
+    book.insert(rule_running.clone()).expect("rule");
+    book.insert(rule_ready.clone()).expect("rule");
+    ForwardStore::at(dir.store().root())
+        .save(&book)
+        .expect("save forwards");
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    focus_root(&view, cx);
+    click(cx, "hosts.connect.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.pump_remote_once(cx);
+        });
+    });
+    cx.run_until_parked();
+    let session = cx
+        .update(|_window, app| view.read(app).open_tabs())
+        .first()
+        .copied()
+        .expect("the connected host has a session tab");
+    let mut observed = cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.install_listening_forward_for_test(session, rule_running, "127.0.0.1", 46111)
+        })
+    });
+
+    // Back to the host's forwarding page, scoped to that host.
+    cx.dispatch_action(GoToHosts);
+    cx.run_until_parked();
+    right_click(cx, "hosts.row.0");
+    click(cx, "host.menu.forwards");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        crate::app::forwarding::ForwardScope::Host(host.id())
+    );
+    let ready_row = (0..2)
+        .find(|index| {
+            cx.update(|_window, app| view.read(app).forward_row_summary_for_test(*index))
+                .is_some_and(|summary| summary.contains("46112") && summary.contains("Saved"))
+        })
+        .expect("the second tunnel is listed as saved");
+    click(
+        cx,
+        Box::leak(format!("forwards.start.{ready_row}").into_boxed_str()),
+    );
+
+    let commands = observed.commands();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            shellune_ssh::ForwardCommand::Start(spec) if spec.id == ready_id
+        )),
+        "the start reaches the carrier that is already connected: {commands:?}"
+    );
+    let summary = cx
+        .update(|_window, app| view.read(app).forward_row_summary_for_test(ready_row))
+        .expect("the started tunnel is still listed");
+    assert!(
+        summary.contains("Starting"),
+        "the tunnel's state moved on from saved: {summary}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        crate::app::forwarding::ForwardScope::Host(host.id()),
+        "the ready path never opened a connection, so the scope never moved"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).pending_attempt_count()),
+        0,
+        "no new connection was dialled for a host whose carrier is already up"
+    );
+}
+
+/// A start that fails — the host is gone, or the dial it asked for is refused —
+/// keeps the scope where the user put it and shows the error that already exists.
+#[gpui::test]
+async fn a_failed_forward_start_keeps_the_scope_and_shows_the_error(cx: &mut TestAppContext) {
+    let dir = TempDir::new("forward-start-failure-keeps-scope");
+    let host = stored_host("alive", "10.0.0.40", 22, "ops", None);
+    seed(&dir.store(), vec![host.clone()]);
+    let missing = HostId::new();
+    let orphan = ForwardRule::local(
+        missing,
+        Endpoint::loopback(46121).expect("listen"),
+        Endpoint::new("10.0.0.99", 5432).expect("target"),
+    );
+    let rule = ForwardRule::local(
+        host.id(),
+        Endpoint::loopback(46122).expect("listen"),
+        Endpoint::new("127.0.0.1", 6379).expect("target"),
+    );
+    let rule_id = rule.id();
+    let mut book = ForwardBook::new();
+    book.insert(orphan).expect("orphan");
+    book.insert(rule).expect("rule");
+    ForwardStore::at(dir.store().root())
+        .save(&book)
+        .expect("save forwards");
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    focus_root(&view, cx);
+    cx.dispatch_action(GoToForwards);
+    cx.run_until_parked();
+
+    // Scope to the gone host's chip and start its tunnel: the list-level error
+    // appears, and the scope does not jump.
+    let orphan_scope = crate::app::forwarding::ForwardScope::Host(missing);
+    (0..2)
+        .map(|index| -> &'static str {
+            Box::leak(format!("forwards.host_filter.{index}").into_boxed_str())
+        })
+        .find(|selector| {
+            click(cx, selector);
+            cx.update(|_window, app| view.read(app).forward_scope_for_test()) == orphan_scope
+        })
+        .expect("the missing host still has its chip");
+    click(cx, "forwards.start.0");
+    assert!(
+        cx.debug_bounds("forwards.action_error").is_some(),
+        "the start failure is the list-level error that already exists"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).forward_action_error_for_test().is_some()),
+        "the error says why nothing started"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        orphan_scope,
+        "a failed start does not move the scope"
+    );
+    assert!(
+        cx.debug_bounds("forwards.row.0").is_some(),
+        "the tunnel the error belongs to is still on screen"
+    );
+    click(cx, "forwards.action_error.dismiss");
+
+    // Now the live host's tunnel: the dial it needs is refused, and the scope stays.
+    let host_scope = crate::app::forwarding::ForwardScope::Host(host.id());
+    (0..2)
+        .map(|index| -> &'static str {
+            Box::leak(format!("forwards.host_filter.{index}").into_boxed_str())
+        })
+        .find(|selector| {
+            click(cx, selector);
+            cx.update(|_window, app| view.read(app).forward_scope_for_test()) == host_scope
+        })
+        .expect("the live host has its chip");
+    click(cx, "forwards.start.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::Failed(
+                    shellune_ssh::ConnectError::AuthRejected,
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.pump_remote_once(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .any(|session| matches!(session.state(), SessionState::Failed(_)))
+        }),
+        "the refused dial is a failed session"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).forward_scope_for_test()),
+        host_scope,
+        "a refused connection does not move the scope either"
+    );
+    assert!(
+        cx.debug_bounds("forwards.row.0").is_some(),
+        "the tunnel that failed to start is still listed in its host's scope"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).forward_listening_for_test(rule_id)),
+        "nothing is listening after a refused connection"
+    );
+}
+
 #[gpui::test]
 async fn t5_batch_virtualized_run_search_progress_expand_cancelling_trust_and_snippet(
     cx: &mut TestAppContext,
