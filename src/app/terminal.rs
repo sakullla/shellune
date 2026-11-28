@@ -3808,46 +3808,20 @@ impl TerminalPane {
 
     /// The byte offset in `line`'s text where the cell at `column` starts.
     ///
-    /// Hits are byte offsets and a selection is a cell column; a wide character takes
-    /// two cells and three bytes, so the two only agree on plain ASCII. The rows a
-    /// snapshot draws carry each cell's text and width, the same text the hit
-    /// painting walks, so the offset is counted from the drawn row. A line above the
-    /// viewport is drawn for the count and the viewport is put back.
-    fn history_byte_column(&mut self, line: i32, column: usize) -> usize {
-        if column == 0 {
-            return 0;
+    /// Hits are byte offsets in the line's search text and a selection is a cell
+    /// column; a wide character takes two cells and three bytes, and the blanks a
+    /// tab skips over are cells without bytes at all, so the two only agree on
+    /// plain ASCII. The core walks the row the way the search text is written and
+    /// knows where every column's bytes start, tab-fill blanks included, so the
+    /// answer is a lookup rather than a count over the drawn row. A column past
+    /// the end of the row is the text's end; a line outside the grid has no text.
+    fn history_byte_column(&self, line: i32, column: usize) -> usize {
+        let offsets = self.core.line_cell_offsets(line);
+        if let Some(range) = offsets.get(column) {
+            range.start
+        } else {
+            offsets.last().map_or(0, |range| range.end)
         }
-        let offset = self.core.display_offset();
-        let row_of = |offset: usize| {
-            usize::try_from(i64::from(line) + i64::try_from(offset).unwrap_or(i64::MAX)).ok()
-        };
-        let mut snapshot = self.core.snapshot();
-        let mut row = row_of(offset).filter(|row| *row < snapshot.rows.len());
-        if row.is_none() {
-            self.core.reveal_history(line);
-            snapshot = self.core.snapshot();
-            row = row_of(self.core.display_offset());
-            self.scroll_to_offset(offset);
-        }
-        let Some(cells) = row
-            .and_then(|row| snapshot.rows.get(row))
-            .map(|row| &row.cells)
-        else {
-            return 0;
-        };
-        let mut cell_column = 0;
-        let mut bytes = 0;
-        for cell in cells {
-            let width = cell.width.max(1);
-            // A column on the right half of a wide character is that character: the
-            // grid's text starts the selection there too.
-            if cell_column + width > column {
-                break;
-            }
-            cell_column += width;
-            bytes += cell.text.len().max(1);
-        }
-        bytes
     }
 
     fn reveal_current(&mut self) {
@@ -6317,21 +6291,31 @@ impl TerminalPane {
             .search_hits
             .get(self.search_at)
             .filter(|hit| hit.line == grid_line);
-        let mut hits = row_hits.iter().peekable();
+        // Hits are byte offsets in the line's search text, and the blanks a tab
+        // skips over are cells without bytes in it, so counting drawn cell text
+        // would place every hit after a tab wrong. The core's per-column byte
+        // ranges are the same walk the search text is, so a cell is painted when
+        // a hit overlaps the bytes of the grid columns it spans.
+        let offsets = self.core.line_cell_offsets(grid_line);
+        if offsets.is_empty() {
+            return Vec::new();
+        }
+        let overlap = |hit: &HistoryPosition, start: usize, end: usize| {
+            hit.column < end && hit.column + hit.length > start
+        };
         let mut marks = Vec::with_capacity(cells.len());
-        let mut byte_pos = 0;
+        let mut column = 0;
         for cell in cells {
-            let end = byte_pos + cell.text.len().max(1);
-            while hits
-                .next_if(|hit| hit.column + hit.length <= byte_pos)
-                .is_some()
-            {}
-            let matched = hits.peek().is_some_and(|hit| hit.column < end);
+            let span = cell.width.max(1);
+            let first = column.min(offsets.len() - 1);
+            let last = (column + span).min(offsets.len()) - 1;
+            column += span;
+            let (start, end) = (offsets[first].start, offsets[last].end);
+            // A tab-fill blank or a spacer has no bytes: start == end and no hit
+            // can overlap it, so it is never painted for bytes it does not hold.
             // More than one match can fall in a single displayed grapheme.
-            marks.push(matched.then(|| {
-                current.is_some_and(|hit| hit.column < end && hit.column + hit.length > byte_pos)
-            }));
-            byte_pos = end;
+            let matched = row_hits.iter().any(|hit| overlap(hit, start, end));
+            marks.push(matched.then(|| current.is_some_and(|hit| overlap(hit, start, end))));
         }
         marks
     }

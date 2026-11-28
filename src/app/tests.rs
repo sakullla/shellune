@@ -3931,6 +3931,89 @@ async fn the_find_bar_steps_between_matches_inside_a_single_cell(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn a_selection_past_a_tab_marks_the_hit_it_is_on(cx: &mut TestAppContext) {
+    // The tab at column 1 fills the blanks up to its stop at column 8. Those blanks
+    // are cells without bytes in the line's search text, so the first "ab" is drawn
+    // at columns 8-9 while its bytes start at offset 2. Counting the fill blanks as
+    // bytes put the mark past both hits and made the second one current.
+    let (pane, cx) = pane_with("x\tab ab\r\n", cx);
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.select_for_test((0, 8), (0, 9), cx)));
+    cx.run_until_parked();
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    let state = search_state_of(&pane, cx);
+    assert_eq!(state.query, "ab", "the selection is the query");
+    assert_eq!(
+        state.note,
+        SearchNote::Position {
+            position: 1,
+            total: 2
+        },
+        "the hit the selection is on is the current match: {state:?}"
+    );
+    // The selected cells draw as selected rather than hit-painted, so the paint
+    // side of the same byte mapping has its own test with nothing selected.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 2,
+            total: 2
+        },
+        "and the hit after it is the one the count used to land on"
+    );
+}
+
+#[gpui::test]
+async fn hits_after_a_tab_paint_the_cells_their_bytes_are_in(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("x\tab ab\r\n", cx);
+    click(cx, "terminal.search");
+    cx.simulate_input("ab");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 2
+        }
+    );
+
+    // Byte 2 of the search text is the 'a' drawn in column 8 and byte 5 the one in
+    // column 11: the tab fill must not shift the paint into the blanks it covers.
+    let cell = cx.update(|_, app| pane.read(app).cell_size());
+    let row = bounds_of(cx, "terminal.row.0");
+    let current = bounds_of(cx, "terminal.search.match.current");
+    assert!(
+        (current.left() - row.left() - px(8.0 * cell.width)).abs() <= px(1.0),
+        "the first hit paints at column 8: {current:?} in {row:?}"
+    );
+    assert!(
+        (current.size.width - px(2.0 * cell.width)).abs() <= px(1.0),
+        "and covers the hit's two cells: {current:?}"
+    );
+    let other = bounds_of(cx, "terminal.search.match");
+    assert!(
+        (other.left() - row.left() - px(11.0 * cell.width)).abs() <= px(1.0),
+        "the second hit paints at column 11: {other:?} in {row:?}"
+    );
+
+    // Stepping on makes the second hit current in the same cells.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let now = bounds_of(cx, "terminal.search.match.current");
+    assert!(
+        (now.left() - row.left() - px(11.0 * cell.width)).abs() <= px(1.0),
+        "the current match moves onto the second hit's cells: {now:?}"
+    );
+    let behind = bounds_of(cx, "terminal.search.match");
+    assert!(
+        (behind.left() - row.left() - px(8.0 * cell.width)).abs() <= px(1.0),
+        "and the first hit stays painted where it was: {behind:?}"
+    );
+}
+
+#[gpui::test]
 async fn closing_the_find_bar_restores_the_scroll_position_and_the_keyboard(
     cx: &mut TestAppContext,
 ) {
