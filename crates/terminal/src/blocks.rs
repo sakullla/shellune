@@ -96,28 +96,69 @@ pub struct CommandBlock {
     pub id: CommandBlockId,
     /// Command text taken from an `E` marker or from the grid between input and output.
     pub command: String,
-    /// Bounded output tail from the grid; `[…]` marks an omitted prefix.
+    /// Bounded output tail from the grid. Only real output: an omitted prefix is
+    /// reported by [`CommandBlock::output_omitted`], never by text in here.
     pub output: String,
+    /// Whether the start of the output was left out to keep the block bounded, so
+    /// [`CommandBlock::output`] is the retained tail and not the whole output (R2).
+    pub output_omitted: bool,
     /// Exit knowledge. Never invented from a process status.
     pub status: BlockStatus,
     /// Time from output start to command end, when both markers arrived.
     pub duration: Option<Duration>,
 }
 
+/// Which part of a block goes to the clipboard (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyPart {
+    /// The command line only.
+    Command,
+    /// The retained output only. When [`CommandBlock::output_omitted`] is set this
+    /// is the kept tail, not the whole output.
+    Output,
+    /// The command line, a newline and the retained output.
+    Both,
+}
+
 impl CommandBlock {
-    /// Command and output as one clipboard payload.
+    /// Exactly the chosen part of the block, for the clipboard.
     ///
     /// Both parts were copied off the grid (or an explicit command marker), so the
-    /// text is the terminal's text, not a reconstruction from a side log.
+    /// text is the terminal's text, not a reconstruction from a side log. Nothing is
+    /// added to mark omitted output; the caller says so from
+    /// [`CommandBlock::output_omitted`]. An empty part is an empty string.
     #[must_use]
-    pub fn copy_text(&self) -> String {
-        match (self.command.is_empty(), self.output.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => self.command.clone(),
-            (true, false) => self.output.clone(),
-            (false, false) => format!("{}\n{}", self.command, self.output),
+    pub fn copy_part(&self, part: CopyPart) -> String {
+        match part {
+            CopyPart::Command => self.command.clone(),
+            CopyPart::Output => self.output.clone(),
+            CopyPart::Both => match (self.command.is_empty(), self.output.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => self.command.clone(),
+                (true, false) => self.output.clone(),
+                (false, false) => format!("{}\n{}", self.command, self.output),
+            },
         }
     }
+
+    /// Command and output as one clipboard payload: [`CopyPart::Both`].
+    #[must_use]
+    pub fn copy_text(&self) -> String {
+        self.copy_part(CopyPart::Both)
+    }
+}
+
+/// Whether a block's command can be sent again, and why not (R2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RerunCheck {
+    /// The command text to send. Reading it changes nothing.
+    Ready(String),
+    /// The command has not ended yet.
+    Running,
+    /// The block recorded no command text.
+    Empty,
+    /// The block is no longer kept: it was evicted or never existed here.
+    Gone,
 }
 
 /// A point in the grid that stays put while lines scroll into history.
@@ -772,18 +813,31 @@ fn tidy_command(text: &str) -> String {
 
 pub(crate) const MAX_BLOCK_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_FINISHED_BLOCK_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FINISHED_BLOCKS: usize = 1000;
+pub(crate) const MAX_FINISHED_BLOCKS: usize = 1000;
 
-fn tidy_output(text: &str) -> String {
-    let text = text.trim_matches(['\n', '\r']).trim_end();
+/// Output read off the grid for one block, before it is bounded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutputTail {
+    /// The text that was read.
+    pub text: String,
+    /// Whether earlier output was already left out while reading it.
+    pub omitted: bool,
+}
+
+/// Trims the output and keeps at most [`MAX_BLOCK_OUTPUT_BYTES`] of its end.
+///
+/// Returns the kept text and whether anything before it was left out, either here
+/// or while the grid was read.
+fn tidy_output(tail: &OutputTail) -> (String, bool) {
+    let text = tail.text.trim_matches(['\n', '\r']).trim_end();
     if text.len() <= MAX_BLOCK_OUTPUT_BYTES {
-        return text.to_owned();
+        return (text.to_owned(), tail.omitted);
     }
-    let mut start = text.len() - (MAX_BLOCK_OUTPUT_BYTES - "[…]\n".len());
+    let mut start = text.len() - MAX_BLOCK_OUTPUT_BYTES;
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    format!("[…]\n{}", &text[start..])
+    (text[start..].to_owned(), true)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -799,6 +853,7 @@ struct OpenBlock {
     explicit: Option<String>,
     command: String,
     output: String,
+    output_omitted: bool,
     input_at: Option<GridAnchor>,
     output_at: Option<GridAnchor>,
     phase: Phase,
@@ -812,6 +867,7 @@ impl OpenBlock {
             explicit: None,
             command: String::new(),
             output: String::new(),
+            output_omitted: false,
             input_at: None,
             output_at: None,
             phase: Phase::Prompt,
@@ -824,6 +880,7 @@ impl OpenBlock {
             id: self.id,
             command: self.command.clone(),
             output: self.output.clone(),
+            output_omitted: self.output_omitted,
             status: BlockStatus::Running,
             duration: None,
         }
@@ -834,6 +891,7 @@ impl OpenBlock {
             id: self.id,
             command: self.command,
             output: self.output,
+            output_omitted: self.output_omitted,
             status,
             duration,
         }
@@ -849,6 +907,8 @@ pub(crate) struct BlockBook {
     next_id: u64,
     seen: bool,
     failed: bool,
+    /// Changes whenever a block is added, changed or evicted (R5).
+    generation: u64,
 }
 
 impl BlockBook {
@@ -859,6 +919,28 @@ impl BlockBook {
         }
     }
 
+    /// An empty book that follows this one: ids and the generation keep counting,
+    /// so an id or a cached list from before the clear never names a new block.
+    pub(crate) fn cleared(&self) -> Self {
+        Self {
+            next_id: self.next_id,
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        }
+    }
+
+    /// A number that differs after every block add, update or eviction.
+    ///
+    /// Equal numbers mean the same blocks with the same text and status, so a list
+    /// built from [`BlockBook::search_ids`] can be reused while it stays the same.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
@@ -867,7 +949,10 @@ impl BlockBook {
     ///
     /// Block text and the grid are left as they are.
     pub(crate) fn clear_failure(&mut self) {
-        self.failed = false;
+        if self.failed {
+            self.failed = false;
+            self.changed();
+        }
     }
 
     /// Marks the integration unusable and closes a running command as unknown.
@@ -875,6 +960,7 @@ impl BlockBook {
     /// No block is rewritten into a success, and this method has no grid to clear.
     pub(crate) fn fail(&mut self) {
         self.failed = true;
+        self.changed();
         self.close_open(BlockStatus::Unknown, None);
     }
 
@@ -906,6 +992,19 @@ impl BlockBook {
         self.open.as_ref().and_then(|open| open.output_at)
     }
 
+    /// Moves the running block's marks after a resize moved the rows under them.
+    pub(crate) fn remap_anchors(&mut self, map: impl Fn(i64, usize) -> (i64, usize)) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        for anchor in [&mut open.input_at, &mut open.output_at]
+            .into_iter()
+            .flatten()
+        {
+            (anchor.stable, anchor.column) = map(anchor.stable, anchor.column);
+        }
+    }
+
     pub(crate) fn in_input(&self) -> bool {
         self.open
             .as_ref()
@@ -918,15 +1017,20 @@ impl BlockBook {
             .is_some_and(|open| open.phase == Phase::Output)
     }
 
-    pub(crate) fn set_running_output(&mut self, text: Option<String>) {
+    pub(crate) fn set_running_output(&mut self, tail: Option<OutputTail>) {
         let Some(open) = self.open.as_mut() else {
             return;
         };
         if open.phase != Phase::Output {
             return;
         }
-        if let Some(text) = text {
-            open.output = tidy_output(&text);
+        if let Some(tail) = tail {
+            let (text, omitted) = tidy_output(&tail);
+            if text != open.output || omitted != open.output_omitted {
+                open.output = text;
+                open.output_omitted = omitted;
+                self.changed();
+            }
         }
     }
 
@@ -938,7 +1042,11 @@ impl BlockBook {
             return;
         }
         if let Some(text) = text {
-            open.command = tidy_command(&text);
+            let command = tidy_command(&text);
+            if command != open.command {
+                open.command = command;
+                self.changed();
+            }
         }
     }
 
@@ -952,6 +1060,7 @@ impl BlockBook {
             self.record(previous.close(BlockStatus::Unknown, None));
         }
         self.open = Some(OpenBlock::prompt(self.allocate()));
+        self.changed();
     }
 
     pub(crate) fn input_start(&mut self, anchor: GridAnchor) {
@@ -959,6 +1068,7 @@ impl BlockBook {
         let open = self.ensure_open();
         open.phase = Phase::Input;
         open.input_at = Some(anchor);
+        self.changed();
     }
 
     pub(crate) fn set_explicit_command(&mut self, command: String) {
@@ -967,6 +1077,7 @@ impl BlockBook {
         let command = tidy_command(&command);
         open.explicit = Some(command.clone());
         open.command = command;
+        self.changed();
     }
 
     pub(crate) fn output_start(
@@ -984,8 +1095,10 @@ impl BlockBook {
         }
         open.output_at = Some(anchor);
         open.output.clear();
+        open.output_omitted = false;
         open.phase = Phase::Output;
         open.started = Some(now);
+        self.changed();
     }
 
     /// Closes the running block because the shell reported a command end.
@@ -996,22 +1109,24 @@ impl BlockBook {
     /// background tab is not told a command ended when none ran (R7).
     pub(crate) fn finish(
         &mut self,
-        output: Option<String>,
+        output: Option<OutputTail>,
         exit: ExitCodeField,
         now: Instant,
     ) -> bool {
         self.seen = true;
         if matches!(exit, ExitCodeField::Unreadable) {
             self.failed = true;
+            self.changed();
         }
         let Some(mut open) = self.open.take() else {
             // An end marker with no command does not invent a successful block.
             return false;
         };
+        self.changed();
         // A block that never left the prompt has no command to report as ended.
         let ended_a_command = open.phase != Phase::Prompt || !open.command.is_empty();
         if let Some(output) = output {
-            open.output = tidy_output(&output);
+            (open.output, open.output_omitted) = tidy_output(&output);
         }
         let duration = open
             .started
@@ -1052,48 +1167,105 @@ impl BlockBook {
         filter: BlockFilter,
         options: SearchOptions,
     ) -> Result<Vec<CommandBlock>, SearchFailure> {
+        let matches = Self::matching(query, filter, options)?;
+        let mut found: Vec<_> = self
+            .finished
+            .iter()
+            .filter(|block| matches(block.status, &block.command, &block.output))
+            .cloned()
+            .collect();
+        if let Some(open) = self.listed_open()
+            && matches(BlockStatus::Running, &open.command, &open.output)
+        {
+            found.push(open.snapshot());
+        }
+        Ok(found)
+    }
+
+    /// Ids of the blocks [`BlockBook::search`] would return, in the same order
+    /// (oldest first, the running block last), without copying any block (R5).
+    pub(crate) fn search_ids(
+        &self,
+        query: &str,
+        filter: BlockFilter,
+        options: SearchOptions,
+    ) -> Result<Vec<CommandBlockId>, SearchFailure> {
+        let matches = Self::matching(query, filter, options)?;
+        let mut found: Vec<_> = self
+            .finished
+            .iter()
+            .filter(|block| matches(block.status, &block.command, &block.output))
+            .map(|block| block.id)
+            .collect();
+        if let Some(open) = self.listed_open()
+            && matches(BlockStatus::Running, &open.command, &open.output)
+        {
+            found.push(open.id);
+        }
+        Ok(found)
+    }
+
+    /// The one test both searches apply: the filter, then the query against the
+    /// command or the retained output.
+    fn matching(
+        query: &str,
+        filter: BlockFilter,
+        options: SearchOptions,
+    ) -> Result<impl Fn(BlockStatus, &str, &str) -> bool, SearchFailure> {
         let matcher = if query.is_empty() {
             None
         } else {
             Some(Matcher::compile(query, options)?)
         };
-        let matches = |block: &CommandBlock| {
-            filter.matches(block.status)
-                && matcher.as_ref().is_none_or(|matcher| {
-                    matcher.is_match(&block.command) || matcher.is_match(&block.output)
-                })
-        };
-        let mut found: Vec<_> = self
-            .finished
-            .iter()
-            .filter(|block| matches(block))
-            .cloned()
-            .collect();
-        if let Some(open) = &self.open
-            && open.phase != Phase::Prompt
-        {
-            let block = open.snapshot();
-            if matches(&block) {
-                found.push(block);
-            }
-        }
-        Ok(found)
+        Ok(move |status: BlockStatus, command: &str, output: &str| {
+            filter.matches(status)
+                && matcher
+                    .as_ref()
+                    .is_none_or(|matcher| matcher.is_match(command) || matcher.is_match(output))
+        })
+    }
+
+    /// The open block, once a command has actually started.
+    fn listed_open(&self) -> Option<&OpenBlock> {
+        self.open
+            .as_ref()
+            .filter(|open| open.phase != Phase::Prompt)
+    }
+
+    /// A finished block by id, without copying it.
+    pub(crate) fn finished_block(&self, id: CommandBlockId) -> Option<&CommandBlock> {
+        // Ids are allocated in order and blocks finish in that order.
+        self.finished
+            .binary_search_by_key(&id.0, |block| block.id.0)
+            .ok()
+            .map(|index| &self.finished[index])
     }
 
     pub(crate) fn get(&self, id: CommandBlockId) -> Option<CommandBlock> {
-        self.finished
-            .iter()
-            .find(|block| block.id == id)
-            .cloned()
-            .or_else(|| {
-                self.open
-                    .as_ref()
-                    .filter(|open| open.id == id && open.phase != Phase::Prompt)
-                    .map(OpenBlock::snapshot)
-            })
+        self.finished_block(id).cloned().or_else(|| {
+            self.listed_open()
+                .filter(|open| open.id == id)
+                .map(OpenBlock::snapshot)
+        })
+    }
+
+    /// Whether the block's command can be sent again, and why not (R2).
+    pub(crate) fn rerun_check(&self, id: CommandBlockId) -> RerunCheck {
+        if let Some(block) = self.finished_block(id) {
+            return if block.command.trim().is_empty() {
+                RerunCheck::Empty
+            } else {
+                RerunCheck::Ready(block.command.clone())
+            };
+        }
+        if self.listed_open().is_some_and(|open| open.id == id) {
+            return RerunCheck::Running;
+        }
+        RerunCheck::Gone
     }
 
     fn record(&mut self, block: CommandBlock) {
+        self.changed();
         self.finished_bytes += block.command.len() + block.output.len();
         self.finished.push(block);
         let mut remove = 0;
@@ -1164,6 +1336,7 @@ mod tests {
                 id: CommandBlockId(id),
                 command: format!("command {id}"),
                 output: "x".repeat(16 * 1024),
+                output_omitted: false,
                 status: BlockStatus::Exited(0),
                 duration: None,
             });
@@ -1172,10 +1345,226 @@ mod tests {
         assert!(book.finished_bytes <= MAX_FINISHED_BLOCK_BYTES);
         assert_eq!(book.finished.last().unwrap().command, "command 1199");
         assert!(book.get(CommandBlockId(0)).is_none());
-        let text = tidy_output(&"中文".repeat(MAX_BLOCK_OUTPUT_BYTES));
+        let long = "中文".repeat(MAX_BLOCK_OUTPUT_BYTES);
+        let (text, omitted) = tidy_output(&OutputTail {
+            text: long.clone(),
+            omitted: false,
+        });
+        assert!(omitted, "a cut output says so in the flag");
         assert!(text.len() <= MAX_BLOCK_OUTPUT_BYTES);
-        assert!(text.starts_with("[…]\n"));
+        assert!(
+            !text.contains('…'),
+            "no marker text is mixed into the output"
+        );
         assert!(text.ends_with("中文"));
+        assert!(long.ends_with(&text), "the retained part is the real tail");
+        assert!(MAX_BLOCK_OUTPUT_BYTES - text.len() < "中".len());
+
+        let (text, omitted) = tidy_output(&OutputTail {
+            text: "\nshort\n".to_owned(),
+            omitted: false,
+        });
+        assert_eq!((text.as_str(), omitted), ("short", false));
+        let (text, omitted) = tidy_output(&OutputTail {
+            text: "kept tail".to_owned(),
+            omitted: true,
+        });
+        assert_eq!(
+            (text.as_str(), omitted),
+            ("kept tail", true),
+            "a prefix left out while reading the grid stays reported"
+        );
+    }
+
+    const ANCHOR: GridAnchor = GridAnchor {
+        stable: 0,
+        column: 0,
+    };
+
+    /// Opens a new block whose command `command` has started running.
+    fn start(book: &mut BlockBook, command: &str) {
+        book.prompt_start();
+        book.input_start(ANCHOR);
+        if !command.is_empty() {
+            book.set_explicit_command(command.to_owned());
+        }
+        book.output_start(None, ANCHOR, Instant::now());
+    }
+
+    fn finish_with(book: &mut BlockBook, output: &str, code: i32) {
+        book.finish(
+            Some(OutputTail {
+                text: output.to_owned(),
+                omitted: false,
+            }),
+            ExitCodeField::Known(code),
+            Instant::now(),
+        );
+    }
+
+    /// One whole command, from prompt to end marker.
+    fn run(book: &mut BlockBook, command: &str, output: &str, code: i32) {
+        start(book, command);
+        finish_with(book, output, code);
+    }
+
+    #[test]
+    fn each_copy_part_is_exactly_its_range() {
+        let block = CommandBlock {
+            id: CommandBlockId(1),
+            command: "cargo test".to_owned(),
+            output: "ok\nall passed".to_owned(),
+            output_omitted: true,
+            status: BlockStatus::Exited(0),
+            duration: None,
+        };
+        assert_eq!(block.copy_part(CopyPart::Command), "cargo test");
+        assert_eq!(block.copy_part(CopyPart::Output), "ok\nall passed");
+        assert_eq!(
+            block.copy_part(CopyPart::Both),
+            "cargo test\nok\nall passed"
+        );
+        assert_eq!(block.copy_text(), block.copy_part(CopyPart::Both));
+
+        let no_output = CommandBlock {
+            output: String::new(),
+            output_omitted: false,
+            ..block.clone()
+        };
+        assert_eq!(no_output.copy_part(CopyPart::Output), "");
+        assert_eq!(no_output.copy_part(CopyPart::Both), "cargo test");
+        let no_command = CommandBlock {
+            command: String::new(),
+            ..block
+        };
+        assert_eq!(no_command.copy_part(CopyPart::Command), "");
+        assert_eq!(no_command.copy_part(CopyPart::Both), "ok\nall passed");
+    }
+
+    #[test]
+    fn the_generation_moves_on_every_add_update_and_eviction() {
+        let mut book = BlockBook::new();
+        let mut last = book.generation();
+        let mut moved = |book: &BlockBook, what: &str| {
+            assert_ne!(book.generation(), last, "{what} changes the generation");
+            last = book.generation();
+        };
+
+        book.prompt_start();
+        moved(&book, "a prompt");
+        book.input_start(ANCHOR);
+        moved(&book, "input start");
+        book.set_scraped_command(Some("ls".to_owned()));
+        moved(&book, "a new scraped command");
+        book.output_start(None, ANCHOR, Instant::now());
+        moved(&book, "output start");
+        let tail = |text: &str| OutputTail {
+            text: text.to_owned(),
+            omitted: false,
+        };
+        book.set_running_output(Some(tail("a")));
+        moved(&book, "running output");
+        let same = book.generation();
+        book.set_running_output(Some(tail("a")));
+        assert_eq!(book.generation(), same, "the same output is not a change");
+        book.finish(Some(tail("a\nb")), ExitCodeField::Known(0), Instant::now());
+        moved(&book, "a finished block");
+
+        let cleared = book.cleared();
+        assert_ne!(
+            cleared.generation(),
+            book.generation(),
+            "a clear is a change"
+        );
+
+        // Filling the book past its limit evicts the oldest block on every add.
+        for _ in 0..=MAX_FINISHED_BLOCKS {
+            run(&mut book, "true", "", 0);
+        }
+        let first = book.finished[0].id;
+        let before = book.generation();
+        run(&mut book, "true", "", 0);
+        assert!(book.get(first).is_none(), "the oldest block was evicted");
+        assert_ne!(
+            book.generation(),
+            before,
+            "an eviction changes the generation"
+        );
+    }
+
+    #[test]
+    fn search_ids_lists_the_same_blocks_as_search_in_display_order() {
+        let mut book = BlockBook::new();
+        run(&mut book, "cargo build", "error: missing semicolon", 101);
+        run(&mut book, "cargo test", "test result: ok", 0);
+        start(&mut book, "cargo run");
+        book.set_running_output(Some(OutputTail {
+            text: "Compiling error-chain".to_owned(),
+            omitted: false,
+        }));
+
+        let options = SearchOptions::literal();
+        for (query, filter) in [
+            ("", BlockFilter::All),
+            ("cargo", BlockFilter::All),
+            ("error", BlockFilter::All),
+            ("ERROR", BlockFilter::Failed),
+            ("", BlockFilter::Running),
+            ("", BlockFilter::ExitedZero),
+            ("nothing", BlockFilter::All),
+        ] {
+            let full: Vec<_> = book
+                .search(query, filter, options)
+                .unwrap()
+                .into_iter()
+                .map(|block| block.id)
+                .collect();
+            assert_eq!(
+                book.search_ids(query, filter, options).unwrap(),
+                full,
+                "{query:?} under {filter:?}"
+            );
+        }
+        let all = book.search_ids("", BlockFilter::All, options).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(
+            all.windows(2).all(|pair| pair[0].get() < pair[1].get()),
+            "oldest first, the running block last"
+        );
+        assert_eq!(
+            book.search_ids("error", BlockFilter::All, options)
+                .unwrap()
+                .len(),
+            2,
+            "a finished and the running block both match"
+        );
+
+        let regex = SearchOptions {
+            regex: true,
+            ..options
+        };
+        let broken = book.search_ids("(", BlockFilter::All, regex).unwrap_err();
+        assert_eq!(Err(broken), book.search("(", BlockFilter::All, regex));
+    }
+
+    #[test]
+    fn rerun_check_separates_ready_running_empty_and_gone() {
+        let mut book = BlockBook::new();
+        start(&mut book, "make");
+        let running = book
+            .search_ids("", BlockFilter::All, SearchOptions::literal())
+            .unwrap()[0];
+        assert_eq!(book.rerun_check(running), RerunCheck::Running);
+        finish_with(&mut book, "done", 0);
+        assert_eq!(
+            book.rerun_check(running),
+            RerunCheck::Ready("make".to_owned())
+        );
+
+        run(&mut book, "", "", 0);
+        let empty = book.finished.last().unwrap().id;
+        assert_eq!(book.rerun_check(empty), RerunCheck::Empty);
+        assert_eq!(book.rerun_check(CommandBlockId(9_999)), RerunCheck::Gone);
     }
 
     fn events(bytes: &[u8]) -> Vec<Segment> {

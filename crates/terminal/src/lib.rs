@@ -36,8 +36,8 @@ pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 pub use blocks::{
-    BlockFilter, BlockStatus, CommandBlock, CommandBlockId, MAX_NOTICE_BODY, MAX_NOTICE_TITLE,
-    MAX_SIXEL_BYTES, ProgramNotice, WorkingDirectory,
+    BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart, MAX_NOTICE_BODY,
+    MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, ProgramNotice, RerunCheck, WorkingDirectory,
 };
 pub use core::{
     CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand, HistoryMatch, LinkKind,

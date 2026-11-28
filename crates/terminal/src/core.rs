@@ -34,8 +34,8 @@ use shellune_core::TerminalMode;
 use smol_str::SmolStr;
 
 use crate::blocks::{
-    BlockBook, BlockFilter, GridAnchor, IntegrationEvent, IntegrationSplitter, Segment,
-    WorkingDirectory,
+    BlockBook, BlockFilter, CommandBlock, CommandBlockId, GridAnchor, IntegrationEvent,
+    IntegrationSplitter, OutputTail, RerunCheck, Segment, WorkingDirectory,
 };
 use crate::metrics::GridSize;
 use crate::palette;
@@ -389,6 +389,151 @@ pub struct LineAnchor {
     stable: i64,
     /// Byte column of a search hit. A viewport row leaves this at zero.
     column: usize,
+    /// How many resizes had moved rows when the anchor was taken. A resize that
+    /// re-wraps the grid moves rows by different amounts, so an older anchor is
+    /// carried through each such resize before it is read (see [`Reflow`]).
+    epoch: u64,
+}
+
+/// Where the rows of the primary grid went in one resize.
+///
+/// A new width re-wraps logical lines, so rows move by different amounts and one
+/// offset cannot keep every anchor on its text. The lines are matched by their
+/// text from the bottom up and every kept row is mapped to its new place.
+#[derive(Debug)]
+struct Reflow {
+    /// The anchor epoch this resize started; anchors from earlier epochs pass here.
+    epoch: u64,
+    old_cols: usize,
+    new_cols: usize,
+    /// Matched rows, sorted by `old`.
+    runs: Vec<ReflowRun>,
+}
+
+/// Rows `old..old + old_rows` became rows `new..new + new_rows` (stable lines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReflowRun {
+    old: i64,
+    old_rows: i64,
+    new: i64,
+    new_rows: i64,
+}
+
+impl ReflowRun {
+    fn one_to_one(self) -> bool {
+        self.old_rows == self.new_rows
+    }
+}
+
+/// One logical line of the grid: rows joined by soft wraps.
+struct LogicalLine {
+    /// Stable line of its first row.
+    start: i64,
+    rows: i64,
+    hash: u64,
+    blank: bool,
+}
+
+/// Most resizes kept for anchors taken before them. An anchor older than all of
+/// them is read as it was taken.
+const MAX_REFLOWS: usize = 64;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+impl Reflow {
+    /// Matches the logical lines before and after a resize from the bottom up.
+    ///
+    /// Blank lines may appear or disappear at either end and are skipped; the
+    /// first line whose text differs ends the match, and rows above it are
+    /// treated as gone.
+    fn between(before: &[LogicalLine], after: &[LogicalLine]) -> Vec<ReflowRun> {
+        let (mut old, mut new) = (before.len(), after.len());
+        let mut runs: Vec<ReflowRun> = Vec::new();
+        while old > 0 && new > 0 {
+            let (was, is) = (&before[old - 1], &after[new - 1]);
+            if was.hash == is.hash && was.blank == is.blank {
+                let run = ReflowRun {
+                    old: was.start,
+                    old_rows: was.rows,
+                    new: is.start,
+                    new_rows: is.rows,
+                };
+                match runs.last_mut() {
+                    // Collected bottom-up: merge with the run below when both move
+                    // row for row by the same distance.
+                    Some(below)
+                        if run.one_to_one()
+                            && below.one_to_one()
+                            && run.old + run.old_rows == below.old
+                            && run.new + run.new_rows == below.new =>
+                    {
+                        below.old = run.old;
+                        below.new = run.new;
+                        below.old_rows += run.old_rows;
+                        below.new_rows += run.new_rows;
+                    }
+                    _ => runs.push(run),
+                }
+                old -= 1;
+                new -= 1;
+            } else if was.blank {
+                old -= 1;
+            } else if is.blank {
+                new -= 1;
+            } else {
+                break;
+            }
+        }
+        runs.reverse();
+        runs
+    }
+
+    /// Whether every row kept its stable line.
+    fn is_identity(runs: &[ReflowRun]) -> bool {
+        runs.iter()
+            .all(|run| run.one_to_one() && run.old == run.new)
+    }
+
+    /// The stable line and column a cell moved to.
+    ///
+    /// A row above every matched row stays above them, so it reads as gone from
+    /// the scrollback; a row that disappeared between matched rows (a blank that
+    /// was folded away) lands on the next kept row.
+    fn map(&self, stable: i64, column: usize) -> (i64, usize) {
+        let index = self
+            .runs
+            .partition_point(|run| run.old + run.old_rows <= stable);
+        let Some(run) = self.runs.get(index) else {
+            return match self.runs.last() {
+                Some(last) => (
+                    stable - (last.old + last.old_rows) + last.new + last.new_rows,
+                    column,
+                ),
+                None => (stable, column),
+            };
+        };
+        if stable < run.old {
+            if index == 0 {
+                return (stable - run.old + run.new, column);
+            }
+            return (run.new, 0);
+        }
+        let offset = stable - run.old;
+        if run.one_to_one() {
+            return (run.new + offset, column);
+        }
+        // Inside one re-wrapped line: the row that now holds the same cell.
+        let cell = usize::try_from(offset).unwrap_or(0) * self.old_cols + column;
+        let cols = self.new_cols.max(1);
+        let last = usize::try_from(run.new_rows - 1).unwrap_or(0);
+        let (row, column) = if cell / cols > last {
+            (last, cols - 1)
+        } else {
+            (cell / cols, cell % cols)
+        };
+        (run.new + i64::try_from(row).unwrap_or(0), column)
+    }
 }
 
 impl LineAnchor {
@@ -750,6 +895,10 @@ pub struct TerminalCore {
     cell_pixels: (f32, f32),
     /// Which screen the grid showed after the last output, to see it switch (R4).
     last_alternate: bool,
+    /// Resizes that moved rows, newest last, for anchors taken before them.
+    reflows: std::collections::VecDeque<Reflow>,
+    /// The epoch new anchors are taken in: how many such resizes happened.
+    anchor_epoch: u64,
 }
 
 impl TerminalCore {
@@ -785,6 +934,8 @@ impl TerminalCore {
             next_image: 1,
             cell_pixels: (8.0, 16.0),
             last_alternate: false,
+            reflows: std::collections::VecDeque::new(),
+            anchor_epoch: 0,
         }
     }
 
@@ -1074,15 +1225,31 @@ impl TerminalCore {
     }
 
     /// Resizes the grid, keeping the history.
+    ///
+    /// A new width re-wraps lines and a new height moves rows between the screen
+    /// and the history; neither is a row leaving the scrollback. Anchors taken
+    /// before the resize ([`LineAnchor`], command-block marks, images) keep naming
+    /// the same text afterwards, as long as that text is still kept.
     pub fn resize(&mut self, grid: GridSize) {
         let grid = grid.clamped();
         if grid == self.grid {
             return;
         }
         let rewrapped = grid.cols != self.grid.cols;
+        let old_cols = self.grid.cols;
+        // The alternate grid is the one readable while it shows; the primary grid
+        // behind it cannot be matched, so its anchors are left as they were.
+        let before = (!self.on_alternate_screen()).then(|| self.logical_lines());
         self.term.resize(grid);
         self.grid = grid;
-        self.note_history();
+        match before {
+            Some(before) => {
+                self.last_history = self.history();
+                let after = self.logical_lines();
+                self.record_reflow(&before, &after, old_cols);
+            }
+            None => self.note_history(),
+        }
         // A new width re-wraps lines, so an image's rows no longer stand where its
         // anchor says: it goes rather than being drawn over other text (R4). A new
         // height keeps them; any row that changed still takes its image with it.
@@ -1091,6 +1258,90 @@ impl TerminalCore {
         } else if !self.images.is_empty() {
             self.drop_stale_images();
         }
+    }
+
+    /// Logical lines of the active grid from the top of the history down, with
+    /// the stable line of each first row and a hash of the text.
+    fn logical_lines(&self) -> Vec<LogicalLine> {
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let last = grid.last_column();
+        let mut lines = Vec::new();
+        // An FNV-style hash of the text without trailing blanks: spaces are only
+        // mixed in once something follows them.
+        let mut hash = FNV_OFFSET;
+        let mut spaces = 0usize;
+        let mut blank = true;
+        let mut start = top;
+        for line in top..=bottom {
+            let row = &grid[Line(line)];
+            for cell in row {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                if cell.c == ' ' || cell.c == '\0' {
+                    spaces += 1;
+                    continue;
+                }
+                for _ in 0..spaces {
+                    hash = (hash ^ u64::from(b' ')).wrapping_mul(FNV_PRIME);
+                }
+                spaces = 0;
+                blank = false;
+                hash = (hash ^ u64::from(u32::from(cell.c))).wrapping_mul(FNV_PRIME);
+            }
+            if line < bottom && row[last].flags.contains(Flags::WRAPLINE) {
+                continue;
+            }
+            lines.push(LogicalLine {
+                start: self.stable_line(start),
+                rows: i64::from(line - start + 1),
+                hash,
+                blank,
+            });
+            hash = FNV_OFFSET;
+            spaces = 0;
+            blank = true;
+            start = line + 1;
+        }
+        lines
+    }
+
+    /// Moves the anchors this terminal holds through a resize, and keeps the map
+    /// for [`LineAnchor`]s held elsewhere.
+    fn record_reflow(&mut self, before: &[LogicalLine], after: &[LogicalLine], old_cols: usize) {
+        let runs = Reflow::between(before, after);
+        if Reflow::is_identity(&runs) {
+            return;
+        }
+        self.anchor_epoch += 1;
+        let reflow = Reflow {
+            epoch: self.anchor_epoch,
+            old_cols,
+            new_cols: self.grid.cols,
+            runs,
+        };
+        self.blocks
+            .remap_anchors(|stable, column| reflow.map(stable, column));
+        for image in &mut self.images {
+            image.stable = reflow.map(image.stable, image.column).0;
+        }
+        if self.reflows.len() == MAX_REFLOWS {
+            self.reflows.pop_front();
+        }
+        self.reflows.push_back(reflow);
+    }
+
+    /// The stable line an anchor names now, after the resizes since it was taken.
+    fn anchor_stable(&self, anchor: LineAnchor) -> i64 {
+        self.reflows
+            .iter()
+            .filter(|reflow| reflow.epoch > anchor.epoch)
+            .fold(anchor.stable, |stable, reflow| reflow.map(stable, 0).0)
     }
 
     /// The working directory the shell last reported with OSC 7 (R15).
@@ -1161,11 +1412,14 @@ impl TerminalCore {
         self.parser.advance(&mut self.term, b"\x1b[H\x1b[2J\x1b[3J");
         self.term.scroll_display(Scroll::Bottom);
         self.term.selection = None;
-        self.blocks = BlockBook::new();
+        self.blocks = self.blocks.cleared();
         self.completion_echo = CompletionEcho::Ready;
         self.lines_dropped = 0;
         self.last_history = 0;
         self.row_addresses.clear();
+        // Earlier anchors named rows that are gone; they are no longer carried.
+        self.reflows.clear();
+        self.anchor_epoch += 1;
     }
 
     /// Returns the openable `http(s)://` link at viewport `(row, column)` when on the
@@ -1233,7 +1487,7 @@ impl TerminalCore {
             let history = self.history() as i64;
             let top = -history;
             let bottom = self.term.grid().screen_lines().saturating_sub(1) as i64;
-            let raw = anchor.stable - self.lines_dropped - history;
+            let raw = self.anchor_stable(anchor) - self.lines_dropped - history;
             i32::try_from(raw.clamp(top, bottom)).unwrap_or(0)
         });
         self.begin_selection_at_line(line, column, side, kind);
@@ -1547,8 +1801,37 @@ impl TerminalCore {
     /// A prompt marker alone is not a block. The order is the order the shell
     /// started them.
     #[must_use]
-    pub fn command_blocks(&self) -> Vec<crate::blocks::CommandBlock> {
+    pub fn command_blocks(&self) -> Vec<CommandBlock> {
         self.blocks.blocks()
+    }
+
+    /// A number that differs after every block add, update or eviction (R5).
+    ///
+    /// A list of ids from [`TerminalCore::search_block_ids`] stays valid while
+    /// this number and the query, filter and options it was built for are the same.
+    #[must_use]
+    pub fn block_generation(&self) -> u64 {
+        self.blocks.generation()
+    }
+
+    /// Ids of the blocks whose command or output matches `query`, limited by
+    /// `filter`, in display order: oldest first, the running block last (R5).
+    ///
+    /// The same blocks as [`TerminalCore::search_blocks`], without copying any of
+    /// them. An unusable expression is the same [`SearchFailure`].
+    pub fn search_block_ids(
+        &self,
+        query: &str,
+        filter: BlockFilter,
+        options: SearchOptions,
+    ) -> Result<Vec<CommandBlockId>, SearchFailure> {
+        self.blocks.search_ids(query, filter, options)
+    }
+
+    /// One block by id, finished or running; `None` once it has been evicted.
+    #[must_use]
+    pub fn command_block(&self, id: CommandBlockId) -> Option<CommandBlock> {
+        self.blocks.get(id)
     }
 
     /// Blocks whose command or output matches `query`, limited by `filter`.
@@ -1562,14 +1845,25 @@ impl TerminalCore {
         query: &str,
         filter: BlockFilter,
         options: SearchOptions,
-    ) -> Result<Vec<crate::blocks::CommandBlock>, SearchFailure> {
+    ) -> Result<Vec<CommandBlock>, SearchFailure> {
         self.blocks.search(query, filter, options)
     }
 
-    /// Command and output of one block, for the clipboard.
+    /// Command and output of one block, for the clipboard: [`crate::CopyPart::Both`].
     #[must_use]
-    pub fn copy_block_text(&self, id: crate::blocks::CommandBlockId) -> Option<String> {
+    pub fn copy_block_text(&self, id: CommandBlockId) -> Option<String> {
         self.blocks.get(id).map(|block| block.copy_text())
+    }
+
+    /// Whether a block's command can be sent again, and why not (R2).
+    ///
+    /// Reading it does not change the block. A finished block with a command is
+    /// [`RerunCheck::Ready`]; a running one, one without command text and one that
+    /// is no longer kept each say so. Whether the session can take input is the
+    /// caller's to add.
+    #[must_use]
+    pub fn rerun_check(&self, id: CommandBlockId) -> RerunCheck {
+        self.blocks.rerun_check(id)
     }
 
     /// The command text to send for a rerun.
@@ -1577,7 +1871,7 @@ impl TerminalCore {
     /// Reading it does not change the block. The caller writes it as a new
     /// execution; the shell's next markers, if any, become a new block.
     #[must_use]
-    pub fn rerun_command(&self, id: crate::blocks::CommandBlockId) -> Option<String> {
+    pub fn rerun_command(&self, id: CommandBlockId) -> Option<String> {
         self.blocks.get(id).and_then(|block| {
             if block.command.is_empty() {
                 None
@@ -1661,6 +1955,7 @@ impl TerminalCore {
         LineAnchor {
             stable: self.stable_line(line),
             column,
+            epoch: self.anchor_epoch,
         }
     }
 
@@ -1690,7 +1985,7 @@ impl TerminalCore {
     /// Grid line of `anchor`, if that row is still in the grid.
     #[must_use]
     pub fn line_of(&self, anchor: LineAnchor) -> Option<i32> {
-        self.line_from_stable(anchor.stable)
+        self.line_from_stable(self.anchor_stable(anchor))
     }
 
     /// Display offset that puts `anchor` at the top of the viewport.
@@ -1701,7 +1996,7 @@ impl TerminalCore {
     pub fn offset_of(&self, anchor: LineAnchor) -> usize {
         let history = self.history();
         let history_i = i64::try_from(history).unwrap_or(i64::MAX);
-        let line = anchor.stable - self.lines_dropped - history_i;
+        let line = self.anchor_stable(anchor) - self.lines_dropped - history_i;
         if line >= 0 {
             return 0;
         }
@@ -1917,7 +2212,7 @@ impl TerminalCore {
 
     // Block previews retain a bounded tail. The classic grid keeps its configured
     // scrollback independently. Avoid rescanning the entire command on every read.
-    fn output_between(&self, from: GridAnchor, to: GridAnchor) -> Option<String> {
+    fn output_between(&self, from: GridAnchor, to: GridAnchor) -> Option<OutputTail> {
         let top = self.stable_line(-(self.history() as i32));
         let earliest = top.max(to.stable.saturating_sub(128));
         let clipped = from.stable < earliest;
@@ -1930,10 +2225,9 @@ impl TerminalCore {
             from
         };
         let text = self.text_between(start, to)?;
-        Some(if clipped {
-            format!("[…]\n{text}")
-        } else {
-            text
+        Some(OutputTail {
+            text,
+            omitted: clipped,
         })
     }
 
@@ -4409,5 +4703,298 @@ mod tests {
             terminal.feed(&tiny);
         }
         assert!(terminal.image_count() <= MAX_IMAGES);
+    }
+
+    /// Every grid line from the top of the scrollback to the bottom of the screen,
+    /// with its grid line number, read one viewport at a time through snapshots.
+    /// This is the naive reference: it does not use the search's own line reader.
+    fn grid_lines_by_viewport(terminal: &mut TerminalCore) -> Vec<(i32, String)> {
+        let rows = terminal.grid().rows;
+        let history = terminal.history();
+        let mut lines = vec![None; history + rows];
+        let mut offset = history;
+        loop {
+            let current = terminal.display_offset();
+            terminal.scroll(offset as i32 - current as i32);
+            assert_eq!(terminal.display_offset(), offset);
+            for (row, rendered) in terminal.snapshot().rows.iter().enumerate() {
+                let text: String = rendered
+                    .cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect();
+                let line = row as i32 - offset as i32;
+                lines[history - offset + row] = Some((line, text));
+            }
+            if offset == 0 {
+                break;
+            }
+            offset = offset.saturating_sub(rows);
+        }
+        terminal.scroll_to_bottom();
+        lines.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// Literal, case-insensitive, non-overlapping matches of an ASCII query, line
+    /// by line.
+    fn naive_positions(lines: &[(i32, String)], query: &str) -> Vec<HistoryPosition> {
+        let query = query.to_ascii_lowercase();
+        lines
+            .iter()
+            .flat_map(|(line, text)| {
+                let text = text.to_ascii_lowercase();
+                text.match_indices(&query)
+                    .map(|(column, found)| HistoryPosition {
+                        line: *line,
+                        column,
+                        length: found.len(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn history_search_equals_a_naive_line_reader_before_and_after_eviction() {
+        let mut terminal = TerminalCore::new(30, 5, 20);
+        for index in 0..12 {
+            let line = match index % 4 {
+                0 => format!("Foo {index} foo FOO\r\n"),
+                1 => format!("bar {index}\r\n"),
+                2 => format!("{}foo\r\n", "x".repeat(27 + index % 3)),
+                _ => "\r\n".to_owned(),
+            };
+            terminal.feed(line.as_bytes());
+        }
+        assert!(terminal.history() < 20, "nothing has been evicted yet");
+        for query in ["foo", "bar 1", "x"] {
+            let lines = grid_lines_by_viewport(&mut terminal);
+            assert_eq!(
+                terminal
+                    .search_history_positions(query, SearchOptions::literal())
+                    .unwrap(),
+                naive_positions(&lines, query),
+                "{query:?} on a small history"
+            );
+        }
+
+        for index in 12..80 {
+            let line = if index % 5 == 0 {
+                format!("foo evicted {index} FOO\r\n")
+            } else {
+                format!("line {index}\r\n")
+            };
+            terminal.feed(line.as_bytes());
+        }
+        assert_eq!(
+            terminal.history(),
+            20,
+            "the scrollback is full and rotating"
+        );
+        for query in ["foo", "line 7", "evicted 1"] {
+            let lines = grid_lines_by_viewport(&mut terminal);
+            let found = terminal
+                .search_history_positions(query, SearchOptions::literal())
+                .unwrap();
+            assert_eq!(
+                found,
+                naive_positions(&lines, query),
+                "{query:?} after eviction"
+            );
+        }
+        assert!(
+            terminal
+                .search_history_positions("bar 1", SearchOptions::literal())
+                .unwrap()
+                .is_empty(),
+            "evicted lines are not found"
+        );
+    }
+
+    fn top_row(terminal: &TerminalCore) -> String {
+        terminal.snapshot().row_text(0).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_parked_anchor_names_the_same_text_after_a_column_change() {
+        let mut terminal = TerminalCore::new(20, 5, 100);
+        for index in 0..40 {
+            let line = if index % 3 == 0 {
+                format!("long {index:02} {}\r\n", "-".repeat(24))
+            } else {
+                format!("row {index:02}\r\n")
+            };
+            terminal.feed(line.as_bytes());
+        }
+        let line = terminal
+            .search_history_positions("row 10", SearchOptions::literal())
+            .unwrap()[0]
+            .line;
+        terminal.reveal_history(line);
+        assert!(top_row(&terminal).starts_with("row 10"));
+        let anchor = terminal.parked_viewport().expect("the viewport is parked");
+
+        for (cols, rows) in [(40, 5), (12, 8), (20, 3), (33, 5), (33, 9)] {
+            terminal.resize(GridSize::new(cols, rows));
+            let offset = terminal.offset_of(anchor);
+            let current = terminal.display_offset();
+            terminal.scroll(offset as i32 - current as i32);
+            assert!(
+                top_row(&terminal).starts_with("row 10"),
+                "at {cols}x{rows} the anchor shows {:?}",
+                top_row(&terminal)
+            );
+            let line = terminal.line_of(anchor).expect("the row is still kept");
+            assert_eq!(
+                terminal
+                    .search_history_positions("row 10", SearchOptions::literal())
+                    .unwrap()[0]
+                    .line,
+                line,
+                "at {cols}x{rows}"
+            );
+        }
+        // An anchor taken after the resizes is read without them.
+        let fresh = terminal.parked_viewport().expect("still parked");
+        assert_eq!(terminal.line_of(fresh), terminal.line_of(anchor));
+    }
+
+    /// One whole command without the pause [`feed_block`] takes for a duration.
+    fn quick_block(terminal: &mut TerminalCore, command: &str, output: &str, end: Option<&str>) {
+        let mut bytes = osc("133;A");
+        bytes.extend_from_slice(b"$ ");
+        bytes.extend(osc("133;B"));
+        bytes.extend_from_slice(command.as_bytes());
+        bytes.extend(osc("133;C"));
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(output.as_bytes());
+        bytes.extend_from_slice(b"\r\n");
+        if let Some(end) = end {
+            bytes.extend(osc(end));
+        }
+        terminal.feed(&bytes);
+    }
+
+    #[test]
+    fn rerun_check_reports_ready_running_empty_and_an_evicted_block() {
+        let mut terminal = core();
+        terminal.set_presentation(TerminalMode::Integrated);
+        quick_block(&mut terminal, "echo first", "first", Some("133;D;0"));
+        let first = terminal.command_blocks()[0].id;
+        assert_eq!(
+            terminal.rerun_check(first),
+            RerunCheck::Ready("echo first".to_owned())
+        );
+        quick_block(&mut terminal, "", "", Some("133;D;0"));
+        let empty = terminal.command_blocks().last().unwrap().id;
+        assert_eq!(terminal.rerun_check(empty), RerunCheck::Empty);
+        let before = terminal.command_blocks();
+
+        for index in 0..crate::blocks::MAX_FINISHED_BLOCKS {
+            quick_block(&mut terminal, &format!("true {index}"), "", Some("133;D;0"));
+        }
+        assert!(
+            terminal.command_block(first).is_none(),
+            "the block was evicted"
+        );
+        assert_eq!(terminal.rerun_check(first), RerunCheck::Gone);
+
+        quick_block(&mut terminal, "sleep 9", "zzz", None);
+        let running = terminal.command_blocks().last().unwrap().id;
+        assert_eq!(terminal.rerun_check(running), RerunCheck::Running);
+        assert_eq!(
+            terminal.command_block(running).map(|block| block.status),
+            Some(BlockStatus::Running)
+        );
+        assert_ne!(terminal.command_blocks(), before);
+        assert_eq!(
+            terminal.rerun_command(running).as_deref(),
+            Some("sleep 9"),
+            "the old rerun reader is still there for the panel until it moves over"
+        );
+    }
+
+    #[test]
+    fn omitted_output_is_a_flag_and_never_text_that_search_can_find() {
+        use crate::blocks::CopyPart;
+        let mut terminal = TerminalCore::new(80, 24, 10_000);
+        terminal.set_presentation(TerminalMode::Integrated);
+        let output: Vec<String> = (0..300).map(|line| format!("out {line}")).collect();
+        quick_block(
+            &mut terminal,
+            "seq 300",
+            &output.join("\r\n"),
+            Some("133;D;0"),
+        );
+        quick_block(&mut terminal, "echo short", "short", Some("133;D;0"));
+
+        let blocks = terminal.command_blocks();
+        let long = &blocks[0];
+        assert!(
+            long.output_omitted,
+            "the start of a long output was left out"
+        );
+        assert!(!long.output.contains('…'), "{:?}", &long.output[..20]);
+        assert!(long.output.ends_with("out 299"));
+        assert!(output.join("\n").ends_with(&long.output), "a real tail");
+        assert_eq!(
+            long.copy_part(CopyPart::Both),
+            format!("seq 300\n{}", long.output)
+        );
+        assert_eq!(
+            terminal.copy_block_text(long.id),
+            Some(long.copy_part(CopyPart::Both))
+        );
+        assert!(!blocks[1].output_omitted);
+        assert_eq!(blocks[1].output, "short");
+
+        for query in ["[…]", "…"] {
+            assert!(
+                terminal
+                    .search_block_ids(query, BlockFilter::All, SearchOptions::literal())
+                    .unwrap()
+                    .is_empty(),
+                "{query:?} is not in any block"
+            );
+        }
+        assert_eq!(
+            terminal
+                .search_block_ids("out 299", BlockFilter::All, SearchOptions::literal())
+                .unwrap(),
+            vec![long.id]
+        );
+    }
+
+    #[test]
+    fn the_block_generation_moves_with_output_and_survives_a_clear() {
+        let mut terminal = core();
+        terminal.set_presentation(TerminalMode::Integrated);
+        let start = terminal.block_generation();
+        quick_block(&mut terminal, "echo a", "a", None);
+        let running = terminal.block_generation();
+        assert_ne!(running, start);
+        terminal.feed(b"more\r\n");
+        let grown = terminal.block_generation();
+        assert_ne!(grown, running, "running output changed the block");
+        let _ = terminal.snapshot();
+        assert_eq!(
+            terminal.block_generation(),
+            grown,
+            "reading changes nothing"
+        );
+        terminal.feed(&osc("133;D;0"));
+        let finished = terminal.block_generation();
+        assert_ne!(finished, grown);
+        let id = terminal.command_blocks()[0].id;
+
+        terminal.clear_screen_and_scrollback();
+        assert_ne!(terminal.block_generation(), finished);
+        assert!(terminal.command_block(id).is_none());
+        quick_block(&mut terminal, "echo b", "b", Some("133;D;0"));
+        assert_ne!(
+            terminal.command_blocks()[0].id,
+            id,
+            "a block after a clear never reuses an old id"
+        );
     }
 }

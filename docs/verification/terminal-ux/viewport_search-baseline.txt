@@ -1,0 +1,55 @@
+viewport_search baseline (before the T1 block-model change)
+
+Command:  cargo run --release -p shellune-terminal --example viewport_search
+Code:     HEAD 773159a plus the extended example only; search and block code unchanged
+          (block search and id listing go through TerminalCore::search_blocks, which
+          clones every matching block).
+Machine:  Intel Core i7-9700F @ 3.00GHz, 31.9 GB RAM, Windows 11 Pro, rustc 1.99.1
+Date:     2026-11-28 10:15 local
+Note:     The working tree was shared with another build (task T2) during runs 2 and 3,
+          so their medians are noisier. Each timing is the fastest and the median of 5
+          runs inside one process.
+
+Workload: 120x40 grid, 10,000-line scrollback (full and rotating), 10,040 filler lines,
+then 1,000 finished OSC 133 blocks (8 output lines each, every 7th exits 1 with an
+"error" line) and 1 running block. History query "entry", block query "error",
+literal and case-insensitive. References: grid read row by row through snapshots
+for the history; every block's command and output for the block list.
+
+--- run 1 ---
+workload: 120x40, scrollback 10000, history 10000, 1001 blocks, built in 49.8912ms
+1000 viewport snapshots: 183.927ms
+full history search "entry": 26548 hits, fastest 11.4195ms, median 12.2337ms over 5 runs, 786432 bytes of result storage
+  reference: 26548 hits over 10040 grid lines, match
+block search "error": 143 blocks, fastest 282.2µs, median 328µs over 5 runs
+  reference: 143 blocks, match
+block id listing: 1001 ids, fastest 136µs, median 157.3µs over 5 runs
+  reference: 1001 ids, match
+result: every count matches its reference
+
+--- run 2 ---
+workload: 120x40, scrollback 10000, history 10000, 1001 blocks, built in 110.7016ms
+1000 viewport snapshots: 721.4381ms
+full history search "entry": 26548 hits, fastest 21.7244ms, median 47.5448ms over 5 runs, 786432 bytes of result storage
+  reference: 26548 hits over 10040 grid lines, match
+block search "error": 143 blocks, fastest 522.6µs, median 625.8µs over 5 runs
+  reference: 143 blocks, match
+block id listing: 1001 ids, fastest 301.5µs, median 466.3µs over 5 runs
+  reference: 1001 ids, match
+result: every count matches its reference
+
+--- run 3 ---
+workload: 120x40, scrollback 10000, history 10000, 1001 blocks, built in 181.7537ms
+1000 viewport snapshots: 704.4155ms
+full history search "entry": 26548 hits, fastest 15.4035ms, median 46.8476ms over 5 runs, 786432 bytes of result storage
+  reference: 26548 hits over 10040 grid lines, match
+block search "error": 143 blocks, fastest 425µs, median 722.5µs over 5 runs
+  reference: 143 blocks, match
+block id listing: 1001 ids, fastest 232.6µs, median 924.8µs over 5 runs
+  reference: 1001 ids, match
+result: every count matches its reference
+
+ADR-3 threshold (half of the 100 ms coalescing window = 50 ms): the full 10,040-line
+history search did not exceed 50 ms in any run (fastest 11.4-21.7 ms; median
+12.2 ms unloaded, up to 47.5 ms while another build shared the machine). No
+incremental-scan task is triggered by this baseline.
