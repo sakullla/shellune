@@ -33991,6 +33991,78 @@ async fn serial_bytes_reach_the_terminal_grid_and_scroll_back(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+async fn disconnecting_a_streaming_serial_line_settles_the_find_bar_count(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    let (link, device, _peer) = scripted_serial();
+    let id = mount_scripted_serial(&view, cx, "console", "COM3", false, link);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the pane is mounted");
+    let shows = |text: &'static str| {
+        move |pane: &TerminalPane| pane.visible_text().iter().any(|row| row.contains(text))
+    };
+    device.push_from_device(b"needle 1\r\n");
+    pump_serial_until(&view, cx, id, shows("needle 1"));
+    click(cx, "terminal.search");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
+
+    // The first output after opening is counted at once; the next one inside the
+    // interval waits for the poll loop.
+    device.push_from_device(b"needle 2\r\n");
+    pump_serial_until(&view, cx, id, shows("needle 2"));
+    device.push_from_device(b"needle 3\r\n");
+    pump_serial_until(&view, cx, id, shows("needle 3"));
+    assert!(
+        matches!(
+            search_state_of(&pane, cx).note,
+            SearchNote::Updating { total: 2, .. }
+        ),
+        "the last line waits for the next poll, got {:?}",
+        search_state_of(&pane, cx).note
+    );
+
+    // Disconnect drops the poll loop, which was the only thing left to count it. The
+    // call is the one the toolbar's Disconnect button makes; the note is read inside
+    // the same update, before a redraw can re-lay the grid out and recount for a
+    // reason of its own.
+    let settled = cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.disconnect_serial(cx);
+            pane.search_state().note
+        })
+    });
+    assert_eq!(
+        settled,
+        SearchNote::Position {
+            position: 1,
+            total: 3
+        },
+        "ending the session settles the count instead of leaving it updating"
+    );
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).state().accepts_input()),
+        "the line is disconnected"
+    );
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 3
+        },
+        "the settled count is what the disconnected pane keeps showing"
+    );
+}
+
+#[gpui::test]
 async fn the_newline_choice_changes_what_is_sent_and_never_what_arrives(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
     let (link, device, _peer) = scripted_serial();

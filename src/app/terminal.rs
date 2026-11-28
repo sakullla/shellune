@@ -1581,7 +1581,7 @@ impl TerminalPane {
             None => {}
         }
         self.source = None;
-        self.poll_task = None;
+        self.stop_polling(cx);
         if self.state.accepts_input() {
             self.state = PaneState::Exited {
                 report: ExitReport::Clean,
@@ -1607,7 +1607,7 @@ impl TerminalPane {
         drop(self.log.take());
         let report = link.close_for(self.locale);
         self.source = None;
-        self.poll_task = None;
+        self.stop_polling(cx);
         let closed = self.keep_close_note(&report);
         cx.notify();
         closed
@@ -2139,6 +2139,17 @@ impl TerminalPane {
     pub fn step_font_size(&mut self, larger: bool, cx: &mut Context<Self>) {
         let size = step_font_size(self.font_size, larger);
         self.set_font_size(size, cx);
+    }
+
+    /// Stops reading the source and counts what it delivered.
+    ///
+    /// The poll loop is what settles a recount it deferred; once it is dropped nothing
+    /// else would, and an open bar would say "updating" over an old count for as long
+    /// as the pane is drawn. Every path that ends the reading - a close, a disconnect,
+    /// a release before a reconnect - comes through here (R5).
+    fn stop_polling(&mut self, cx: &mut Context<Self>) {
+        self.poll_task = None;
+        self.settle_output_search(true, cx);
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
@@ -3654,10 +3665,17 @@ impl TerminalPane {
         if let Some(query) = selected {
             self.search_query = query;
             // The current match is the one the selection is on, or the next after it.
-            self.search_mark = self.core.selection_range().map(|range| {
-                self.core
-                    .anchor_line(range.start.line.0, range.start.column.0)
+            // A selection names a cell column and a hit a byte offset in the line's
+            // text; before wide characters the two differ, so the column is converted.
+            let start = self
+                .core
+                .selection_range()
+                .map(|range| (range.start.line.0, range.start.column.0));
+            let mark = start.map(|(line, column)| {
+                let column = self.history_byte_column(line, column);
+                self.core.anchor_line(line, column)
             });
+            self.search_mark = mark;
             if !self.search_query.is_empty() {
                 self.search_selection = Some(0..self.search_query.len());
             }
@@ -3786,6 +3804,50 @@ impl TerminalPane {
             .search_hits
             .get(self.search_at)
             .map(|hit| self.core.anchor_line(hit.line, hit.column));
+    }
+
+    /// The byte offset in `line`'s text where the cell at `column` starts.
+    ///
+    /// Hits are byte offsets and a selection is a cell column; a wide character takes
+    /// two cells and three bytes, so the two only agree on plain ASCII. The rows a
+    /// snapshot draws carry each cell's text and width, the same text the hit
+    /// painting walks, so the offset is counted from the drawn row. A line above the
+    /// viewport is drawn for the count and the viewport is put back.
+    fn history_byte_column(&mut self, line: i32, column: usize) -> usize {
+        if column == 0 {
+            return 0;
+        }
+        let offset = self.core.display_offset();
+        let row_of = |offset: usize| {
+            usize::try_from(i64::from(line) + i64::try_from(offset).unwrap_or(i64::MAX)).ok()
+        };
+        let mut snapshot = self.core.snapshot();
+        let mut row = row_of(offset).filter(|row| *row < snapshot.rows.len());
+        if row.is_none() {
+            self.core.reveal_history(line);
+            snapshot = self.core.snapshot();
+            row = row_of(self.core.display_offset());
+            self.scroll_to_offset(offset);
+        }
+        let Some(cells) = row
+            .and_then(|row| snapshot.rows.get(row))
+            .map(|row| &row.cells)
+        else {
+            return 0;
+        };
+        let mut cell_column = 0;
+        let mut bytes = 0;
+        for cell in cells {
+            let width = cell.width.max(1);
+            // A column on the right half of a wide character is that character: the
+            // grid's text starts the selection there too.
+            if cell_column + width > column {
+                break;
+            }
+            cell_column += width;
+            bytes += cell.text.len().max(1);
+        }
+        bytes
     }
 
     fn reveal_current(&mut self) {
@@ -7606,7 +7668,12 @@ impl TerminalPane {
             .on_action(cx.listener(|this, _: &TerminalSearch, window, cx| {
                 // A full-screen program owns the screen: its contents are not history
                 // and must not be searched (R1). The bar refuses to open there itself,
-                // so no other entry point can open one either.
+                // so no other entry point can open one either, and the chord is the
+                // program's key: it falls through instead of being swallowed.
+                if !this.can_search() {
+                    cx.propagate();
+                    return;
+                }
                 this.toggle_search(window, cx);
                 cx.stop_propagation();
             }))
@@ -9256,6 +9323,117 @@ mod search_isolation_tests {
             cx.update(|_, app| pane.read(app).sent().to_vec()),
             Vec::<u8>::new(),
             "returning to live output must not write any bytes to the shell"
+        );
+    }
+
+    /// A selection names cells and a hit names bytes: with wide characters before two
+    /// matches on one row, the selected match must still be the current one.
+    #[gpui::test]
+    async fn a_selection_after_wide_characters_makes_its_own_match_current(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = test_pane(cx);
+        // Eight wide characters fill cells 0..16 and 24 bytes; "ab" sits at cells 17
+        // and 20, bytes 25 and 28.
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test("中中中中中中中中 ab ab\r\n".as_bytes(), cx);
+                pane.select_for_test((0, 20), (0, 21), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| pane.read(app).selection_text_for_test()),
+            Some("ab".to_owned())
+        );
+        cx.update(|window, app| pane.update(app, |pane, cx| pane.open_search(window, cx)));
+        cx.run_until_parked();
+        let (at, hits) = cx.update(|_, app| {
+            let pane = pane.read(app);
+            (pane.search_at, pane.search_hits.clone())
+        });
+        assert_eq!(hits.len(), 2, "both matches are counted: {hits:?}");
+        assert_eq!(
+            at, 1,
+            "the selected (second) match is current, got {hits:?}"
+        );
+    }
+
+    /// The same rule for a selection whose row has scrolled out of the viewport.
+    #[gpui::test]
+    async fn a_selection_above_the_viewport_after_wide_characters_keeps_its_match(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = test_pane(cx);
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test("中中中中中中中中 ab ab\r\n".as_bytes(), cx);
+                pane.select_for_test((0, 20), (0, 21), cx);
+                let mut lines = String::new();
+                for index in 0..60 {
+                    lines.push_str(&format!("filler-{index:02}\r\n"));
+                }
+                pane.feed_for_test(lines.as_bytes(), cx);
+                pane.core.scroll_to_bottom();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| pane.read(app).selection_text_for_test()),
+            Some("ab".to_owned())
+        );
+        let before = cx.update(|_, app| pane.read(app).display_offset());
+        cx.update(|window, app| pane.update(app, |pane, cx| pane.open_search(window, cx)));
+        cx.run_until_parked();
+        let (at, hits, parked) = cx.update(|_, app| {
+            let pane = pane.read(app);
+            (pane.search_at, pane.search_hits.clone(), pane.search_scroll)
+        });
+        assert_eq!(hits.len(), 2, "both matches are counted: {hits:?}");
+        assert_eq!(
+            at, 1,
+            "the selected (second) match is current, got {hits:?}"
+        );
+        assert_eq!(before, 0);
+        assert!(
+            parked.is_none(),
+            "the viewport the bar returns to is the live bottom it opened on"
+        );
+    }
+
+    /// On a full-screen program the search chord is the program's key, not a no-op.
+    #[gpui::test]
+    async fn the_search_chord_reaches_a_full_screen_program(cx: &mut gpui::TestAppContext) {
+        let (pane, cx) = test_pane(cx);
+        cx.update(|_, app| {
+            app.bind_keys(crate::app::key_bindings(
+                crate::app::nav::Platform::current(),
+            ));
+        });
+        let chord = crate::app::nav::Platform::current()
+            .search_keystroke()
+            .to_owned();
+        // On the primary screen the chord opens the bar and writes nothing.
+        cx.simulate_keystrokes(&chord);
+        cx.run_until_parked();
+        assert!(cx.update(|_, app| pane.read(app).search_open));
+        assert!(cx.update(|_, app| pane.read(app).sent().is_empty()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|_, app| pane.read(app).search_open));
+
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049h", cx));
+        });
+        cx.run_until_parked();
+        let before = cx.update(|_, app| pane.read(app).sent().to_vec());
+        cx.simulate_keystrokes(&chord);
+        cx.run_until_parked();
+        assert!(!cx.update(|_, app| pane.read(app).search_open));
+        let after = cx.update(|_, app| pane.read(app).sent().to_vec());
+        assert!(
+            after.len() > before.len(),
+            "the chord {chord} must reach the full-screen program, sent {after:?}"
         );
     }
 }
