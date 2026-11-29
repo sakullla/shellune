@@ -1938,7 +1938,9 @@ mod tests {
                 }
             }
             let text = String::from_utf8_lossy(&output);
-            if let Some(at) = text.find(marker) {
+            // The terminal echoes the typed command first ("MARKER:$!"), so every
+            // occurrence is tried: the pid is behind the one the program printed.
+            for (at, _) in text.match_indices(marker) {
                 let digits: String = text[at + marker.len()..]
                     .chars()
                     .take_while(|c| c.is_ascii_digit())
