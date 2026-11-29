@@ -1262,10 +1262,10 @@ mod procfs {
             let Ok(pid) = text.parse::<u32>() else {
                 continue;
             };
-            if let Some((session, _)) = stat(pid) {
-                if session == sid as i64 {
-                    members.push(pid);
-                }
+            if let Some((session, _)) = stat(pid)
+                && session == sid as i64
+            {
+                members.push(pid);
             }
         }
         Some(members)
