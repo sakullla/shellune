@@ -12909,9 +12909,15 @@ mod search_isolation_tests {
         cx.run_until_parked();
         assert!(!cx.update(|_, app| pane.read(app).search_open));
         let after = cx.update(|_, app| pane.read(app).sent().to_vec());
-        assert!(
-            after.len() > before.len(),
-            "the chord {chord} must reach the full-screen program, sent {after:?}"
-        );
+        // Ctrl+Shift+F has a terminal encoding and is the program's; a Command chord
+        // has none on macOS, so there the program simply receives nothing.
+        if crate::app::nav::Platform::current() == crate::app::nav::Platform::MacOs {
+            assert_eq!(after, before, "a Command chord writes nothing");
+        } else {
+            assert!(
+                after.len() > before.len(),
+                "the chord {chord} must reach the full-screen program, sent {after:?}"
+            );
+        }
     }
 }
