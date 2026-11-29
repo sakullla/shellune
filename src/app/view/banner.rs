@@ -22,7 +22,7 @@ use gpui::{
     Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton, SharedString, Stateful, Window,
     div,
 };
-use shellune_core::SessionId;
+use shellune_core::{SessionId, SessionKind};
 
 use super::{ShelluneView, may_reconnect};
 use crate::app::components::{self, Progress, Variant};
@@ -349,6 +349,17 @@ impl ShelluneView {
 
     /// The one step an ended banner offers: reconnect while another attempt can help
     /// and the attempt's own card is not on screen, close once nothing can.
+    /// Whether the banner of a session that is over offers "Reconnect": what Enter in
+    /// its terminal does too.
+    pub(crate) fn banner_offers_reconnect(&self, id: SessionId) -> bool {
+        self.workspace
+            .status(id)
+            .filter(|status| status.phase() == SessionPhase::Ended)
+            .is_some_and(|status| {
+                self.banner_next_step(id, &status) == Some(SessionStep::Reconnect)
+            })
+    }
+
     fn banner_next_step(&self, id: SessionId, status: &SessionStatus) -> Option<SessionStep> {
         match status.step() {
             Some(SessionStep::Reconnect)
@@ -610,6 +621,19 @@ impl ShelluneView {
                     .id(SharedString::from(format!("terminal.failure.next.{id:?}")))
                     .debug_selector(|| "terminal.failure.next".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tooltip)));
+                // Enter in the terminal below does the same (see `banner_offers_reconnect`):
+                // the keycap says so where there is room for it. A desktop or serial
+                // session reads its keys elsewhere, so it is not promised there.
+                let enter_reconnects = self.pane_for(id).is_some()
+                    && !self.workspace.session(id).is_some_and(|session| {
+                        matches!(session.kind(), SessionKind::Serial { .. })
+                    });
+                if !narrow && enter_reconnects {
+                    row = row.child(
+                        components::kbd("Enter", metrics)
+                            .debug_selector(|| "terminal.failure.enter".to_owned()),
+                    );
+                }
                 row = row.child(self.banner_control(
                     id,
                     BannerStop::Next,

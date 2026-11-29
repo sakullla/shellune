@@ -2647,13 +2647,13 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 4
             + 2
             + 2
-            + 7,
+            + 10,
         "three pages and the settings comma, next and previous, zoom, new shell, language \
          and dismiss; the palette, close tab, reconnect, next and previous tab; one jump per \
          tab digit; split right and split down, zoom pane, focus mode, focus, resize and move in \
          four directions, move tab left and right; the keyboard's upload and download; \
-         and the seven terminal actions (search, copy, paste, jump to bottom, context menu, \
-         tools menu, focus blocks)"
+         and the ten terminal actions (search, copy, paste, jump to bottom, context menu, \
+         tools menu, focus blocks, and the font's larger, smaller and reset)"
     );
 }
 
@@ -58733,5 +58733,117 @@ async fn the_menu_key_is_spent_on_the_floating_owner_instead_of_stacking_a_menu(
     assert!(
         cx.update(|_window, app| pane.read(app).menu_open_for_test()),
         "the menu key opens the menu once nothing floats"
+    );
+}
+
+#[gpui::test]
+async fn the_terminal_font_keys_step_and_reset_to_the_size_in_the_settings(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("some output\r\n", cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let before = sent_bytes(&pane, cx);
+    let size = |cx: &mut VisualTestContext| cx.update(|_window, app| pane.read(app).font_size());
+
+    // The settings chose 16px: that is what this pane starts at and goes back to.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_base_font_size_for_test(16.0, cx));
+    });
+    cx.simulate_keystrokes(&format!("{modifier}-shift-="));
+    cx.simulate_keystrokes(&format!("{modifier}-shift-="));
+    assert_eq!(size(cx), 18.0, "Ctrl++ steps the terminal font up");
+    cx.simulate_keystrokes(&format!("{modifier}--"));
+    assert_eq!(size(cx), 17.0, "Ctrl+- steps it down");
+    cx.simulate_keystrokes(&format!("{modifier}-0"));
+    assert_eq!(
+        size(cx),
+        16.0,
+        "Ctrl+0 goes back to the size in the settings"
+    );
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "the font keys change the drawing and write nothing to the program"
+    );
+
+    // The menu names the keys and says what reset goes back to.
+    click(cx, "terminal.more");
+    let reset = cx.update(|_window, app| pane.read(app).font_reset_label_for_test());
+    assert!(
+        reset.contains("16"),
+        "reset names the settings' size: {reset}"
+    );
+}
+
+#[gpui::test]
+async fn the_font_steps_stop_at_the_smallest_and_the_largest_size(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("x", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_base_font_size_for_test(shellune_terminal::MIN_FONT_SIZE, cx);
+        });
+    });
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.open_tools_menu_for_test(cx)));
+    cx.run_until_parked();
+    let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
+    assert_eq!(
+        (rows[4], rows[5]),
+        (false, true),
+        "at the smallest size only the larger step is offered"
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_base_font_size_for_test(shellune_terminal::MAX_FONT_SIZE, cx);
+        });
+    });
+    let rows = cx.update(|_window, app| pane.read(app).more_menu_selectable_for_test());
+    assert_eq!(
+        (rows[4], rows[5]),
+        (true, false),
+        "at the largest size only the smaller step is offered"
+    );
+}
+
+#[gpui::test]
+async fn enter_in_a_terminal_that_is_over_asks_to_reconnect_once(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("last screen\r\n", cx);
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = asked.clone();
+    let _subscription = cx.update(|_window, app| {
+        app.subscribe(
+            &pane,
+            move |_pane, request: &crate::app::terminal::PaneRequest, _app| {
+                if matches!(request, crate::app::terminal::PaneRequest::Reconnect) {
+                    seen.set(seen.get() + 1);
+                }
+            },
+        )
+    });
+
+    // While the session is live Enter is the program's.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(asked.get(), 0, "a live terminal sends Enter to its program");
+
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.end_for_test(cx)));
+    cx.run_until_parked();
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("enter");
+    held_key(cx, "enter");
+    assert_eq!(
+        asked.get(),
+        1,
+        "one press asks once; a held key does not repeat"
+    );
+    cx.simulate_keystrokes("shift-enter");
+    assert_eq!(asked.get(), 1, "only a plain Enter asks");
+    assert_eq!(
+        sent_bytes(&pane, cx),
+        before,
+        "nothing is written to the ended session"
     );
 }

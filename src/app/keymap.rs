@@ -37,7 +37,10 @@ gpui::actions!(
         TerminalJumpBottom,
         TerminalContextMenu,
         TerminalToolsMenu,
-        TerminalFocusBlocks
+        TerminalFocusBlocks,
+        TerminalFontIncrease,
+        TerminalFontDecrease,
+        TerminalFontReset
     ]
 );
 use crate::app::copy::Locale;
@@ -586,6 +589,31 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Focus the command blocks",
         name_zh: "键盘进入命令块面板",
         defaults: &[DefaultKey::Modifier("shift-b")],
+    },
+    // The terminal's own font size, apart from the interface text size that the
+    // unshifted Ctrl+= cycles everywhere: Ctrl++ (shift and equals), Ctrl+- and
+    // Ctrl+0, the keys other terminals use. Ctrl+_ (shifted minus) stays the
+    // program's own undo key.
+    ActionSpec {
+        id: "terminal.font_increase",
+        context: Context::Terminal,
+        name_en: "Larger terminal text",
+        name_zh: "增大终端字号",
+        defaults: &[DefaultKey::Modifier("shift-=")],
+    },
+    ActionSpec {
+        id: "terminal.font_decrease",
+        context: Context::Terminal,
+        name_en: "Smaller terminal text",
+        name_zh: "减小终端字号",
+        defaults: &[DefaultKey::Modifier("-")],
+    },
+    ActionSpec {
+        id: "terminal.font_reset",
+        context: Context::Terminal,
+        name_en: "Reset terminal text size",
+        name_zh: "恢复终端默认字号",
+        defaults: &[DefaultKey::Modifier("0")],
     },
 ];
 
@@ -1167,6 +1195,9 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "terminal.context_menu" => KeyBinding::new(keystroke, TerminalContextMenu, context),
         "terminal.tools_menu" => KeyBinding::new(keystroke, TerminalToolsMenu, context),
         "terminal.focus_blocks" => KeyBinding::new(keystroke, TerminalFocusBlocks, context),
+        "terminal.font_increase" => KeyBinding::new(keystroke, TerminalFontIncrease, context),
+        "terminal.font_decrease" => KeyBinding::new(keystroke, TerminalFontDecrease, context),
+        "terminal.font_reset" => KeyBinding::new(keystroke, TerminalFontReset, context),
         // The catalogue and this match are kept in step by a test; an unknown
         // identifier would be a programming error, not a user's.
         other => unreachable!("no action is bound under {other}"),
@@ -1657,7 +1688,7 @@ mod tests {
         assert_eq!(by_key[0].id, "terminal.search");
 
         let in_terminal = keymap.matching("终端内", Locale::Chinese);
-        assert_eq!(in_terminal.len(), 7, "the seven terminal actions");
+        assert_eq!(in_terminal.len(), 10, "the ten terminal actions");
 
         assert_eq!(
             keymap.matching("  ", Locale::English).len(),
@@ -1727,6 +1758,9 @@ mod tests {
                 "terminal.context_menu",
                 "terminal.tools_menu",
                 "terminal.focus_blocks",
+                "terminal.font_increase",
+                "terminal.font_decrease",
+                "terminal.font_reset",
             ] {
                 let spec = action(id).unwrap_or_else(|| panic!("{id} is in the catalogue"));
                 assert_eq!(spec.context, Context::Terminal, "{id}");
@@ -1767,6 +1801,21 @@ mod tests {
             assert_eq!(
                 keymap.keystroke("terminal.focus_blocks"),
                 Some("ctrl-shift-b"),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.font_increase"),
+                Some("ctrl-shift-="),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.font_decrease"),
+                Some("ctrl--"),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.font_reset"),
+                Some("ctrl-0"),
                 "{platform:?}"
             );
         }

@@ -1373,7 +1373,7 @@ impl ShelluneView {
             .filter_map(|open| open.content.terminal().cloned())
             .collect();
         for pane in panes {
-            pane.update(cx, |pane, cx| pane.set_font_size(size, cx));
+            pane.update(cx, |pane, cx| pane.set_base_font_size(size, cx));
         }
         cx.notify();
     }

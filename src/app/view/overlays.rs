@@ -934,6 +934,37 @@ impl ShelluneView {
                 }
             }
         }
+        // The terminal's own text size, found by name as well as by its keys.
+        if on_screen
+            && let Some(id) = self.active
+            && self.pane_for(id).is_some()
+        {
+            let locale = self.workspace.locale();
+            for (id_key, command) in [
+                (
+                    "terminal.font_increase",
+                    Command::StepTerminalFont(id, true),
+                ),
+                (
+                    "terminal.font_decrease",
+                    Command::StepTerminalFont(id, false),
+                ),
+                ("terminal.font_reset", Command::ResetTerminalFont(id)),
+            ] {
+                let Some(spec) = crate::app::keymap::action(id_key) else {
+                    continue;
+                };
+                entries.push(Entry {
+                    command,
+                    group: Group::Actions,
+                    title: spec.name(locale).to_owned(),
+                    detail: tab_title.clone(),
+                    shortcut: self.keymap.label(id_key),
+                    icon: Icon::TextSize,
+                    current: false,
+                });
+            }
+        }
         if self.focus_mode || self.can_focus_mode() {
             entries.push(Entry {
                 command: Command::ToggleFocusMode,
@@ -1240,6 +1271,16 @@ impl ShelluneView {
             }
             Command::StartSessionLog(id, format) => self.start_session_log(id, format, cx),
             Command::StopSessionLog(id) => self.stop_session_log(id, cx),
+            Command::StepTerminalFont(id, larger) => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    pane.update(cx, |pane, cx| pane.step_font_size(larger, cx));
+                }
+            }
+            Command::ResetTerminalFont(id) => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    pane.update(cx, |pane, cx| pane.reset_font_size(cx));
+                }
+            }
             Command::ToggleLanguage => self.toggle_locale(cx),
             Command::CycleTheme => self.cycle_theme(cx),
             Command::CycleMotion => self.cycle_motion(cx),

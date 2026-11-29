@@ -52,7 +52,8 @@ use crate::app::copy::Locale;
 use crate::app::glyphs;
 use crate::app::icons::Icon;
 use crate::app::keymap::{
-    TerminalContextMenu, TerminalFocusBlocks, TerminalJumpBottom, TerminalToolsMenu,
+    TerminalContextMenu, TerminalFocusBlocks, TerminalFontDecrease, TerminalFontIncrease,
+    TerminalFontReset, TerminalJumpBottom, TerminalToolsMenu,
 };
 use crate::app::serial::{
     CloseReport, NewlineFormat, PortScan, SerialLink, SerialPane, SerialTarget, describe_for,
@@ -1002,6 +1003,9 @@ pub enum PaneRequest {
     SerialFormatChanged(NewlineFormat),
     /// Reconnect this serial pane in-place, optionally switching to another detected port.
     SerialReconnect(Option<String>),
+    /// Enter was pressed in a terminal whose session is over: start it again when the
+    /// banner above offers that, as other terminals do.
+    Reconnect,
 }
 
 impl gpui::EventEmitter<PaneRequest> for TerminalPane {}
@@ -1151,6 +1155,9 @@ pub struct TerminalPane {
     #[cfg(test)]
     sent: Vec<u8>,
     font_size: f32,
+    /// The size set in the settings: what "reset" in this pane goes back to. A step
+    /// in the pane's own menu or by its keys changes only `font_size`.
+    base_font_size: f32,
     cell: CellSize,
     grid: GridSize,
     viewport: Option<Bounds<Pixels>>,
@@ -1362,6 +1369,10 @@ pub struct TerminalShortcuts {
     pub split_down: Option<String>,
     /// Jump back to the live output, `Ctrl+Shift+End` or `⌘↓` by default.
     pub jump_bottom: Option<String>,
+    /// The terminal font steps and reset, `Ctrl++`, `Ctrl+-` and `Ctrl+0` by default.
+    pub font_increase: Option<String>,
+    pub font_decrease: Option<String>,
+    pub font_reset: Option<String>,
 }
 
 impl TerminalShortcuts {
@@ -1375,6 +1386,9 @@ impl TerminalShortcuts {
             split_right: keymap.label("pane.split-right"),
             split_down: keymap.label("pane.split-down"),
             jump_bottom: keymap.label("terminal.jump_bottom"),
+            font_increase: keymap.label("terminal.font_increase"),
+            font_decrease: keymap.label("terminal.font_decrease"),
+            font_reset: keymap.label("terminal.font_reset"),
         }
     }
 
@@ -1686,6 +1700,7 @@ impl TerminalPane {
             #[cfg(test)]
             sent: Vec::new(),
             font_size,
+            base_font_size: sanitize_font_size(font_size),
             cell: CellSize::for_font_size(font_size),
             grid,
             viewport: None,
@@ -1817,6 +1832,7 @@ impl TerminalPane {
             #[cfg(test)]
             sent: Vec::new(),
             font_size,
+            base_font_size: sanitize_font_size(font_size),
             cell: CellSize::for_font_size(font_size),
             grid,
             viewport: None,
@@ -1947,6 +1963,7 @@ impl TerminalPane {
             #[cfg(test)]
             sent: Vec::new(),
             font_size,
+            base_font_size: sanitize_font_size(font_size),
             cell: CellSize::for_font_size(font_size),
             grid,
             viewport: None,
@@ -2168,6 +2185,7 @@ impl TerminalPane {
             #[cfg(test)]
             sent: Vec::new(),
             font_size,
+            base_font_size: sanitize_font_size(font_size),
             cell: CellSize::for_font_size(font_size),
             grid,
             viewport: None,
@@ -2532,6 +2550,7 @@ impl TerminalPane {
             #[cfg(test)]
             sent: Vec::new(),
             font_size,
+            base_font_size: sanitize_font_size(font_size),
             cell: CellSize::for_font_size(font_size),
             grid,
             viewport: None,
@@ -3755,6 +3774,22 @@ impl TerminalPane {
             return;
         }
 
+        // Enter in a terminal whose session is over starts it again, the banner's own
+        // "Reconnect" without the pointer. The window decides whether another attempt
+        // can help; a held key asks once.
+        if keystroke.key == "enter"
+            && plain
+            && !modifiers.shift
+            && !event.is_held
+            && !self.state.accepts_input()
+            && self.serial.is_none()
+            && !self.search_captures_keyboard()
+        {
+            cx.emit(PaneRequest::Reconnect);
+            cx.stop_propagation();
+            return;
+        }
+
         // While the find bar holds the keyboard, every editing, navigation and control
         // key belongs to the query rather than the shell (R3): Escape closes the bar and
         // hands the terminal back, Enter/Shift+Enter step through hits, Alt+C/Alt+R toggle
@@ -4662,15 +4697,15 @@ impl TerminalPane {
     /// commands and the divider, in the order they are drawn (ADR-5).
     fn more_menu_rows(&self) -> Vec<MenuRow> {
         let can_copy = self.core.has_selection();
-        let font_changed =
-            (self.font_size - shellune_terminal::DEFAULT_FONT_SIZE).abs() >= f32::EPSILON;
+        let (can_shrink, can_grow) = self.font_steps();
+        let font_changed = (self.font_size - self.base_font_size).abs() >= f32::EPSILON;
         vec![
             MenuRow::Info,
             MenuRow::Tool(ToolCommand::Mode, true),
             MenuRow::Tool(ToolCommand::Copy, can_copy),
             MenuRow::Divider,
-            MenuRow::Tool(ToolCommand::FontDecrease, true),
-            MenuRow::Tool(ToolCommand::FontIncrease, true),
+            MenuRow::Tool(ToolCommand::FontDecrease, can_shrink),
+            MenuRow::Tool(ToolCommand::FontIncrease, can_grow),
             MenuRow::Tool(ToolCommand::FontReset, font_changed),
         ]
     }
@@ -4868,7 +4903,7 @@ impl TerminalPane {
             }
             ToolCommand::FontDecrease => self.step_font_size(false, cx),
             ToolCommand::FontIncrease => self.step_font_size(true, cx),
-            ToolCommand::FontReset => self.set_font_size(shellune_terminal::DEFAULT_FONT_SIZE, cx),
+            ToolCommand::FontReset => self.reset_font_size(cx),
         }
         cx.notify();
     }
@@ -6049,6 +6084,18 @@ impl TerminalPane {
             // changes so the user sees what the program wrote at that width.
         }
         cx.notify();
+    }
+
+    /// Puts the font back to the size set in the settings.
+    pub fn reset_font_size(&mut self, cx: &mut Context<Self>) {
+        self.set_font_size(self.base_font_size, cx);
+    }
+
+    /// Takes a new size from the settings: it becomes what "reset" goes back to, and
+    /// the size the pane is drawn in now.
+    pub fn set_base_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.base_font_size = sanitize_font_size(size);
+        self.set_font_size(self.base_font_size, cx);
     }
 
     pub(crate) fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -7574,6 +7621,40 @@ impl TerminalPane {
         self.more_menu.is_some()
     }
 
+    /// Ends the pane's session the way a lost connection does, for the tests of what
+    /// a terminal that is over still answers.
+    #[cfg(test)]
+    pub fn end_for_test(&mut self, cx: &mut Context<Self>) {
+        self.state = PaneState::Lost(SessionFailure::ConnectionFailed {
+            reason: "the connection was lost".to_owned(),
+        });
+        cx.notify();
+    }
+
+    /// The words of the menu's reset row, for a test.
+    #[cfg(test)]
+    pub fn font_reset_label_for_test(&self) -> String {
+        self.font_reset_label()
+    }
+
+    /// Which rows of the "more" menu can be activated, for a test.
+    #[cfg(test)]
+    pub fn more_menu_selectable_for_test(&self) -> Vec<bool> {
+        self.more_menu_rows()
+            .iter()
+            .map(|row| match row {
+                MenuRow::Context(_, enabled) | MenuRow::Tool(_, enabled) => *enabled,
+                MenuRow::Divider | MenuRow::Info => false,
+            })
+            .collect()
+    }
+
+    /// Takes a size from the settings, for a test of what "reset" goes back to.
+    #[cfg(test)]
+    pub fn set_base_font_size_for_test(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.set_base_font_size(size, cx);
+    }
+
     /// Opens the bar's "more" menu the way the keyboard shortcut does, for a test
     /// of the layers Escape walks.
     #[cfg(test)]
@@ -7581,14 +7662,20 @@ impl TerminalPane {
         self.open_tools_menu(cx);
     }
 
+    /// Whether the font can still step down and up: a step past either bound would
+    /// do nothing, so the menu says so instead of offering it.
+    fn font_steps(&self) -> (bool, bool) {
+        (
+            self.font_size > shellune_terminal::MIN_FONT_SIZE + f32::EPSILON,
+            self.font_size < shellune_terminal::MAX_FONT_SIZE - f32::EPSILON,
+        )
+    }
+
     /// "Reset font size (14px)", in the pane's language.
     fn font_reset_label(&self) -> String {
         crate::app::copy::fill(
             crate::app::copy::ux_for(self.locale).terminal_font_reset,
-            &[(
-                "size",
-                &format!("{:.0}", shellune_terminal::DEFAULT_FONT_SIZE),
-            )],
+            &[("size", &format!("{:.0}", self.base_font_size))],
         )
     }
 
@@ -7611,8 +7698,8 @@ impl TerminalPane {
         let ux = crate::app::copy::ux_for(self.locale);
         let can_copy = self.core.has_selection();
         let integrated = self.core.presentation() == TerminalMode::Integrated;
-        let font_changed =
-            (self.font_size - shellune_terminal::DEFAULT_FONT_SIZE).abs() >= f32::EPSILON;
+        let font_changed = (self.font_size - self.base_font_size).abs() >= f32::EPSILON;
+        let (can_shrink, can_grow) = self.font_steps();
         // The keyboard cursor only exists in the pane's own "more" menu: the entries
         // the session's menu borrows draw no selection, because that menu's keys are
         // not the pane's (ADR-5). Row indexes are the rows of `more_menu_rows`.
@@ -7657,7 +7744,11 @@ impl TerminalPane {
                         .font_family(monospace_family())
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                        .child(SharedString::from(self.grid_label())),
+                        .child(SharedString::from(format!(
+                            "{} \u{00B7} {:.0}px",
+                            self.grid_label(),
+                            self.font_size
+                        ))),
                 )
                 .into_any_element(),
         );
@@ -7734,7 +7825,7 @@ impl TerminalPane {
                 selected(6),
                 metrics,
             ),
-            format!("{}px", self.font_size),
+            self.shortcuts.font_reset.clone().unwrap_or_default(),
         );
         entries.push(components::menu_divider(metrics).into_any_element());
         entries.push(
@@ -7743,12 +7834,12 @@ impl TerminalPane {
                     strings.terminal_smaller,
                     "terminal.more.font.decrease",
                     Some(Icon::TextSize),
-                    true,
+                    can_shrink,
                     false,
                     selected(4),
                     metrics,
                 ),
-                "A\u{2212}".to_owned(),
+                self.shortcuts.font_decrease.clone().unwrap_or_default(),
             )
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.run_tool_command(ToolCommand::FontDecrease, window, cx);
@@ -7761,12 +7852,12 @@ impl TerminalPane {
                     strings.terminal_larger,
                     "terminal.more.font.increase",
                     Some(Icon::TextSize),
-                    true,
+                    can_grow,
                     false,
                     selected(5),
                     metrics,
                 ),
-                "A+".to_owned(),
+                self.shortcuts.font_increase.clone().unwrap_or_default(),
             )
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.run_tool_command(ToolCommand::FontIncrease, window, cx);
@@ -10098,8 +10189,12 @@ impl TerminalPane {
             .inset_0()
             .font_family(monospace_family())
             .debug_selector(|| "terminal.viewport".to_owned());
+        // A terminal whose session is over keeps its last screen, but its cursor is
+        // drawn as an outline that does not blink: nothing typed there reaches a
+        // program, and a solid blinking block would say it does.
+        let cursor_live = focused && self.state.accepts_input();
         for index in 0..snapshot.rows.len() {
-            rows = rows.child(self.row(index, &snapshot, focused));
+            rows = rows.child(self.row(index, &snapshot, cursor_live));
         }
         if let Some(images) = self.image_layer(&snapshot, window) {
             rows = rows.child(images);
@@ -10333,6 +10428,20 @@ impl TerminalPane {
                     return;
                 }
                 this.open_tools_menu(cx);
+                cx.stop_propagation();
+            }))
+            // The font keys work over every layer and in full-screen programs too: they
+            // change how the grid is drawn, never what the program reads.
+            .on_action(cx.listener(|this, _: &TerminalFontIncrease, _window, cx| {
+                this.step_font_size(true, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalFontDecrease, _window, cx| {
+                this.step_font_size(false, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalFontReset, _window, cx| {
+                this.reset_font_size(cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &TerminalFocusBlocks, _window, cx| {
@@ -11247,11 +11356,39 @@ fn duration_label(duration: Option<std::time::Duration>) -> String {
     let Some(duration) = duration else {
         return "\u{2014}".to_owned();
     };
+    // Each step keeps two units at most, so a long build reads "12 min 5 s" rather
+    // than "725.3 s", and a command too quick to time does not claim it took nothing.
     let millis = duration.as_millis();
-    if millis < 1000 {
+    let seconds = duration.as_secs();
+    if millis == 0 {
+        "<1 ms".to_owned()
+    } else if millis < 1000 {
         format!("{millis} ms")
-    } else {
+    } else if seconds < 60 {
         format!("{:.1} s", millis as f64 / 1000.0)
+    } else if seconds < 3600 {
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    } else {
+        format!("{} h {} min", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod duration_label_tests {
+    use super::duration_label;
+    use std::time::Duration;
+
+    #[test]
+    fn a_duration_reads_in_the_two_largest_units_it_needs() {
+        assert_eq!(duration_label(None), "\u{2014}");
+        assert_eq!(duration_label(Some(Duration::from_micros(300))), "<1 ms");
+        assert_eq!(duration_label(Some(Duration::from_millis(42))), "42 ms");
+        assert_eq!(duration_label(Some(Duration::from_millis(1_250))), "1.2 s");
+        assert_eq!(duration_label(Some(Duration::from_secs(725))), "12 min 5 s");
+        assert_eq!(
+            duration_label(Some(Duration::from_secs(3_725))),
+            "1 h 2 min"
+        );
     }
 }
 

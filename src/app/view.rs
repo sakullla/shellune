@@ -6618,6 +6618,12 @@ impl ShelluneView {
                 self.reconnect_serial_in_place(id, device, cx);
                 return;
             }
+            terminal::PaneRequest::Reconnect => {
+                if self.banner_offers_reconnect(id) {
+                    self.reconnect_session(id, cx);
+                }
+                return;
+            }
             terminal::PaneRequest::Platform(platform) => {
                 if let Some(SessionKind::Remote { host }) = self
                     .workspace

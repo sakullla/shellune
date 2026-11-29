@@ -89,6 +89,10 @@ pub enum Command {
     StartSessionLog(SessionId, shellune_terminal::LogFormat),
     /// Stops logging the output of the terminal on screen (R3).
     StopSessionLog(SessionId),
+    /// Steps the font of the terminal on screen up (`true`) or down (`false`).
+    StepTerminalFont(SessionId, bool),
+    /// Puts the font of the terminal on screen back to its default size.
+    ResetTerminalFont(SessionId),
     /// Switches the interface language.
     ToggleLanguage,
     /// Steps the interface text size.
