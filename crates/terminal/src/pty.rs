@@ -855,8 +855,8 @@ impl LocalSession {
     /// Ends the shell's process group on the Unixes without a readable process
     /// tree (R7).
     ///
-    /// The shell was started as a session leader, so its process group is its own
-    /// - but only the shell's own group is signalled: a job-control shell puts
+    /// The shell was started as a session leader, so its process group is its own,
+    /// but only the shell's own group is signalled: a job-control shell puts
     /// every background job in a group of its own, and without a process tree to
     /// enumerate those jobs are out of reach here. That narrowness is not a
     /// failure of this close - it is the best the platform offers, and it must not
