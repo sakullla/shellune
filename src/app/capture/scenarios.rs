@@ -1311,7 +1311,6 @@ fn hosts_failed_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
     }
 }
 
-/// Puts one display-only session on screen, titled like a real one.
 /// One OSC 133 sequence as shell integration writes it.
 fn capture_osc(payload: &str) -> Vec<u8> {
     let mut bytes = b"\x1b]".to_vec();
@@ -1671,6 +1670,7 @@ fn show_terminal_split_vertical(
     Ok(())
 }
 
+/// Puts one display-only session on screen, titled like a real one.
 fn show_terminal(
     view: &mut ShelluneView,
     window: &mut Window,

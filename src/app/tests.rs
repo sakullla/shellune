@@ -50629,6 +50629,67 @@ async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mu
     );
 }
 
+#[gpui::test]
+async fn the_scroll_bottom_pill_never_covers_the_current_search_match(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    // A long line whose only needle sits in the right portion of the row, pushed far
+    // enough into the scrollback that the search reveals it at viewport row 0 while
+    // the view is scrolled back - exactly where the resting top-right pill floats.
+    let cols = cx.update(|_window, app| pane.read(app).grid().cols);
+    let mut content = "q".repeat(cols - 12);
+    content.push_str("needle x\r\n");
+    for i in 0..160 {
+        content.push_str(&format!("filler line {i} without the word\r\n"));
+    }
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_for_test(content.as_bytes(), cx));
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    redraw(cx);
+
+    let (row, first, last) = cx
+        .update(|_window, app| pane.read(app).current_match_geometry_for_test())
+        .expect("the revealed history hit is the current match");
+    assert_eq!(row, 0.0, "a history hit is revealed at viewport row 0");
+    assert!(
+        cx.update(|_window, app| pane.read(app).display_offset()) > 0,
+        "the reveal scrolled back, so the return-to-bottom pill is part of the frame"
+    );
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    let viewport = bounds_of(cx, "terminal.viewport");
+    let pill = bounds_of(cx, "terminal.scroll_bottom");
+    let match_width = (last + 1 - first) as f32 * cell.width;
+    let match_rect = gpui::Bounds::new(
+        point(
+            viewport.origin.x + px(first as f32 * cell.width),
+            viewport.origin.y + px(row * cell.height),
+        ),
+        size(px(match_width), px(cell.height)),
+    );
+    let cover = overlap(pill, match_rect);
+    assert!(
+        cover.size.width <= px(0.5) || cover.size.height <= px(0.5),
+        "the scroll-to-bottom pill must never cover the current match: {pill:?} vs {match_rect:?}"
+    );
+    assert!(
+        pill.origin.x + pill.size.width <= match_rect.origin.x + px(0.5)
+            || pill.origin.y >= match_rect.origin.y + match_rect.size.height - px(0.5),
+        "the pill clears the match horizontally or vertically: {pill:?} vs {match_rect:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        Vec::<u8>::new(),
+        "none of the search interactions leaked bytes to the shell"
+    );
+}
+
 /// A Sixel image `width` x `height` pixels of one colour, as an encoder writes it.
 fn sixel_image(width: usize, height: usize) -> Vec<u8> {
     let mut out = format!("\x1bP0;1q\"1;1;{width};{height}#1;2;0;60;100#1").into_bytes();

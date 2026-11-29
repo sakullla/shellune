@@ -204,6 +204,10 @@ pub(crate) struct OverlayLayoutInput {
     /// Rows are counted inside the grid, which starts `grid_top` below the frame's top
     /// because the frame's padding is part of the coordinate space the overlays use.
     pub current_match_row: Option<f32>,
+    /// Horizontal span of the current match in the frame's coordinates, as the hit's
+    /// bytes map onto grid columns. `None` while a row is present means the span could
+    /// not be mapped and the row is treated conservatively as full width.
+    pub current_match_span: Option<(f32, f32)>,
     pub row_height: f32,
     pub grid_top: f32,
     /// The scroll-to-bottom pill and its measured/conservative size.
@@ -238,6 +242,10 @@ pub(crate) struct OverlayLayout {
     /// Distance from the grid frame's bottom edge to a bottom panel. This is zero in
     /// the regular layout and the focus-exit control's clearance in focus mode.
     pub panel_bottom_inset: f32,
+    /// Distance from the grid frame's right edge to the pill's right edge. This is the
+    /// standard inset at the pill's resting position and grows when the pill slides
+    /// left to uncover the current search match.
+    pub pill_right_inset: f32,
 }
 
 /// Lays out the terminal overlays in the grid frame without reference to GPUI.
@@ -247,8 +255,12 @@ pub(crate) struct OverlayLayout {
 /// at the top and leaves live-screen hits where they are, both directions are needed.
 /// The pill uses the edge the panel leaves free, the top pill starts below focus
 /// mode's invisible exit strip, and the link hint is stacked above whatever occupies
-/// the bottom lane. If a very short pane cannot fit the hint without covering another
-/// control, the hint is the optional element and is omitted rather than overlapped.
+/// the bottom lane. A pill whose resting place covers the current match slides left
+/// inside its lane first, then steps above or below the match, and is omitted only
+/// when a genuinely too-small frame leaves no legal position - the match a person is
+/// reading is never underneath it. If a very short pane cannot fit the hint without
+/// covering another control, the hint is the optional element and is omitted rather
+/// than overlapped.
 pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
     let inset = input.inset.max(0.0);
     let focus_height = if input.focus_mode {
@@ -298,15 +310,25 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
             (input.height - panel_bottom_inset - panel_height).max(top_reserved)
         }
     };
-    if input.panel_visible
-        && let Some(row) = input.current_match_row
-    {
-        let row_rect = OverlayRect {
-            x: 0.0,
-            y: input.grid_top.max(0.0) + row * input.row_height.max(1.0),
-            width: input.width.max(0.0),
-            height: input.row_height.max(1.0),
+    // The current match is a rectangle, not just a row: the hit's bytes map onto a
+    // horizontal span of grid columns, and only a span that cannot be mapped falls
+    // back to the conservative full-width row. The panel spans the full width either
+    // way, so its hysteresis reads the same vertical overlap it always has.
+    let match_rect = input.current_match_row.map(|row| {
+        let (x, width) = match input.current_match_span {
+            Some((start, end)) => (start.max(0.0), (end - start).max(1.0)),
+            None => (0.0, input.width.max(0.0)),
         };
+        OverlayRect {
+            x,
+            y: input.grid_top.max(0.0) + row * input.row_height.max(1.0),
+            width,
+            height: input.row_height.max(1.0),
+        }
+    });
+    if input.panel_visible
+        && let Some(row_rect) = match_rect
+    {
         let current = OverlayRect {
             x: 0.0,
             y: panel_y(panel_side),
@@ -335,24 +357,66 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
         top_lane_end = top_lane_end.max(panel.map_or(0.0, |panel| panel.bottom()) + inset);
     }
     let pill_at_top = input.panel_visible && panel_side == OverlayPanelSide::Bottom;
-    let pill = input.pill_visible.then(|| {
-        let width = input
-            .pill_width
-            .min((input.width - inset * 2.0).max(0.0))
-            .max(0.0);
-        let height = input.pill_height.max(0.0);
-        let y = if pill_at_top {
-            top_lane_end
-        } else {
-            (input.height - bottom_reserved - height).max(top_lane_end)
-        };
-        OverlayRect {
-            x: (input.width - inset - width).max(inset),
-            y,
-            width,
-            height,
-        }
-    });
+    let pill_width = input
+        .pill_width
+        .min((input.width - inset * 2.0).max(0.0))
+        .max(0.0);
+    let pill_height = input.pill_height.max(0.0);
+    let resting_y = if pill_at_top {
+        top_lane_end
+    } else {
+        (input.height - bottom_reserved - pill_height).max(top_lane_end)
+    };
+    let resting_pill = OverlayRect {
+        x: (input.width - inset - pill_width).max(inset),
+        y: resting_y,
+        width: pill_width,
+        height: pill_height,
+    };
+    // A position the pill may take stays inside its lane horizontally, below the
+    // focus strip and the reserved bottom edge, and clear of the panel, the focus
+    // reservations and the current match. Edge-touching is allowed: the rectangles
+    // only count an actual overlap.
+    let pill_fits = |rect: OverlayRect| {
+        rect.x >= inset - 0.5
+            && rect.right() <= input.width - inset + 0.5
+            && rect.y >= top_lane_end - 0.5
+            && rect.bottom() <= input.height - bottom_reserved + 0.5
+            && panel.is_none_or(|panel| !rect.intersects(panel))
+            && focus_exit.is_none_or(|exit| !rect.intersects(exit))
+            && match_rect.is_none_or(|row| !rect.intersects(row))
+    };
+    let pill = if !input.pill_visible {
+        None
+    } else if !match_rect.is_some_and(|row| resting_pill.intersects(row)) {
+        // Nothing the pill covers holds the current match, so the resting position
+        // is kept exactly as it was; a cramped frame is not a reason to move either.
+        Some(resting_pill)
+    } else {
+        // The match is under the resting pill. Slide left inside the lane first -
+        // the rows the pill hovers over stay exactly as readable as they were - then
+        // step above or below the match, and finally accept that a genuinely
+        // too-small frame has no honest place for the pill at all.
+        let row = match_rect.unwrap_or_default();
+        let candidates = [
+            OverlayRect {
+                x: row.x - pill_width,
+                ..resting_pill
+            },
+            OverlayRect {
+                y: row.y - pill_height,
+                ..resting_pill
+            },
+            OverlayRect {
+                y: row.bottom(),
+                ..resting_pill
+            },
+        ];
+        candidates
+            .into_iter()
+            .find(|candidate| pill_fits(*candidate))
+    };
+    let pill_right_inset = pill.map_or(inset, |pill| (input.width - pill.right()).max(0.0));
     if let Some(pill) = pill
         && pill_at_top
     {
@@ -397,6 +461,7 @@ pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
         focus_exit,
         panel_side,
         panel_bottom_inset,
+        pill_right_inset,
     }
 }
 
@@ -2815,6 +2880,15 @@ impl TerminalPane {
     #[cfg(test)]
     pub fn display_offset(&self) -> usize {
         self.core.display_offset()
+    }
+
+    /// The visible row and the first and last painted grid column of the current
+    /// search match, for tests that measure what the floating controls dodge.
+    #[cfg(test)]
+    pub fn current_match_geometry_for_test(&self) -> Option<(f32, usize, usize)> {
+        let row = self.current_match_visible_row()?;
+        let (first, last) = self.current_match_columns()?;
+        Some((row, first, last))
     }
 
     /// Lines of scrollback above the screen.
@@ -8410,9 +8484,47 @@ impl TerminalPane {
         (row >= 0 && row < self.grid.rows as i32).then_some(row as f32)
     }
 
+    /// The first and last grid column the current find match paints, read through the
+    /// same per-cell marks the row painting uses, so the overlay layout dodges exactly
+    /// the rectangle that is highlighted. `None` means the span could not be mapped;
+    /// the layout then treats the row conservatively as full width.
+    fn current_match_columns(&self) -> Option<(usize, usize)> {
+        let row = self.current_match_visible_row()? as usize;
+        let snapshot = self.core.snapshot();
+        let cells = &snapshot.rows.get(row)?.cells;
+        let marks = self.row_search_matches(row, cells);
+        let mut column = 0;
+        let mut span: Option<(usize, usize)> = None;
+        for (cell, mark) in cells.iter().zip(marks.iter()) {
+            let width = cell.width.max(1);
+            if *mark == Some(true) {
+                span = Some(match span {
+                    Some((first, _)) => (first, column + width - 1),
+                    None => (column, column + width - 1),
+                });
+            }
+            column += width;
+        }
+        span
+    }
+
     /// Applies the pure overlay layout to this frame's real size and state.
     fn overlay_layout(&self, metrics: Metrics, panel_visible: bool) -> OverlayLayout {
         let (width, height) = self.overlay_frame_size(metrics);
+        let current_match_row = self.current_match_visible_row();
+        // The horizontal span only decides where the scroll-to-bottom pill may sit,
+        // so it is mapped only when the pill is part of the frame at all. The panel
+        // spans the full width either way and reads the row exactly as before.
+        let pill_visible = !self.alternate_screen() && self.core.display_offset() != 0;
+        let current_match_span = if pill_visible && current_match_row.is_some() {
+            self.current_match_columns().map(|(first, last)| {
+                let left = f32::from(metrics.scale(spacing::SNUG));
+                let cell = self.cell.sanitized().width;
+                (left + first as f32 * cell, left + (last + 1) as f32 * cell)
+            })
+        } else {
+            None
+        };
         overlay_layout(OverlayLayoutInput {
             width,
             height,
@@ -8423,7 +8535,8 @@ impl TerminalPane {
             // already hugs the edge when the content is shorter than the cap.
             panel_height: Self::overlay_panel_height(metrics),
             panel_side: self.overlay_panel_side.get(),
-            current_match_row: self.current_match_visible_row(),
+            current_match_row,
+            current_match_span,
             row_height: self.cell.height,
             grid_top: f32::from(metrics.scale(spacing::TIGHT)),
             pill_visible: !self.alternate_screen() && self.core.display_offset() != 0,
@@ -9903,7 +10016,11 @@ impl TerminalPane {
             .id("terminal.scroll_bottom")
             .debug_selector(|| "terminal.scroll_bottom".to_owned())
             .absolute()
-            .right(metrics.scale(spacing::SNUG))
+            // The right edge is anchored rather than the left, so the label's own
+            // width decides how far the pill reaches into the grid while the layout's
+            // inset decides where its right edge sits - the standard inset at rest,
+            // further left when the current search match needed the corner (R4).
+            .right(px(layout.pill_right_inset))
             .top(px(frame.y))
             .max_w(px(frame.width))
             .overflow_hidden()
@@ -11288,6 +11405,7 @@ mod overlay_layout_tests {
             panel_height: 180.0,
             panel_side: OverlayPanelSide::Bottom,
             current_match_row: None,
+            current_match_span: None,
             row_height: 20.0,
             grid_top: 0.0,
             pill_visible: false,
@@ -11327,57 +11445,83 @@ mod overlay_layout_tests {
         }
     }
 
+    fn match_rect_of(input: &OverlayLayoutInput) -> Option<OverlayRect> {
+        input.current_match_row.map(|row| {
+            let (x, width) = match input.current_match_span {
+                Some((start, end)) => (start.max(0.0), (end - start).max(1.0)),
+                None => (0.0, input.width.max(0.0)),
+            };
+            OverlayRect {
+                x,
+                y: input.grid_top.max(0.0) + row * input.row_height,
+                width,
+                height: input.row_height,
+            }
+        })
+    }
+
     #[test]
     fn every_overlay_combination_avoids_rectangles_and_keeps_the_match_visible() {
         let rows = [None, Some(0.0), Some(10.0), Some(19.0)];
         for narrow in [false, true] {
             for row in rows {
-                for bits in 0..32 {
-                    let mut input = input(if narrow { 300.0 } else { 720.0 }, 460.0);
-                    input.narrow = narrow;
-                    input.panel_visible = bits & 1 != 0;
-                    input.pill_visible = bits & 2 != 0;
-                    input.link_hint_visible = bits & 4 != 0;
-                    input.focus_mode = bits & 8 != 0;
-                    input.panel_side = if bits & 16 != 0 {
-                        OverlayPanelSide::Top
-                    } else {
-                        OverlayPanelSide::Bottom
-                    };
-                    input.current_match_row = row;
-                    let layout = overlay_layout(input);
-                    assert_no_overlap(layout);
-
-                    if let (Some(panel), Some(row)) = (layout.panel, row) {
-                        let match_row = OverlayRect {
-                            x: 0.0,
-                            y: row * input.row_height,
-                            width: input.width,
-                            height: input.row_height,
+                for mapped in [false, true] {
+                    for bits in 0..32 {
+                        let mut input = input(if narrow { 300.0 } else { 720.0 }, 460.0);
+                        input.narrow = narrow;
+                        input.panel_visible = bits & 1 != 0;
+                        input.pill_visible = bits & 2 != 0;
+                        input.link_hint_visible = bits & 4 != 0;
+                        input.focus_mode = bits & 8 != 0;
+                        input.panel_side = if bits & 16 != 0 {
+                            OverlayPanelSide::Top
+                        } else {
+                            OverlayPanelSide::Bottom
                         };
-                        assert!(
-                            !panel.intersects(match_row),
-                            "panel {panel:?} covers match row {match_row:?}"
-                        );
-                    }
-                    if input.focus_mode
-                        && input.panel_visible
-                        && layout.panel_side == OverlayPanelSide::Bottom
-                        && let Some(pill) = layout.pill
-                    {
-                        assert!(
-                            pill.y >= input.focus_exit_height + input.inset,
-                            "a top pill starts below the focus exit strip: {pill:?}"
-                        );
-                    }
-                    if input.panel_visible
-                        && layout.panel_side == OverlayPanelSide::Bottom
-                        && let (Some(panel), Some(link)) = (layout.panel, layout.link_hint)
-                    {
-                        assert!(
-                            link.bottom() <= panel.y + 0.5,
-                            "link {link:?} rises above bottom panel {panel:?}"
-                        );
+                        input.current_match_row = row;
+                        input.current_match_span = if mapped && row.is_some() {
+                            Some((input.width * 0.6, input.width * 0.78))
+                        } else {
+                            None
+                        };
+                        let layout = overlay_layout(input);
+                        assert_no_overlap(layout);
+
+                        if let (Some(panel), Some(match_row)) =
+                            (layout.panel, match_rect_of(&input))
+                        {
+                            assert!(
+                                !panel.intersects(match_row),
+                                "panel {panel:?} covers match row {match_row:?}"
+                            );
+                        }
+                        if let (Some(pill), Some(match_row)) = (layout.pill, match_rect_of(&input))
+                        {
+                            assert!(
+                                !pill.intersects(match_row),
+                                "pill {pill:?} covers the current match {match_row:?} \
+                                 (narrow={narrow} row={row:?} mapped={mapped} bits={bits})"
+                            );
+                        }
+                        if input.focus_mode
+                            && input.panel_visible
+                            && layout.panel_side == OverlayPanelSide::Bottom
+                            && let Some(pill) = layout.pill
+                        {
+                            assert!(
+                                pill.y >= input.focus_exit_height + input.inset,
+                                "a top pill starts below the focus exit strip: {pill:?}"
+                            );
+                        }
+                        if input.panel_visible
+                            && layout.panel_side == OverlayPanelSide::Bottom
+                            && let (Some(panel), Some(link)) = (layout.panel, layout.link_hint)
+                        {
+                            assert!(
+                                link.bottom() <= panel.y + 0.5,
+                                "link {link:?} rises above bottom panel {panel:?}"
+                            );
+                        }
                     }
                 }
             }
@@ -11441,6 +11585,117 @@ mod overlay_layout_tests {
         assert!(
             layout.link_hint.is_none(),
             "there is no free lane for the optional hint: {layout:?}"
+        );
+    }
+
+    #[test]
+    fn a_right_side_row_zero_match_slides_the_pill_left_inside_its_lane() {
+        let mut input = input(720.0, 460.0);
+        input.panel_visible = true;
+        input.pill_visible = true;
+        input.panel_side = OverlayPanelSide::Bottom;
+        // A history hit revealed at viewport row 0, in the right portion of a long
+        // line: the resting top-right pill would cover it.
+        input.current_match_row = Some(0.0);
+        input.current_match_span = Some((520.0, 600.0));
+        let layout = overlay_layout(input);
+        let pill = layout.pill.expect("a 720x460 frame has room for the pill");
+        let match_row = match_rect_of(&input).unwrap();
+        assert!(
+            !pill.intersects(match_row),
+            "the pill never covers the current match: {pill:?} vs {match_row:?}"
+        );
+        assert!(
+            pill.right() <= match_row.x + 0.5,
+            "with room on the left the pill slides left rather than moving vertically: {pill:?}"
+        );
+        assert_eq!(
+            pill.y, 0.0,
+            "a horizontal move keeps the pill's row inside its lane: {pill:?}"
+        );
+        assert!(
+            layout.pill_right_inset > input.inset,
+            "the right inset carries the slide to the render path: {}",
+            layout.pill_right_inset
+        );
+    }
+
+    #[test]
+    fn a_wide_match_moves_the_pill_vertically_when_the_lane_is_too_narrow_to_slide() {
+        let mut input = input(720.0, 460.0);
+        input.panel_visible = true;
+        input.pill_visible = true;
+        input.panel_side = OverlayPanelSide::Bottom;
+        // The span is too wide for the pill to fit left of it: x would be negative.
+        input.current_match_row = Some(0.0);
+        input.current_match_span = Some((100.0, 700.0));
+        let layout = overlay_layout(input);
+        let pill = layout
+            .pill
+            .expect("a tall frame still fits the pill vertically");
+        let match_row = match_rect_of(&input).unwrap();
+        assert!(
+            !pill.intersects(match_row),
+            "the pill never covers the current match: {pill:?} vs {match_row:?}"
+        );
+        assert!(
+            pill.y >= match_row.bottom() - 0.5,
+            "the pill steps below the match it cannot slide around: {pill:?} vs {match_row:?}"
+        );
+    }
+
+    #[test]
+    fn a_bottom_lane_pill_steps_above_a_match_near_the_bottom() {
+        let mut input = input(720.0, 460.0);
+        // No visible panel: the pill rests in the bottom lane.
+        input.pill_visible = true;
+        input.current_match_row = Some(21.0);
+        input.current_match_span = Some((200.0, 700.0));
+        let layout = overlay_layout(input);
+        let pill = layout.pill.expect("the pill fits above the match");
+        let match_row = match_rect_of(&input).unwrap();
+        assert!(
+            !pill.intersects(match_row),
+            "the pill never covers the current match: {pill:?} vs {match_row:?}"
+        );
+    }
+
+    #[test]
+    fn a_genuinely_too_small_frame_omits_the_pill_rather_than_covering_the_match() {
+        let mut input = input(300.0, 120.0);
+        input.panel_visible = true;
+        input.pill_visible = true;
+        input.panel_side = OverlayPanelSide::Bottom;
+        input.narrow = true;
+        // A full-width row-0 match in a frame where the panel leaves no vertical room.
+        input.current_match_row = Some(0.0);
+        input.current_match_span = None;
+        let layout = overlay_layout(input);
+        assert!(
+            layout.pill.is_none(),
+            "no legal position exists, so the pill is omitted rather than overlapped: {layout:?}"
+        );
+    }
+
+    #[test]
+    fn the_pill_stays_put_when_the_match_is_not_underneath_it() {
+        let mut input = input(720.0, 460.0);
+        input.panel_visible = true;
+        input.pill_visible = true;
+        input.panel_side = OverlayPanelSide::Bottom;
+        // A left-portion match at row 0 does not reach the resting top-right pill.
+        input.current_match_row = Some(0.0);
+        input.current_match_span = Some((20.0, 120.0));
+        let layout = overlay_layout(input);
+        let pill = layout.pill.expect("the pill is drawn");
+        assert_eq!(
+            pill.x,
+            (input.width - input.inset - 220.0).max(input.inset),
+            "the resting position is kept exactly: {pill:?}"
+        );
+        assert_eq!(
+            layout.pill_right_inset, input.inset,
+            "the resting right inset is the standard one"
         );
     }
 }
