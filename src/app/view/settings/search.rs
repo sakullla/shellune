@@ -55,30 +55,45 @@ impl ShelluneView {
 
     pub(super) fn settings_search_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = title(self.workspace.locale());
-        components::icon_label_button(
-            Icon::Search,
-            label,
-            components::Variant::Secondary,
-            self.metrics(),
-        )
-        .id("settings.search.open")
-        .debug_selector(|| "settings.search.open".to_owned())
-        .tooltip(components::tooltip(format!(
-            "{label} ({})",
-            keymap::keystroke_label(
-                if self.keymap.platform() == crate::app::Platform::MacOs {
-                    "cmd-f"
-                } else {
-                    "ctrl-f"
-                },
-                self.keymap.platform()
+        let metrics = self.metrics();
+        // It looks like the field it opens - an icon and a hint - so the head of the
+        // navigation reads as a search box rather than as a button. The shortcut is in
+        // its tooltip: a keycap here cut the hint short in the narrow column.
+        components::field_frame(components::ControlState::Resting, metrics)
+            .cursor_text()
+            .hover(|style| style.border_color(theme::swatch(palette::BORDER_STRONG)))
+            .child(crate::app::icons::icon(
+                Icon::Search,
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PLACEHOLDER))
+                    .child(components::line_text(label)),
             )
-        )))
-        // A pointer press should remember the previously focused control.
-        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-            window.prevent_default()
-        })
-        .on_click(cx.listener(|view, _, window, cx| view.open_settings_search(window, cx)))
+            .id("settings.search.open")
+            .debug_selector(|| "settings.search.open".to_owned())
+            .tooltip(components::tooltip(format!(
+                "{label} ({})",
+                keymap::keystroke_label(
+                    if self.keymap.platform() == crate::app::Platform::MacOs {
+                        "cmd-f"
+                    } else {
+                        "ctrl-f"
+                    },
+                    self.keymap.platform()
+                )
+            )))
+            // A pointer press should remember the previously focused control.
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .on_click(cx.listener(|view, _, window, cx| view.open_settings_search(window, cx)))
     }
 
     fn open_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

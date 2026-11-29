@@ -17279,12 +17279,73 @@ impl ShelluneView {
         destination != Destination::Settings && !self.shows_terminal(destination)
     }
 
+    /// Whether the sessions sit on the inset sheet: not in full screen or focus mode,
+    /// and not in a small window, where split panes are already narrow and the frame's
+    /// room would come out of their tools.
+    pub(super) fn session_sheet_shown(&self) -> bool {
+        self.desktop_fullscreen.is_none()
+            && !self.focus_mode
+            && self.viewport_width >= self.metrics().scale(SESSION_SHEET_FROM_WIDTH)
+    }
+
     fn destination_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let destination = self.workspace.destination();
         if destination == Destination::Settings {
-            return self.settings_page(cx);
+            // The settings sit on the same inset sheet as the hosts and the sessions.
+            let metrics = self.metrics();
+            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
+            return div()
+                .id("settings.frame")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme::swatch(palette::CHROME))
+                .px(gutter)
+                .pb(gutter)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .rounded(px(radius::XLARGE))
+                        .bg(theme::swatch(PAGE_FLOOR))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .elevation(theme::Elevation::Raised)
+                        .overflow_hidden()
+                        .child(self.settings_page(cx)),
+                );
         }
         if self.shows_terminal(destination) {
+            // The sessions sit on the same inset sheet as the hosts page: the chrome
+            // frames them on three sides, so switching between the home and a session
+            // keeps one shape instead of jumping from a card to a full bleed. Full
+            // screen and focus mode give the session every pixel.
+            let metrics = self.metrics();
+            // A small window keeps every column for the session: split panes there are
+            // already narrow, and the frame's room would come out of their tools.
+            let inset = self.session_sheet_shown();
+            let gutter = metrics.scale(SESSION_SHEET_GUTTER);
+            let sheet = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .debug_selector(|| "content.sheet".to_owned())
+                .when(inset, |sheet| {
+                    sheet
+                        .rounded(px(radius::XLARGE))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .elevation(theme::Elevation::Raised)
+                        .overflow_hidden()
+                })
+                .child(self.terminal_panel(window, cx));
             return div()
                 .flex()
                 .flex_col()
@@ -17293,7 +17354,13 @@ impl ShelluneView {
                 .id("content.scroll")
                 .debug_selector(|| "content".to_owned())
                 .track_focus(self.destination_focus(destination))
-                .child(self.terminal_panel(window, cx));
+                .when(inset, |frame| {
+                    frame
+                        .bg(theme::swatch(palette::CHROME))
+                        .px(gutter)
+                        .pb(gutter)
+                })
+                .child(sheet);
         }
         self.home_page(window, cx)
     }
@@ -25042,7 +25109,9 @@ fn browser_tab(
         // The thumb of a segmented control: one clear step off the chrome in both
         // palettes, so the current tab is found at a glance among many.
         tab.bg(theme::swatch(palette::SEGMENT_THUMB))
-            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .border_color(theme::swatch(palette::BORDER))
+            .elevation(theme::Elevation::Raised)
+            .font_weight(metrics.medium_weight())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
     } else {
         tab.border_color(gpui::transparent_black())
@@ -25261,8 +25330,17 @@ const AVATAR_TEXT_SHARE: f32 = 0.9;
 /// The system's mark, as a share of the tile's edge.
 const AVATAR_MARK_SHARE: f32 = 0.5;
 
-/// The smallest tile that draws its hairline edge: a list's tile does, a tab's does not.
-const AVATAR_FRAME_FROM: f32 = 24.0;
+/// The band of chrome around the session sheet, on its left, right and bottom.
+const SESSION_SHEET_GUTTER: f32 = 8.0;
+
+/// The narrowest window, before zoom, whose sessions sit on an inset sheet.
+const SESSION_SHEET_FROM_WIDTH: f32 = 800.0;
+
+/// How much of its own hue a host tile is washed with on light paper.
+const AVATAR_WASH_LIGHT: f32 = 0.12;
+
+/// How much of its own hue a host tile is washed with in the dark.
+const AVATAR_WASH_DARK: f32 = 0.16;
 
 /// How far a scroll offset may be from the one wanted, in pixels, before it is set
 /// again: closer than half a pixel draws the same frame.
@@ -26057,13 +26135,18 @@ fn host_avatar_sized(
     // glance without twelve saturated squares down a list. A picked row's tile takes
     // the accent, with the row.
     let (fill, ink) = if reached {
-        (palette::ACCENT_TINT, palette::ACCENT_ON_TINT)
+        (theme::swatch(palette::ACCENT_TINT), palette::ACCENT_ON_TINT)
     } else {
         let inks = palette::HOST_INKS;
-        (
-            palette::SURFACE_SELECTED,
-            inks[crate::app::monogram::colour_index(name, inks.len())],
-        )
+        let ink = inks[crate::app::monogram::colour_index(name, inks.len())];
+        // The tile wears a wash of its own hue: a list reads as a set of distinct
+        // records at a glance, and the letters keep their contrast on the wash.
+        let wash = if theme::appearance() == theme::Appearance::Dark {
+            AVATAR_WASH_DARK
+        } else {
+            AVATAR_WASH_LIGHT
+        };
+        (theme::faded(theme::swatch(ink), wash), ink)
     };
     let share = size / HOST_AVATAR_SIZE;
     let tile = div()
@@ -26073,16 +26156,7 @@ fn host_avatar_sized(
         .justify_center()
         .size(metrics.scale(size))
         .rounded(metrics.scale(radius::LARGE * share).max(px(radius::SMALL)))
-        .bg(theme::swatch(fill))
-        // The edge is for a tile that stands in a list; a tab's small one is the mark
-        // alone on its veil, as an icon is.
-        .when(size >= AVATAR_FRAME_FROM, |tile| {
-            tile.border_1().border_color(theme::swatch(if reached {
-                palette::ACCENT_TINT
-            } else {
-                palette::BORDER
-            }))
-        })
+        .bg(fill)
         .text_size(metrics.label_size() * share.max(AVATAR_MIN_TEXT_SHARE) * AVATAR_TEXT_SHARE)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::swatch(ink));

@@ -249,7 +249,12 @@ impl ShelluneView {
         // raised pill inside the head and no longer reaches it (ADR-7). Over the hosts
         // home there is none: the head, the sidebar and the frame around the page's
         // card are one chrome surface there, and the card's own edge is the line.
-        let open_below = self.home_page_shown();
+        // The sessions and the settings sit on the same inset sheet, so the head is
+        // open above them too; only a page without its sheet closes the head.
+        let destination = self.workspace.destination();
+        let open_below = self.home_page_shown()
+            || (self.shows_terminal(destination) && self.session_sheet_shown())
+            || destination == Destination::Settings;
         div()
             .relative()
             .flex()
@@ -1043,6 +1048,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let selected = self.home_is_shown();
+        let compact = self.header_compact();
         // Every saved record the page lists, desktop and serial ones too.
         let count = self.book.hosts().len() + self.book.connections().len();
         // The hint reads the binding in force, so a rebound or unbound shortcut is
@@ -1073,6 +1079,17 @@ impl ShelluneView {
                 this.select(Destination::Hosts, window, cx);
             }))
             .child(super::tab_icon(Icon::Server, selected, metrics))
+            // A roomy head names the page beside its icon: an unlabelled square at the
+            // start of the strip read as a stray button rather than as the place the
+            // hosts live. A compact head keeps the icon alone for the session tabs.
+            .when(!compact, |tab| {
+                tab.gap(metrics.scale(spacing::NARROW)).child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "nav.hosts.label".to_owned())
+                        .child(components::line_text(strings.nav_hosts)),
+                )
+            })
     }
 
     /// "+" opens the default shell in a new tab; the chevron lists every shell, quick

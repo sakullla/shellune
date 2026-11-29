@@ -12026,8 +12026,8 @@ mod protocol_response_tests {
         assert_eq!(
             String::from_utf8_lossy(&sent),
             "\x1b]10;rgb:2727/2b2b/3434\x07\
-             \x1b]11;rgb:fafa/fbfb/fcfc\x07\
-             \x1b]12;rgb:2727/5656/cfcf\x07"
+             \x1b]11;rgb:fdfd/fdfd/fefe\x07\
+             \x1b]12;rgb:2a2a/5555/d2d2\x07"
                 .replace(' ', "")
         );
     }
@@ -12047,7 +12047,7 @@ mod protocol_response_tests {
         );
         assert_eq!(
             String::from_utf8_lossy(&light_answer),
-            "\x1b]11;rgb:fafa/fbfb/fcfc\x07"
+            "\x1b]11;rgb:fdfd/fdfd/fefe\x07"
         );
     }
 
@@ -12062,7 +12062,7 @@ mod protocol_response_tests {
         let sent = cx.update(|app| pane.read(app).sent().to_vec());
         assert_eq!(
             String::from_utf8_lossy(&sent),
-            "\x1b]11;rgb:0e0e/1010/1414\x07\x1b]11;rgb:fafa/fbfb/fcfc\x07"
+            "\x1b]11;rgb:0e0e/1010/1414\x07\x1b]11;rgb:fdfd/fdfd/fefe\x07"
         );
     }
 

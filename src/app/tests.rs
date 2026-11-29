@@ -34331,7 +34331,7 @@ async fn a_theme_change_replaces_the_palette_used_for_colour_answers(cx: &mut Te
     let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
     assert_eq!(
         String::from_utf8_lossy(&sent),
-        "\x1b]11;rgb:fafa/fbfb/fcfc\x07\x1b]11;rgb:0e0e/1010/1414\x07",
+        "\x1b]11;rgb:fdfd/fdfd/fefe\x07\x1b]11;rgb:0e0e/1010/1414\x07",
         "the answer before the change is the light background and the one after it is dark"
     );
 }

@@ -278,7 +278,7 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
             palette::ON_ACCENT,
         ),
         Variant::Secondary => ControlFace::new(
-            Some(palette::SURFACE),
+            Some(palette::CARD),
             Some(palette::BORDER_STRONG),
             palette::TEXT_PRIMARY,
         ),
@@ -1152,9 +1152,6 @@ pub fn section_label(label: impl Into<SharedString>, metrics: Metrics) -> Div {
         .child(label.into())
 }
 
-/// The width of a [`banner`]'s tone bar on its left edge, in logical pixels before zoom.
-const BANNER_EDGE_WIDTH: f32 = 3.0;
-
 /// A tinted block that carries a notice, a question or a failure in one tone.
 ///
 /// The left edge carries the tone as a solid bar, so a warning is told apart from a
@@ -1166,14 +1163,12 @@ pub fn banner(tone: Tone, metrics: Metrics) -> Div {
         .flex_none()
         .w_full()
         .gap(metrics.scale(spacing::HAIRLINE))
-        .pl(metrics.scale(spacing::SNUG + 2.0))
-        .pr(metrics.scale(spacing::TIGHT))
+        .px(metrics.scale(spacing::SNUG + 2.0))
         .py(metrics.scale(spacing::TIGHT + 2.0))
-        .rounded(px(radius::MEDIUM))
+        .rounded(px(radius::LARGE))
         .bg(tone.chip_background())
         .border_1()
-        .border_l(metrics.scale(BANNER_EDGE_WIDTH))
-        .border_color(theme::faded(tone.text(), 0.35))
+        .border_color(theme::faded(tone.text(), 0.22))
         .text_size(metrics.label_size())
 }
 
@@ -1245,7 +1240,7 @@ pub fn field_row(label: impl Into<SharedString>, metrics: Metrics) -> Div {
 #[must_use]
 pub fn field_face(state: ControlState) -> ControlFace {
     let resting = ControlFace::new(
-        Some(palette::SURFACE),
+        Some(palette::CARD),
         Some(palette::BORDER),
         palette::TEXT_PRIMARY,
     );
@@ -1447,7 +1442,7 @@ fn attention_dot(tone: Tone, metrics: Metrics) -> AnyElement {
 #[must_use]
 pub fn row_face(state: ControlState) -> ControlFace {
     let resting = ControlFace::new(
-        Some(palette::SURFACE),
+        Some(palette::CARD),
         Some(palette::BORDER),
         palette::TEXT_PRIMARY,
     );
@@ -2010,7 +2005,7 @@ pub fn card(metrics: Metrics) -> Div {
         .gap(metrics.scale(spacing::SNUG))
         .p(metrics.scale(spacing::BASE))
         .rounded(px(radius::LARGE))
-        .bg(theme::swatch(palette::SURFACE))
+        .bg(theme::swatch(palette::CARD))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
         .elevation(Elevation::Raised)

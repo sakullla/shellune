@@ -169,6 +169,8 @@ pub mod dark {
     pub const CHROME: u32 = 0x16181d;
     /// Panels, inputs, rows and cards.
     pub const SURFACE: u32 = 0x16181d;
+    /// A card or a resting control laid on the page: the panel layer in the dark.
+    pub const CARD: u32 = 0x16181d;
     /// Things that float over content: menus, popovers, tooltips and toasts.
     pub const RAISED: u32 = 0x1d2026;
     /// Dialogs, the front-most layer.
@@ -242,28 +244,30 @@ pub mod dark {
 /// pressed 8%) over whichever layer they are on, and the hairlines are black over the
 /// panel (border 8%, strong border 14%).
 pub mod light {
-    pub const CANVAS: u32 = 0xfafbfc;
-    pub const CHROME: u32 = 0xf2f4f7;
-    pub const SURFACE: u32 = 0xf2f4f7;
+    pub const CANVAS: u32 = 0xfdfdfe;
+    pub const CHROME: u32 = 0xeff1f4;
+    pub const SURFACE: u32 = 0xeff1f4;
+    /// Cards and resting controls are white sheets on light paper, not grey slabs.
+    pub const CARD: u32 = 0xffffff;
     pub const RAISED: u32 = 0xffffff;
     pub const OVERLAY: u32 = 0xffffff;
     pub const SURFACE_HOVER: (u32, u8) = (0x000000, 4);
     pub const SURFACE_SELECTED: (u32, u8) = (0x000000, 6);
     pub const SURFACE_PRESSED: (u32, u8) = (0x000000, 8);
-    pub const BORDER: u32 = 0xdfe0e3;
-    pub const BORDER_STRONG: u32 = 0xd0d2d4;
-    pub const SEGMENT_TRACK: u32 = 0xe7e9ed;
+    pub const BORDER: u32 = 0xdcdee0;
+    pub const BORDER_STRONG: u32 = 0xcecfd2;
+    pub const SEGMENT_TRACK: u32 = 0xe5e7eb;
     pub const SEGMENT_THUMB: u32 = 0xffffff;
     pub const TEXT_PRIMARY: u32 = 0x14171c;
     pub const TEXT_SECONDARY: u32 = 0x3d424b;
     pub const TEXT_MUTED: u32 = 0x5c606a;
     pub const TEXT_PLACEHOLDER: u32 = 0x81868f;
-    pub const ACCENT: u32 = 0x2756cf;
-    pub const ACCENT_HOVER: u32 = 0x224dc0;
-    pub const ACCENT_PRESSED: u32 = 0x1b41a6;
+    pub const ACCENT: u32 = 0x2a55d2;
+    pub const ACCENT_HOVER: u32 = 0x2851c9;
+    pub const ACCENT_PRESSED: u32 = 0x2045ad;
     pub const ON_ACCENT: u32 = 0xffffff;
     /// The accent 12% over white.
-    pub const ACCENT_TINT: u32 = 0xe5ebf9;
+    pub const ACCENT_TINT: u32 = 0xe8eefc;
     pub const ACCENT_ON_TINT: u32 = 0x1f49ad;
     pub const POSITIVE: u32 = 0x136c41;
     pub const WARNING: u32 = 0x7f5200;
@@ -279,18 +283,18 @@ pub mod light {
     pub const ON_DANGER: u32 = 0xffffff;
     pub const TRACK_OFF: u32 = 0x848a93;
     pub const TRACK_OFF_HOVER: u32 = 0x757b84;
-    pub const TRACK_ON: u32 = 0x2756cf;
-    pub const TRACK_ON_HOVER: u32 = 0x224dc0;
+    pub const TRACK_ON: u32 = 0x2a55d2;
+    pub const TRACK_ON_HOVER: u32 = 0x2851c9;
     pub const KNOB: u32 = 0xffffff;
-    pub const FOCUS_RING: u32 = 0x224dc0;
+    pub const FOCUS_RING: u32 = 0x2851c9;
     pub const DISABLED_SURFACE: u32 = 0xeceef1;
     pub const DISABLED_TEXT: u32 = 0x747982;
     pub const LOADING_TRACK: u32 = 0xe1e4e9;
-    pub const LOADING_FILL: u32 = 0x2756cf;
+    pub const LOADING_FILL: u32 = 0x2a55d2;
     pub const SCRIM: u32 = 0x111318;
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 22% over the light terminal's background.
-    pub const SELECTION: u32 = 0xccd7f2;
+    pub const SELECTION: u32 = 0xcfd8f4;
     /// The same twelve hues as the dark inks, deep enough for light paper
     /// (L 0.47, C 0.11).
     pub const HOST_INKS: [u32; 12] = [
@@ -310,8 +314,8 @@ pub mod light {
     /// set itself (256-colour or true colour) is drawn as it asked.
     pub const TERMINAL: &[(u32, u32)] = &[
         (0xdde0e5, 0x272b34), // foreground
-        (0x0e1014, 0xfafbfc), // background
-        (0x8eb8fe, 0x2756cf), // cursor
+        (0x0e1014, 0xfdfdfe), // background
+        (0x8eb8fe, 0x2a55d2), // cursor
         (0x353941, 0x393d46), // black
         (0xf89892, 0xba3538), // red
         (0x6bc987, 0x137d41), // green
@@ -354,6 +358,9 @@ pub mod palette {
         CHROME;
         /// The panel layer: sidebars, inputs, rows and cards.
         SURFACE;
+        /// A card, a settings group, a list panel or a resting secondary control laid
+        /// on the page: the panel layer in the dark, a white sheet in the light.
+        CARD;
         /// Things that float over content: menus, popovers, tooltips, toasts.
         RAISED;
         /// Dialogs: the front-most surface, drawn over the scrim.
@@ -587,19 +594,19 @@ pub mod spacing {
     pub const SPACIOUS: f32 = 32.0;
 }
 
-/// Corner radii in logical pixels: 5, 8, 10 and 14.
+/// Corner radii in logical pixels: 6, 8, 12 and 16.
 ///
 /// The radius grows with the object: the smaller a thing is, the tighter its corner, so
 /// a chip inside a card does not look rounder than the card.
 pub mod radius {
     /// Tags, badges, keycaps and checkboxes.
-    pub const SMALL: f32 = 5.0;
+    pub const SMALL: f32 = 6.0;
     /// Buttons, inputs, rows and menu entries.
     pub const MEDIUM: f32 = 8.0;
     /// Cards, menus, toasts, tooltips and the terminal frame.
-    pub const LARGE: f32 = 10.0;
+    pub const LARGE: f32 = 12.0;
     /// Dialogs, the command palette and the splash mark.
-    pub const XLARGE: f32 = 14.0;
+    pub const XLARGE: f32 = 16.0;
 }
 
 /// Type scale in logical pixels: 12, 14, 15, 17, 24 and 32.
@@ -1180,7 +1187,7 @@ impl Elevation {
         // (y offset, blur, spread, alpha) for each shadow of the level.
         let layers: &[(f32, f32, f32, f32)] = match (self, dark) {
             (Self::Flat, _) => &[],
-            (Self::Raised, false) => &[(1.0, 2.0, 0.0, 0.06)],
+            (Self::Raised, false) => &[(1.0, 2.0, 0.0, 0.07)],
             (Self::Raised, true) => &[(1.0, 2.0, 0.0, 0.24)],
             (Self::Overlay, false) => &[(2.0, 6.0, 0.0, 0.05), (16.0, 40.0, 0.0, 0.14)],
             (Self::Overlay, true) => &[(2.0, 6.0, 0.0, 0.22), (16.0, 40.0, 0.0, 0.40)],
@@ -2663,7 +2670,7 @@ mod tests {
     #[test]
     fn radii_and_type_grow_with_the_object() {
         let radii = [radius::SMALL, radius::MEDIUM, radius::LARGE, radius::XLARGE];
-        assert_eq!(radii, [5.0, 8.0, 10.0, 14.0]);
+        assert_eq!(radii, [6.0, 8.0, 12.0, 16.0]);
         let sizes = [
             type_scale::CAPTION,
             type_scale::BODY,
