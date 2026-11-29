@@ -98,6 +98,23 @@ const SEARCH_QUERY_MIN_WIDTH: f32 = 80.0;
 /// The widest the find bar's query field grows on a wide pane.
 const SEARCH_FIELD_MAX_WIDTH: f32 = 360.0;
 
+/// The conservative width the overlay layout reserves for the return-to-bottom pill.
+const OVERLAY_PILL_RESERVATION_WIDTH: f32 = 240.0;
+
+/// The pane width below which overlay hints use the narrow layout.
+const OVERLAY_NARROW_PANE_WIDTH: f32 = 420.0;
+
+/// The smallest width of a wrapping detail action before zoom.
+const DETAIL_ACTION_MIN_WIDTH: f32 = 64.0;
+
+/// Where the tools menu is anchored when a capture installs it before the first
+/// measured frame, in logical pixels.
+#[cfg(feature = "ui-capture")]
+const CAPTURE_TOOLS_MENU_X: f32 = 320.0;
+/// The vertical half of that pre-measure capture anchor.
+#[cfg(feature = "ui-capture")]
+const CAPTURE_TOOLS_MENU_Y: f32 = 240.0;
+
 /// The soft ring outside the search query field while it has the keyboard.
 const SEARCH_FOCUS_HALO: f32 = 2.0;
 
@@ -123,6 +140,265 @@ const SCROLL_THUMB_HOVER_WIDTH: f32 = 6.0;
 
 /// Hit-target width of the interactive scrollbar track along the right edge.
 const SCROLL_TRACK_WIDTH: f32 = 12.0;
+
+/// The height of the top-center hover strip that reveals focus mode's exit control.
+///
+/// The window and the terminal both need this one number: the window draws the strip,
+/// and the terminal's floating controls stay below it instead of passing under an
+/// invisible hit target (R4).
+pub(crate) const FOCUS_EXIT_BAR_HEIGHT: f32 = 34.0;
+
+/// Which horizontal edge of the terminal the find/block panel is floating on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OverlayPanelSide {
+    /// The panel is anchored to the bottom edge of the terminal's grid frame.
+    #[default]
+    Bottom,
+    /// The panel is anchored below the top edge (and below the focus exit strip).
+    Top,
+}
+
+/// A logical rectangle in the coordinate space of the terminal's grid frame.
+///
+/// The layout calculation deliberately uses plain floats rather than GPUI elements:
+/// it can therefore be exhaustively tested without a window and the render path only
+/// applies the edge and offset it is handed (R4).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OverlayRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl OverlayRect {
+    fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.bottom()
+            && self.bottom() > other.y
+    }
+}
+
+/// Everything the terminal overlay layout needs, already scaled for the current text size.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverlayLayoutInput {
+    /// Width and height of the grid frame the floating elements sit in.
+    pub width: f32,
+    pub height: f32,
+    /// Whether the find/block panel is drawn, its height before small-pane capping,
+    /// and the side it was last drawn on. Keeping the side in the input gives the
+    /// panel hysteresis: it changes only because the current match would be covered.
+    pub panel_visible: bool,
+    pub panel_height: f32,
+    pub panel_side: OverlayPanelSide,
+    /// Visible row of the current match, if there is one, and the height of that row.
+    /// Rows are counted inside the grid, which starts `grid_top` below the frame's top
+    /// because the frame's padding is part of the coordinate space the overlays use.
+    pub current_match_row: Option<f32>,
+    pub row_height: f32,
+    pub grid_top: f32,
+    /// The scroll-to-bottom pill and its measured/conservative size.
+    pub pill_visible: bool,
+    pub pill_width: f32,
+    pub pill_height: f32,
+    /// Whether a link target hint is present and how tall it is.
+    pub link_hint_visible: bool,
+    pub link_hint_height: f32,
+    /// Focus mode reserves the top hover strip and the bottom-right exit control.
+    pub focus_mode: bool,
+    pub focus_exit_height: f32,
+    pub bottom_exit_height: f32,
+    /// The standard floating inset, already scaled.
+    pub inset: f32,
+    /// Whether this is a narrow pane. The same rules apply there; the input is kept
+    /// explicit so the combinations are tested rather than inferred from one width.
+    pub narrow: bool,
+}
+
+/// The edges and offsets chosen for the terminal's floating elements.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OverlayLayout {
+    pub panel: Option<OverlayRect>,
+    pub pill: Option<OverlayRect>,
+    pub link_hint: Option<OverlayRect>,
+    /// The reserved focus strip, exposed so the exhaustive unit test measures it too;
+    /// the window itself owns and draws that strip in production.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub focus_exit: Option<OverlayRect>,
+    pub panel_side: OverlayPanelSide,
+    /// Distance from the grid frame's bottom edge to a bottom panel. This is zero in
+    /// the regular layout and the focus-exit control's clearance in focus mode.
+    pub panel_bottom_inset: f32,
+}
+
+/// Lays out the terminal overlays in the grid frame without reference to GPUI.
+///
+/// The bottom panel is the resting position. It changes sides only when the current
+/// match's row intersects the side it is on; because the search reveals history hits
+/// at the top and leaves live-screen hits where they are, both directions are needed.
+/// The pill uses the edge the panel leaves free, the top pill starts below focus
+/// mode's invisible exit strip, and the link hint is stacked above whatever occupies
+/// the bottom lane. If a very short pane cannot fit the hint without covering another
+/// control, the hint is the optional element and is omitted rather than overlapped.
+pub(crate) fn overlay_layout(input: OverlayLayoutInput) -> OverlayLayout {
+    let inset = input.inset.max(0.0);
+    let focus_height = if input.focus_mode {
+        input.focus_exit_height.max(0.0)
+    } else {
+        0.0
+    };
+    let focus_exit = input.focus_mode.then(|| OverlayRect {
+        x: 0.0,
+        y: 0.0,
+        width: input.width.max(0.0),
+        height: focus_height,
+    });
+    let top_reserved = focus_height + if input.focus_mode { inset } else { 0.0 };
+    let bottom_reserved = if input.focus_mode {
+        input.bottom_exit_height.max(0.0) + inset
+    } else {
+        inset
+    };
+
+    // A small pane still gets a usable panel: the cap leaves the reserved edges free
+    // rather than letting the overlay become taller than the frame it floats over. In
+    // focus mode the panel also rises above the bottom-right exit control. When the
+    // scroll pill is present it needs the lane opposite the panel, so that lane is
+    // subtracted here instead of discovered as an overlap after the fact.
+    let panel_bottom_inset = if input.focus_mode {
+        input.bottom_exit_height.max(0.0) + inset
+    } else {
+        0.0
+    };
+    let pill_lane = if input.pill_visible {
+        input.pill_height.max(0.0) + inset
+    } else {
+        0.0
+    };
+    let available_panel = (input.height - top_reserved - panel_bottom_inset - pill_lane).max(0.0);
+    let panel_height = input.panel_height.min(available_panel).max(0.0);
+    let mut panel_side = if input.panel_visible {
+        input.panel_side
+    } else {
+        OverlayPanelSide::Bottom
+    };
+    let panel_y = |side: OverlayPanelSide| match side {
+        OverlayPanelSide::Top => top_reserved,
+        // Even in a compressed frame the panel's top stays below the focus strip.
+        OverlayPanelSide::Bottom => {
+            (input.height - panel_bottom_inset - panel_height).max(top_reserved)
+        }
+    };
+    if input.panel_visible
+        && let Some(row) = input.current_match_row
+    {
+        let row_rect = OverlayRect {
+            x: 0.0,
+            y: input.grid_top.max(0.0) + row * input.row_height.max(1.0),
+            width: input.width.max(0.0),
+            height: input.row_height.max(1.0),
+        };
+        let current = OverlayRect {
+            x: 0.0,
+            y: panel_y(panel_side),
+            width: input.width.max(0.0),
+            height: panel_height,
+        };
+        if current.intersects(row_rect) {
+            panel_side = match panel_side {
+                OverlayPanelSide::Bottom => OverlayPanelSide::Top,
+                OverlayPanelSide::Top => OverlayPanelSide::Bottom,
+            };
+        }
+    }
+    let panel = input.panel_visible.then(|| OverlayRect {
+        x: 0.0,
+        y: panel_y(panel_side),
+        width: input.width.max(0.0),
+        height: panel_height,
+    });
+
+    // The pill uses the lane the panel leaves free. When it is at the top it starts
+    // below focus mode's strip and below a top panel; when it is at the bottom it is
+    // the first object in the bottom lane and the link hint stacks above it.
+    let mut top_lane_end = top_reserved;
+    if input.panel_visible && panel_side == OverlayPanelSide::Top {
+        top_lane_end = top_lane_end.max(panel.map_or(0.0, |panel| panel.bottom()) + inset);
+    }
+    let pill_at_top = input.panel_visible && panel_side == OverlayPanelSide::Bottom;
+    let pill = input.pill_visible.then(|| {
+        let width = input
+            .pill_width
+            .min((input.width - inset * 2.0).max(0.0))
+            .max(0.0);
+        let height = input.pill_height.max(0.0);
+        let y = if pill_at_top {
+            top_lane_end
+        } else {
+            (input.height - bottom_reserved - height).max(top_lane_end)
+        };
+        OverlayRect {
+            x: (input.width - inset - width).max(inset),
+            y,
+            width,
+            height,
+        }
+    });
+    if let Some(pill) = pill
+        && pill_at_top
+    {
+        top_lane_end = top_lane_end.max(pill.bottom() + inset);
+    }
+
+    // Pack the bottom lane upward. Horizontal width is not enough on a narrow pane:
+    // the link hint can span most of the frame while the pill sits at the right, so
+    // vertical stacking is the rule whenever both are in the lane.
+    let link_hint = if input.link_hint_visible {
+        let width = if input.narrow {
+            input.width - inset * 2.0
+        } else {
+            (input.width * 0.8).min(input.width - inset * 2.0)
+        }
+        .max(0.0);
+        let height = input.link_hint_height.max(0.0);
+        let mut lower_edge = input.height - bottom_reserved;
+        if input.panel_visible && panel_side == OverlayPanelSide::Bottom {
+            lower_edge = lower_edge.min(panel.map_or(lower_edge, |panel| panel.y) - inset);
+        }
+        if let Some(pill) = pill
+            && !pill_at_top
+        {
+            lower_edge = lower_edge.min(pill.y - inset);
+        }
+        let y = lower_edge - height;
+        (y >= top_lane_end && y + height <= input.height + 0.5).then_some(OverlayRect {
+            x: inset,
+            y,
+            width,
+            height,
+        })
+    } else {
+        None
+    };
+
+    OverlayLayout {
+        panel,
+        pill,
+        link_hint,
+        focus_exit,
+        panel_side,
+        panel_bottom_inset,
+    }
+}
 
 /// A selection a capture asked for: from the first character of one text to the last
 /// character of another, as the grid shows them.
@@ -777,6 +1053,9 @@ pub struct TerminalPane {
     bar_has_slot: std::cell::Cell<bool>,
     /// Whether the window is in focus mode, hiding the regular bottom bar.
     focus_mode: std::cell::Cell<bool>,
+    /// The edge the find/block panel was last placed on. Keeping it between frames
+    /// gives the pure overlay layout hysteresis instead of flickering on a boundary row.
+    overlay_panel_side: std::cell::Cell<OverlayPanelSide>,
     core: TerminalCore,
     source: Option<PaneSource>,
     /// Protocol answers that the input budget has not accepted yet, whole and in order.
@@ -882,6 +1161,11 @@ pub struct TerminalPane {
     /// The selection a capture asked for, put back whenever the grid changes size.
     #[cfg(feature = "ui-capture")]
     capture_selection: Option<CaptureSelection>,
+    /// Whether the hover was planted by a capture fixture rather than a pointer. The
+    /// fixture has no OS pointer to move, so layout refreshes must not erase the link
+    /// it is photographing; the hover is instead re-seated on the resized grid.
+    #[cfg(feature = "ui-capture")]
+    capture_link_hover: bool,
     locale: Locale,
     poll_task: Option<gpui::Task<()>>,
     /// A multi-line or high-risk paste that has not been confirmed.
@@ -1377,6 +1661,8 @@ impl TerminalPane {
             last_copy: None,
             #[cfg(feature = "ui-capture")]
             capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
             locale,
             poll_task: None,
             pending_paste: None,
@@ -1389,6 +1675,7 @@ impl TerminalPane {
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
@@ -1505,6 +1792,8 @@ impl TerminalPane {
             last_copy: None,
             #[cfg(feature = "ui-capture")]
             capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
             locale,
             poll_task: None,
             pending_paste: None,
@@ -1517,6 +1806,7 @@ impl TerminalPane {
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
@@ -1632,6 +1922,8 @@ impl TerminalPane {
             last_copy: None,
             #[cfg(feature = "ui-capture")]
             capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
             locale,
             poll_task: None,
             pending_paste: None,
@@ -1644,6 +1936,7 @@ impl TerminalPane {
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
@@ -1850,6 +2143,8 @@ impl TerminalPane {
             last_copy: None,
             #[cfg(feature = "ui-capture")]
             capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
             locale,
             poll_task: None,
             pending_paste: None,
@@ -1862,6 +2157,7 @@ impl TerminalPane {
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
@@ -2211,6 +2507,8 @@ impl TerminalPane {
             last_copy: None,
             #[cfg(feature = "ui-capture")]
             capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
             locale,
             poll_task: None,
             pending_paste: None,
@@ -2223,6 +2521,7 @@ impl TerminalPane {
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
             focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
@@ -2406,23 +2705,40 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// Hovers the lowest OSC 8 link on screen, as a pointer resting on it would, so a
-    /// capture shows the link's underline and its target (R1). Nothing is opened.
+    /// Hovers the highest OSC 8 link on screen, as a pointer resting on it would, so a
+    /// capture shows the link's underline and its target without the bottom-corner
+    /// target hint covering the very row whose underline is evidence (R1). Nothing is opened.
     #[cfg(feature = "ui-capture")]
     pub fn capture_hover_link(&mut self, cx: &mut Context<Self>) -> bool {
+        self.hovered_link = self.capture_scan_link();
+        self.capture_link_hover = self.hovered_link.is_some();
+        self.link_armed = false;
+        cx.notify();
+        self.capture_link_hover
+    }
+
+    /// Finds the highest OSC 8 link currently visible, in the same viewport rows a
+    /// pointer hit-test would use.
+    #[cfg(feature = "ui-capture")]
+    fn capture_scan_link(&self) -> Option<DetectedLink> {
         let snapshot = self.core.snapshot();
         let found = snapshot
             .rows
             .iter()
             .enumerate()
-            .rev()
             .find_map(|(row, rendered)| {
                 rendered.links.first().map(|link| (row, link.columns.start))
             });
-        self.hovered_link = found.and_then(|(row, column)| self.core.link_at(row, column));
-        self.link_armed = false;
-        cx.notify();
-        self.hovered_link.is_some()
+        found.and_then(|(row, column)| self.core.link_at(row, column))
+    }
+
+    /// Re-seats a capture-planted hover after the grid changes size, so the underline
+    /// and hint stay on link cells rather than on rows the resize moved.
+    #[cfg(feature = "ui-capture")]
+    fn apply_capture_hover(&mut self) {
+        if self.capture_link_hover {
+            self.hovered_link = self.capture_scan_link();
+        }
     }
 
     /// How many images the terminal keeps, for a capture's readiness check (R4).
@@ -4640,6 +4956,16 @@ impl TerminalPane {
         self.visible_row_commands.replace(0)
     }
 
+    /// The block panel's vertical scroll offset and overflow, for layout tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn block_panel_scroll_metrics_for_test(&self) -> (f32, f32) {
+        (
+            f32::from(self.block_panel_scrolling.panel.offset().y),
+            f32::from(self.block_panel_scrolling.panel.max_offset().height),
+        )
+    }
+
     /// Rows built so far, without resetting the counter.
     /// The clipboard text the last copy put there, for tests.
     #[cfg(test)]
@@ -4664,11 +4990,11 @@ impl TerminalPane {
     /// are the one place a rerun can be started, so the command is read in full
     /// before it is sent again.
     fn toggle_block_details(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
-        self.block_details = if self.block_details == Some(id) {
-            None
-        } else {
-            Some(id)
-        };
+        let opening = self.block_details != Some(id);
+        self.block_details = if opening { Some(id) } else { None };
+        if opening && self.core.command_block(id).is_some() {
+            self.scroll_detail_action_into_view(0);
+        }
         cx.notify();
     }
 
@@ -5261,6 +5587,155 @@ impl TerminalPane {
         self.search_open && !self.search_query.is_empty()
     }
 
+    /// Opens the find bar with the regex switch on and a pattern, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_regex_search(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_open {
+            self.open_search(window, cx);
+        }
+        if !self.search_options.regex {
+            self.toggle_regex(cx);
+        }
+        self.append_search_query(text, cx);
+    }
+
+    /// How many matches the open find bar counted, for a capture's readiness.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_search_match_count(&self) -> usize {
+        self.search_hits.len()
+    }
+
+    /// Whether the find bar is reporting an unreadable expression.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_search_error(&self) -> bool {
+        self.search_open && self.search_error.is_some()
+    }
+
+    /// Opens the details of the first listed command block, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_open_first_block_details(&mut self, cx: &mut Context<Self>) -> bool {
+        self.refresh_listed_ids();
+        let Some(id) = self
+            .listed_ids
+            .as_ref()
+            .and_then(|cached| cached.rows.as_ref().ok())
+            .and_then(|rows| rows.first())
+            .map(|row| row.id)
+        else {
+            return false;
+        };
+        self.block_details = Some(id);
+        // The details scenario is evidence for the copy/rerun actions and the retained
+        // output note, not for the top of the list: center the first action in the
+        // height-capped panel through the same measured child path the keyboard uses.
+        self.scroll_detail_action_into_view(0);
+        cx.notify();
+        true
+    }
+
+    /// Puts the details panel at the measured position a reader scrolls to when
+    /// checking both the actions and whether output was retained. The first action's
+    /// alignment alone stops exactly at the action row, while the omission note is the
+    /// first line of the output child just below it; neither is evidence without the
+    /// other. This uses the scroll handle's measured children rather than a fixed item
+    /// index alignment, and runs only after the capture's first laid-out frame.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_reveal_block_details_evidence(&mut self, cx: &mut Context<Self>) -> bool {
+        let action_children = if self.detail_actions_stack() { 4 } else { 1 };
+        let output_index = usize::from(self.search_open) + 3 + action_children;
+        let panel = &self.block_panel_scrolling.panel;
+        let Some(output) = panel.bounds_for_item(output_index) else {
+            return false;
+        };
+        let viewport = panel.bounds();
+        if viewport.size.height <= px(0.0) {
+            return false;
+        }
+        let reveal = px(self.cell.height * 3.0).min(viewport.size.height);
+        let top = viewport.bottom() - reveal;
+        panel.set_offset(point(px(0.0), top - output.top()));
+        cx.notify();
+        true
+    }
+
+    /// How many block rows the panel's cached list holds, for a capture's readiness.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_block_row_count(&self) -> usize {
+        self.listed_row_count()
+    }
+
+    /// Whether a command block's details are open.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_block_details_open(&self) -> bool {
+        self.block_details.is_some()
+    }
+
+    /// Whether the open block details say part of the output was left out.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_open_block_output_omitted(&self) -> bool {
+        self.block_details
+            .and_then(|id| self.core.command_block(id))
+            .is_some_and(|block| block.output_omitted)
+    }
+
+    /// Scrolls back through the grid, for a capture of the return-to-bottom pill.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_scroll_back(&mut self, lines: i32, cx: &mut Context<Self>) {
+        self.core.scroll(lines);
+        cx.notify();
+    }
+
+    /// Whether the viewport is parked above the live bottom.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_scrolled_back(&self) -> bool {
+        self.core.display_offset() > 0
+    }
+
+    /// Whether new output arrived while the viewport was parked above the bottom.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_unseen_output(&self) -> bool {
+        self.unseen_output
+    }
+
+    /// Opens the terminal's own tools menu, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_open_tools_menu(&mut self, cx: &mut Context<Self>) {
+        if self.viewport.is_some() {
+            self.open_tools_menu(cx);
+            return;
+        }
+        // A capture installs its state before the first prepaint, so the real button's
+        // bounds do not exist yet. The menu itself clamps its card into the window; the
+        // fixture only needs the same rows and keyboard cursor, not a measured click.
+        self.menu = None;
+        self.menu_link = None;
+        self.more_menu = Some(point(px(CAPTURE_TOOLS_MENU_X), px(CAPTURE_TOOLS_MENU_Y)));
+        self.menu_cursor = self
+            .more_menu_rows()
+            .iter()
+            .position(|row| matches!(row, MenuRow::Tool(_, true)));
+        cx.notify();
+    }
+
+    /// Whether the terminal's own tools menu is open.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_tools_menu_open(&self) -> bool {
+        self.more_menu.is_some()
+    }
+
     fn append_search_query(&mut self, text: &str, cx: &mut Context<Self>) {
         if text.is_empty() {
             return;
@@ -5485,7 +5960,10 @@ impl TerminalPane {
         self.core.resize(grid);
         // A new width clears the selection; a capture's is laid on the new grid again.
         #[cfg(feature = "ui-capture")]
-        self.apply_capture_selection();
+        {
+            self.apply_capture_selection();
+            self.apply_capture_hover();
+        }
         // A narrower or wider grid re-wraps the primary screen, so rows the find bar
         // counted are split or joined: the count and the places it steps through are
         // counted again, without moving the reader (R1).
@@ -5650,6 +6128,10 @@ impl TerminalPane {
     /// redraws the pane, and the redraw asks again here, so an underline or a target
     /// is never left on cells that now hold other text (R1).
     fn refresh_hovered_link(&mut self) -> bool {
+        #[cfg(feature = "ui-capture")]
+        if self.capture_link_hover {
+            return false;
+        }
         let modifiers = self.last_hover_modifiers;
         // A program's OSC 8 link is shown on plain hover, so its target can be read
         // before anything is opened; recognized text only lights up with the
@@ -7064,16 +7546,17 @@ impl TerminalPane {
         let selected = |index: usize| own && self.menu_cursor == Some(index);
         // What an entry carries at its end: the value or the key it stands for.
         let hint = |entry: gpui::Stateful<gpui::Div>, text: String| {
-            entry
-                .child(div().flex_1().min_w(metrics.scale(spacing::TIGHT)))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                        .font_family(monospace_family())
-                        .child(SharedString::from(text)),
-                )
+            // The entry's label is already the flexible part; adding another flexible
+            // spacer here would halve the label's room and truncate the command itself
+            // in a minimum-width menu.
+            entry.child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                    .font_family(monospace_family())
+                    .child(SharedString::from(text)),
+            )
         };
         let mut entries: Vec<gpui::AnyElement> = Vec::new();
         entries.push(
@@ -7886,16 +8369,83 @@ impl TerminalPane {
             .map(|row| row.id)
     }
 
-    fn search_dodges_bottom(&self) -> bool {
-        self.search_open
-            && !self.core.shows_command_blocks()
-            && self.search_hits.get(self.search_at).is_some_and(|hit| {
-                let vrow = hit.line + i32::try_from(self.core.display_offset()).unwrap_or(0);
-                vrow >= i32::try_from(self.grid.rows.saturating_sub(3)).unwrap_or(0)
-            })
+    // Search-match dodging is one input to `overlay_layout` above; there is no
+    // separate bottom-panel heuristic for the render path to disagree with.
+
+    /// The height the find/block panel may use before the frame-size cap is applied.
+    fn overlay_panel_height(metrics: Metrics) -> f32 {
+        f32::from(metrics.scale(SEARCH_PANEL_MAX_HEIGHT))
+            .clamp(SEARCH_PANEL_MAX_HEIGHT, SEARCH_PANEL_MAX_HEIGHT_CAP)
     }
 
-    /// The panel under the grid: the find bar and the command blocks (R1).
+    /// The grid frame's logical size, including the padding the absolute overlays
+    /// are positioned within. A measured viewport is preferred because flex layout
+    /// can leave a fraction of a row unused; the character grid is the first-frame
+    /// fallback only.
+    fn overlay_frame_size(&self, metrics: Metrics) -> (f32, f32) {
+        let horizontal = f32::from(metrics.scale(spacing::SNUG + spacing::HAIRLINE));
+        let vertical = f32::from(metrics.scale(spacing::TIGHT * 2.0));
+        if let Some(viewport) = self.viewport {
+            (
+                f32::from(viewport.size.width) + horizontal,
+                f32::from(viewport.size.height) + vertical,
+            )
+        } else {
+            (
+                self.grid.cols as f32 * self.cell.width + horizontal,
+                self.grid.rows as f32 * self.cell.height + vertical,
+            )
+        }
+    }
+
+    /// The visible row of the current find match, in the same coordinate space as
+    /// the overlay frame's grid. History matches are revealed at the top; matches on
+    /// the live screen stay on the row they already occupied.
+    fn current_match_visible_row(&self) -> Option<f32> {
+        if !self.search_open || self.search_error.is_some() {
+            return None;
+        }
+        let hit = self.search_hits.get(self.search_at)?;
+        let row = hit.line + i32::try_from(self.core.display_offset()).ok()?;
+        (row >= 0 && row < self.grid.rows as i32).then_some(row as f32)
+    }
+
+    /// Applies the pure overlay layout to this frame's real size and state.
+    fn overlay_layout(&self, metrics: Metrics, panel_visible: bool) -> OverlayLayout {
+        let (width, height) = self.overlay_frame_size(metrics);
+        overlay_layout(OverlayLayoutInput {
+            width,
+            height,
+            panel_visible,
+            // The cap is deliberately conservative: the panel's own content is
+            // measured only after paint, and feeding that measurement back here strands
+            // a grown bar at the previous frame's smaller height. Bottom anchoring
+            // already hugs the edge when the content is shorter than the cap.
+            panel_height: Self::overlay_panel_height(metrics),
+            panel_side: self.overlay_panel_side.get(),
+            current_match_row: self.current_match_visible_row(),
+            row_height: self.cell.height,
+            grid_top: f32::from(metrics.scale(spacing::TIGHT)),
+            pill_visible: !self.alternate_screen() && self.core.display_offset() != 0,
+            // The pill's label is localized and can carry a keyboard shortcut. This
+            // is deliberately conservative: it is a collision-reservation width, not
+            // a width imposed on the drawn control.
+            pill_width: f32::from(metrics.scale(OVERLAY_PILL_RESERVATION_WIDTH)),
+            pill_height: f32::from(metrics.hit_target()),
+            link_hint_visible: self
+                .hovered_link
+                .as_ref()
+                .is_some_and(|link| link.kind == LinkKind::Osc8),
+            link_hint_height: f32::from(metrics.hit_target()),
+            focus_mode: self.focus_mode.get(),
+            focus_exit_height: f32::from(metrics.scale(FOCUS_EXIT_BAR_HEIGHT)),
+            bottom_exit_height: f32::from(metrics.hit_target()),
+            inset: f32::from(metrics.scale(spacing::SNUG)),
+            narrow: width < f32::from(metrics.scale(OVERLAY_NARROW_PANE_WIDTH)),
+        })
+    }
+
+    /// The panel floating over the grid: the find bar and the command blocks (R1).
     ///
     /// The bar and the block list read one query, so a search means the same thing
     /// in both: the numbers come from the real scrollback, the rows from the blocks
@@ -7903,17 +8453,13 @@ impl TerminalPane {
     fn block_overlay(
         &mut self,
         metrics: Metrics,
-        bar_height: Pixels,
+        layout: OverlayLayout,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.refresh_listed_ids();
         let strings = self.locale.strings();
-        let dodge_bottom = self.search_dodges_bottom();
-        let bottom_inset = if self.focus_mode.get() {
-            metrics.hit_target() + metrics.scale(spacing::BASE)
-        } else {
-            bar_height
-        };
+        let frame = layout.panel.unwrap_or_default();
+        let at_top = layout.panel_side == OverlayPanelSide::Top;
         let ringed = self.blocks_focused;
         let mut panel = div()
             .absolute()
@@ -7925,19 +8471,15 @@ impl TerminalPane {
                     spread_radius: px(SEARCH_FOCUS_HALO),
                 }])
             })
-            .when(dodge_bottom, |panel| panel.top(px(0.0)).border_b_1())
-            .when(!dodge_bottom, |panel| {
-                panel.bottom(bottom_inset).border_t_1()
+            .when(at_top, |panel| panel.top(px(frame.y)).border_b_1())
+            .when(!at_top, |panel| {
+                panel.bottom(px(layout.panel_bottom_inset)).border_t_1()
             })
             .left(px(0.0))
             .right(px(0.0))
-            // The bar grows with the text; the panel stops at a height that still
-            // leaves the grid readable behind it and scrolls inside itself.
-            .max_h(
-                metrics
-                    .scale(SEARCH_PANEL_MAX_HEIGHT)
-                    .clamp(px(SEARCH_PANEL_MAX_HEIGHT), px(SEARCH_PANEL_MAX_HEIGHT_CAP)),
-            )
+            // The bar grows with the text; the panel stops at the height the overlay
+            // layout leaves after focus mode and the frame's own small size are counted.
+            .max_h(px(frame.height))
             .flex()
             .flex_col()
             .id("terminal.blocks")
@@ -9299,19 +9841,24 @@ impl TerminalPane {
 
     /// The target of the OSC 8 link under the pointer, at the bottom left of the grid,
     /// so a person can read where a link goes before opening it (R1).
-    fn link_target_hint(&self, metrics: Metrics) -> Option<gpui::Stateful<gpui::Div>> {
+    fn link_target_hint(
+        &self,
+        metrics: Metrics,
+        layout: OverlayLayout,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let link = self.hovered_link.as_ref()?;
         if link.kind != LinkKind::Osc8 {
             return None;
         }
+        let frame = layout.link_hint?;
         Some(
             div()
                 .id("terminal.link_target")
                 .debug_selector(|| "terminal.link_target".to_owned())
                 .absolute()
-                .left(metrics.scale(spacing::SNUG))
-                .bottom(metrics.scale(spacing::SNUG))
-                .max_w(gpui::relative(0.8))
+                .left(px(frame.x))
+                .top(px(frame.y))
+                .max_w(px(frame.width))
                 .overflow_hidden()
                 .px(metrics.scale(spacing::SNUG))
                 .py(metrics.scale(spacing::HALF))
@@ -9332,7 +9879,7 @@ impl TerminalPane {
     fn scroll_bottom_pill(
         &self,
         metrics: Metrics,
-        show_blocks: bool,
+        layout: OverlayLayout,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         if self.alternate_screen() {
@@ -9342,6 +9889,7 @@ impl TerminalPane {
         if offset == 0 {
             return None;
         }
+        let frame = layout.pill?;
         let ux = crate::app::copy::ux_for(self.locale);
         let template = if self.unseen_output {
             ux.terminal_jump_bottom_new
@@ -9351,19 +9899,14 @@ impl TerminalPane {
         let label = crate::app::copy::fill(template, &[("lines", &offset.to_string())]);
         let hover = theme::swatch(shell_palette::SURFACE_HOVER);
         let accent = theme::swatch(shell_palette::ACCENT);
-        let pill_at_top = show_blocks && !self.search_dodges_bottom();
-        let bottom_offset = if self.focus_mode.get() {
-            metrics.hit_target() + metrics.scale(spacing::BASE)
-        } else {
-            metrics.scale(spacing::SNUG)
-        };
         let pill = div()
             .id("terminal.scroll_bottom")
             .debug_selector(|| "terminal.scroll_bottom".to_owned())
             .absolute()
             .right(metrics.scale(spacing::SNUG))
-            .when(pill_at_top, |pill| pill.top(metrics.scale(spacing::SNUG)))
-            .when(!pill_at_top, |pill| pill.bottom(bottom_offset))
+            .top(px(frame.y))
+            .max_w(px(frame.width))
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(metrics.scale(spacing::HAIRLINE + 2.0))
@@ -9481,7 +10024,11 @@ impl TerminalPane {
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 if !*hovered {
                     this.last_hover_position = None;
-                    if this.hovered_link.take().is_some() {
+                    #[cfg(feature = "ui-capture")]
+                    let fixture_hover = this.capture_link_hover;
+                    #[cfg(not(feature = "ui-capture"))]
+                    let fixture_hover = false;
+                    if !fixture_hover && this.hovered_link.take().is_some() {
                         cx.notify();
                     }
                 }
@@ -10268,14 +10815,14 @@ fn flush_shapes(
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The frame around the grid and the bar under it follow the window's text size:
-        // a bar that has no room for every tool at that size folds them into its menu
-        // instead of being pushed past the pane (R3). The find bar, the block overlay and
-        // the serial strip keep the regular size; they have no narrow layout of their
-        // own, and at 200% they would be pushed past a 720x480 window (R4).
+        // The frame around the grid, the bar under it and the overlays all follow the
+        // window's text size: larger text means larger captions, padding and pointer
+        // targets rather than a find bar frozen at 100%. Widths and heights are not
+        // scaled blindly, though - the bar folds tools into its menu when the pane is
+        // narrow (R3), and `overlay_layout` caps and places the floating controls so
+        // they remain inside a 720x480 window instead of being pushed past it (R4).
         let metrics = theme::metrics();
         let tools = Metrics::default();
-        let bar_height = metrics.hit_target().max(metrics.scale(SHELL_BAR_HEIGHT));
         // The advance width comes from the font the window actually resolved, so
         // the grid matches what is drawn even when the platform substitutes a face.
         let _ = self.measure_cell(window);
@@ -10292,6 +10839,21 @@ impl Render for TerminalPane {
         }
         let show_blocks =
             !self.alternate_screen() && (self.search_open || self.core.shows_command_blocks());
+        let overlay_layout = self.overlay_layout(metrics, show_blocks);
+        self.overlay_panel_side.set(overlay_layout.panel_side);
+        // Build the floating children before the frame: each uses the one layout
+        // decision above, and building them here keeps the render borrow simple.
+        let scroll_bottom = self.scroll_bottom_pill(metrics, overlay_layout, cx);
+        let link_target = self.link_target_hint(metrics, overlay_layout);
+        let block_panel = if show_blocks {
+            Some(theme::enter(
+                self.block_overlay(metrics, overlay_layout, cx),
+                "terminal.blocks.enter",
+                theme::Enter::Rise,
+            ))
+        } else {
+            None
+        };
         // The pane's own chrome - the status line, the find bar, the menu - is drawn in
         // the terminal's palette, so a dark terminal in a light window is dark to its
         // edges. The window's palette comes back after. The paste confirmation is not
@@ -10337,8 +10899,9 @@ impl Render for TerminalPane {
                     .bg(color_of(palette::BACKGROUND))
                     .child(self.viewport(window, cx))
                     .children(self.scrollback_thumb(cx))
-                    .children(self.scroll_bottom_pill(metrics, show_blocks, cx))
-                    .children(self.link_target_hint(metrics)),
+                    .children(scroll_bottom)
+                    .children(link_target)
+                    .children(block_panel),
             )
             // A serial line states itself above the bar: its device, its settings and
             // the two send habits are what a person changes while the session runs, and
@@ -10352,9 +10915,6 @@ impl Render for TerminalPane {
                 })
             })
             .when(!focus_mode, |pane| pane.child(self.bar(metrics, cx)))
-            .when(show_blocks, |column| {
-                column.child(self.block_overlay(metrics, bar_height, cx))
-            })
             .children(self.context_menu(window, cx))
             // The tools menu is drawn in focus mode too: the keyboard shortcut opens
             // it there, and a menu whose keys are answered must be the menu the user
@@ -10533,7 +11093,7 @@ fn detail_action_button(button: gpui::Div, label: &str, metrics: Metrics) -> gpu
     // that empty leaf from offsetting the label.
     button
         .flex_initial()
-        .min_w(px(64.0))
+        .min_w(metrics.scale(DETAIL_ACTION_MIN_WIDTH))
         .max_w_full()
         .h_auto()
         .min_h(metrics.compact_control_height())
@@ -10713,6 +11273,175 @@ impl EntityInputHandler for TerminalPane {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod overlay_layout_tests {
+    use super::*;
+
+    fn input(width: f32, height: f32) -> OverlayLayoutInput {
+        OverlayLayoutInput {
+            width,
+            height,
+            panel_visible: false,
+            panel_height: 180.0,
+            panel_side: OverlayPanelSide::Bottom,
+            current_match_row: None,
+            row_height: 20.0,
+            grid_top: 0.0,
+            pill_visible: false,
+            pill_width: 220.0,
+            pill_height: 32.0,
+            link_hint_visible: false,
+            link_hint_height: 28.0,
+            focus_mode: false,
+            focus_exit_height: FOCUS_EXIT_BAR_HEIGHT,
+            bottom_exit_height: 32.0,
+            inset: 8.0,
+            narrow: false,
+        }
+    }
+
+    fn rectangles(layout: OverlayLayout) -> Vec<(&'static str, OverlayRect)> {
+        [
+            ("panel", layout.panel),
+            ("pill", layout.pill),
+            ("link", layout.link_hint),
+            ("focus exit", layout.focus_exit),
+        ]
+        .into_iter()
+        .filter_map(|(name, rect)| rect.map(|rect| (name, rect)))
+        .collect()
+    }
+
+    fn assert_no_overlap(layout: OverlayLayout) {
+        let rectangles = rectangles(layout);
+        for (index, (left_name, left)) in rectangles.iter().enumerate() {
+            for (right_name, right) in rectangles.iter().skip(index + 1) {
+                assert!(
+                    !left.intersects(*right),
+                    "{left_name} {left:?} overlaps {right_name} {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_overlay_combination_avoids_rectangles_and_keeps_the_match_visible() {
+        let rows = [None, Some(0.0), Some(10.0), Some(19.0)];
+        for narrow in [false, true] {
+            for row in rows {
+                for bits in 0..32 {
+                    let mut input = input(if narrow { 300.0 } else { 720.0 }, 460.0);
+                    input.narrow = narrow;
+                    input.panel_visible = bits & 1 != 0;
+                    input.pill_visible = bits & 2 != 0;
+                    input.link_hint_visible = bits & 4 != 0;
+                    input.focus_mode = bits & 8 != 0;
+                    input.panel_side = if bits & 16 != 0 {
+                        OverlayPanelSide::Top
+                    } else {
+                        OverlayPanelSide::Bottom
+                    };
+                    input.current_match_row = row;
+                    let layout = overlay_layout(input);
+                    assert_no_overlap(layout);
+
+                    if let (Some(panel), Some(row)) = (layout.panel, row) {
+                        let match_row = OverlayRect {
+                            x: 0.0,
+                            y: row * input.row_height,
+                            width: input.width,
+                            height: input.row_height,
+                        };
+                        assert!(
+                            !panel.intersects(match_row),
+                            "panel {panel:?} covers match row {match_row:?}"
+                        );
+                    }
+                    if input.focus_mode
+                        && input.panel_visible
+                        && layout.panel_side == OverlayPanelSide::Bottom
+                        && let Some(pill) = layout.pill
+                    {
+                        assert!(
+                            pill.y >= input.focus_exit_height + input.inset,
+                            "a top pill starts below the focus exit strip: {pill:?}"
+                        );
+                    }
+                    if input.panel_visible
+                        && layout.panel_side == OverlayPanelSide::Bottom
+                        && let (Some(panel), Some(link)) = (layout.panel, layout.link_hint)
+                    {
+                        assert!(
+                            link.bottom() <= panel.y + 0.5,
+                            "link {link:?} rises above bottom panel {panel:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_panel_changes_edges_only_to_uncover_the_current_match() {
+        let mut input = input(720.0, 460.0);
+        input.panel_visible = true;
+
+        input.current_match_row = Some(19.0);
+        input.panel_side = OverlayPanelSide::Bottom;
+        let layout = overlay_layout(input);
+        assert_eq!(layout.panel_side, OverlayPanelSide::Top);
+
+        input.current_match_row = Some(1.0);
+        input.panel_side = OverlayPanelSide::Top;
+        let layout = overlay_layout(input);
+        assert_eq!(layout.panel_side, OverlayPanelSide::Bottom);
+
+        input.current_match_row = Some(10.0);
+        for side in [OverlayPanelSide::Bottom, OverlayPanelSide::Top] {
+            input.panel_side = side;
+            assert_eq!(
+                overlay_layout(input).panel_side,
+                side,
+                "a middle row gives no reason to move"
+            );
+        }
+
+        input.current_match_row = None;
+        input.panel_side = OverlayPanelSide::Bottom;
+        assert_eq!(overlay_layout(input).panel_side, OverlayPanelSide::Bottom);
+    }
+
+    #[test]
+    fn frame_padding_is_part_of_the_match_row_position() {
+        let mut input = input(720.0, 460.0);
+        input.panel_visible = true;
+        input.panel_side = OverlayPanelSide::Bottom;
+        input.current_match_row = Some(13.0);
+        input.grid_top = 8.0;
+        assert_eq!(
+            overlay_layout(input).panel_side,
+            OverlayPanelSide::Top,
+            "the row reaches eight pixels into the bottom panel once the frame padding is counted"
+        );
+    }
+
+    #[test]
+    fn a_short_pane_omits_the_optional_link_hint_before_overlapping() {
+        let mut input = input(300.0, 170.0);
+        input.panel_visible = true;
+        input.pill_visible = true;
+        input.link_hint_visible = true;
+        input.focus_mode = true;
+        input.narrow = true;
+        let layout = overlay_layout(input);
+        assert_no_overlap(layout);
+        assert!(
+            layout.link_hint.is_none(),
+            "there is no free lane for the optional hint: {layout:?}"
+        );
     }
 }
 

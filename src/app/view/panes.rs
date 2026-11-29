@@ -20,6 +20,7 @@ use crate::app::components::Variant;
 use crate::app::icons::Icon;
 use crate::app::layout::{Direction, LayoutNotice, Node};
 use crate::app::nav::Destination;
+use crate::app::terminal::FOCUS_EXIT_BAR_HEIGHT;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
 use crate::app::view::{ShelluneView, SplitDrag};
 
@@ -41,8 +42,8 @@ const PENDING_EMBLEM_SIZE: f32 = 40.0;
 /// The widest the explanation on a waiting pane grows before it wraps.
 const PENDING_WORDS_MAX_WIDTH: f32 = 420.0;
 
-/// The height of the top-center hover trigger zone that reveals the focus mode exit button.
-const FOCUS_EXIT_BAR_HEIGHT: f32 = 34.0;
+// The height of the top-center hover trigger zone is owned by the terminal overlay
+// layout (`terminal::FOCUS_EXIT_BAR_HEIGHT`); this file only draws the control.
 
 impl ShelluneView {
     /// Reads `workspace.json` into pending panes.

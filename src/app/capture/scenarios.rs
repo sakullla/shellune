@@ -25,6 +25,7 @@ use gpui::{App, Context, Window};
 
 use shellune_core::{
     HostConfig, LocalShell, SessionFailure, SessionId, SessionState, SnippetBook, SplitAxis,
+    TerminalMode,
 };
 use shellune_storage::{
     HostEdit, HostStore, KeymapEntry, KeymapPreferences, Preferences, PreferencesStore,
@@ -209,6 +210,18 @@ impl Scenario {
                 (720.0, 480.0)
             }
             "home-narrow" => (860.0, 640.0),
+            "terminal-overlay-busy-compact" => {
+                variant.zoom = Zoom::Compact;
+                crate::app::DEFAULT_WINDOW_SIZE
+            }
+            "terminal-overlay-busy-comfortable" => {
+                variant.zoom = Zoom::Comfortable;
+                crate::app::DEFAULT_WINDOW_SIZE
+            }
+            "terminal-overlay-busy-minimum" => {
+                variant.zoom = Zoom::Comfortable;
+                (720.0, 480.0)
+            }
             // Narrower than the fitted picture, so the shot proves the toolbar
             // stays inside the window instead of overflowing it.
             "desktop-toolbar-narrow" => (720.0, 480.0),
@@ -1299,6 +1312,365 @@ fn hosts_failed_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
 }
 
 /// Puts one display-only session on screen, titled like a real one.
+/// One OSC 133 sequence as shell integration writes it.
+fn capture_osc(payload: &str) -> Vec<u8> {
+    let mut bytes = b"\x1b]".to_vec();
+    bytes.extend_from_slice(payload.as_bytes());
+    bytes.push(0x07);
+    bytes
+}
+
+/// The marker bytes of one command block: input, output and, unless `end` is empty,
+/// its exit status. These are fed to a display-only pane; no command ever runs.
+fn capture_block_bytes(command: &str, output: &str, end: &str) -> Vec<u8> {
+    let mut bytes = capture_osc("133;B");
+    bytes.extend_from_slice(command.as_bytes());
+    bytes.extend_from_slice(&capture_osc("133;C"));
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(output.as_bytes());
+    bytes.extend_from_slice(b"\r\n");
+    if !end.is_empty() {
+        bytes.extend_from_slice(&capture_osc(end));
+    }
+    bytes
+}
+
+/// Three realistic blocks. `omitted` makes the first output longer than the terminal's
+/// scrollback, so the details honestly carry the "earlier output omitted" state.
+fn capture_blocks_content(omitted: bool) -> Vec<u8> {
+    let test_output = if omitted {
+        let mut output = String::new();
+        for line in 0..1120 {
+            output.push_str(&format!("test case_{line:04} ... ok\r\n"));
+        }
+        output.push_str("test result: ok. 1120 passed; 0 failed");
+        output
+    } else {
+        "running 42 tests\r\ntest grid::wraps_at_the_last_column ... ok\r\ntest result: ok. 42 passed; 0 failed".to_owned()
+    };
+    let mut bytes = capture_block_bytes("cargo test -p shellune-terminal", &test_output, "133;D;0");
+    bytes.extend_from_slice(&capture_block_bytes(
+        "cargo clippy --workspace --all-targets",
+        "warning: one lint needs attention\r\nwarning: shellune generated 1 warning",
+        "133;D;1",
+    ));
+    bytes.extend_from_slice(&capture_block_bytes(
+        "cargo run --bin shellune",
+        "Compiling shellune\r\nRunning the workspace shell",
+        "",
+    ));
+    bytes
+}
+
+/// Attaches a display-only integrated terminal and feeds the block bytes after the
+/// presentation is integrated, the same order a live shell produces them in.
+fn add_integrated_session(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+    content: &[u8],
+) -> Result<SessionId, String> {
+    let id = add_session(view, window, cx, SHOT_SHELL, b"")?;
+    let pane = view
+        .pane_of(id)
+        .cloned()
+        .ok_or_else(|| "the integrated session has no terminal".to_owned())?;
+    pane.update(cx, |pane, cx| {
+        pane.set_presentation(TerminalMode::Integrated, cx);
+        pane.feed_for_test(content, cx);
+    });
+    Ok(id)
+}
+
+fn capture_terminal_present(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    on_page(view, Destination::LocalShells, SectionState::Populated)?;
+    let Some(pane) = view.pane() else {
+        return Err("the terminal destination has no pane on screen".to_owned());
+    };
+    if pane
+        .read(cx)
+        .visible_text()
+        .iter()
+        .all(|line| line.trim().is_empty())
+    {
+        return Err("the terminal grid is blank".to_owned());
+    }
+    Ok(())
+}
+
+fn terminal_block_rows_ready(view: &ShelluneView, cx: &App, rows: usize) -> Result<(), String> {
+    capture_terminal_present(view, cx)?;
+    let count = view
+        .pane()
+        .map_or(0, |pane| pane.read(cx).capture_block_row_count());
+    if count < rows {
+        return Err(format!(
+            "the block panel lists {count} rows, not at least {rows}"
+        ));
+    }
+    Ok(())
+}
+
+fn show_terminal_blocks(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    add_integrated_session(view, window, cx, &capture_blocks_content(false))?;
+    Ok(())
+}
+
+fn terminal_blocks_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_block_rows_ready(view, cx, 3)
+}
+
+fn show_terminal_block_details(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let id = add_integrated_session(view, window, cx, &capture_blocks_content(true))?;
+    let pane = view
+        .pane_of(id)
+        .cloned()
+        .ok_or_else(|| "the integrated session has no terminal".to_owned())?;
+    if !pane.update(cx, |pane, cx| pane.capture_open_first_block_details(cx)) {
+        return Err("the block fixture produced no details to open".to_owned());
+    }
+    // The install runs before the first frame, when the panel's scroll handle has no
+    // measured bounds yet. GPUI invokes a frame callback before painting that frame,
+    // so the second callback is the first point where the measured children exist.
+    let reseat = pane.clone();
+    window.on_next_frame(move |window, _cx| {
+        let reseat = reseat.clone();
+        window.on_next_frame(move |_window, cx| {
+            reseat.update(cx, |pane, cx| {
+                pane.capture_reveal_block_details_evidence(cx);
+            });
+        });
+    });
+    Ok(())
+}
+
+fn terminal_block_details_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_blocks_ready(view, cx)?;
+    let Some(pane) = view.pane() else {
+        return Err("the integrated session has no terminal".to_owned());
+    };
+    if !pane.read(cx).capture_block_details_open() {
+        return Err("no command block details are open".to_owned());
+    }
+    if !pane.read(cx).capture_open_block_output_omitted() {
+        return Err("the open details do not report omitted output".to_owned());
+    }
+    Ok(())
+}
+
+fn show_terminal_blocks_empty(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal_blocks(view, window, cx)?;
+    view.capture_open_search("no-such-command", window, cx);
+    Ok(())
+}
+
+fn terminal_blocks_empty_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    capture_terminal_present(view, cx)?;
+    if !view.capture_search_open(cx) {
+        return Err("the zero-result query is not open".to_owned());
+    }
+    let count = view
+        .pane()
+        .map_or(usize::MAX, |pane| pane.read(cx).capture_block_row_count());
+    if count != 0 {
+        return Err(format!("the block panel lists {count} rows, not zero"));
+    }
+    Ok(())
+}
+
+fn show_terminal_scrolled_new_output(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let mut transcript = String::new();
+    for line in 0..90 {
+        transcript.push_str(&format!(
+            "build step {line:02}: compiling workspace crate\r\n"
+        ));
+    }
+    let id = add_session(view, window, cx, SHOT_SHELL, transcript.as_bytes())?;
+    let pane = view
+        .pane_of(id)
+        .cloned()
+        .ok_or_else(|| "the scrolled session has no terminal".to_owned())?;
+    pane.update(cx, |pane, cx| {
+        pane.capture_scroll_back(18, cx);
+        pane.feed_for_test(b"new output: tests finished while you were reading\r\n", cx);
+    });
+    if !pane.read(cx).capture_scrolled_back() || !pane.read(cx).capture_unseen_output() {
+        return Err("the fixture is not parked in scrollback with new output".to_owned());
+    }
+    Ok(())
+}
+
+fn terminal_scrolled_new_output_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    capture_terminal_present(view, cx)?;
+    let Some(pane) = view.pane() else {
+        return Err("the scrolled session has no terminal".to_owned());
+    };
+    if !pane.read(cx).capture_scrolled_back() {
+        return Err("the viewport is not parked in scrollback".to_owned());
+    }
+    if !pane.read(cx).capture_unseen_output() {
+        return Err("the new-output indicator state is not set".to_owned());
+    }
+    Ok(())
+}
+
+fn show_terminal_search_no_match(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_open_search("no such line in this transcript", window, cx);
+    Ok(())
+}
+
+fn terminal_search_empty_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_search_ready(view, cx)?;
+    let count = view.pane().map_or(usize::MAX, |pane| {
+        pane.read(cx).capture_search_match_count()
+    });
+    if count != 0 {
+        return Err(format!("the find bar counted {count} matches, not zero"));
+    }
+    Ok(())
+}
+
+fn show_terminal_search_invalid_regex(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    let Some(pane) = view.pane().cloned() else {
+        return Err("the terminal destination has no pane on screen".to_owned());
+    };
+    pane.update(cx, |pane, cx| {
+        pane.capture_regex_search("([broken", window, cx)
+    });
+    Ok(())
+}
+
+fn terminal_search_invalid_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ready(view, cx)?;
+    let invalid = view
+        .pane()
+        .is_some_and(|pane| pane.read(cx).capture_search_error());
+    if !invalid {
+        return Err("the find bar is not reporting an invalid regex".to_owned());
+    }
+    Ok(())
+}
+
+fn show_terminal_tools_menu(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    let Some(pane) = view.pane().cloned() else {
+        return Err("the terminal destination has no pane on screen".to_owned());
+    };
+    pane.update(cx, |pane, cx| pane.capture_open_tools_menu(cx));
+    Ok(())
+}
+
+fn terminal_tools_menu_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ready(view, cx)?;
+    let open = view
+        .pane()
+        .is_some_and(|pane| pane.read(cx).capture_tools_menu_open());
+    if !open {
+        return Err("the terminal tools menu is not open".to_owned());
+    }
+    Ok(())
+}
+
+/// The overlay boundary fixture in one frame: command blocks open the panel, the
+/// viewport is parked in scrollback with new output, and an OSC 8 link is hovered.
+fn show_terminal_overlay_busy(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let mut content = capture_blocks_content(false);
+    // Even the short boundary window shows dozens of terminal rows; without a long
+    // transcript the capture would silently remain at the live bottom instead of
+    // photographing the scrolled-back overlay state it names.
+    for line in 0..90 {
+        content.extend_from_slice(
+            format!(
+                "build log {line:02}: \x1b]8;;https://ci.example.com/builds/4821\x1b\\open the CI log\x1b]8;;\x1b\\\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let id = add_integrated_session(view, window, cx, &content)?;
+    let pane = view
+        .pane_of(id)
+        .cloned()
+        .ok_or_else(|| "the overlay fixture has no terminal".to_owned())?;
+    pane.update(cx, |pane, cx| {
+        // The fixture is installed before the first viewport measurement. That first
+        // resize can grow the screen and pull more than a handful of rows out of
+        // history, so park far enough back that the measured pane is still parked.
+        pane.capture_scroll_back(40, cx);
+        pane.feed_for_test(
+            b"new output: deploy finished while you were reading\r\n",
+            cx,
+        );
+        let _ = pane.capture_hover_link(cx);
+    });
+    let arrived = pane.read(cx).capture_scrolled_back()
+        && pane.read(cx).capture_unseen_output()
+        && pane.read(cx).capture_link_hovered();
+    if !arrived {
+        return Err(
+            "the fixture is not scrolled back with new output and a hovered link".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn terminal_overlay_busy_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_block_rows_ready(view, cx, 3)?;
+    terminal_scrolled_new_output_ready(view, cx)?;
+    terminal_link_ready(view, cx)
+}
+
+fn show_terminal_split_vertical(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    add_session(view, window, cx, SHOT_SHELL, TRANSCRIPT.as_bytes())?;
+    let shell = LocalShell::new(SHOT_SPLIT_SHELL, SHOT_SPLIT_SHELL);
+    view.capture_split_with_session(
+        SplitAxis::TopBottom,
+        shell,
+        SPLIT_TRANSCRIPT.as_bytes(),
+        window,
+        cx,
+    )
+    .ok_or_else(|| "the top-bottom split did not produce a second pane".to_owned())?;
+    Ok(())
+}
+
 fn show_terminal(
     view: &mut ShelluneView,
     window: &mut Window,
@@ -3080,7 +3452,7 @@ fn terminal_image_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
 }
 
 fn terminal_link_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
-    terminal_ready(view, cx)?;
+    capture_terminal_present(view, cx)?;
     let hovered = view
         .pane()
         .is_some_and(|pane| pane.read(cx).capture_link_hovered());
@@ -3457,6 +3829,160 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_terminal_search,
         ready: terminal_search_ready,
+    },
+    Scenario {
+        id: "terminal-blocks",
+        title: "终端 · 命令块列表",
+        category: Category::Terminal,
+        fixture: "one display-only integrated session fed three OSC 133 command blocks: \
+                  one passed, one failed and one still running; no shell or command ran",
+        evidence: "shows the block panel's rows, status marks, summaries and durations over \
+                   the real grid; it proves nothing about shell integration being offered by \
+                   a real prompt",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_blocks,
+        ready: terminal_blocks_ready,
+    },
+    Scenario {
+        id: "terminal-block-details",
+        title: "终端 · 命令块详情与省略输出",
+        category: Category::Terminal,
+        fixture: "the same display-only integrated session, with the first block's output \
+                  longer than scrollback and its details open; no command ran",
+        evidence: "shows the details' command, retained-output wording, copy/rerun actions \
+                   and the honestly marked omitted output; retention limits are fixture-fed, \
+                   not observed from a live build",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_block_details,
+        ready: terminal_block_details_ready,
+    },
+    Scenario {
+        id: "terminal-blocks-empty",
+        title: "终端 · 命令块零结果",
+        category: Category::Terminal,
+        fixture: "the three-block display fixture with a query that no command or output \
+                  contains",
+        evidence: "shows the zero-result cause and its clear action rather than a blank list; \
+                   no shell integration or search service ran",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_blocks_empty,
+        ready: terminal_blocks_empty_ready,
+    },
+    Scenario {
+        id: "terminal-scrolled-new-output",
+        title: "终端 · 回滚时的新输出",
+        category: Category::Terminal,
+        fixture: "one display-only session with ninety build lines, parked eighteen lines \
+                  above the live bottom when one more line arrives",
+        evidence: "shows the return-to-bottom pill with its new-output mark above the grid; \
+                   the bytes were fixture-fed, so nothing proves a live shell produced them",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_scrolled_new_output,
+        ready: terminal_scrolled_new_output_ready,
+    },
+    Scenario {
+        id: "terminal-search-empty",
+        title: "终端 · 搜索零结果",
+        category: Category::Terminal,
+        fixture: "one display-only terminal transcript with the find bar open on a query \
+                  that occurs nowhere in it",
+        evidence: "shows the zero-match state in the real find bar; no live scrollback search \
+                   or server transcript is part of the shot",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_search_no_match,
+        ready: terminal_search_empty_ready,
+    },
+    Scenario {
+        id: "terminal-search-invalid-regex",
+        title: "终端 · 无效正则搜索",
+        category: Category::Terminal,
+        fixture: "one display-only terminal transcript with regex search open on the broken \
+                  pattern ([broken",
+        evidence: "shows the expression error as a state of the bar, distinct from zero \
+                   matches; no regex is evaluated against a live server",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_search_invalid_regex,
+        ready: terminal_search_invalid_ready,
+    },
+    Scenario {
+        id: "terminal-tools-menu",
+        title: "终端 · 更多工具菜单",
+        category: Category::Terminal,
+        fixture: "one display-only terminal transcript with the pane's own more-tools menu open",
+        evidence: "shows every terminal tool folded into one menu inside the pane; opening it \
+                   is fixture state and proves nothing about which item a user would choose",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_tools_menu,
+        ready: terminal_tools_menu_ready,
+    },
+    Scenario {
+        id: "terminal-overlay-busy",
+        title: "终端 · 浮动控件边界",
+        category: Category::Terminal,
+        fixture: "one display-only integrated session with blocks, parked scrollback, new \
+                  output and a hovered OSC 8 link in one frame",
+        evidence: "shows the block panel, return-to-bottom pill and link target arranged by \
+                   the shared overlay layout; all bytes and the hover are fixture state",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_overlay_busy,
+        ready: terminal_overlay_busy_ready,
+    },
+    Scenario {
+        id: "terminal-overlay-busy-compact",
+        title: "终端 · 浮动控件边界 · 90%",
+        category: Category::Terminal,
+        fixture: "the terminal-overlay-busy fixture drawn at 90% text size",
+        evidence: "shows the same floating controls at compact text; it is a layout boundary \
+                   shot, not evidence of a user's chosen text size",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_overlay_busy,
+        ready: terminal_overlay_busy_ready,
+    },
+    Scenario {
+        id: "terminal-overlay-busy-comfortable",
+        title: "终端 · 浮动控件边界 · 115%",
+        category: Category::Terminal,
+        fixture: "the terminal-overlay-busy fixture drawn at 115% text size",
+        evidence: "shows the same floating controls at large text; it is a layout boundary \
+                   shot, not evidence of a user's chosen text size",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_overlay_busy,
+        ready: terminal_overlay_busy_ready,
+    },
+    Scenario {
+        id: "terminal-overlay-busy-minimum",
+        title: "终端 · 浮动控件边界 · 720×480",
+        category: Category::Terminal,
+        fixture: "the terminal-overlay-busy fixture in the minimum 720x480 window at 115% text",
+        evidence: "shows whether scaled floating controls remain inside the smallest window; \
+                   the underlying session remains display-only",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_overlay_busy,
+        ready: terminal_overlay_busy_ready,
+    },
+    Scenario {
+        id: "terminal-split-vertical",
+        title: "终端 · 上下分屏",
+        category: Category::Terminal,
+        fixture: "one session split top and bottom, the second pane holding a second \
+                  display-only session",
+        evidence: "proves a vertical split marks and sizes its panes while their terminal \
+                   chrome remains inside each pane; no process is behind either transcript",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_split_vertical,
+        ready: split_ready,
     },
     Scenario {
         id: "terminal-selection",

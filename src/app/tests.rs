@@ -134,6 +134,16 @@ fn assert_inside_horizontally(
     );
 }
 
+fn assert_inside_bounds(inner: gpui::Bounds<Pixels>, outer: gpui::Bounds<Pixels>, what: &str) {
+    assert!(
+        inner.origin.x >= outer.origin.x - px(0.5)
+            && inner.origin.y >= outer.origin.y - px(0.5)
+            && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width + px(0.5)
+            && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height + px(0.5),
+        "{what} is not inside its container: {inner:?} in {outer:?}"
+    );
+}
+
 fn assert_fits_inside(bounds: gpui::Bounds<Pixels>, viewport: Size<Pixels>, what: &str) {
     assert!(
         bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
@@ -5452,9 +5462,11 @@ async fn the_find_bar_stays_inside_the_window_at_the_large_text(cx: &mut TestApp
     click(cx, "terminal.search");
     cx.run_until_parked();
     let query = bounds_of(cx, "terminal.search.query");
-    // The find bar uses the terminal metrics, which stay at the regular size.
+    // The find bar uses the terminal's zoom-scaled metrics: at 115% its caption,
+    // padding and hit targets are larger, and the placeholder estimate must use the
+    // same size rather than freeze the control at the 100% metrics.
     let placeholder = px("Search this terminal".chars().count() as f32
-        * (Metrics::new(Zoom::Regular).caption_size() / px(1.0))
+        * (Metrics::new(Zoom::Comfortable).caption_size() / px(1.0))
         * shellune_terminal::MONOSPACE_ADVANCE_RATIO);
     assert!(
         query.size.width + px(1.0) >= placeholder,
@@ -5585,6 +5597,12 @@ async fn a_broken_expression_reason_wraps_inside_the_narrow_pane(cx: &mut TestAp
     let bar = bounds_of(cx, "terminal.search.bar");
     let query = bounds_of(cx, "terminal.search.query");
     let error = bounds_of(cx, "terminal.search.error");
+    let scroll = cx.update(|_window, app| pane.read(app).block_panel_scroll_metrics_for_test());
+    assert_eq!(
+        scroll,
+        (0.0, 0.0),
+        "the wrapped narrow find bar fits in its panel without clipping or scrolling"
+    );
     assert_fits_inside(bar, viewport, "terminal.search.bar");
     assert_fits_inside(error, viewport, "terminal.search.error");
     assert_inside_box(error, bar, "the invalid-expression reason");
@@ -50441,7 +50459,7 @@ async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_resto
 #[gpui::test]
 async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mut TestAppContext) {
     let mut initial = String::new();
-    for i in 0..40 {
+    for i in 0..120 {
         initial.push_str(&format!("history line {i}\r\n"));
     }
     initial.push_str("alpha beta bottom needle\r\n");
@@ -50523,8 +50541,8 @@ async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mu
         "clear button empties query and keeps search focused: {cleared:?}"
     );
 
-    // Dodge-bottom + scroll_bottom_pill non-overlap: scroll up 1 line so display_offset > 0
-    // while "history line 39" sits in the bottom 3 rows of the viewport.
+    // Dodge-bottom + scroll_bottom_pill non-overlap: scroll back far enough that
+    // the visible hits are history rows, with more scrollback still above them.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     cx.simulate_keystrokes("shift-pageup");
@@ -50546,22 +50564,34 @@ async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mu
         "scroll_bottom_pill displays explicit new-output indicator when output arrives while scrolled up"
     );
 
-    // Open search on a match in the bottom rows of the parked viewport so dodge_bottom activates:
-    // terminal.blocks moves to top while terminal.scroll_bottom stays at bottom without overlapping!
-    let bottom_row_text = cx.update(|_window, app| {
+    // Open search on the first visible history row. Revealing it keeps it at the
+    // top; scrolling farther back then moves that same current match under the
+    // bottom panel, so the panel must change sides while the pill remains visible.
+    let history_row_text = cx.update(|_window, app| {
         pane.read(app)
             .visible_text()
             .into_iter()
-            .rev()
             .find(|line| line.contains("history line"))
-            .expect("visible history line near bottom")
+            .expect("visible history row near the top")
             .trim()
             .to_owned()
     });
     cx.dispatch_action(crate::app::actions::TerminalSearch);
     cx.run_until_parked();
-    cx.simulate_input(&bottom_row_text);
+    cx.simulate_input(&history_row_text);
     cx.run_until_parked();
+    let rows = cx.update(|_window, app| pane.read(app).grid().rows);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.scroll_for_test(rows.saturating_sub(6) as i32, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).display_offset()) > 0,
+        "the scroll-bottom pill is part of the frame being measured"
+    );
     let blocks = bounds_of(cx, "terminal.blocks");
     let pill = bounds_of(cx, "terminal.scroll_bottom");
     let collision = overlap(blocks, pill);
@@ -56832,6 +56862,332 @@ async fn the_blocks_keyboard_mode_consumes_every_key_until_escape(cx: &mut TestA
 // ---------------------------------------------------------------------------
 // The command blocks panel (T4, ADR-7/ADR-8)
 // ---------------------------------------------------------------------------
+
+/// Feeds a pane the overlay boundary fixture: command blocks for the panel, enough
+/// OSC 8 links that one remains visible in scrollback, then new output while parked.
+fn feed_terminal_overlay_fixture(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) {
+    // One very long successful command, one failed diagnostic row and one still-running
+    // row: the boundary frame is measuring the states that compete for the panel, not
+    // three copies of the simplest row.
+    let long_command = format!(
+        "cargo test -p shellune-terminal --test integration -- --test-threads=1 {}",
+        "overlay_boundary_".repeat(12)
+    );
+    let mut bytes = block_bytes(&long_command, "test result: ok", "133;D;0");
+    bytes.extend(block_bytes(
+        "cargo clippy --workspace",
+        "error: a long diagnostic keeps going until the row has to clip it: the quick brown fox jumps over the lazy dog again and again",
+        "133;D;1",
+    ));
+    bytes.extend(block_bytes(
+        "cargo run --bin shellune",
+        "Compiling shellune\r\nRunning the workspace shell",
+        "",
+    ));
+    // A 720x480 terminal still has dozens of rows; the link transcript must be long
+    // enough that parking eight lines back is genuinely possible in every split.
+    for line in 0..90 {
+        bytes.extend(
+            format!(
+                "build log {line:02}: \x1b]8;;https://ci.example.com/builds/4821\x1b\\open CI log\x1b]8;;\x1b\\\r\n"
+            )
+            .into_bytes(),
+        );
+    }
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Integrated, cx);
+            pane.feed_for_test(&bytes, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    // The sign of wheel scrolling is a terminal-core detail; the fixture only needs a
+    // nonzero display offset, so try the other direction if the first was already pinned.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.scroll_for_test(8, cx));
+    });
+    if cx.update(|_window, app| pane.read(app).display_offset()) == 0 {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.scroll_for_test(-8, cx));
+        });
+    }
+    assert!(
+        cx.update(|_window, app| pane.read(app).display_offset()) > 0,
+        "the overlay fixture is parked in scrollback"
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"new output arrived while reading\r\n", cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    let row = cx.update(|_window, app| {
+        pane.read(app)
+            .visible_text()
+            .iter()
+            .position(|line| line.contains("open CI log"))
+            .expect("an OSC 8 link remains visible in scrollback")
+    });
+    let at = grid_point_at(cx, pane, row as f32 + 0.5, 20.0);
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).hovered_link_for_test().map(str::to_owned)),
+        Some("https://ci.example.com/builds/4821".to_owned()),
+        "the fixture is hovering its OSC 8 link"
+    );
+    // The boundary is measured with the panel's visible focus treatment active, not
+    // only in the easier unfocused state.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(true, cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).blocks_focused_for_test()),
+        "the boundary frame includes the panel's visible keyboard-focus state"
+    );
+}
+
+/// Measures the floating terminal controls that are present, checks them against the
+/// window and their grid frame, and rejects every pairwise overlap.
+fn assert_terminal_overlay_geometry(cx: &mut VisualTestContext, focus_mode: bool) {
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    let chrome = bounds_of(
+        cx,
+        if focus_mode {
+            "terminal.chrome.focus"
+        } else {
+            "terminal.chrome.regular"
+        },
+    );
+    let mut measured = Vec::new();
+    for selector in [
+        "terminal.blocks",
+        "terminal.scroll_bottom",
+        "terminal.link_target",
+    ] {
+        let Some(bounds) = cx.debug_bounds(selector) else {
+            continue;
+        };
+        assert_fits_inside(bounds, viewport, selector);
+        assert_inside_bounds(bounds, chrome, selector);
+        measured.push((selector, bounds));
+    }
+    assert!(
+        measured
+            .iter()
+            .any(|(selector, _)| *selector == "terminal.blocks"),
+        "the integrated fixture's panel is drawn"
+    );
+    assert!(
+        measured
+            .iter()
+            .any(|(selector, _)| *selector == "terminal.scroll_bottom"),
+        "the scrolled fixture's return-to-bottom pill is drawn"
+    );
+    for (index, (left_name, left)) in measured.iter().enumerate() {
+        for (right_name, right) in measured.iter().skip(index + 1) {
+            let collision = overlap(*left, *right);
+            assert!(
+                collision.size.width <= px(0.5) || collision.size.height <= px(0.5),
+                "{left_name} {left:?} overlaps {right_name} {right:?}"
+            );
+        }
+    }
+
+    if focus_mode {
+        let top = bounds_of(cx, "focus.mode.top.zone");
+        let exit = bounds_of(cx, "focus.mode.exit");
+        assert_fits_inside(top, viewport, "focus.mode.top.zone");
+        assert_fits_inside(exit, viewport, "focus.mode.exit");
+        for (name, bounds) in measured {
+            for (focus_name, focus_bounds) in
+                [("focus.mode.top.zone", top), ("focus.mode.exit", exit)]
+            {
+                let collision = overlap(bounds, focus_bounds);
+                assert!(
+                    collision.size.width <= px(0.5) || collision.size.height <= px(0.5),
+                    "{name} {bounds:?} overlaps {focus_name} {focus_bounds:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Drives the two list states that must never be mistaken for one another - nothing
+/// matched the conditions, and the expression itself could not be read - and measures
+/// their text against the panel and window they are drawn in.
+fn assert_zero_result_and_invalid_regex_fit(
+    pane: &Entity<TerminalPane>,
+    cx: &mut VisualTestContext,
+) {
+    // Children of the scrollable panel keep layout coordinates even when the visible
+    // slice is scrolled, so their vertical box is not a window position. What the
+    // boundary can prove honestly is that the text is as wide as the panel and no wider.
+    let horizontally_inside = |inner: gpui::Bounds<Pixels>,
+                               outer: gpui::Bounds<Pixels>,
+                               what: &str| {
+        assert!(
+            inner.origin.x >= outer.origin.x - px(0.5)
+                && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width + px(0.5),
+            "{what} horizontally escapes its panel: {inner:?} in {outer:?}"
+        );
+    };
+    click(cx, "terminal.blocks.filter.unknown");
+    redraw(cx);
+    let panel = bounds_of(cx, "terminal.blocks");
+    let empty = bounds_of(cx, "terminal.blocks.empty");
+    horizontally_inside(empty, panel, "terminal.blocks.empty");
+    assert_terminal_overlay_geometry(cx, false);
+
+    click(cx, "terminal.blocks.filter.all");
+    // The blocks panel owns every key while it is focused, as it should; typing the
+    // expression is a find-bar path, so the fixture honestly hands the keyboard over first.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(false, cx));
+    });
+    click(cx, "terminal.search");
+    cx.simulate_keystrokes("alt-r");
+    cx.simulate_input("([broken");
+    cx.run_until_parked();
+    redraw(cx);
+    let panel = bounds_of(cx, "terminal.blocks");
+    let error = bounds_of(cx, "terminal.blocks.error");
+    horizontally_inside(error, panel, "terminal.blocks.error");
+    assert_terminal_overlay_geometry(cx, false);
+}
+
+/// Opens the pane's own overflowing tools menu at the measured size and checks that
+/// its scrolling card, rather than its clipped content, is the box inside the window.
+fn assert_tools_menu_fits_inside_window(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) {
+    cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+    cx.run_until_parked();
+    let (tools_key, ..) = interface_keys();
+    cx.simulate_keystrokes(tools_key);
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).more_menu_open_for_test()),
+        "the tools shortcut opens the menu whose boundary is measured"
+    );
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    let menu = bounds_of(cx, "terminal.more.menu");
+    assert_fits_inside(menu, viewport, "terminal.more.menu");
+    assert!(
+        menu.size.height <= viewport.height - px(1.0),
+        "the menu is scrollable inside the window instead of overflowing it: {menu:?} in {viewport:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn terminal_overlays_fit_left_right_and_top_bottom_splits_at_every_text_size(
+    cx: &mut TestAppContext,
+) {
+    for axis in [SplitAxis::LeftRight, SplitAxis::TopBottom] {
+        let (view, cx) = remote_view(cx);
+        let id = live_remote(cx, &view);
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.split_active_for_test(axis, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("the original terminal remains in the split");
+        feed_terminal_overlay_fixture(&pane, cx);
+
+        for zoom in [Zoom::Compact, Zoom::Regular, Zoom::Comfortable] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_zoom(zoom);
+                    cx.notify();
+                });
+            });
+            redraw(cx);
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).workspace().zoom()),
+                zoom
+            );
+            assert_terminal_overlay_geometry(cx, false);
+        }
+    }
+}
+
+#[gpui::test]
+async fn terminal_overlays_fit_the_minimum_window_in_both_languages_and_themes_in_focus_mode(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::keymap::ToggleFocusMode;
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("the remote session has a terminal");
+    feed_terminal_overlay_fixture(&pane, cx);
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, _app| window.viewport_size()),
+        narrow_window(),
+        "the overlay boundary is measured at 720x480"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+
+    for (locale, appearance) in [
+        (Locale::English, theme::Appearance::Dark),
+        (Locale::English, theme::Appearance::Light),
+        (Locale::Chinese, theme::Appearance::Dark),
+        (Locale::Chinese, theme::Appearance::Light),
+    ] {
+        theme::set_appearance(appearance);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_locale(locale);
+                cx.notify();
+            });
+        });
+        redraw(cx);
+        cx.run_until_parked();
+        assert_terminal_overlay_geometry(cx, false);
+    }
+    assert_zero_result_and_invalid_regex_fit(&pane, cx);
+    assert_tools_menu_fits_inside_window(&pane, cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.set_blocks_focused_for_test(true, cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    focus_root(&view, cx);
+    cx.dispatch_action(ToggleFocusMode);
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).focus_mode()),
+        "the minimum-window boundary is measured in focus mode"
+    );
+    assert_terminal_overlay_geometry(cx, true);
+    cx.dispatch_action(ToggleFocusMode);
+    cx.run_until_parked();
+    theme::set_appearance(theme::Appearance::Dark);
+}
 
 /// The marker bytes of one command: input, output and - unless `end` is empty - the
 /// end marker. An empty `end` leaves the command running.
