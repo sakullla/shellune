@@ -1066,7 +1066,7 @@ impl ShelluneView {
             Some(shortcut) => format!("{name} · {shortcut}"),
             None => name,
         };
-        super::browser_tab("nav.hosts", "nav.hosts".to_owned(), selected, metrics)
+        super::browser_tab("nav.hosts", "nav.hosts".to_owned(), selected, None, metrics)
             // Pinned and always there, so it is only as wide as its icon: the room it
             // does not take is the session tabs'. The padding is the same on both sides
             // so the icon sits in the middle of a square-ish target.

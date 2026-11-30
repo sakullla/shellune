@@ -23554,10 +23554,17 @@ impl ShelluneView {
         let mark_room = attention_mark_room(unread, metrics);
         let title_width = tab_title_width(window, &title, metrics);
 
+        let accent = self
+            .workspace
+            .layout()
+            .tabs()
+            .get(index)
+            .and_then(|tab| tab.accent());
         let tab = browser_tab(
             ("session.tab", index),
             format!("session.tab.{index}"),
             selected,
+            accent.map(|accent| (accent, format!("session.tab.accent.{index}"))),
             metrics,
         )
         // As wide as what it holds - its title at full length - and no wider than the
@@ -23608,16 +23615,6 @@ impl ShelluneView {
                 ("session.tab.pulse", index),
                 format!("session.tab.dot.{index}"),
             ))
-            .children(
-                self.workspace
-                    .layout()
-                    .tabs()
-                    .get(index)
-                    .and_then(|tab| tab.accent())
-                    .map(|accent| {
-                        tab_accent_mark(accent, metrics, format!("session.tab.accent.{index}"))
-                    }),
-            )
             // The one tab of a compact row gives the kind's icon up to its title: the
             // kind is in the tooltip, and the name is what tells the tab apart (R2, R9).
             // A tab of a saved record wears that record's tile from the hosts list - its
@@ -23628,16 +23625,20 @@ impl ShelluneView {
                     Some(avatar) => avatar
                         .debug_selector(move || format!("session.tab.avatar.{index}"))
                         .into_any_element(),
-                    None => tab_icon(
-                        match kind {
+                    None => {
+                        let icon = match kind {
                             PaneKind::Remote => Icon::Server,
                             PaneKind::Desktop => Icon::Monitor,
                             PaneKind::Local | PaneKind::Serial => Icon::Terminal,
-                        },
-                        selected,
-                        metrics,
-                    )
-                    .into_any_element(),
+                        };
+                        // A coloured tab's icon is drawn in its colour, so the colour
+                        // reads on the tab's own mark and not only on its wash.
+                        match accent {
+                            Some(accent) => tab_icon_in(icon, accent, metrics),
+                            None => tab_icon(icon, selected, metrics),
+                        }
+                        .into_any_element()
+                    }
                 })
             })
             .child(tab_title_label(
@@ -25100,14 +25101,24 @@ pub(super) const PAGE_FLOOR: theme::Token = palette::CANVAS;
 /// tab joins the page under it any more, so no tab depends on the colour of what is
 /// under it.
 ///
+/// A short line along the foot marks the current tab in the accent. A tab the user
+/// gave a colour wears it instead, current or not: a wash of the colour over its fill
+/// and the line in the colour - full on the current tab, softer on the others - so a
+/// set of tabs is told apart from across the strip and the current one still stands
+/// out. `accent` is the colour and the selector its line is found by.
+///
 /// The frame is also a hover group named by `selector`, so the close button can show
 /// itself while the pointer is anywhere on the tab.
 fn browser_tab(
     id: impl Into<gpui::ElementId>,
     selector: String,
     selected: bool,
+    accent: Option<(TabAccent, String)>,
     metrics: Metrics,
 ) -> Stateful<Div> {
+    let hue = accent
+        .as_ref()
+        .map(|(accent, _)| theme::tab_accent_color(*accent));
     let hover = theme::swatch(palette::SURFACE_HOVER);
     let hover_text = theme::swatch(palette::TEXT_PRIMARY);
     let tab = div()
@@ -25127,34 +25138,76 @@ fn browser_tab(
         .border_1()
         .text_size(metrics.label_size())
         .cursor_pointer();
-    if selected {
+    // The wash is the first thing drawn inside the tab, so the words, the icon and
+    // the close button stand on it.
+    let tab = match hue {
+        Some(hue) => tab.child(div().absolute().inset_0().rounded(px(radius::MEDIUM)).bg(
+            theme::faded(
+                hue,
+                if selected {
+                    TAB_TINT_CURRENT
+                } else {
+                    TAB_TINT_RESTING
+                },
+            ),
+        )),
+        None => tab,
+    };
+    let tab = if selected {
         // The thumb of a segmented control: one clear step off the chrome in both
         // palettes, so the current tab is found at a glance among many.
         tab.bg(theme::swatch(palette::SEGMENT_THUMB))
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(match hue {
+                Some(hue) => theme::faded(hue, TAB_EDGE_CURRENT),
+                None => theme::swatch(palette::BORDER),
+            })
             .elevation(theme::Elevation::Raised)
             .font_weight(metrics.medium_weight())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            // A short accent line under the words: the current tab is found by its
-            // colour as well as its lift, in both palettes and on any page under it.
-            // It is laid over the tab, so it moves none of the tab's contents.
-            .child(
-                div()
-                    .absolute()
-                    .left(metrics.scale(spacing::SNUG))
-                    .right(metrics.scale(spacing::SNUG))
-                    .bottom(px(0.0))
-                    .h(px(spacing::HALF))
-                    .rounded_full()
-                    .bg(theme::swatch(palette::ACCENT))
-                    .debug_selector(|| "tab.current.indicator".to_owned()),
-            )
     } else {
         tab.border_color(gpui::transparent_black())
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .hover(move |style| style.bg(hover).text_color(hover_text))
+    };
+    if !selected && hue.is_none() {
+        return tab;
     }
+    // The line along the foot: the accent on the current tab, the tab's own colour on
+    // a coloured one. It is laid over the tab, so it moves none of the tab's contents.
+    let line = match hue {
+        Some(hue) if selected => hue,
+        Some(hue) => theme::faded(hue, TAB_LINE_RESTING),
+        None => theme::swatch(palette::ACCENT),
+    };
+    let mut fill = div().size_full().rounded_full().bg(line);
+    if let Some((_, accent_selector)) = accent {
+        fill = fill.debug_selector(move || accent_selector.clone());
+    }
+    tab.child(
+        div()
+            .absolute()
+            .left(metrics.scale(spacing::SNUG))
+            .right(metrics.scale(spacing::SNUG))
+            .bottom(px(0.0))
+            .h(px(spacing::HALF))
+            .when(selected, |line| {
+                line.debug_selector(|| "tab.current.indicator".to_owned())
+            })
+            .child(fill),
+    )
 }
+
+/// How much of its colour washes a coloured tab at rest.
+const TAB_TINT_RESTING: f32 = 0.07;
+
+/// How much of its colour washes the current tab when it has one.
+const TAB_TINT_CURRENT: f32 = 0.12;
+
+/// How strongly the current coloured tab's edge takes its colour.
+const TAB_EDGE_CURRENT: f32 = 0.45;
+
+/// How strongly a coloured tab that is not current draws its line.
+const TAB_LINE_RESTING: f32 = 0.7;
 
 /// The clipped row between a tab's edge and its close button: the state dot, the
 /// identity marks, the icon and the title (R2, R4).
@@ -25178,6 +25231,16 @@ fn tab_icon(icon: Icon, selected: bool, metrics: Metrics) -> gpui::Svg {
         } else {
             palette::TEXT_MUTED
         }),
+    )
+}
+
+/// The icon of a tab that has a colour, drawn in that colour whether or not it is
+/// current.
+fn tab_icon_in(icon: Icon, accent: TabAccent, metrics: Metrics) -> gpui::Svg {
+    icons::icon(
+        icon,
+        metrics.scale(TAB_ICON_SIZE),
+        theme::tab_accent_color(accent),
     )
 }
 
@@ -25342,11 +25405,9 @@ const TAB_TITLE_LINE_HEIGHT: f32 = 20.0;
 /// antialiasing is not cut by the title's clip.
 const TITLE_WIDTH_SLACK: f32 = 1.0;
 
-/// The width of the colour mark beside a tab's status dot, before zoom.
-const TAB_ACCENT_MARK_WIDTH: f32 = 3.0;
-
-/// The height of the colour mark beside a tab's status dot, before zoom.
-const TAB_ACCENT_MARK_HEIGHT: f32 = 16.0;
+/// The edge of the colour dot a list of tabs draws beside a coloured tab's name,
+/// before zoom.
+const TAB_ACCENT_DOT: f32 = 10.0;
 
 /// The edge of a host's initials tile, in logical pixels before zoom.
 const HOST_AVATAR_SIZE: f32 = 36.0;
@@ -25510,8 +25571,7 @@ fn scroll_strip(handle: &gpui::ScrollHandle, end: StripEnd) {
 fn tab_accent_mark(accent: TabAccent, metrics: Metrics, selector: String) -> Div {
     div()
         .flex_none()
-        .w(metrics.scale(TAB_ACCENT_MARK_WIDTH))
-        .h(metrics.scale(TAB_ACCENT_MARK_HEIGHT))
+        .size(metrics.scale(TAB_ACCENT_DOT))
         .rounded_full()
         .bg(theme::tab_accent_color(accent))
         .debug_selector(move || selector.clone())

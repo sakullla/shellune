@@ -17142,6 +17142,42 @@ async fn a_tab_colour_is_chosen_and_cleared_without_touching_its_state(cx: &mut 
     assert!(!labels.0.is_empty() && !labels.1.is_empty());
 }
 
+/// A tab's colour is drawn as a line along its own foot, whether or not it is the
+/// current tab, and the colour row names the colour that is set.
+#[gpui::test]
+async fn a_coloured_tab_wears_its_line_and_the_menu_names_the_colour(cx: &mut TestAppContext) {
+    let Some((_view, cx)) = two_shells(cx) else {
+        return;
+    };
+    right_click(cx, "session.tab.0");
+    assert!(
+        cx.debug_bounds("tab.menu.accent.chosen").is_none(),
+        "no colour is named before one is set"
+    );
+    click(cx, "tab.menu.accent.violet");
+    assert!(
+        cx.debug_bounds("tab.menu.accent.chosen").is_some(),
+        "the row names the colour that is set"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    // The second tab is current, so the first one's line is its colour alone.
+    let tab = bounds_of(cx, "session.tab.0");
+    let line = bounds_of(cx, "session.tab.accent.0");
+    assert!(
+        line.left() > tab.left()
+            && line.right() < tab.right()
+            && (line.bottom() - tab.bottom()).abs() <= px(1.5),
+        "the colour runs along the tab's foot: {line:?} in {tab:?}"
+    );
+    let current = bounds_of(cx, "tab.current.indicator");
+    let second = bounds_of(cx, "session.tab.1");
+    assert!(
+        current.left() > second.left() && current.right() < second.right(),
+        "the current tab keeps its own line: {current:?} in {second:?}"
+    );
+}
+
 #[gpui::test]
 async fn a_colour_swatch_answers_the_pointer_in_both_rows(cx: &mut TestAppContext) {
     // A swatch is a control, so it has to look like one under the pointer, in the tab

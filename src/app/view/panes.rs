@@ -2234,6 +2234,7 @@ impl ShelluneView {
             ("session.tab", index),
             format!("session.tab.{index}"),
             selected,
+            accent.map(|accent| (accent, format!("session.tab.accent.{index}"))),
             metrics,
         )
         // As wide as its title, within the strip's bounds, as a session tab (R2).
@@ -2275,12 +2276,13 @@ impl ShelluneView {
                 ("session.tab.pulse", index),
                 format!("session.tab.dot.{index}"),
             ))
-            .children(accent.map(|accent| {
-                super::tab_accent_mark(accent, metrics, format!("session.tab.accent.{index}"))
-            }))
-            // As a session tab: a compact row's one tab gives its icon to the title.
+            // As a session tab: a compact row's one tab gives its icon to the title,
+            // and a coloured tab draws it in its colour.
             .when(!self.header_compact(), |body| {
-                body.child(super::tab_icon(Icon::Terminal, selected, metrics))
+                body.child(match accent {
+                    Some(accent) => super::tab_icon_in(Icon::Terminal, accent, metrics),
+                    None => super::tab_icon(Icon::Terminal, selected, metrics),
+                })
             })
             .child(super::tab_title_label(
                 title,

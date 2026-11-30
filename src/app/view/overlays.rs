@@ -33,6 +33,12 @@ use shellune_terminal::paste_preview;
 
 /// The tallest the palette's list grows before it scrolls, in logical pixels.
 const PALETTE_LIST_MAX_HEIGHT: f32 = 380.0;
+
+/// The edge of one round colour drop in a tab's colour row, before zoom.
+const TAB_SWATCH_SIZE: f32 = 16.0;
+
+/// The edge of the check on the chosen drop and of the cross on "no colour".
+const TAB_SWATCH_MARK_SIZE: f32 = 10.0;
 /// The height of the palette's "no result" line.
 const PALETTE_EMPTY_HEIGHT: f32 = 72.0;
 /// The widest a palette result's title is drawn before its detail.
@@ -2346,24 +2352,56 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE + 2.0))
-            .px(metrics.scale(spacing::TIGHT + 2.0))
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .px(metrics.scale(spacing::NARROW))
             .py(metrics.scale(spacing::HALF))
             .debug_selector(move || format!("{prefix}.accents"));
+        // "No colour" is a swatch like the others - an empty ring with a cross - so
+        // the row is seven equal choices rather than a button and six dots.
         let none_selector = format!("{prefix}.accent.none");
+        let none_face = theme::accent_swatch_face(chosen.is_none(), theme::SwatchState::Resting);
+        let none_hover = theme::accent_swatch_face(chosen.is_none(), theme::SwatchState::Hovered);
         swatches = swatches.child(
-            components::compact_button(strings.tab_accent_none, Variant::Ghost, metrics)
+            div()
                 .id(SharedString::from(none_selector.clone()))
                 .debug_selector({
                     let selector = none_selector.clone();
                     move || selector.clone()
                 })
-                .when(chosen.is_none(), |button| {
-                    button.border_color(theme::swatch(colors::ACCENT))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(metrics.hit_target())
+                .rounded_full()
+                .bg(none_face.fill_color())
+                .border_1()
+                .border_color(none_face.ring_color())
+                .cursor_pointer()
+                .hover(move |style| {
+                    style
+                        .bg(none_hover.fill_color())
+                        .border_color(none_hover.ring_color())
                 })
+                .tooltip(components::tooltip(strings.tab_accent_none))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.set_tab_accent(tab, None, cx);
-                })),
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(metrics.scale(TAB_SWATCH_SIZE))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::swatch(colors::TEXT_PLACEHOLDER))
+                        .child(icons::icon(
+                            Icon::Close,
+                            metrics.scale(TAB_SWATCH_MARK_SIZE),
+                            theme::swatch(colors::TEXT_MUTED),
+                        )),
+                ),
         );
         for accent in TabAccent::ALL {
             let selector = format!("{prefix}.accent.{}", accent_selector(accent));
@@ -2382,7 +2420,7 @@ impl ShelluneView {
                     .items_center()
                     .justify_center()
                     .size(metrics.hit_target())
-                    .rounded(px(radius::SMALL))
+                    .rounded_full()
                     .bg(face.fill_color())
                     .border_1()
                     .border_color(face.ring_color())
@@ -2408,25 +2446,53 @@ impl ShelluneView {
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.set_tab_accent(tab, Some(accent), cx);
                     }))
+                    // A round drop of the colour; the chosen one carries a check, so
+                    // the choice is said by a mark and not only by the ring around it.
                     .child(
                         div()
+                            .flex()
                             .flex_none()
-                            .size(metrics.small_icon_size())
-                            .rounded(px(radius::SMALL))
-                            .bg(theme::tab_accent_color(accent)),
+                            .items_center()
+                            .justify_center()
+                            .size(metrics.scale(TAB_SWATCH_SIZE))
+                            .rounded_full()
+                            .bg(theme::tab_accent_color(accent))
+                            .when(selected, |drop| {
+                                drop.child(icons::icon(
+                                    Icon::Check,
+                                    metrics.scale(TAB_SWATCH_MARK_SIZE),
+                                    theme::swatch(colors::ON_ACCENT),
+                                ))
+                            }),
                     ),
             );
         }
+        // The heading names the colour that is set, so the row is read without
+        // hovering each drop for its name.
+        let chosen_name = chosen.map(|accent| copy::tab_accent_label(accent, locale));
         div()
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::HALF))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
                     .px(metrics.scale(spacing::TIGHT + 2.0))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(strings.tab_accent_label),
+                    .child(strings.tab_accent_label)
+                    .children(chosen_name.map(|name| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                            .debug_selector(move || format!("{prefix}.accent.chosen"))
+                            .child("·")
+                            .child(name)
+                    })),
             )
             .child(swatches)
     }
