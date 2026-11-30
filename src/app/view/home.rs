@@ -144,6 +144,74 @@ const WELCOME_WORDS_MAX_WIDTH: f32 = 460.0;
 /// The widest the welcome's starting points spread: two tiles a row.
 const WELCOME_TILES_MAX_WIDTH: f32 = 600.0;
 
+/// How the hosts page lays out its records.
+///
+/// Cards are the default: a book is a set of places a person goes, and a card per
+/// place - its tile, its name, its address and its facts - reads at a glance. Rows
+/// are the dense choice for a long book on a small screen. Both are drawn by the same
+/// builders, so every record keeps its actions, selectors and keys in either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostLayout {
+    /// A responsive grid of cards.
+    Grid,
+    /// One dense row per record.
+    List,
+}
+
+/// The height of one host card, before zoom: its padding, the tile beside the two
+/// lines of name and address, and the line of facts and actions under them.
+const HOST_CARD_HEIGHT: f32 = 96.0;
+
+/// The narrowest a card becomes before the grid drops a column, before zoom.
+const HOST_CARD_MIN_WIDTH: f32 = 248.0;
+
+/// The room between two cards, across and down, before zoom.
+const HOST_GRID_GAP: f32 = spacing::SNUG;
+
+/// One line of the card grid, as the virtual list draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridLine {
+    /// The "connect to …" row of an address search, across the whole line.
+    Direct(usize),
+    /// The records from the first index up to the second, one card each.
+    Cards(usize, usize),
+}
+
+/// Lays the snapshot's rows out in lines of `columns` cards. The "connect to …" row
+/// keeps a line of its own, so the saved records under it start a fresh line.
+fn grid_lines(rows: &[SnapshotRow], columns: usize) -> Vec<GridLine> {
+    lay_out_lines(
+        rows.iter().map(|row| matches!(row, SnapshotRow::Direct(_))),
+        columns,
+    )
+}
+
+/// [`grid_lines`] over whether each row is the "connect to …" row.
+fn lay_out_lines(direct: impl ExactSizeIterator<Item = bool>, columns: usize) -> Vec<GridLine> {
+    let columns = columns.max(1);
+    let total = direct.len();
+    let mut lines = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, is_direct) in direct.enumerate() {
+        if is_direct {
+            if let Some(first) = start.take() {
+                lines.push(GridLine::Cards(first, index));
+            }
+            lines.push(GridLine::Direct(index));
+            continue;
+        }
+        let first = *start.get_or_insert(index);
+        if index + 1 - first == columns {
+            lines.push(GridLine::Cards(first, index + 1));
+            start = None;
+        }
+    }
+    if let Some(first) = start {
+        lines.push(GridLine::Cards(first, total));
+    }
+    lines
+}
+
 /// A menu of the home page: the toolbar's two and a group's own.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HomeMenu {
@@ -339,6 +407,66 @@ impl ShelluneView {
     pub fn home_sidebar_folded(&self) -> bool {
         self.home_sidebar_fold
             .unwrap_or_else(|| self.viewport_width < self.metrics().scale(SIDEBAR_FOLD_BELOW))
+    }
+
+    /// How many cards a line of the grid holds in this window, or `None` while the
+    /// hosts are laid out as rows.
+    ///
+    /// It is read from the window's width the way the recent strip reads its room, so
+    /// the keyboard, the scrolling and the drawing agree on one number in the same frame.
+    pub(crate) fn hosts_grid_columns(&self) -> Option<usize> {
+        if self.host_layout != HostLayout::Grid {
+            return None;
+        }
+        let metrics = self.metrics();
+        let sidebar = if self.home_sidebar_folded() {
+            SIDEBAR_FOLDED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
+        let content = (self.viewport_width - metrics.scale(sidebar))
+            .min(metrics.scale(CONTENT_MAX_WIDTH))
+            - metrics.scale(spacing::WIDE * 2.0);
+        let fits = ((content + metrics.scale(HOST_GRID_GAP))
+            / metrics.scale(HOST_CARD_MIN_WIDTH + HOST_GRID_GAP))
+        .floor();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let columns = fits.max(1.0) as usize;
+        Some(columns)
+    }
+
+    /// The item of the virtual list that holds the snapshot row `row_index`: the row
+    /// itself in the list, its line in the grid.
+    pub(crate) fn hosts_scroll_index(&self, row_index: usize) -> usize {
+        let Some(columns) = self.hosts_grid_columns() else {
+            return row_index;
+        };
+        let direct = usize::from(self.home_direct_target().is_some());
+        if row_index < direct {
+            0
+        } else {
+            direct + (row_index - direct) / columns
+        }
+    }
+
+    /// How far Up and Down move the keyboard's cursor: one card line in the grid, one
+    /// row in the list. With no cursor yet, the first press lands on the first record.
+    pub(super) fn hosts_vertical_step(&self) -> isize {
+        match self.hosts_grid_columns() {
+            Some(columns) if self.active_hosts_cursor().is_some() => {
+                isize::try_from(columns).unwrap_or(1)
+            }
+            _ => 1,
+        }
+    }
+
+    /// Lays the hosts out as cards or as rows, and persists the choice.
+    pub(crate) fn set_host_layout(&mut self, layout: HostLayout, cx: &mut Context<Self>) {
+        if self.host_layout != layout {
+            self.host_layout = layout;
+            self.persist_preferences();
+            cx.notify();
+        }
     }
 
     /// Folds the sidebar to its icons, or opens its words again, and persists the choice.
@@ -1855,6 +1983,19 @@ impl ShelluneView {
                 .absolute()
                 .inset_0(),
             );
+        // One switch between the two layouts: it shows the layout a press would bring,
+        // as a sidebar's fold button shows the side it would open.
+        let (layout_icon, layout_next, layout_tip) = match self.host_layout {
+            HostLayout::Grid => (Icon::Rows, HostLayout::List, ux.home_layout_list),
+            HostLayout::List => (Icon::Grid, HostLayout::Grid, ux.home_layout_grid),
+        };
+        let layout = components::icon_only_button(layout_icon, metrics)
+            .id("hosts.layout")
+            .debug_selector(|| "hosts.layout".to_owned())
+            .tooltip(components::tooltip(layout_tip))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.set_host_layout(layout_next, cx);
+            }));
         let more_open = self.home_menu == Some(HomeMenu::More);
         let more_anchor = self.home_more_anchor.clone();
         let more = div()
@@ -1891,6 +2032,7 @@ impl ShelluneView {
                     .flex_none()
                     .items_center()
                     .gap(metrics.scale(spacing::HALF))
+                    .child(layout)
                     .child(filter)
                     .child(more)
                     .child({
@@ -2628,6 +2770,30 @@ impl ShelluneView {
         if rows.is_empty() {
             return body.child(self.hosts_empty_list(cx));
         }
+        if let Some(columns) = self.hosts_grid_columns() {
+            // The cards are their own surfaces, so the grid lies on the page itself:
+            // as tall as its lines, and scrolling inside the room there is when taller.
+            let lines = Rc::new(grid_lines(&rows, columns));
+            #[allow(clippy::cast_precision_loss)]
+            let content = self.hosts_grid_line_height() * lines.len() as f32;
+            let grid = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_shrink()
+                .w_full()
+                .min_w_0()
+                .when(!short, |grid| grid.min_h_0())
+                .h(content)
+                .overflow_hidden()
+                .debug_selector(|| "hosts.panel".to_owned())
+                .child(self.hosts_virtual_list(rows, Some((lines, columns)), cx))
+                .child(crate::app::scrollbar::for_list(
+                    "hosts.rows.scrollbar",
+                    &self.hosts_scroll,
+                ));
+            return body.child(grid).children(self.home_more_ways(list, cx));
+        }
         // The rows sit on one panel that is as tall as they are: three hosts are a
         // short card with the page's room under it, not three lines floating at the
         // top of an empty column. A list taller than the window shrinks the panel to
@@ -2651,7 +2817,7 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::BORDER))
             .overflow_hidden()
             .debug_selector(|| "hosts.panel".to_owned())
-            .child(self.hosts_virtual_list(rows, cx))
+            .child(self.hosts_virtual_list(rows, None, cx))
             // The bar comes after the list, so it reads the offsets the list wrote
             // this frame; it draws over the list's right edge and takes no room.
             .child(crate::app::scrollbar::for_list(
@@ -2684,12 +2850,14 @@ impl ShelluneView {
         let ux = copy::ux();
         let backup = copy::backup_for(self.workspace.locale());
         let tile = |key: &'static str, icon: Icon, title: &'static str, hint: &'static str| {
-            start_tile(format!("home.more.{key}"), icon, title, hint, metrics)
+            start_chip(format!("home.more.{key}"), icon, title, hint, metrics)
         };
+        // One quiet line of pills, not a second grid of cards: a book with hosts in it
+        // is about those hosts, and the other ways in only need to be one press away.
         let tiles = div()
             .flex()
             .flex_wrap()
-            .w_full()
+            .items_center()
             .gap(metrics.scale(spacing::TIGHT))
             .child(
                 tile(
@@ -2739,14 +2907,16 @@ impl ShelluneView {
         Some(
             div()
                 .flex()
-                .flex_col()
+                .flex_wrap()
                 .flex_none()
+                .items_center()
                 .w_full()
-                .gap(metrics.scale(spacing::TIGHT))
-                .pt(metrics.scale(spacing::LOOSE))
+                .gap(metrics.scale(spacing::SNUG))
+                .pt(metrics.scale(spacing::BASE))
                 .debug_selector(|| "home.more".to_owned())
                 .child(
                     div()
+                        .flex_none()
                         .text_size(metrics.caption_size())
                         .font_weight(metrics.medium_weight())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -3101,12 +3271,26 @@ impl ShelluneView {
     /// thousand hosts are five thousand rows of data, and building an element for one of
     /// them only happens when that row is about to be drawn.
     #[allow(clippy::needless_pass_by_value)]
-    fn hosts_virtual_list(&self, rows: Rc<Vec<SnapshotRow>>, cx: &mut Context<Self>) -> AnyElement {
+    /// The height of one line of the card grid: a card and the gap under it.
+    fn hosts_grid_line_height(&self) -> Pixels {
+        let metrics = self.metrics();
+        metrics.scale(HOST_CARD_HEIGHT + HOST_GRID_GAP)
+    }
+
+    fn hosts_virtual_list(
+        &self,
+        rows: Rc<Vec<SnapshotRow>>,
+        grid: Option<(Rc<Vec<GridLine>>, usize)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
         let weak = cx.entity().downgrade();
         let row_height = metrics.list_row_height();
+        let card_height = metrics.scale(HOST_CARD_HEIGHT);
+        let line_height = self.hosts_grid_line_height();
+        let gap = metrics.scale(HOST_GRID_GAP);
         // How many rows one frame is asked to build is recorded, not asserted: the list
         // is the thing that decides which rows are visible, and this is what it decided.
         let drawn = self.hosts_rows_drawn.clone();
@@ -3124,37 +3308,91 @@ impl ShelluneView {
             px(0.0)
         };
         let search_query = SharedString::from(self.hosts.search().trim().to_owned());
-        uniform_list("hosts.rows", rows.len(), move |range, _window, _cx| {
-            drawn.set(drawn.get().max(range.len()));
-            let mut items: Vec<AnyElement> = Vec::with_capacity(range.len());
-            for row in &rows[range] {
-                let element = match row {
-                    SnapshotRow::Direct(direct) => {
-                        direct_row_element(direct, &weak, row_height, metrics, ux)
-                    }
-                    SnapshotRow::Host(host) => host_row_element(
-                        host,
-                        &weak,
-                        row_height,
-                        prefix,
-                        search_query.as_ref(),
-                        metrics,
-                        strings,
-                        ux,
-                    ),
-                    SnapshotRow::Connection(connection) => connection_row_element(
-                        connection,
-                        &weak,
-                        row_height,
-                        search_query.as_ref(),
-                        metrics,
-                        strings,
-                        ux,
-                    ),
-                };
-                items.push(element.into_any_element());
+        let record = move |row: &SnapshotRow, height: Pixels, card: bool| -> AnyElement {
+            match row {
+                SnapshotRow::Direct(direct) => {
+                    direct_row_element(direct, &weak, height, metrics, ux).into_any_element()
+                }
+                SnapshotRow::Host(host) => host_row_element(
+                    host,
+                    &weak,
+                    height,
+                    prefix,
+                    search_query.as_ref(),
+                    card,
+                    metrics,
+                    strings,
+                    ux,
+                )
+                .into_any_element(),
+                SnapshotRow::Connection(connection) => connection_row_element(
+                    connection,
+                    &weak,
+                    height,
+                    search_query.as_ref(),
+                    card,
+                    metrics,
+                    strings,
+                    ux,
+                )
+                .into_any_element(),
             }
-            items
+        };
+        let count = grid.as_ref().map_or(rows.len(), |(lines, _)| lines.len());
+        uniform_list("hosts.rows", count, move |range, _window, _cx| {
+            drawn.set(drawn.get().max(range.len()));
+            let Some((lines, columns)) = &grid else {
+                return rows[range]
+                    .iter()
+                    .map(|row| record(row, row_height, false))
+                    .collect::<Vec<_>>();
+            };
+            lines[range]
+                .iter()
+                .map(|line| {
+                    // Every line is one height, as the virtual list requires: the
+                    // card's and the gap under it.
+                    let frame = div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .h(line_height)
+                        .pb(gap)
+                        .gap(gap);
+                    match *line {
+                        GridLine::Direct(index) => frame
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(metrics.scale(spacing::HAIRLINE))
+                                    .rounded(px(radius::LARGE))
+                                    .bg(theme::swatch(palette::CARD))
+                                    .border_1()
+                                    .border_color(theme::swatch(palette::BORDER))
+                                    .child(record(&rows[index], row_height, false)),
+                            )
+                            .into_any_element(),
+                        GridLine::Cards(first, end) => {
+                            let empty = columns.saturating_sub(end - first);
+                            frame
+                                .children(
+                                    rows[first..end]
+                                        .iter()
+                                        .map(|row| record(row, card_height, true)),
+                                )
+                                // A short last line keeps the width of a full one, so
+                                // its cards stand in the columns above them.
+                                .children((0..empty).map(|_| div().flex_1().min_w_0()))
+                                .into_any_element()
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
         })
         .track_scroll(self.hosts_scroll.clone())
         .flex_1()
@@ -4259,6 +4497,51 @@ fn start_tile(
         )
 }
 
+/// A compact way to start: an icon and a name on a pill, with what it does in its
+/// tooltip. It is the quiet sibling of [`start_tile`], for a page that already has a
+/// list to show.
+fn start_chip(
+    selector: String,
+    icon: Icon,
+    title: &'static str,
+    hint: &'static str,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.scale(spacing::NARROW))
+        .h(metrics.compact_control_height())
+        .px(metrics.scale(spacing::SNUG))
+        .rounded_full()
+        .bg(theme::swatch(palette::CARD))
+        .border_1()
+        .border_color(theme::swatch(palette::BORDER))
+        .text_size(metrics.label_size())
+        .font_weight(metrics.medium_weight())
+        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CARD))
+                .border_color(theme::swatch(palette::BORDER_STRONG))
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+        })
+        .tooltip(components::tooltip(hint))
+        .child(
+            icons::icon(
+                icon,
+                metrics.small_icon_size(),
+                theme::swatch(palette::ACCENT),
+            )
+            .flex_none(),
+        )
+        .child(components::line_text(title))
+}
+
 /// The hover group of one [`start_tile`].
 const START_TILE_GROUP: &str = "start-tile";
 
@@ -4370,6 +4653,7 @@ fn host_row_element(
     row_height: Pixels,
     prefix: &'static str,
     query: &str,
+    card: bool,
     metrics: Metrics,
     strings: &'static Strings,
     ux: &'static UxStrings,
@@ -4439,7 +4723,13 @@ fn host_row_element(
             .flex()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
-            .min_w_0();
+            .min_w_0()
+            .when(card && host.favorite, |badges| {
+                badges.child(favorite_mark(
+                    format!("hosts.favorite-mark.{number}"),
+                    metrics,
+                ))
+            });
         if let Some((label, tip)) = host.key_missing.clone() {
             badges = badges.child(
                 div()
@@ -4516,13 +4806,18 @@ fn host_row_element(
                 let _ = connect.update(cx, |view, cx| view.connect_saved_host(id, cx));
             });
 
-    components::list_row_frame(state, metrics)
+    let frame = if card {
+        card_frame(state, selected, metrics)
+    } else {
+        components::list_row_frame(state, metrics)
+            // A picked row is a soft tint: picked rows sit next to each other, and an
+            // outline on each of them would stack into a grid of borders.
+            .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
+    };
+    let frame = frame
         .h(row_height)
         .id(SharedString::from(format!("hosts.row.id.{number}")))
         .debug_selector(move || format!("{prefix}.{number}"))
-        // A picked row is a soft tint: picked rows sit next to each other, and an
-        // outline on each of them would stack into a grid of borders.
-        .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
         // A single press points at the row; a double press opens it; a right press
         // offers every action on the record.
         .on_click(move |event, _window, cx| {
@@ -4538,16 +4833,57 @@ fn host_row_element(
                 cx.stop_propagation();
                 let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
             },
-        )
+        );
+    let text = row_text(
+        host.name.clone(),
+        host.target.clone(),
+        true,
+        beside,
+        query,
+        metrics,
+    );
+    let tools = row_tools_slot(
+        tools,
+        cursor,
+        host.enter
+            .then(|| enter_keycap(format!("hosts.enter.{number}"), metrics, ux)),
+    );
+    let shown = cursor || host.enter;
+    let star = favorite_star(
+        host.favorite,
+        cursor,
+        format!("hosts.favorite.{number}"),
+        id,
+        weak,
+        metrics,
+    );
+    let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics);
+    if card {
+        return frame
+            .child(card_head(leading, text, more, metrics))
+            .child(card_foot(
+                card_facts(
+                    number,
+                    "hosts",
+                    Some(SharedString::new_static(SSH_LABEL)),
+                    host.group.clone(),
+                    last,
+                    host.open,
+                    query,
+                    metrics,
+                    ux,
+                ),
+                tools,
+                star,
+                connect_button,
+                shown,
+                card_cover(state, selected),
+                metrics,
+            ));
+    }
+    frame
         .child(leading)
-        .child(row_text(
-            host.name.clone(),
-            host.target.clone(),
-            true,
-            beside,
-            query,
-            metrics,
-        ))
+        .child(text)
         .child(row_facts_and_actions(
             row_meta(
                 number,
@@ -4560,30 +4896,13 @@ fn host_row_element(
                 metrics,
                 ux,
             ),
-            row_tools_slot(
-                tools,
-                cursor,
-                host.enter
-                    .then(|| enter_keycap(format!("hosts.enter.{number}"), metrics, ux)),
-            ),
+            tools,
             connect_button,
-            cursor || host.enter,
+            shown,
             metrics,
         ))
-        .child(favorite_star(
-            host.favorite,
-            cursor,
-            format!("hosts.favorite.{number}"),
-            id,
-            weak,
-            metrics,
-        ))
-        .child(record_more_button(
-            format!("hosts.more.{number}"),
-            id,
-            weak,
-            metrics,
-        ))
+        .child(star)
+        .child(more)
 }
 
 /// One saved connection of another protocol inside the list.
@@ -4593,11 +4912,13 @@ fn host_row_element(
 /// one main action, said with the same labelled button a host row ends with, and it
 /// starts the record's own protocol instead of opening a form; there is no checkbox,
 /// because a batch or group move only takes SSH hosts.
+#[allow(clippy::too_many_arguments)]
 fn connection_row_element(
     connection: &ConnectionRowView,
     weak: &WeakEntity<ShelluneView>,
     row_height: Pixels,
     query: &str,
+    card: bool,
     metrics: Metrics,
     strings: &'static Strings,
     ux: &'static UxStrings,
@@ -4632,6 +4953,12 @@ fn connection_row_element(
             .items_center()
             .gap(metrics.scale(spacing::HALF))
             .min_w_0()
+            .when(card && connection.favorite, |badges| {
+                badges.child(favorite_mark(
+                    format!("hosts.connection.favorite-mark.{number}"),
+                    metrics,
+                ))
+            })
             .child(proto_tag);
         if let Some((label, tip)) = connection.vault_missing.clone() {
             badges = badges.child(
@@ -4700,7 +5027,12 @@ fn connection_row_element(
                 cx.stop_propagation();
                 let _ = connect.update(cx, |view, cx| view.connect_saved_connection(id, cx));
             });
-    components::list_row_frame(state, metrics)
+    let frame = if card {
+        card_frame(state, false, metrics)
+    } else {
+        components::list_row_frame(state, metrics)
+    };
+    let frame = frame
         .h(row_height)
         .id(SharedString::from(format!("hosts.connection.id.{number}")))
         .debug_selector(move || format!("hosts.connection.{number}"))
@@ -4719,33 +5051,78 @@ fn connection_row_element(
                 cx.stop_propagation();
                 let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
             },
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "hosts.connection.leading.{number}"
-                )))
-                .flex_none()
-                .when(connection.selecting, |slot| {
-                    slot.opacity(0.45)
-                        .tooltip(components::tooltip(ux.hosts_selection_ssh_only))
-                })
-                .child(super::host_avatar(
-                    connection.name.as_ref(),
-                    connection.monogram.as_ref(),
-                    None,
-                    false,
-                    metrics,
-                )),
-        )
-        .child(row_text(
-            connection.name.clone(),
-            connection.target.clone(),
-            true,
-            Some(protocol),
-            query,
+        );
+    let leading = div()
+        .id(SharedString::from(format!(
+            "hosts.connection.leading.{number}"
+        )))
+        .flex_none()
+        .when(connection.selecting, |slot| {
+            slot.opacity(0.45)
+                .tooltip(components::tooltip(ux.hosts_selection_ssh_only))
+        })
+        .child(super::host_avatar(
+            connection.name.as_ref(),
+            connection.monogram.as_ref(),
+            None,
+            false,
             metrics,
-        ))
+        ));
+    let text = row_text(
+        connection.name.clone(),
+        connection.target.clone(),
+        true,
+        Some(protocol),
+        query,
+        metrics,
+    );
+    let last = connection
+        .last
+        .clone()
+        .map(|last| (last, connection.last_exact.clone().unwrap_or_default()));
+    let tools = row_tools_slot(
+        tools,
+        cursor,
+        connection
+            .enter
+            .then(|| enter_keycap(format!("hosts.connection.enter.{number}"), metrics, ux)),
+    );
+    let shown = cursor || connection.enter;
+    let star = favorite_star(
+        connection.favorite,
+        cursor,
+        format!("hosts.connection.favorite.{number}"),
+        id,
+        weak,
+        metrics,
+    );
+    let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics);
+    if card {
+        return frame
+            .child(card_head(leading, text, more, metrics))
+            .child(card_foot(
+                card_facts(
+                    number,
+                    "hosts.connection",
+                    None,
+                    connection.group.clone(),
+                    last,
+                    connection.open,
+                    query,
+                    metrics,
+                    ux,
+                ),
+                tools,
+                star,
+                connect_button,
+                shown,
+                card_cover(state, false),
+                metrics,
+            ));
+    }
+    frame
+        .child(leading)
+        .child(text)
         // A running session of this record says so, exactly as a host row does (R2).
         .child(row_facts_and_actions(
             row_meta(
@@ -4753,40 +5130,225 @@ fn connection_row_element(
                 "hosts.connection",
                 connection.show_meta,
                 connection.group.clone(),
-                connection
-                    .last
-                    .clone()
-                    .map(|last| (last, connection.last_exact.clone().unwrap_or_default())),
+                last,
                 connection.open,
                 query,
                 metrics,
                 ux,
             ),
-            row_tools_slot(
-                tools,
-                cursor,
-                connection
-                    .enter
-                    .then(|| enter_keycap(format!("hosts.connection.enter.{number}"), metrics, ux)),
-            ),
+            tools,
             connect_button,
-            cursor || connection.enter,
+            shown,
             metrics,
         ))
-        .child(favorite_star(
-            connection.favorite,
-            cursor,
-            format!("hosts.connection.favorite.{number}"),
-            id,
-            weak,
-            metrics,
+        .child(star)
+        .child(more)
+}
+
+/// The frame of one record's card: a white sheet in the light, the panel layer in the
+/// dark, with the keyboard's card outlined in the accent and a picked card tinted.
+fn card_frame(state: ControlState, picked: bool, metrics: Metrics) -> Div {
+    let chosen = state != ControlState::Resting;
+    let fill = if picked {
+        theme::swatch(palette::ACCENT_TINT)
+    } else if chosen {
+        theme::swatch_over(palette::SURFACE_SELECTED, palette::CARD)
+    } else {
+        theme::swatch(palette::CARD)
+    };
+    let edge = if chosen {
+        palette::ACCENT
+    } else {
+        palette::BORDER
+    };
+    div()
+        .group(components::ROW_GROUP)
+        .relative()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .flex_1()
+        .min_w_0()
+        .p(metrics.scale(spacing::SNUG))
+        .rounded(px(radius::LARGE))
+        .bg(fill)
+        .border_1()
+        .border_color(theme::swatch(edge))
+        .cursor_pointer()
+        .when(!picked && !chosen, |card| {
+            card.hover(|style| {
+                style
+                    .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CARD))
+                    .border_color(theme::swatch(palette::BORDER_STRONG))
+            })
+        })
+}
+
+/// What a card's actions are laid on while they cover its facts: the card's own fill
+/// in the state that shows them, so they read as part of the card.
+fn card_cover(state: ControlState, picked: bool) -> gpui::Rgba {
+    if picked {
+        theme::swatch(palette::ACCENT_TINT)
+    } else if state == ControlState::Resting {
+        theme::swatch_over(palette::SURFACE_HOVER, palette::CARD)
+    } else {
+        theme::swatch_over(palette::SURFACE_SELECTED, palette::CARD)
+    }
+}
+
+/// The protocol a host card names at its foot. It is a protocol's name, the same in
+/// every language.
+const SSH_LABEL: &str = "SSH";
+
+/// The small filled star beside a favourite card's name. It only says so; the star
+/// that changes it is among the card's actions, so the mark never takes the room the
+/// address needs.
+fn favorite_mark(selector: String, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .debug_selector(move || selector.clone())
+        .child(icons::icon(
+            Icon::StarFilled,
+            metrics.small_icon_size(),
+            theme::swatch(palette::ACCENT),
         ))
-        .child(record_more_button(
-            format!("hosts.connection.more.{number}"),
-            id,
-            weak,
-            metrics,
-        ))
+}
+
+/// The head of a card: the tile, the name and address, and the menu.
+fn card_head(leading: impl IntoElement, text: Div, more: Stateful<Div>, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(metrics.scale(spacing::SNUG))
+        .w_full()
+        .min_w_0()
+        .child(leading)
+        .child(text)
+        .child(div().flex().flex_none().items_center().child(more))
+}
+
+/// The foot of a card: its facts at rest, and the tools and Connect laid over them
+/// under the pointer or on the keyboard's card. The facts keep the whole line while
+/// they are shown, so a short card never truncates them for buttons nobody sees.
+fn card_foot(
+    facts: Div,
+    tools: Div,
+    star: Stateful<Div>,
+    connect: Stateful<Div>,
+    shown: bool,
+    cover: gpui::Rgba,
+    metrics: Metrics,
+) -> Div {
+    let actions = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(metrics.scale(spacing::TIGHT))
+        .pl(metrics.scale(spacing::TIGHT))
+        .bg(cover)
+        .when(!shown, |actions| {
+            actions
+                .opacity(0.0)
+                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
+        })
+        .child(tools)
+        .child(star)
+        .child(connect);
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .h(metrics.compact_control_height())
+        .child(facts)
+        .child(actions)
+}
+
+/// The quiet facts at a card's foot: the live-session dot, the group and when it was
+/// last reached. They carry the same selectors as a row's, so the record reads the
+/// same to a test in either layout.
+#[allow(clippy::too_many_arguments)]
+fn card_facts(
+    number: usize,
+    prefix: &'static str,
+    protocol: Option<SharedString>,
+    group: Option<SharedString>,
+    last: Option<(SharedString, SharedString)>,
+    open: bool,
+    query: &str,
+    metrics: Metrics,
+    ux: &'static UxStrings,
+) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .gap(metrics.scale(spacing::TIGHT))
+        .min_w_0()
+        .overflow_hidden()
+        .when(open, |facts| {
+            facts.child(
+                div()
+                    .id(SharedString::from(format!("{prefix}.state.{number}")))
+                    .debug_selector(move || format!("{prefix}.state.{number}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::POSITIVE))
+                    .tooltip(components::tooltip(ux.hosts_status_connected))
+                    .child(components::status_dot(Tone::Positive, metrics)),
+            )
+        })
+        .children(protocol.map(|protocol| {
+            div()
+                .flex_none()
+                .text_size(metrics.caption_size())
+                .font_weight(metrics.medium_weight())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(components::line_text(protocol))
+        }))
+        .children(group.map(|group| {
+            let marks = if query.is_empty() {
+                Vec::new()
+            } else {
+                crate::app::palette::highlights(group.as_ref(), query)
+            };
+            let pill = if marks.is_empty() {
+                components::tag(group, metrics)
+            } else {
+                highlighted_tag(group, marks, metrics)
+            };
+            pill.flex_shrink()
+                .min_w_0()
+                .debug_selector(move || format!("{prefix}.tag.{number}"))
+        }))
+        .children(last.map(|(last, exact)| {
+            div()
+                .id(SharedString::from(format!("{prefix}.last.{number}")))
+                .debug_selector(move || format!("{prefix}.last.{number}"))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .tooltip(components::tooltip(exact))
+                .child(icons::icon(
+                    Icon::Clock,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_PLACEHOLDER),
+                ))
+                .child(components::line_text(last))
+        }))
 }
 
 /// The keycap a row shows while Enter in the search opens it, named by its tooltip.
@@ -4912,5 +5474,40 @@ pub(crate) mod home_highlights {
                 .find(|(is_tag, candidate, _)| *is_tag && candidate == text)
                 .map(|(_, _, ranges)| ranges.clone())
         })
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::{GridLine, lay_out_lines};
+
+    #[test]
+    fn records_fill_lines_of_the_column_count_and_a_short_last_line_ends_the_grid() {
+        assert_eq!(
+            lay_out_lines([false; 7].into_iter(), 3),
+            vec![
+                GridLine::Cards(0, 3),
+                GridLine::Cards(3, 6),
+                GridLine::Cards(6, 7)
+            ]
+        );
+        assert_eq!(lay_out_lines([false; 0].into_iter(), 3), Vec::new());
+        // A column count of zero is read as one, never as a line with no room.
+        assert_eq!(
+            lay_out_lines([false; 2].into_iter(), 0),
+            vec![GridLine::Cards(0, 1), GridLine::Cards(1, 2)]
+        );
+    }
+
+    #[test]
+    fn the_connect_to_row_keeps_a_line_of_its_own_above_the_cards() {
+        assert_eq!(
+            lay_out_lines([true, false, false, false].into_iter(), 2),
+            vec![
+                GridLine::Direct(0),
+                GridLine::Cards(1, 3),
+                GridLine::Cards(3, 4)
+            ]
+        );
     }
 }

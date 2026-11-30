@@ -27337,9 +27337,11 @@ async fn scrolling_five_thousand_hosts_brings_another_row_in_and_still_connects_
     let (view, cx) = hosts_view(cx, store);
 
     cx.update(|_window, app| {
+        // Row 4000 is its own item in the list and its line's item in the card grid.
+        let item = view.read(app).hosts_scroll_index(4_000);
         view.read(app)
             .hosts_scroll()
-            .scroll_to_item(4_000, gpui::ScrollStrategy::Top);
+            .scroll_to_item(item, gpui::ScrollStrategy::Top);
         // The list applies a scroll request on its next layout, so the frame has to be
         // asked for rather than assumed.
         view.update(app, |_view, cx| cx.notify());
@@ -30446,14 +30448,16 @@ async fn the_connect_button_of_a_saved_serial_row_opens_its_own_device(cx: &mut 
 /// because a press that drifted onto a button would test the button instead.
 fn double_click_connection_row(cx: &mut VisualTestContext) {
     let row = bounds_of(cx, "hosts.connection.0");
-    let name_area = point(row.origin.x + px(90.0), row.center().y);
+    // The name's line: half a row down a list row, and in a card's head, above the
+    // foot its controls sit in.
+    let name_area = point(row.origin.x + px(90.0), row.origin.y + px(24.0));
     assert!(
         name_area.x > row.origin.x && name_area.x < row.origin.x + row.size.width,
         "the press is inside the row: {name_area:?} in {row:?}"
     );
     let edit = bounds_of(cx, "hosts.connection.edit.0");
     assert!(
-        name_area.x < edit.origin.x,
+        name_area.x < edit.origin.x || name_area.y < edit.origin.y,
         "the press is on the row's name and target, not on a control: {name_area:?} is left of {edit:?}"
     );
     cx.simulate_event(gpui::MouseDownEvent {
@@ -36683,6 +36687,104 @@ async fn serial_connection_dialog_tab_follows_the_drawn_order(cx: &mut TestAppCo
     assert_connection_tab_follows_drawn_order(&view, cx, "connection.protocol.serial");
 }
 
+/// The hosts are cards by default: they stand side by side in lines, the arrows move a
+/// card across and a line down, and the layout switch lays them out as rows again and
+/// remembers that choice.
+#[gpui::test]
+async fn the_hosts_are_cards_in_lines_the_arrows_walk_and_the_switch_turns_them_into_rows(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("hosts-card-grid");
+    seed(
+        &dir.store(),
+        (0..7)
+            .map(|index| {
+                stored_host(
+                    &format!("host{index}"),
+                    &format!("10.0.0.{index}"),
+                    22,
+                    "deploy",
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let columns = cx
+        .update(|_window, app| view.read(app).hosts_grid_columns())
+        .expect("the hosts are cards by default");
+    assert!(
+        (2..7).contains(&columns),
+        "the design window holds a few cards a line: {columns}"
+    );
+
+    // Side by side in a line, and the next line starts under the first card.
+    let first = bounds_of(cx, "hosts.row.0");
+    let second = bounds_of(cx, "hosts.row.1");
+    let below_selector: &'static str = format!("hosts.row.{columns}").leak();
+    let below = bounds_of(cx, below_selector);
+    assert!(
+        (first.top() - second.top()).abs() < px(0.5) && second.left() > first.right(),
+        "two cards share a line: {first:?} then {second:?}"
+    );
+    assert!(
+        below.top() > first.bottom() && (below.left() - first.left()).abs() < px(0.5),
+        "the next line starts under the first card: {below:?} under {first:?}"
+    );
+
+    // The arrows walk the grid: across by a card, down by a line.
+    let ids: Vec<HostId> = cx.update(|_window, app| {
+        view.read(app)
+            .book()
+            .hosts()
+            .iter()
+            .map(|host| host.id())
+            .collect()
+    });
+    let cursor =
+        |cx: &mut VisualTestContext| cx.update(|_window, app| view.read(app).hosts_cursor());
+    click(cx, "hosts.search");
+    for (key, expected, what) in [
+        ("down", 0, "the first Down lands on the first card"),
+        ("right", 1, "Right moves one card across"),
+        ("down", 1 + columns, "Down moves one line down"),
+        ("left", columns, "Left moves one card back"),
+        ("up", 0, "Up moves one line up"),
+    ] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), Some(ids[expected]), "{what}");
+    }
+
+    // The switch lays the same records out as rows, and the choice is kept.
+    click(cx, "hosts.layout");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).hosts_grid_columns()),
+        None,
+        "the switch turns the cards into rows"
+    );
+    let first = bounds_of(cx, "hosts.row.0");
+    let second = bounds_of(cx, "hosts.row.1");
+    assert!(
+        second.top() >= first.bottom() - px(0.5),
+        "rows stand one under the other: {first:?} then {second:?}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).current_preferences_for_test().host_layout),
+        Some("list".to_owned()),
+        "the rows are remembered"
+    );
+    click(cx, "hosts.layout");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).current_preferences_for_test().host_layout),
+        None,
+        "cards are the default, so choosing them again writes nothing"
+    );
+}
+
 #[gpui::test]
 async fn hosts_arrow_keys_and_context_menu_navigate_duplicate_and_dismiss_with_escape(
     cx: &mut TestAppContext,
@@ -37770,6 +37872,14 @@ async fn the_row_facts_stand_in_columns_whether_or_not_a_row_has_them(cx: &mut T
         .expect("the desktop is inserted");
     dir.store().save(&book).expect("the book saves");
     let (view, cx) = hosts_view_with_trust(cx, &dir);
+    // The columns are the dense rows' own layout; the cards lay their facts out in
+    // each card instead.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_host_layout(crate::app::view::home::HostLayout::List, cx);
+        });
+    });
+    cx.run_until_parked();
 
     let check = |cx: &mut VisualTestContext, what: &str| {
         // Saved order: alpha (tag, time), beta (tag), gamma (time), delta (neither).
@@ -42999,6 +43109,34 @@ async fn the_tabs_are_pills_in_the_middle_of_the_head(cx: &mut TestAppContext) {
         "a session tab stands on the same line as the hosts tab: {tab:?} beside {home:?}"
     );
     assert!(tab.left() >= home.right(), "{tab:?} after {home:?}");
+}
+
+/// The current tab carries a short accent line along its foot, inside its own edges, and
+/// the line follows the current tab when another one is chosen.
+#[gpui::test]
+async fn the_current_tab_wears_the_accent_line_under_its_title(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let home = bounds_of(cx, "nav.hosts");
+    let line = bounds_of(cx, "tab.current.indicator");
+    assert!(
+        line.left() > home.left()
+            && line.right() < home.right()
+            && (line.bottom() - home.bottom()).abs() <= px(1.5),
+        "the hosts tab is current and the line runs along its foot: {line:?} in {home:?}"
+    );
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(cx);
+    let tab = bounds_of(cx, "session.tab.0");
+    let line = bounds_of(cx, "tab.current.indicator");
+    assert!(
+        line.left() > tab.left() && line.right() < tab.right(),
+        "the new session tab is current and wears the line: {line:?} in {tab:?}"
+    );
 }
 
 /// The window opens on the floor of the palette the saved theme gives (R7).

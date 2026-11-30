@@ -3578,6 +3578,10 @@ pub struct UxStrings {
     pub home_more_quick: &'static str,
     /// The line under the quick-connect tile.
     pub home_more_quick_hint: &'static str,
+    /// The toolbar switch that lays the hosts out as cards.
+    pub home_layout_grid: &'static str,
+    /// The toolbar switch that lays the hosts out as dense rows.
+    pub home_layout_list: &'static str,
     /// The home page's menu of local terminals
     pub home_local_button: &'static str,
     /// Heading of the serial connections in that menu
@@ -4298,6 +4302,8 @@ impl UxStrings {
             self.home_more_restore_hint,
             self.home_more_quick,
             self.home_more_quick_hint,
+            self.home_layout_grid,
+            self.home_layout_list,
             self.home_local_button,
             self.home_serial_section,
             self.home_serial_new,
@@ -4894,6 +4900,8 @@ included",
     home_more_restore_hint: "Hosts, keys and settings from a backup file",
     home_more_quick: "Quick connect",
     home_more_quick_hint: "Type user@host in the search and press Enter",
+    home_layout_grid: "Show as cards",
+    home_layout_list: "Show as list",
     home_local_button: "Local terminal",
     home_serial_section: "Serial",
     home_serial_new: "New serial connection",
@@ -5485,6 +5493,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_more_restore_hint: "从备份文件恢复主机、密钥和设置",
     home_more_quick: "快速连接",
     home_more_quick_hint: "在搜索框输入 user@host 后按回车",
+    home_layout_grid: "卡片视图",
+    home_layout_list: "列表视图",
     home_local_button: "本地终端",
     home_serial_section: "串口",
     home_serial_new: "新建串口连接",

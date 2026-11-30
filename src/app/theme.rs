@@ -151,7 +151,7 @@ impl std::fmt::LowerHex for Token {
     }
 }
 
-/// The dark palette: near-black graphite with one clear periwinkle accent.
+/// The dark palette: near-black graphite with one fresh azure accent.
 ///
 /// The surfaces are a neutral graphite ramp - canvas, panel, raised, dialog - a step
 /// deeper than a grey slate, so text and the accent stand out and the layers still read
@@ -193,12 +193,12 @@ pub mod dark {
     /// The hint inside an empty field: a step below muted, so a hint is never read as
     /// a value that was typed.
     pub const TEXT_PLACEHOLDER: u32 = 0x777c85;
-    pub const ACCENT: u32 = 0x92b4ff;
-    pub const ACCENT_HOVER: u32 = 0xa0bcff;
-    pub const ACCENT_PRESSED: u32 = 0x84a8fb;
+    pub const ACCENT: u32 = 0x7aa7ff;
+    pub const ACCENT_HOVER: u32 = 0x8fb5ff;
+    pub const ACCENT_PRESSED: u32 = 0x6a9af5;
     pub const ON_ACCENT: u32 = 0x0b0d12;
     /// The accent 20% over the panel.
-    pub const ACCENT_TINT: u32 = 0x2b344a;
+    pub const ACCENT_TINT: u32 = 0x2a354a;
     pub const ACCENT_ON_TINT: u32 = 0xc7d9ff;
     pub const POSITIVE: u32 = 0x6fd3a0;
     pub const WARNING: u32 = 0xe6bb69;
@@ -217,15 +217,15 @@ pub mod dark {
     pub const TRACK_ON: u32 = 0x3f73e0;
     pub const TRACK_ON_HOVER: u32 = 0x4b7fea;
     pub const KNOB: u32 = 0xf2f4f8;
-    pub const FOCUS_RING: u32 = 0xa0bcff;
+    pub const FOCUS_RING: u32 = 0x8fb5ff;
     pub const DISABLED_SURFACE: u32 = 0x1b1d23;
     pub const DISABLED_TEXT: u32 = 0x878c95;
     pub const LOADING_TRACK: u32 = 0x2a2d35;
-    pub const LOADING_FILL: u32 = 0x92b4ff;
+    pub const LOADING_FILL: u32 = 0x7aa7ff;
     pub const SCRIM: u32 = 0x000000;
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 32% over the terminal's background.
-    pub const SELECTION: u32 = 0x38445f;
+    pub const SELECTION: u32 = 0x31405f;
     /// The ink of a host tile's letters or system mark, one hue every 30 degrees,
     /// built in OKLCH at one lightness and a low chroma (L 0.80, C 0.085). The tile
     /// itself stays neutral; only the mark carries the hue, so a list is told apart
@@ -237,7 +237,7 @@ pub mod dark {
     pub const TAB_ACCENTS: [u32; 6] = [0x9cbcd8, 0xb9aecb, 0x8fc6cf, 0xaec79a, 0xd3bc9c, 0xd4a8ae];
 }
 
-/// The light palette: bright cool-neutral paper with graphite text and a vivid blue accent.
+/// The light palette: bright cool-neutral paper with graphite text and a clear azure accent.
 ///
 /// The floor is near-white paper, the panels one step quieter cool grey and anything that
 /// floats is crisp white; the interaction fills are black veils (hover 4%, selected 6%,
@@ -245,8 +245,8 @@ pub mod dark {
 /// panel (border 8%, strong border 14%).
 pub mod light {
     pub const CANVAS: u32 = 0xfdfdfe;
-    pub const CHROME: u32 = 0xeff1f4;
-    pub const SURFACE: u32 = 0xeff1f4;
+    pub const CHROME: u32 = 0xf3f4f6;
+    pub const SURFACE: u32 = 0xf3f4f6;
     /// Cards and resting controls are white sheets on light paper, not grey slabs.
     pub const CARD: u32 = 0xffffff;
     pub const RAISED: u32 = 0xffffff;
@@ -254,21 +254,21 @@ pub mod light {
     pub const SURFACE_HOVER: (u32, u8) = (0x000000, 4);
     pub const SURFACE_SELECTED: (u32, u8) = (0x000000, 6);
     pub const SURFACE_PRESSED: (u32, u8) = (0x000000, 8);
-    pub const BORDER: u32 = 0xdcdee0;
-    pub const BORDER_STRONG: u32 = 0xcecfd2;
-    pub const SEGMENT_TRACK: u32 = 0xe5e7eb;
+    pub const BORDER: u32 = 0xe0e0e2;
+    pub const BORDER_STRONG: u32 = 0xd1d2d4;
+    pub const SEGMENT_TRACK: u32 = 0xe7e8eb;
     pub const SEGMENT_THUMB: u32 = 0xffffff;
     pub const TEXT_PRIMARY: u32 = 0x14171c;
     pub const TEXT_SECONDARY: u32 = 0x3d424b;
     pub const TEXT_MUTED: u32 = 0x5c606a;
     pub const TEXT_PLACEHOLDER: u32 = 0x81868f;
-    pub const ACCENT: u32 = 0x2a55d2;
-    pub const ACCENT_HOVER: u32 = 0x2851c9;
-    pub const ACCENT_PRESSED: u32 = 0x2045ad;
+    pub const ACCENT: u32 = 0x1e5ad9;
+    pub const ACCENT_HOVER: u32 = 0x1a51c8;
+    pub const ACCENT_PRESSED: u32 = 0x1747b0;
     pub const ON_ACCENT: u32 = 0xffffff;
     /// The accent 12% over white.
-    pub const ACCENT_TINT: u32 = 0xe8eefc;
-    pub const ACCENT_ON_TINT: u32 = 0x1f49ad;
+    pub const ACCENT_TINT: u32 = 0xe4ebfa;
+    pub const ACCENT_ON_TINT: u32 = 0x1747b0;
     pub const POSITIVE: u32 = 0x136c41;
     pub const WARNING: u32 = 0x7f5200;
     pub const DANGER: u32 = 0xb42a34;
@@ -283,18 +283,18 @@ pub mod light {
     pub const ON_DANGER: u32 = 0xffffff;
     pub const TRACK_OFF: u32 = 0x848a93;
     pub const TRACK_OFF_HOVER: u32 = 0x757b84;
-    pub const TRACK_ON: u32 = 0x2a55d2;
-    pub const TRACK_ON_HOVER: u32 = 0x2851c9;
+    pub const TRACK_ON: u32 = 0x1e5ad9;
+    pub const TRACK_ON_HOVER: u32 = 0x1a51c8;
     pub const KNOB: u32 = 0xffffff;
-    pub const FOCUS_RING: u32 = 0x2851c9;
+    pub const FOCUS_RING: u32 = 0x1a51c8;
     pub const DISABLED_SURFACE: u32 = 0xeceef1;
     pub const DISABLED_TEXT: u32 = 0x747982;
     pub const LOADING_TRACK: u32 = 0xe1e4e9;
-    pub const LOADING_FILL: u32 = 0x2a55d2;
+    pub const LOADING_FILL: u32 = 0x1e5ad9;
     pub const SCRIM: u32 = 0x111318;
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 22% over the light terminal's background.
-    pub const SELECTION: u32 = 0xcfd8f4;
+    pub const SELECTION: u32 = 0xccd9f6;
     /// The same twelve hues as the dark inks, deep enough for light paper
     /// (L 0.47, C 0.11).
     pub const HOST_INKS: [u32; 12] = [
@@ -315,7 +315,7 @@ pub mod light {
     pub const TERMINAL: &[(u32, u32)] = &[
         (0xdde0e5, 0x272b34), // foreground
         (0x0e1014, 0xfdfdfe), // background
-        (0x8eb8fe, 0x2a55d2), // cursor
+        (0x8eb8fe, 0x1e5ad9), // cursor
         (0x353941, 0x393d46), // black
         (0xf89892, 0xba3538), // red
         (0x6bc987, 0x137d41), // green
@@ -1571,7 +1571,7 @@ impl Metrics {
 
     /// The narrowest a tab of the strip becomes before the strip scrolls instead (R2).
     pub fn tab_min_width(self) -> Pixels {
-        self.scale(120.0)
+        self.scale(104.0)
     }
 
     /// The narrowest the one tab a compact top row shows becomes (R2, R9).

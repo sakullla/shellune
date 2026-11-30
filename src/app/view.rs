@@ -637,6 +637,8 @@ pub struct ShelluneView {
     /// Whether the user folded the home sidebar (`Some(true)`) or opened it
     /// (`Some(false)`); until they choose, the window's width decides.
     home_sidebar_fold: Option<bool>,
+    /// How the hosts page lays out its records: cards or dense rows.
+    host_layout: home::HostLayout,
     store: HostStore,
     /// What that file really held the last time it was read or written.
     book: HostBook,
@@ -3107,6 +3109,7 @@ impl ShelluneView {
             home_more_anchor: std::rc::Rc::default(),
             home_menu: None,
             home_sidebar_fold: None,
+            host_layout: home::HostLayout::Grid,
             store,
             book: HostBook::new(),
             hosts: HostsPanel::new(),
@@ -3491,6 +3494,11 @@ impl ShelluneView {
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);
         }
+        match saved.host_layout.as_deref() {
+            Some("list") => self.host_layout = home::HostLayout::List,
+            Some("grid") => self.host_layout = home::HostLayout::Grid,
+            _ => {}
+        }
         if let Some(size) = saved
             .terminal_font_size
             .filter(|size| size.is_finite() && (6.0..=72.0).contains(size))
@@ -3563,6 +3571,8 @@ impl ShelluneView {
                 .to_owned(),
             ),
             sidebar_collapsed: self.home_sidebar_fold,
+            // Cards are the default, so only the dense rows are written down.
+            host_layout: (self.host_layout == home::HostLayout::List).then(|| "list".to_owned()),
             terminal_font_size: Some(self.workspace.local_font_size()),
             terminal_scheme: Some(
                 match self.terminal_scheme {
@@ -4116,8 +4126,9 @@ impl ShelluneView {
         };
         let (row_index, target_id) = rows[target_pos];
         self.hosts_cursor = Some(target_id);
+        let item = self.hosts_scroll_index(row_index);
         self.hosts_scroll
-            .scroll_to_item(row_index, gpui::ScrollStrategy::Top);
+            .scroll_to_item(item, gpui::ScrollStrategy::Top);
         cx.notify();
         true
     }
@@ -4137,8 +4148,9 @@ impl ShelluneView {
             && let Some(&(row_index, first_id)) = rows.first()
         {
             self.hosts_cursor = Some(first_id);
+            let item = self.hosts_scroll_index(row_index);
             self.hosts_scroll
-                .scroll_to_item(row_index, gpui::ScrollStrategy::Top);
+                .scroll_to_item(item, gpui::ScrollStrategy::Top);
         }
         let handle = self.destination_focus(self.workspace.destination()).clone();
         self.focus_return = None;
@@ -4364,8 +4376,12 @@ impl ShelluneView {
             return false;
         }
         match event.keystroke.key.to_ascii_lowercase().as_str() {
-            "down" => self.step_hosts_cursor(1, cx),
-            "up" => self.step_hosts_cursor(-1, cx),
+            // In the card grid Up and Down move a line and Left and Right a card; in the
+            // list Up and Down move a row and the side arrows stay unclaimed.
+            "down" => self.step_hosts_cursor(self.hosts_vertical_step(), cx),
+            "up" => self.step_hosts_cursor(-self.hosts_vertical_step(), cx),
+            "right" if self.hosts_grid_columns().is_some() => self.step_hosts_cursor(1, cx),
+            "left" if self.hosts_grid_columns().is_some() => self.step_hosts_cursor(-1, cx),
             // "/" types itself into the search; from the page it goes there first.
             "/" if page_focused => {
                 self.focus_hosts_search(window, cx);
@@ -25113,6 +25129,20 @@ fn browser_tab(
             .elevation(theme::Elevation::Raised)
             .font_weight(metrics.medium_weight())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
+            // A short accent line under the words: the current tab is found by its
+            // colour as well as its lift, in both palettes and on any page under it.
+            // It is laid over the tab, so it moves none of the tab's contents.
+            .child(
+                div()
+                    .absolute()
+                    .left(metrics.scale(spacing::SNUG))
+                    .right(metrics.scale(spacing::SNUG))
+                    .bottom(px(0.0))
+                    .h(px(spacing::HALF))
+                    .rounded_full()
+                    .bg(theme::swatch(palette::ACCENT))
+                    .debug_selector(|| "tab.current.indicator".to_owned()),
+            )
     } else {
         tab.border_color(gpui::transparent_black())
             .text_color(theme::swatch(palette::TEXT_SECONDARY))

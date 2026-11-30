@@ -140,13 +140,17 @@ pub enum Icon {
     Fit,
     /// Corners pointing inward: leave full screen.
     FullscreenExit,
+    /// Four rounded squares: hosts laid out as cards.
+    Grid,
+    /// Three bars: hosts laid out as dense rows.
+    Rows,
     /// A camera: take a screenshot.
     Camera,
 }
 
 impl Icon {
     /// Every icon, for the asset listing and the tests.
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 64] = [
         Self::Terminal,
         Self::Server,
         Self::Layers,
@@ -209,6 +213,8 @@ impl Icon {
         Self::Fit,
         Self::FullscreenExit,
         Self::Camera,
+        Self::Grid,
+        Self::Rows,
     ];
 
     /// The asset path GPUI asks the source for.
@@ -276,6 +282,8 @@ impl Icon {
             Self::Fit => "icons/fit.svg",
             Self::FullscreenExit => "icons/fullscreen-exit.svg",
             Self::Camera => "icons/camera.svg",
+            Self::Grid => "icons/grid.svg",
+            Self::Rows => "icons/rows.svg",
         }
     }
 
@@ -407,6 +415,12 @@ impl Icon {
             }
             Self::Follow => {
                 r#"<circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2"/><path d="M12 2.5v3"/><path d="M12 18.5v3"/><path d="M2.5 12h3"/><path d="M18.5 12h3"/>"#
+            }
+            Self::Grid => {
+                r#"<rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/>"#
+            }
+            Self::Rows => {
+                r#"<rect x="4" y="4.5" width="16" height="4" rx="1.4"/><rect x="4" y="10" width="16" height="4" rx="1.4"/><rect x="4" y="15.5" width="16" height="4" rx="1.4"/>"#
             }
             Self::Clock => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#,
             Self::Filter => r#"<path d="M4 5.5h16l-6.2 7.3V18l-3.6 1.8v-7z"/>"#,

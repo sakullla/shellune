@@ -133,6 +133,15 @@ const BLOCK_OUTPUT_MAX_HEIGHT: f32 = 96.0;
 /// The gap between the scroll position thumb and the grid's right edge.
 const SCROLL_THUMB_INSET: f32 = 2.0;
 
+/// The margin between the terminal's frame and its grid, in logical pixels before
+/// zoom: wider at the start of a line than at its end, where the scrollback thumb
+/// lives, and a little more above the first row than below the last. The frame draws
+/// it and the overlay layout measures with it, so the two never disagree.
+const GRID_MARGIN_LEFT: f32 = spacing::BASE;
+const GRID_MARGIN_RIGHT: f32 = spacing::TIGHT;
+const GRID_MARGIN_TOP: f32 = spacing::SNUG;
+const GRID_MARGIN_BOTTOM: f32 = spacing::TIGHT;
+
 /// The width of the scroll position thumb.
 const SCROLL_THUMB_WIDTH: f32 = 4.0;
 
@@ -8548,8 +8557,8 @@ impl TerminalPane {
     /// can leave a fraction of a row unused; the character grid is the first-frame
     /// fallback only.
     fn overlay_frame_size(&self, metrics: Metrics) -> (f32, f32) {
-        let horizontal = f32::from(metrics.scale(spacing::SNUG + spacing::HAIRLINE));
-        let vertical = f32::from(metrics.scale(spacing::TIGHT * 2.0));
+        let horizontal = f32::from(metrics.scale(GRID_MARGIN_LEFT + GRID_MARGIN_RIGHT));
+        let vertical = f32::from(metrics.scale(GRID_MARGIN_TOP + GRID_MARGIN_BOTTOM));
         if let Some(viewport) = self.viewport {
             (
                 f32::from(viewport.size.width) + horizontal,
@@ -8609,7 +8618,7 @@ impl TerminalPane {
         let pill_visible = !self.alternate_screen() && self.core.display_offset() != 0;
         let current_match_span = if pill_visible && current_match_row.is_some() {
             self.current_match_columns().map(|(first, last)| {
-                let left = f32::from(metrics.scale(spacing::SNUG));
+                let left = f32::from(metrics.scale(GRID_MARGIN_LEFT));
                 let cell = self.cell.sanitized().width;
                 (left + first as f32 * cell, left + (last + 1) as f32 * cell)
             })
@@ -8629,7 +8638,7 @@ impl TerminalPane {
             current_match_row,
             current_match_span,
             row_height: self.cell.height,
-            grid_top: f32::from(metrics.scale(spacing::TIGHT)),
+            grid_top: f32::from(metrics.scale(GRID_MARGIN_TOP)),
             pill_visible: !self.alternate_screen() && self.core.display_offset() != 0,
             // The pill's label is localized and can carry a keyboard shortcut. This
             // is deliberately conservative: it is a collision-reservation width, not
@@ -11119,9 +11128,13 @@ impl Render for TerminalPane {
                             "terminal.chrome.regular".to_owned()
                         }
                     })
-                    .pl(metrics.scale(spacing::SNUG))
-                    .pr(metrics.scale(spacing::HAIRLINE))
-                    .py(metrics.scale(spacing::TIGHT))
+                    // A breathing margin, wider at the start of a line than at its
+                    // end where the scrollback thumb lives: text that touches the frame
+                    // reads as cramped, not as more room.
+                    .pl(metrics.scale(GRID_MARGIN_LEFT))
+                    .pr(metrics.scale(GRID_MARGIN_RIGHT))
+                    .pt(metrics.scale(GRID_MARGIN_TOP))
+                    .pb(metrics.scale(GRID_MARGIN_BOTTOM))
                     .bg(color_of(palette::BACKGROUND))
                     .child(self.viewport(window, cx))
                     .children(self.scrollback_thumb(cx))
@@ -12027,7 +12040,7 @@ mod protocol_response_tests {
             String::from_utf8_lossy(&sent),
             "\x1b]10;rgb:2727/2b2b/3434\x07\
              \x1b]11;rgb:fdfd/fdfd/fefe\x07\
-             \x1b]12;rgb:2a2a/5555/d2d2\x07"
+             \x1b]12;rgb:1e1e/5a5a/d9d9\x07"
                 .replace(' ', "")
         );
     }

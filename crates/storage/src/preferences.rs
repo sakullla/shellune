@@ -130,6 +130,9 @@ pub struct Preferences {
     /// Whether the user collapsed the sidebar to its icons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_collapsed: Option<bool>,
+    /// How the hosts page lays out its records: `grid` or `list`. Absent means grid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_layout: Option<String>,
     /// Terminal font size in points.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_font_size: Option<f32>,
@@ -282,6 +285,7 @@ mod tests {
             text_size: Some(115),
             motion: Some("reduced".to_owned()),
             sidebar_collapsed: Some(true),
+            host_layout: Some("list".to_owned()),
             terminal_font_size: Some(15.0),
             terminal_scheme: Some("dark".to_owned()),
             keymap: Some(KeymapPreferences {
