@@ -17333,7 +17333,9 @@ impl ShelluneView {
                         .border_color(theme::swatch(palette::BORDER))
                         .elevation(theme::Elevation::Raised)
                         .overflow_hidden()
-                        .child(self.settings_page(cx)),
+                        .relative()
+                        .child(self.settings_page(cx))
+                        .child(sheet_corners()),
                 );
         }
         if self.shows_terminal(destination) {
@@ -17360,8 +17362,12 @@ impl ShelluneView {
                         .border_color(theme::swatch(palette::BORDER))
                         .elevation(theme::Elevation::Raised)
                         .overflow_hidden()
+                        .relative()
                 })
-                .child(self.terminal_panel(window, cx));
+                .child(self.terminal_panel(window, cx))
+                // Laid over everything the session draws, so a terminal, a banner or a
+                // split never paints a square corner past the sheet's curve.
+                .when(inset, |sheet| sheet.child(sheet_corners()));
             return div()
                 .flex()
                 .flex_col()
@@ -25359,6 +25365,44 @@ const AVATAR_TEXT_SHARE: f32 = 0.9;
 
 /// The system's mark, as a share of the tile's edge.
 const AVATAR_MARK_SHARE: f32 = 0.5;
+
+/// The width of a sheet's edge: one device-independent pixel, unscaled like every
+/// hairline.
+const SHEET_HAIRLINE: f32 = 1.0;
+
+/// The rounded corners of an inset sheet, laid over what the sheet holds.
+///
+/// A sheet clips its contents to its rectangle, not to its curve, so anything inside
+/// that paints its own background - the terminal's floor, a banner, a split - would
+/// show a square corner past the rounded edge. This overlay is a thick chrome border
+/// whose inner curve is the sheet's own, so it covers exactly what lies outside the
+/// curve and nothing inside it, and the hairline is drawn again on top. It has no
+/// handlers, so the pointer passes through it.
+pub(super) fn sheet_corners() -> Div {
+    let reach = px(radius::XLARGE);
+    let edge = px(radius::XLARGE) - px(SHEET_HAIRLINE);
+    div()
+        .debug_selector(|| "sheet.corners".to_owned())
+        .absolute()
+        .top(-reach)
+        .left(-reach)
+        .right(-reach)
+        .bottom(-reach)
+        .border(reach)
+        .border_color(theme::swatch(palette::CHROME))
+        .rounded(edge + reach)
+        .child(
+            div()
+                .absolute()
+                .top(-px(SHEET_HAIRLINE))
+                .left(-px(SHEET_HAIRLINE))
+                .right(-px(SHEET_HAIRLINE))
+                .bottom(-px(SHEET_HAIRLINE))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .rounded(px(radius::XLARGE)),
+        )
+}
 
 /// The band of chrome around the session sheet, on its left, right and bottom.
 const SESSION_SHEET_GUTTER: f32 = 8.0;

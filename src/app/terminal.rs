@@ -6049,9 +6049,17 @@ impl TerminalPane {
         let advance = text_system
             .em_advance(font_id, px(self.font_size))
             .unwrap_or_else(|_| px(self.font_size * shellune_terminal::MONOSPACE_ADVANCE_RATIO));
+        // A line is a whole number of device pixels tall. At 14px and 150% a line of
+        // 17.5 is 26.25 device pixels, every row edge falls inside a pixel, and the
+        // rows the layout rounds one by one leave a dark crack between two lines of
+        // the same background every few rows.
+        let height = device_pixel(
+            px(self.font_size * shellune_terminal::LINE_HEIGHT_RATIO),
+            window.scale_factor(),
+        );
         let cell = CellSize {
             width: f32::from(advance),
-            height: self.font_size * shellune_terminal::LINE_HEIGHT_RATIO,
+            height: f32::from(height),
         };
         self.cell = cell;
         // Images are measured in these units, so their rows match the text (R4).
@@ -8059,19 +8067,28 @@ impl TerminalPane {
             column += span;
         }
         backgrounds.extend(stretch);
-        if backgrounds.len() > 1 && search_marks.is_empty() {
+        if !backgrounds.is_empty() && search_marks.is_empty() {
             // Colour bands have no layout or input of their own. Paint them in
             // a single row element, behind the cursor and the text runs.
+            //
+            // Their edges are snapped to whole device pixels: a line height such as
+            // 17.5 at 150% puts a row's edge inside a pixel, and two rows that each
+            // half-cover it leave a dark crack between bands of one colour (a status
+            // line, a selection, a full-screen program's background).
             element = element.child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
+                        let scale = window.scale_factor();
+                        let snap = |value: Pixels| device_pixel(value, scale);
+                        let top = snap(bounds.origin.y);
+                        let bottom = snap(bounds.origin.y + bounds.size.height);
                         for (start, end, color, _) in backgrounds {
-                            let left = px(start as f32 * width);
-                            let right = px(end as f32 * width);
+                            let left = snap(bounds.origin.x + px(start as f32 * width));
+                            let right = snap(bounds.origin.x + px(end as f32 * width));
                             let band = Bounds::new(
-                                point(bounds.origin.x + left, bounds.origin.y),
-                                gpui::size(right - left, bounds.size.height),
+                                point(left, top),
+                                gpui::size(right - left, bottom - top),
                             );
                             window.paint_quad(gpui::fill(band, color));
                         }
@@ -10572,6 +10589,37 @@ fn new_core(
         crate::app::workspace::MIN_LONG_COMMAND_SECS,
     ))));
     core
+}
+
+/// `value` moved to the nearest whole device pixel at `scale`, so two shapes that meet
+/// there share the pixel instead of each half-covering it.
+fn device_pixel(value: Pixels, scale: f32) -> Pixels {
+    if scale <= 0.0 {
+        return value;
+    }
+    px((f32::from(value) * scale).round() / scale)
+}
+
+#[cfg(test)]
+mod device_pixel_tests {
+    use super::device_pixel;
+    use gpui::px;
+
+    #[test]
+    fn a_line_height_lands_on_whole_device_pixels_at_every_scale() {
+        // 14px text at 1.25 is a 17.5 line: 26.25 device pixels at 150%, which left
+        // cracks between rows; snapped, it is 26 device pixels.
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let snapped = f32::from(device_pixel(px(17.5), scale)) * scale;
+            assert!(
+                (snapped - snapped.round()).abs() < 1e-4,
+                "{scale}: {snapped} device pixels"
+            );
+        }
+        assert_eq!(device_pixel(px(17.5), 1.5), px(26.0 / 1.5));
+        // A scale the platform failed to report leaves the value alone.
+        assert_eq!(device_pixel(px(17.5), 0.0), px(17.5));
+    }
 }
 
 fn color_of(color: Rgb) -> gpui::Rgba {

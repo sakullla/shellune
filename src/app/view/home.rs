@@ -131,6 +131,10 @@ const PANEL_EDGES: f32 = 2.0;
 /// few hosts the page is mostly room, and the room is better spent on the next step.
 const MORE_WAYS_BELOW: usize = 8;
 
+/// The room, before zoom, the hosts page takes around its records: the title bar, the
+/// toolbar, the page's heading and the line of other ways to start, with their gaps.
+const HOME_FRAME_HEIGHT: f32 = 300.0;
+
 /// The narrowest a starting-point tile becomes before the tiles wrap.
 const MORE_TILE_MIN_WIDTH: f32 = 220.0;
 
@@ -829,7 +833,9 @@ impl ShelluneView {
                     .border_color(theme::swatch(palette::BORDER))
                     .elevation(theme::Elevation::Raised)
                     .overflow_hidden()
-                    .child(main),
+                    .relative()
+                    .child(main)
+                    .child(super::sheet_corners()),
             )
     }
 
@@ -2838,6 +2844,34 @@ impl ShelluneView {
             && self.hosts.selected().is_empty()
             && list.total() > 0
             && list.total() < MORE_WAYS_BELOW
+            && self.home_book_fits_with_room(list)
+    }
+
+    /// Whether the page offers the other ways to start under the book, for a test.
+    #[cfg(test)]
+    pub fn home_more_ways_offered_for_test(&self) -> bool {
+        let list = self
+            .hosts
+            .list(&self.book, &self.groups, &|id| self.record_is_open(id));
+        self.home_more_ways_applies(&list)
+    }
+
+    /// Whether every record of the book is in view with a line to spare under it.
+    ///
+    /// The other ways to start are an offer for a page that is mostly room; in a short
+    /// or narrow window they would take the room the records need and cut the last
+    /// line of cards off, so they step aside there.
+    fn home_book_fits_with_room(&self, list: &HostList) -> bool {
+        let metrics = self.metrics();
+        #[allow(clippy::cast_precision_loss)]
+        let records = match self.hosts_grid_columns() {
+            Some(columns) => {
+                let lines = list.total().div_ceil(columns.max(1));
+                self.hosts_grid_line_height() * lines as f32
+            }
+            None => metrics.list_row_height() * list.total() as f32,
+        };
+        records + metrics.scale(HOME_FRAME_HEIGHT) <= self.viewport_height
     }
 
     /// The starting points of a small book: an import, a restore, the local terminal
@@ -3386,8 +3420,18 @@ impl ShelluneView {
                                         .map(|row| record(row, card_height, true)),
                                 )
                                 // A short last line keeps the width of a full one, so
-                                // its cards stand in the columns above them.
-                                .children((0..empty).map(|_| div().flex_1().min_w_0()))
+                                // its cards stand in the columns above them. A spacer
+                                // takes a card's padding and edge as well: a flex basis
+                                // of zero still counts them, and a bare spacer would
+                                // leave the last cards wider than the ones above.
+                                .children((0..empty).map(|_| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p(metrics.scale(spacing::SNUG))
+                                        .border_1()
+                                        .border_color(gpui::transparent_black())
+                                }))
                                 .into_any_element()
                         }
                     }
@@ -4818,6 +4862,13 @@ fn host_row_element(
         .h(row_height)
         .id(SharedString::from(format!("hosts.row.id.{number}")))
         .debug_selector(move || format!("{prefix}.{number}"))
+        // A pressed card sinks a step, so a press is felt before the double press
+        // that connects it lands.
+        .when(card, |card| {
+            card.active(|style| {
+                style.bg(theme::swatch_over(palette::SURFACE_PRESSED, palette::CARD))
+            })
+        })
         // A single press points at the row; a double press opens it; a right press
         // offers every action on the record.
         .on_click(move |event, _window, cx| {
@@ -4860,7 +4911,14 @@ fn host_row_element(
     let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics);
     if card {
         return frame
-            .child(card_head(leading, text, more, metrics))
+            .child(card_head(
+                leading,
+                text,
+                format!("hosts.card.text.{number}"),
+                card_tooltip(&host.name, &host.target, host.last_exact.as_ref()),
+                more,
+                metrics,
+            ))
             .child(card_foot(
                 card_facts(
                     number,
@@ -5036,6 +5094,13 @@ fn connection_row_element(
         .h(row_height)
         .id(SharedString::from(format!("hosts.connection.id.{number}")))
         .debug_selector(move || format!("hosts.connection.{number}"))
+        // A pressed card sinks a step, so a press is felt before the double press
+        // that connects it lands.
+        .when(card, |card| {
+            card.active(|style| {
+                style.bg(theme::swatch_over(palette::SURFACE_PRESSED, palette::CARD))
+            })
+        })
         // A single press points at the row; a double press connects it; a right press
         // opens the record's menu.
         .on_click(move |event, _window, cx| {
@@ -5099,7 +5164,18 @@ fn connection_row_element(
     let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics);
     if card {
         return frame
-            .child(card_head(leading, text, more, metrics))
+            .child(card_head(
+                leading,
+                text,
+                format!("hosts.connection.card.text.{number}"),
+                card_tooltip(
+                    &connection.name,
+                    &connection.target,
+                    connection.last_exact.as_ref(),
+                ),
+                more,
+                metrics,
+            ))
             .child(card_foot(
                 card_facts(
                     number,
@@ -5180,6 +5256,9 @@ fn card_frame(state: ControlState, picked: bool, metrics: Metrics) -> Div {
                 style
                     .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CARD))
                     .border_color(theme::swatch(palette::BORDER_STRONG))
+                    // The card under the pointer lifts a little off the page: it is
+                    // the one a press or a double press will act on.
+                    .elevation(theme::Elevation::Raised)
             })
         })
 }
@@ -5216,8 +5295,27 @@ fn favorite_mark(selector: String, metrics: Metrics) -> Div {
         ))
 }
 
-/// The head of a card: the tile, the name and address, and the menu.
-fn card_head(leading: impl IntoElement, text: Div, more: Stateful<Div>, metrics: Metrics) -> Div {
+/// What a card's words say in full: its name, its address and, once it was reached,
+/// when and how often - the facts line gives its place to the actions under the
+/// pointer, so the exact time is kept here too.
+fn card_tooltip(name: &str, target: &str, last_exact: Option<&SharedString>) -> String {
+    match last_exact {
+        Some(exact) if !exact.is_empty() => format!("{name}\n{target}\n{exact}"),
+        _ => format!("{name}\n{target}"),
+    }
+}
+
+/// The head of a card: the tile, the name and address, and the menu. A card is
+/// narrower than a row, so a long name or address ends in an ellipsis; the whole of
+/// both is in the tooltip of the words.
+fn card_head(
+    leading: impl IntoElement,
+    text: Div,
+    id: String,
+    whole: String,
+    more: Stateful<Div>,
+    metrics: Metrics,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -5225,7 +5323,15 @@ fn card_head(leading: impl IntoElement, text: Div, more: Stateful<Div>, metrics:
         .w_full()
         .min_w_0()
         .child(leading)
-        .child(text)
+        .child(
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .tooltip(components::tooltip(SharedString::from(whole)))
+                .child(text.w_full()),
+        )
         .child(div().flex().flex_none().items_center().child(more))
 }
 
@@ -5241,16 +5347,18 @@ fn card_foot(
     cover: gpui::Rgba,
     metrics: Metrics,
 ) -> Div {
+    // The actions take the whole line while they are shown: a fact half covered by
+    // them read as a broken tag, and a press on it would land on a tool it cannot see.
     let actions = div()
         .absolute()
         .top_0()
         .bottom_0()
+        .left_0()
         .right_0()
         .flex()
         .items_center()
         .justify_end()
         .gap(metrics.scale(spacing::TIGHT))
-        .pl(metrics.scale(spacing::TIGHT))
         .bg(cover)
         .when(!shown, |actions| {
             actions
@@ -5305,7 +5413,10 @@ fn card_facts(
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::POSITIVE))
                     .tooltip(components::tooltip(ux.hosts_status_connected))
-                    .child(components::status_dot(Tone::Positive, metrics)),
+                    .child(components::status_dot(Tone::Positive, metrics))
+                    // A card has the room to say it, so the live session is a word
+                    // as well as a dot.
+                    .child(components::line_text(ux.hosts_status_connected)),
             )
         })
         .children(protocol.map(|protocol| {

@@ -36785,6 +36785,87 @@ async fn the_hosts_are_cards_in_lines_the_arrows_walk_and_the_switch_turns_them_
     );
 }
 
+/// A short last line of cards keeps the columns of the lines above it: a card with a
+/// long name is as wide as the card over it, not wider.
+#[gpui::test]
+async fn a_short_last_line_of_cards_keeps_the_columns_above_it(cx: &mut TestAppContext) {
+    let dir = TempDir::new("hosts-card-last-line");
+    let mut hosts: Vec<HostConfig> = (0..3)
+        .map(|index| {
+            stored_host(
+                &format!("host{index}"),
+                &format!("10.0.0.{index}"),
+                22,
+                "deploy",
+                None,
+            )
+        })
+        .collect();
+    hosts.push(stored_host(
+        "analytics-warehouse-replica-eu-west",
+        "warehouse-replica.eu-west-1.internal.example.com",
+        22,
+        "analyst",
+        Some("Production/Data"),
+    ));
+    seed(&dir.store(), hosts);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let columns = cx
+        .update(|_window, app| view.read(app).hosts_grid_columns())
+        .expect("cards by default");
+    assert!(
+        columns <= 3,
+        "four records make a short last line: {columns}"
+    );
+    let selector: &'static str = format!("hosts.row.{columns}").leak();
+    let above = bounds_of(cx, "hosts.row.0");
+    let last = bounds_of(cx, selector);
+    assert!(
+        (last.size.width - above.size.width).abs() < px(0.5)
+            && (last.left() - above.left()).abs() < px(0.5),
+        "the last card stands in the first column at its width: {last:?} under {above:?}"
+    );
+}
+
+/// The other ways to start step aside in a window too small for the whole book, so
+/// they never cut the last line of cards off.
+#[gpui::test]
+async fn the_other_ways_to_start_step_aside_when_the_book_does_not_fit(cx: &mut TestAppContext) {
+    let dir = TempDir::new("home-more-ways-fit");
+    seed(
+        &dir.store(),
+        (0..7)
+            .map(|index| {
+                stored_host(
+                    &format!("host{index}"),
+                    &format!("10.0.0.{index}"),
+                    22,
+                    "deploy",
+                    None,
+                )
+            })
+            .collect(),
+    );
+    // The design window has room for the book and the offer; a small one does not.
+    let (view, cx) = hosts_view_at(cx, dir.store(), size(px(640.0), px(480.0)));
+    // The page reads the window's size when it is drawn, so it is drawn again at the
+    // new size before it is read.
+    cx.update(|_window, app| view.update(app, |_view, cx| cx.notify()));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).home_more_ways_offered_for_test()),
+        "a small window gives the offer's room to the records"
+    );
+    // The same book in a window with room for it is offered the other ways again.
+    cx.simulate_resize(design_window());
+    cx.update(|_window, app| view.update(app, |_view, cx| cx.notify()));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).home_more_ways_offered_for_test()),
+        "the design window has room for the book and the offer"
+    );
+}
+
 #[gpui::test]
 async fn hosts_arrow_keys_and_context_menu_navigate_duplicate_and_dismiss_with_escape(
     cx: &mut TestAppContext,
@@ -43136,6 +43217,29 @@ async fn the_current_tab_wears_the_accent_line_under_its_title(cx: &mut TestAppC
     assert!(
         line.left() > tab.left() && line.right() < tab.right(),
         "the new session tab is current and wears the line: {line:?} in {tab:?}"
+    );
+}
+
+/// A session's inset sheet draws its rounded corners over what it holds, so the
+/// terminal's floor never shows a square corner past the curve.
+#[gpui::test]
+async fn the_session_sheet_rounds_its_corners_over_the_terminal(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(cx);
+    let sheet = bounds_of(cx, "content.sheet");
+    let corners = bounds_of(cx, "sheet.corners");
+    assert!(
+        corners.left() < sheet.left()
+            && corners.top() < sheet.top()
+            && corners.right() > sheet.right()
+            && corners.bottom() > sheet.bottom(),
+        "the corner mask reaches past every edge of the sheet: {corners:?} over {sheet:?}"
     );
 }
 
