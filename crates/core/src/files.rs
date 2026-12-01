@@ -185,18 +185,18 @@ impl DirEntry {
         format!("{:04o}", mode & 0o7777)
     }
 
-    /// Parses an octal POSIX mode string (`0000..=7777`, 1 to 4 octal digits).
+    /// Parses an octal POSIX mode string (`0000..=07777`: 1 to 4 octal digits, or a single
+    /// leading `'0'` followed by 4 octal digits such as `04755` or `07777`).
     ///
     /// # Errors
     ///
-    /// Returns [`NameProblem::InvalidPermissions`] when the input is empty, longer than
-    /// 4 digits, or contains any non-octal character.
+    /// Returns [`NameProblem::InvalidPermissions`] when the input is empty, exceeds the
+    /// allowed octal format/range, or contains any non-octal character.
     pub fn parse_permissions_octal(input: &str) -> Result<u32, NameProblem> {
         let trimmed = input.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 4
-            || !trimmed.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
-        {
+        let valid_len = !trimmed.is_empty()
+            && (trimmed.len() <= 4 || (trimmed.len() == 5 && trimmed.starts_with('0')));
+        if !valid_len || !trimmed.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
             return Err(NameProblem::InvalidPermissions);
         }
         u32::from_str_radix(trimmed, 8)
@@ -1713,7 +1713,11 @@ mod tests {
         assert_eq!(DirEntry::parse_permissions_octal("755"), Ok(0o755));
         assert_eq!(DirEntry::parse_permissions_octal("0755"), Ok(0o755));
         assert_eq!(DirEntry::parse_permissions_octal("0000"), Ok(0o0000));
+        assert_eq!(DirEntry::parse_permissions_octal("4755"), Ok(0o4755));
+        assert_eq!(DirEntry::parse_permissions_octal("04755"), Ok(0o4755));
+        assert_eq!(DirEntry::parse_permissions_octal("01777"), Ok(0o1777));
         assert_eq!(DirEntry::parse_permissions_octal("7777"), Ok(0o7777));
+        assert_eq!(DirEntry::parse_permissions_octal("07777"), Ok(0o7777));
         assert_eq!(DirEntry::parse_permissions_octal(" 644 "), Ok(0o644));
         assert_eq!(
             DirEntry::parse_permissions_octal(""),
@@ -1724,7 +1728,11 @@ mod tests {
             Err(NameProblem::InvalidPermissions)
         );
         assert_eq!(
-            DirEntry::parse_permissions_octal("00755"),
+            DirEntry::parse_permissions_octal("10000"),
+            Err(NameProblem::InvalidPermissions)
+        );
+        assert_eq!(
+            DirEntry::parse_permissions_octal("000755"),
             Err(NameProblem::InvalidPermissions)
         );
         assert_eq!(

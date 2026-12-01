@@ -596,9 +596,12 @@ impl SftpExtensions {
                 .unwrap_or(ANCHOR_READ_CHUNK);
             let data = self.raw.read(handle, cursor, want).await?.data;
             if data.is_empty() {
-                return Err(SftpError::UnexpectedBehavior(
-                    "unexpected EOF while reading anchor".to_owned(),
-                ));
+                return Err(SftpError::Status(russh_sftp::protocol::Status {
+                    id: 0,
+                    status_code: StatusCode::Eof,
+                    error_message: "unexpected EOF while reading anchor".to_owned(),
+                    language_tag: String::new(),
+                }));
             }
             let got = data.len() as u64;
             if got > remaining {
@@ -1354,36 +1357,72 @@ async fn replace_local(temporary: &Path, target: &Path, existing: bool) -> std::
 }
 
 /// Iteratively uploads a local directory tree over native SFTP, preserving empty
-/// directories, detecting symlink cycles, responding to cancellation, and explicitly
-/// reporting per-entry failures without silently discarding them.
+/// directories, detecting active-ancestor symlink cycles (without false positives on
+/// acyclic sibling symlinks), blocking writes under conflicting/failed target
+/// directories, responding to cancellation, and explicitly reporting per-entry failures.
 async fn upload_directory(
     sftp: &mut TransferSftp,
     local_root: &Path,
     request: &TransferRequest,
     job: &mut Job,
 ) -> End {
+    enum LocalWalkFrame {
+        Enter {
+            local_dir: PathBuf,
+            remote_dir: String,
+        },
+        Exit {
+            canonical: PathBuf,
+            #[cfg(unix)]
+            inode: Option<(u64, u64)>,
+        },
+    }
+
     let remote_root = request.destination.clone();
-    let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+    let mut active_paths: HashSet<PathBuf> = HashSet::new();
     #[cfg(unix)]
-    let mut visited_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut active_inodes: HashSet<(u64, u64)> = HashSet::new();
 
     let mut dirs_to_create: Vec<String> = Vec::new();
     let mut files_to_copy: Vec<(PathBuf, String, u64)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    let mut stack: Vec<(PathBuf, String)> = vec![(local_root.to_path_buf(), remote_root.clone())];
-    while let Some((local_dir, remote_dir)) = stack.pop() {
+    let mut stack: Vec<LocalWalkFrame> = vec![LocalWalkFrame::Enter {
+        local_dir: local_root.to_path_buf(),
+        remote_dir: remote_root.clone(),
+    }];
+    while let Some(frame) = stack.pop() {
         if job.interrupted() {
             return End::Cancelled(None, None);
         }
+        let (local_dir, remote_dir) = match frame {
+            LocalWalkFrame::Exit {
+                canonical,
+                #[cfg(unix)]
+                inode,
+            } => {
+                active_paths.remove(&canonical);
+                #[cfg(unix)]
+                if let Some(id) = inode {
+                    active_inodes.remove(&id);
+                }
+                continue;
+            }
+            LocalWalkFrame::Enter {
+                local_dir,
+                remote_dir,
+            } => (local_dir, remote_dir),
+        };
+
         let is_root = local_dir == local_root;
-        match tokio::fs::canonicalize(&local_dir).await {
+        let canonical = match tokio::fs::canonicalize(&local_dir).await {
             Ok(canonical) => {
-                if !visited_paths.insert(canonical) {
+                if active_paths.contains(&canonical) {
                     errors.push(format!("symlink loop skipped: {}", local_dir.display()));
                     continue;
                 }
+                canonical
             }
             Err(error) => {
                 if is_root {
@@ -1392,17 +1431,22 @@ async fn upload_directory(
                 errors.push(format!("{}: {error}", local_dir.display()));
                 continue;
             }
-        }
+        };
         #[cfg(unix)]
-        {
+        let inode = {
             use std::os::unix::fs::MetadataExt;
-            if let Ok(meta) = tokio::fs::metadata(&local_dir).await
-                && !visited_inodes.insert((meta.dev(), meta.ino()))
+            let id = tokio::fs::metadata(&local_dir)
+                .await
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()));
+            if let Some(id) = id
+                && active_inodes.contains(&id)
             {
                 errors.push(format!("symlink loop skipped: {}", local_dir.display()));
                 continue;
             }
-        }
+            id
+        };
 
         let mut read_dir = match tokio::fs::read_dir(&local_dir).await {
             Ok(entries) => entries,
@@ -1414,6 +1458,17 @@ async fn upload_directory(
                 continue;
             }
         };
+
+        active_paths.insert(canonical.clone());
+        #[cfg(unix)]
+        if let Some(id) = inode {
+            active_inodes.insert(id);
+        }
+        stack.push(LocalWalkFrame::Exit {
+            canonical,
+            #[cfg(unix)]
+            inode,
+        });
         dirs_to_create.push(remote_dir.clone());
 
         let mut children: Vec<(String, PathBuf)> = Vec::new();
@@ -1458,7 +1513,7 @@ async fn upload_directory(
                 };
                 if target_meta.is_dir() {
                     match tokio::fs::canonicalize(&child_local).await {
-                        Ok(canonical) if visited_paths.contains(&canonical) => {
+                        Ok(target_canonical) if active_paths.contains(&target_canonical) => {
                             errors.push(format!("symlink loop skipped: {}", child_local.display()));
                         }
                         Ok(_) => subdirs.push((child_local, child_remote)),
@@ -1481,9 +1536,13 @@ async fn upload_directory(
                 errors.push(format!("unsupported entry: {}", child_local.display()));
             }
         }
-        // Push in reverse so lexicographically earlier subdirectories are popped first.
-        for sub in subdirs.into_iter().rev() {
-            stack.push(sub);
+        // Push in reverse so lexicographically earlier subdirectories are popped first
+        // while still running before this directory's Exit frame.
+        for (child_local, child_remote) in subdirs.into_iter().rev() {
+            stack.push(LocalWalkFrame::Enter {
+                local_dir: child_local,
+                remote_dir: child_remote,
+            });
         }
     }
 
@@ -1493,9 +1552,14 @@ async fn upload_directory(
         Question::Stop(end) => return end,
     }
 
+    let mut failed_remote_dirs: HashSet<String> = HashSet::new();
     for remote_dir in &dirs_to_create {
         if job.interrupted() {
             return End::Cancelled(None, None);
+        }
+        if has_failed_remote_ancestor(&failed_remote_dirs, remote_dir) {
+            failed_remote_dirs.insert(shellune_core::normalize_path(remote_dir));
+            continue;
         }
         match ensure_remote_dir(sftp.session(), remote_dir).await {
             Ok(()) => {}
@@ -1503,6 +1567,7 @@ async fn upload_directory(
                 return End::Failed(TransferFailure::ConnectionLost, None, None);
             }
             Err(failure) => {
+                failed_remote_dirs.insert(shellune_core::normalize_path(remote_dir));
                 errors.push(format!("{remote_dir}: {failure}"));
             }
         }
@@ -1515,6 +1580,9 @@ async fn upload_directory(
     for (index, (local_file, remote_file, _size)) in files_to_copy.iter().enumerate() {
         if job.interrupted() {
             return End::Cancelled(None, None);
+        }
+        if has_failed_remote_ancestor(&failed_remote_dirs, remote_file) {
+            continue;
         }
         match upload_directory_file(
             sftp,
@@ -1554,33 +1622,59 @@ async fn upload_directory(
 }
 
 /// Iteratively downloads a remote directory tree over native SFTP, preserving empty
-/// directories, detecting symlink cycles, responding to cancellation, and explicitly
-/// reporting per-entry failures without silently discarding them.
+/// directories, detecting active-ancestor symlink cycles (without false positives on
+/// acyclic sibling symlinks), blocking writes under conflicting/failed target
+/// directories, responding to cancellation, and explicitly reporting per-entry failures.
 async fn download_directory(
     sftp: &mut TransferSftp,
     request: &TransferRequest,
     job: &mut Job,
 ) -> End {
+    enum RemoteWalkFrame {
+        Enter {
+            remote_dir: String,
+            local_dir: PathBuf,
+        },
+        Exit {
+            canonical: String,
+        },
+    }
+
     let remote_root = request.source.clone();
     let local_root = PathBuf::from(&request.destination);
-    let mut visited_remote: HashSet<String> = HashSet::new();
+    let mut active_remote: HashSet<String> = HashSet::new();
     let mut dirs_to_create: Vec<PathBuf> = Vec::new();
     let mut files_to_copy: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    let mut stack: Vec<(String, PathBuf)> = vec![(remote_root.clone(), local_root.clone())];
-    while let Some((remote_dir, local_dir)) = stack.pop() {
+    let mut stack: Vec<RemoteWalkFrame> = vec![RemoteWalkFrame::Enter {
+        remote_dir: remote_root.clone(),
+        local_dir: local_root.clone(),
+    }];
+    while let Some(frame) = stack.pop() {
         if job.interrupted() {
             return End::Cancelled(None, None);
         }
+        let (remote_dir, local_dir) = match frame {
+            RemoteWalkFrame::Exit { canonical } => {
+                active_remote.remove(&canonical);
+                continue;
+            }
+            RemoteWalkFrame::Enter {
+                remote_dir,
+                local_dir,
+            } => (remote_dir, local_dir),
+        };
+
         let is_root = remote_dir == remote_root;
-        match sftp.session().canonicalize(&remote_dir).await {
+        let canonical = match sftp.session().canonicalize(&remote_dir).await {
             Ok(canonical) => {
-                if !visited_remote.insert(canonical) {
+                if active_remote.contains(&canonical) {
                     errors.push(format!("symlink loop skipped: {remote_dir}"));
                     continue;
                 }
+                canonical
             }
             Err(error) => {
                 let failure = failure_of(&error);
@@ -1593,7 +1687,7 @@ async fn download_directory(
                 errors.push(format!("{remote_dir}: {failure}"));
                 continue;
             }
-        }
+        };
 
         let read_dir = match sftp.session().read_dir(&remote_dir).await {
             Ok(entries) => entries,
@@ -1609,6 +1703,9 @@ async fn download_directory(
                 continue;
             }
         };
+
+        active_remote.insert(canonical.clone());
+        stack.push(RemoteWalkFrame::Exit { canonical });
         dirs_to_create.push(local_dir.clone());
 
         let mut children: Vec<(String, FileType, Option<u64>)> = read_dir
@@ -1647,7 +1744,7 @@ async fn download_directory(
                 FileType::Symlink => match sftp.session().metadata(&child_remote).await {
                     Ok(target_meta) if target_meta.is_dir() => {
                         match sftp.session().canonicalize(&child_remote).await {
-                            Ok(canonical) if visited_remote.contains(&canonical) => {
+                            Ok(target_canonical) if active_remote.contains(&target_canonical) => {
                                 errors.push(format!("symlink loop skipped: {child_remote}"));
                             }
                             Ok(_) => subdirs.push((child_remote, child_local)),
@@ -1685,8 +1782,11 @@ async fn download_directory(
                 }
             }
         }
-        for sub in subdirs.into_iter().rev() {
-            stack.push(sub);
+        for (child_remote, child_local) in subdirs.into_iter().rev() {
+            stack.push(RemoteWalkFrame::Enter {
+                remote_dir: child_remote,
+                local_dir: child_local,
+            });
         }
     }
 
@@ -1696,20 +1796,32 @@ async fn download_directory(
         Question::Stop(end) => return end,
     }
 
+    let mut failed_local_dirs: HashSet<PathBuf> = HashSet::new();
     for local_dir in &dirs_to_create {
         if job.interrupted() {
             return End::Cancelled(None, None);
         }
+        if has_failed_local_ancestor(&failed_local_dirs, local_dir) {
+            failed_local_dirs.insert(local_dir.clone());
+            continue;
+        }
         match tokio::fs::symlink_metadata(local_dir).await {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
+                failed_local_dirs.insert(local_dir.clone());
                 errors.push(format!(
                     "{}: exists and is not a directory",
                     local_dir.display()
                 ));
             }
             Err(_) => {
-                if let Err(error) = tokio::fs::create_dir_all(local_dir).await {
+                let created = if local_dir == &local_root {
+                    tokio::fs::create_dir_all(local_dir).await
+                } else {
+                    tokio::fs::create_dir(local_dir).await
+                };
+                if let Err(error) = created {
+                    failed_local_dirs.insert(local_dir.clone());
                     errors.push(format!("{}: {error}", local_dir.display()));
                 }
             }
@@ -1723,6 +1835,9 @@ async fn download_directory(
     for (index, (remote_file, local_file, _size)) in files_to_copy.iter().enumerate() {
         if job.interrupted() {
             return End::Cancelled(None, None);
+        }
+        if has_failed_local_ancestor(&failed_local_dirs, local_file) {
+            continue;
         }
         match download_directory_file(
             sftp.session(),
@@ -1759,6 +1874,27 @@ async fn download_directory(
             None,
         )
     }
+}
+
+fn has_failed_remote_ancestor(failed: &HashSet<String>, path: &str) -> bool {
+    if failed.is_empty() {
+        return false;
+    }
+    let mut current = Some(shellune_core::normalize_path(path));
+    while let Some(dir) = current {
+        if failed.contains(&dir) {
+            return true;
+        }
+        current = parent_path(&dir);
+    }
+    false
+}
+
+fn has_failed_local_ancestor(failed: &HashSet<PathBuf>, path: &Path) -> bool {
+    if failed.is_empty() {
+        return false;
+    }
+    path.ancestors().any(|ancestor| failed.contains(ancestor))
 }
 
 enum DirFileOutcome {
@@ -2041,11 +2177,25 @@ async fn prepare_upload(
     }
 }
 
+/// Maps an SFTP error from remote resume verification to a `ResumeRefusal` without
+/// deleting intact partial files on transient transport/timeout errors.
+fn classify_resume_sftp_error(error: &SftpError, missing_refusal: ResumeRefusal) -> ResumeRefusal {
+    match error {
+        SftpError::Status(status)
+            if matches!(status.status_code, StatusCode::NoSuchFile | StatusCode::Eof) =>
+        {
+            missing_refusal
+        }
+        _ => ResumeRefusal::Unverifiable,
+    }
+}
+
 /// Verifies a remote file against `record` using the server-side `check-file-name`
 /// extension (0 data bytes read over the network). Returns `Ok(true)` when verified by
 /// the extension, `Ok(false)` when the server does not support the extension (caller
-/// should fall back to bounded anchor reads), or `Err(mismatch_refusal)` when verified
-/// to differ.
+/// should fall back to bounded anchor reads), `Err(mismatch)` when verified to differ or
+/// missing on the server, or `Err(ResumeRefusal::Unverifiable)` on transient transport
+/// errors so intact partial files are preserved.
 async fn verify_remote_via_check_file(
     ext: &SftpExtensions,
     path: &str,
@@ -2067,7 +2217,7 @@ async fn verify_remote_via_check_file(
                 return Ok(true);
             }
             Ok(None) => return Ok(false),
-            Err(_) => return Err(mismatch),
+            Err(error) => return Err(classify_resume_sftp_error(&error, mismatch)),
         }
     }
     if let (Some(expected_head), Some(expected_tail)) =
@@ -2081,7 +2231,7 @@ async fn verify_remote_via_check_file(
                 }
             }
             Ok(None) => return Ok(false),
-            Err(_) => return Err(mismatch),
+            Err(error) => return Err(classify_resume_sftp_error(&error, mismatch)),
         }
         if record.confirmed_offset > ANCHOR_LEN {
             let tail_start = record.confirmed_offset - ANCHOR_LEN;
@@ -2092,7 +2242,7 @@ async fn verify_remote_via_check_file(
                     }
                 }
                 Ok(None) => return Ok(false),
-                Err(_) => return Err(mismatch),
+                Err(error) => return Err(classify_resume_sftp_error(&error, mismatch)),
             }
         }
         return Ok(true);
@@ -2149,7 +2299,9 @@ async fn open_upload_resume(
                 let remote_anchors = if let Some(ext) = sftp.extensions().await {
                     ext.read_anchors(&hint.partial, record.confirmed_offset)
                         .await
-                        .map_err(|_| ResumeRefusal::PartialDamaged)?
+                        .map_err(|error| {
+                            classify_resume_sftp_error(&error, ResumeRefusal::PartialDamaged)
+                        })?
                 } else {
                     read_remote_anchors_fallback(
                         sftp.session(),
@@ -3586,5 +3738,59 @@ mod tests {
 
         ext.close();
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn check_file_name_transport_failure_returns_unverifiable_and_missing_returns_mismatch() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let files = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_mock_sftp_server(
+            server_io,
+            vec![(EXT_CHECK_FILE.to_owned(), "sha256".to_owned())],
+            files,
+            read_bytes,
+            renames,
+            false,
+        ));
+
+        let ext = SftpExtensions::new(client_io, 1)
+            .await
+            .expect("extensions init");
+        let rec = record(64 * 1024, 128 * 1024);
+
+        // Missing file on server maps to the caller's mismatch refusal (PartialDamaged).
+        let missing = verify_remote_via_check_file(
+            &ext,
+            "/srv/missing.bin",
+            &rec,
+            ResumeRefusal::PartialDamaged,
+        )
+        .await;
+        assert_eq!(missing, Err(ResumeRefusal::PartialDamaged));
+
+        // Dropping the mock server produces a transport error, which must map to
+        // Unverifiable (not PartialDamaged/SourceChanged) so intact partials stay intact.
+        server_task.abort();
+        let _ = server_task.await;
+        let dropped = verify_remote_via_check_file(
+            &ext,
+            "/srv/intact.bin",
+            &rec,
+            ResumeRefusal::PartialDamaged,
+        )
+        .await;
+        assert_eq!(
+            dropped,
+            Err(ResumeRefusal::Unverifiable),
+            "transient transport errors must not mark an intact partial as damaged"
+        );
+
+        ext.close();
     }
 }

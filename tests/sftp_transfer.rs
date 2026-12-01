@@ -2252,3 +2252,223 @@ fn sftp_recursive_directory_transfer_can_be_cancelled() {
     let _ = shell(server, &format!("rm -rf '{remote_base}'"));
     let _ = std::fs::remove_dir_all(&src_scratch);
 }
+
+#[cfg(unix)]
+#[test]
+fn sftp_recursive_directory_transfer_does_not_traverse_target_symlink_conflicts() {
+    use std::os::unix::fs::symlink;
+
+    if skip("SFTP recursive target symlink escape boundary") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let remote_base = own_directory(server, "sftp-dir-escape");
+    let (mut session, mut link) = live_with_link(server);
+    let mut recorder = Recorder::default();
+
+    // 1. Upload: remote target directory already contains `escape -> <outside_dir>`.
+    // Uploading a tree containing `escape/nested/pwn.txt` and `safe/ok.txt` MUST NOT
+    // create `nested` or write `pwn.txt` inside `<outside_dir>`.
+    let remote_outside = format!("{remote_base}/remote-outside");
+    let remote_target = format!("{remote_base}/upload-target");
+    shell(
+        server,
+        &format!(
+            "set -e
+mkdir -p '{remote_outside}' '{remote_target}'
+printf 'untouched' > '{remote_outside}/sentinel.txt'
+ln -s '{remote_outside}' '{remote_target}/escape'"
+        ),
+    )
+    .expect("prepare remote symlink conflict");
+
+    let up_src_scratch = scratch_directory("sftp-escape-up-src");
+    let up_src = up_src_scratch.join("tree");
+    std::fs::create_dir_all(up_src.join("escape/nested")).expect("create escape/nested");
+    std::fs::create_dir_all(up_src.join("safe")).expect("create safe");
+    std::fs::write(up_src.join("escape/sentinel.txt"), b"OVERWRITTEN").expect("write sentinel");
+    std::fs::write(up_src.join("escape/nested/pwn.txt"), b"ESCAPED").expect("write pwn");
+    std::fs::write(up_src.join("safe/ok.txt"), b"safe-ok").expect("write safe");
+
+    let up = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Upload,
+        up_src.to_string_lossy().as_ref(),
+        &remote_target,
+    );
+    recorder.until_asked(&mut link, up);
+    decide(&mut link, up, OverwriteChoice::Replace);
+    match recorder.until_finished(&mut link, up) {
+        TransferUpdate::Failed {
+            failure: TransferFailure::Refused { reason },
+            ..
+        } => {
+            assert!(
+                reason.contains("escape") && reason.contains("not a directory"),
+                "upload conflict must be reported explicitly: {reason}"
+            );
+        }
+        other => panic!("upload onto symlink conflict must fail explicitly, got {other:?}"),
+    }
+    assert_eq!(
+        server_listing(server, &remote_outside),
+        vec!["sentinel.txt".to_owned()],
+        "remote outside directory must receive no subdirectories or escaped files"
+    );
+    let sentinel = shell(server, &format!("cat '{remote_outside}/sentinel.txt'"))
+        .expect("read remote sentinel");
+    assert_eq!(
+        sentinel, "untouched",
+        "existing file in remote outside directory must not be overwritten"
+    );
+    assert_eq!(
+        server_size(server, &format!("{remote_target}/safe/ok.txt")),
+        Some(7),
+        "unaffected sibling directory still transfers cleanly"
+    );
+
+    // 2. Download: local target directory already contains `escape -> <local_outside>`.
+    // Downloading a remote tree containing `escape/nested/pwn.txt` and `safe/ok.txt`
+    // MUST NOT create `nested` or overwrite files inside `<local_outside>`.
+    let remote_dl_src = format!("{remote_base}/dl-src");
+    shell(
+        server,
+        &format!(
+            "set -e
+mkdir -p '{remote_dl_src}/escape/nested' '{remote_dl_src}/safe'
+printf 'OVERWRITTEN' > '{remote_dl_src}/escape/sentinel.txt'
+printf 'ESCAPED' > '{remote_dl_src}/escape/nested/pwn.txt'
+printf 'safe-dl' > '{remote_dl_src}/safe/ok.txt'"
+        ),
+    )
+    .expect("prepare remote download source");
+
+    let dl_scratch = scratch_directory("sftp-escape-dl");
+    let local_outside = dl_scratch.join("local-outside");
+    let local_target = dl_scratch.join("download-target");
+    std::fs::create_dir_all(&local_outside).expect("create local outside");
+    std::fs::create_dir_all(&local_target).expect("create local target");
+    std::fs::write(local_outside.join("sentinel.txt"), b"untouched").expect("write local sentinel");
+    symlink(&local_outside, local_target.join("escape")).expect("create local symlink conflict");
+
+    let down = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Download,
+        &remote_dl_src,
+        local_target.to_string_lossy().as_ref(),
+    );
+    recorder.until_asked(&mut link, down);
+    decide(&mut link, down, OverwriteChoice::Replace);
+    match recorder.until_finished(&mut link, down) {
+        TransferUpdate::Failed {
+            failure: TransferFailure::Refused { reason },
+            ..
+        } => {
+            assert!(
+                reason.contains("escape") && reason.contains("not a directory"),
+                "download conflict must be reported explicitly: {reason}"
+            );
+        }
+        other => panic!("download onto symlink conflict must fail explicitly, got {other:?}"),
+    }
+    assert!(
+        !local_outside.join("nested").exists(),
+        "local outside directory must not have nested directories created"
+    );
+    assert_eq!(
+        std::fs::read(local_outside.join("sentinel.txt")).expect("read local sentinel"),
+        b"untouched",
+        "existing file in local outside directory must not be overwritten"
+    );
+    assert_eq!(
+        std::fs::read(local_target.join("safe/ok.txt")).expect("read safe downloaded file"),
+        b"safe-dl"
+    );
+
+    session.close();
+    let _ = shell(server, &format!("rm -rf '{remote_base}'"));
+    let _ = std::fs::remove_dir_all(&up_src_scratch);
+    let _ = std::fs::remove_dir_all(&dl_scratch);
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_recursive_directory_transfer_preserves_acyclic_sibling_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    if skip("SFTP recursive acyclic sibling directory symlink") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let remote_base = own_directory(server, "sftp-dir-acyclic");
+    let src_scratch = scratch_directory("sftp-acyclic-src");
+    let src_root = src_scratch.join("deploy");
+    std::fs::create_dir_all(src_root.join("releases/v2")).expect("create releases/v2");
+    std::fs::write(src_root.join("releases/v2/app.txt"), b"release-v2").expect("write app.txt");
+    // `current` sorts lexicographically BEFORE `releases`, pointing at `releases/v2`.
+    // It is acyclic and must NOT cause `releases/v2` to be falsely skipped as a loop.
+    symlink("releases/v2", src_root.join("current")).expect("create acyclic symlink");
+
+    let (mut session, mut link) = live_with_link(server);
+    let mut recorder = Recorder::default();
+
+    let remote_root = format!("{remote_base}/deploy-up");
+    let up = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Upload,
+        src_root.to_string_lossy().as_ref(),
+        &remote_root,
+    );
+    match recorder.until_finished(&mut link, up) {
+        TransferUpdate::Completed { bytes } => assert_eq!(bytes, 20),
+        other => panic!("acyclic symlink tree upload must complete cleanly, got {other:?}"),
+    }
+    assert_eq!(
+        server_size(server, &format!("{remote_root}/current/app.txt")),
+        Some(10)
+    );
+    assert_eq!(
+        server_size(server, &format!("{remote_root}/releases/v2/app.txt")),
+        Some(10),
+        "real directory releases/v2 must not be skipped after traversing symlink current"
+    );
+
+    // Symmetrically verify recursive download of a remote tree with `current -> releases/v2`.
+    let remote_dl_src = format!("{remote_base}/deploy-remote");
+    shell(
+        server,
+        &format!(
+            "set -e
+mkdir -p '{remote_dl_src}/releases/v2'
+printf 'release-v2' > '{remote_dl_src}/releases/v2/app.txt'
+ln -s 'releases/v2' '{remote_dl_src}/current'"
+        ),
+    )
+    .expect("prepare remote acyclic symlink tree");
+
+    let dst_scratch = scratch_directory("sftp-acyclic-dst");
+    let dst_root = dst_scratch.join("deploy-dl");
+    let down = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Download,
+        &remote_dl_src,
+        dst_root.to_string_lossy().as_ref(),
+    );
+    match recorder.until_finished(&mut link, down) {
+        TransferUpdate::Completed { bytes } => assert_eq!(bytes, 20),
+        other => panic!("acyclic symlink tree download must complete cleanly, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(dst_root.join("current/app.txt")).expect("current/app.txt"),
+        b"release-v2"
+    );
+    assert_eq!(
+        std::fs::read(dst_root.join("releases/v2/app.txt")).expect("releases/v2/app.txt"),
+        b"release-v2"
+    );
+
+    session.close();
+    let _ = shell(server, &format!("rm -rf '{remote_base}'"));
+    let _ = std::fs::remove_dir_all(&src_scratch);
+    let _ = std::fs::remove_dir_all(&dst_scratch);
+}
