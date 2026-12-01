@@ -1038,6 +1038,29 @@ impl FileViews {
         self.mutate_in(session, source, |browser| browser.rename(from, to))
     }
 
+    /// Asks to change POSIX permissions of one remote entry.
+    pub fn set_permissions(
+        &mut self,
+        session: SessionId,
+        name: &str,
+        mode: u32,
+    ) -> Result<(), NameProblem> {
+        self.set_permissions_in(session, FileSource::Remote, name, mode)
+    }
+
+    /// Asks one source to change POSIX permissions of one entry.
+    pub fn set_permissions_in(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        name: &str,
+        mode: u32,
+    ) -> Result<(), NameProblem> {
+        self.mutate_in(session, source, |browser| {
+            browser.set_permissions(name, mode)
+        })
+    }
+
     /// Asks to delete one remote entry.
     ///
     /// The window always goes through delete_many so one deletion and many share the
@@ -1615,6 +1638,22 @@ fn local_answer(request: &BrowseRequest) -> BrowseResponse {
                 outcome,
             }
         }
+        BrowseRequest::SetPermissions { path, mode, .. } => {
+            let action = MutationAction::SetPermissions {
+                path: path.clone(),
+                mode: *mode,
+            };
+            let outcome = match set_local_permissions(path, *mode) {
+                Ok(()) => {
+                    MutationOutcome::new(action, vec![MutationStep::done(path.clone(), None)])
+                }
+                Err(failure) => MutationOutcome::refused(action, failure),
+            };
+            BrowseResponse::Changed {
+                request: number,
+                outcome,
+            }
+        }
     }
 }
 
@@ -1791,6 +1830,28 @@ fn delete_local(path: &str, kind: FileKind) -> Result<(), BrowseFailure> {
         FileKind::File | FileKind::Symlink | FileKind::Other => std::fs::remove_file(&os_path),
     };
     removed.map_err(|error| io_failure(error, path))
+}
+
+fn set_local_permissions(path: &str, mode: u32) -> Result<(), BrowseFailure> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(os_path) = local_protocol_to_os(path) else {
+            return Err(BrowseFailure::NotFound {
+                path: path.to_owned(),
+            });
+        };
+        let perms = std::fs::Permissions::from_mode(mode & 0o7777);
+        std::fs::set_permissions(&os_path, perms).map_err(|error| io_failure(error, path))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Err(BrowseFailure::Refused {
+            reason: "POSIX permissions are not supported on local files on this platform"
+                .to_owned(),
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -1974,6 +2035,19 @@ pub enum FilesDialog {
         /// Why the path could not be used, when it was empty.
         problem: Option<PathProblem>,
     },
+    /// Change POSIX permissions (chmod) of one entry.
+    SetPermissions {
+        /// The session whose directory holds the entry.
+        session: SessionId,
+        /// Which source holds the entry.
+        source: FileSource,
+        /// The entry as the listing named it.
+        name: String,
+        /// The octal mode text the user typed (e.g. `0755`).
+        text: String,
+        /// Why the last attempt to send it was refused, when it was.
+        problem: Option<NameProblem>,
+    },
 }
 
 impl FilesDialog {
@@ -1986,7 +2060,8 @@ impl FilesDialog {
             | Self::Delete { session, .. }
             | Self::Upload { session, .. }
             | Self::Download { session, .. }
-            | Self::GoTo { session, .. } => *session,
+            | Self::GoTo { session, .. }
+            | Self::SetPermissions { session, .. } => *session,
         }
     }
 
@@ -1999,7 +2074,8 @@ impl FilesDialog {
             | Self::Delete { source, .. }
             | Self::Upload { source, .. }
             | Self::Download { source, .. }
-            | Self::GoTo { source, .. } => *source,
+            | Self::GoTo { source, .. }
+            | Self::SetPermissions { source, .. } => *source,
         }
     }
 
@@ -2012,7 +2088,8 @@ impl FilesDialog {
             | Self::Rename { text, .. }
             | Self::Upload { text, .. }
             | Self::Download { text, .. }
-            | Self::GoTo { text, .. } => Some(text),
+            | Self::GoTo { text, .. }
+            | Self::SetPermissions { text, .. } => Some(text),
             Self::Delete { .. } => None,
         }
     }
@@ -2020,7 +2097,9 @@ impl FilesDialog {
     /// Replaces the typed text and forgets the previous refusal.
     pub fn set_text(&mut self, typed: String) {
         match self {
-            Self::NewDirectory { text, problem, .. } | Self::Rename { text, problem, .. } => {
+            Self::NewDirectory { text, problem, .. }
+            | Self::Rename { text, problem, .. }
+            | Self::SetPermissions { text, problem, .. } => {
                 *text = typed;
                 *problem = None;
             }
@@ -2056,7 +2135,8 @@ impl FilesDialog {
             Self::NewDirectory { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. } => {}
+            | Self::GoTo { .. }
+            | Self::SetPermissions { .. } => {}
         }
     }
 
@@ -2069,7 +2149,8 @@ impl FilesDialog {
             Self::NewDirectory { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. } => None,
+            | Self::GoTo { .. }
+            | Self::SetPermissions { .. } => None,
         }
     }
 
@@ -2081,7 +2162,8 @@ impl FilesDialog {
             Self::NewDirectory { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. } => None,
+            | Self::GoTo { .. }
+            | Self::SetPermissions { .. } => None,
         }
     }
 
@@ -2106,7 +2188,6 @@ impl FilesDialog {
             } => {
                 *protocol = chosen;
                 if !chosen.copies_directories() {
-                    // Only SCP copies a directory, and only when it was asked to.
                     *recursive = false;
                 }
                 *problem = None;
@@ -2114,7 +2195,8 @@ impl FilesDialog {
             Self::NewDirectory { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. } => {}
+            | Self::GoTo { .. }
+            | Self::SetPermissions { .. } => {}
         }
     }
 
@@ -2126,7 +2208,8 @@ impl FilesDialog {
             Self::NewDirectory { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. } => false,
+            | Self::GoTo { .. }
+            | Self::SetPermissions { .. } => false,
         }
     }
 
@@ -2151,7 +2234,8 @@ impl FilesDialog {
             Self::NewDirectory { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. } => {}
+            | Self::GoTo { .. }
+            | Self::SetPermissions { .. } => {}
         }
     }
 
@@ -2160,7 +2244,8 @@ impl FilesDialog {
         match self {
             Self::NewDirectory { problem, .. }
             | Self::Rename { problem, .. }
-            | Self::Delete { problem, .. } => {
+            | Self::Delete { problem, .. }
+            | Self::SetPermissions { problem, .. } => {
                 *problem = Some(failure);
             }
             Self::Upload { .. } | Self::Download { .. } | Self::GoTo { .. } => {}
@@ -2175,7 +2260,10 @@ impl FilesDialog {
             | Self::GoTo { problem, .. } => {
                 *problem = Some(failure);
             }
-            Self::NewDirectory { .. } | Self::Rename { .. } | Self::Delete { .. } => {}
+            Self::NewDirectory { .. }
+            | Self::Rename { .. }
+            | Self::Delete { .. }
+            | Self::SetPermissions { .. } => {}
         }
     }
 
@@ -2185,7 +2273,8 @@ impl FilesDialog {
         match self {
             Self::NewDirectory { problem, .. }
             | Self::Rename { problem, .. }
-            | Self::Delete { problem, .. } => problem.as_ref(),
+            | Self::Delete { problem, .. }
+            | Self::SetPermissions { problem, .. } => problem.as_ref(),
             Self::Upload { .. } | Self::Download { .. } | Self::GoTo { .. } => None,
         }
     }
@@ -2197,7 +2286,10 @@ impl FilesDialog {
             Self::Upload { problem, .. }
             | Self::Download { problem, .. }
             | Self::GoTo { problem, .. } => problem.as_ref(),
-            Self::NewDirectory { .. } | Self::Rename { .. } | Self::Delete { .. } => None,
+            Self::NewDirectory { .. }
+            | Self::Rename { .. }
+            | Self::Delete { .. }
+            | Self::SetPermissions { .. } => None,
         }
     }
 
@@ -2231,7 +2323,6 @@ pub fn path_problem_text(problem: &PathProblem, strings: &Strings) -> &'static s
         PathProblem::Empty => strings.transfers_problem_empty_path,
         PathProblem::NoName => strings.transfers_problem_no_name,
         PathProblem::NeedsRecursion => strings.transfers_problem_needs_recursion,
-        PathProblem::DirectoryNeedsScp => strings.transfers_problem_directory_needs_scp,
     }
 }
 
@@ -2243,7 +2334,6 @@ pub fn transfer_problem_text(problem: &TransferProblem, strings: &Strings) -> &'
         TransferProblem::DirectoryUnknown => strings.transfers_problem_no_directory,
         TransferProblem::CommandRefused => strings.transfers_problem_no_connection,
         TransferProblem::DirectoryNeedsRecursion => strings.transfers_problem_needs_recursion,
-        TransferProblem::DirectoryNeedsScp => strings.transfers_problem_directory_needs_scp,
     }
 }
 
@@ -2261,6 +2351,7 @@ pub fn problem_text(problem: &NameProblem, strings: &Strings) -> &'static str {
         NameProblem::Taken => strings.files_problem_taken,
         NameProblem::Missing => strings.files_problem_missing,
         NameProblem::Unchanged => strings.files_problem_unchanged,
+        NameProblem::InvalidPermissions => strings.files_problem_invalid_permissions,
     }
 }
 

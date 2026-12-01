@@ -19,7 +19,7 @@
 
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config, SftpSession};
-use russh_sftp::protocol::{FileType, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, StatusCode};
 use shellune_core::{
     BrowseFailure, BrowseRequest, BrowseResponse, DirEntry, DirectoryListing, FileKind,
     MutationAction, MutationOutcome, MutationStep, is_single_name, join_path,
@@ -207,6 +207,10 @@ async fn answer(
             let sftp = open_session(session, commands).await?;
             Ok(Answer::Changed(delete(sftp, path, kind).await))
         }
+        BrowseRequest::SetPermissions { path, mode, .. } => {
+            let sftp = open_session(session, commands).await?;
+            Ok(Answer::Changed(set_permissions(sftp, path, mode).await))
+        }
     };
 
     // A session that could not be spoken to is dropped, so the next request opens a
@@ -285,6 +289,30 @@ async fn rename(session: &SftpSession, from: String, to: String) -> MutationOutc
     match session.rename(&from, &to).await {
         Ok(()) => MutationOutcome::new(action, vec![MutationStep::done(to, None)]),
         Err(error) => MutationOutcome::refused(action, describe(&error, &to)),
+    }
+}
+
+/// Changes POSIX permissions on one remote entry via SFTP `setstat`.
+async fn set_permissions(session: &SftpSession, path: String, mode: u32) -> MutationOutcome {
+    let action = MutationAction::SetPermissions {
+        path: path.clone(),
+        mode,
+    };
+    if mode > 0o7777 {
+        return MutationOutcome::refused(
+            action,
+            BrowseFailure::Refused {
+                reason: format!("invalid permission mode: {mode:o}"),
+            },
+        );
+    }
+    let attrs = FileAttributes {
+        permissions: Some(mode),
+        ..FileAttributes::empty()
+    };
+    match session.set_metadata(&path, attrs).await {
+        Ok(()) => MutationOutcome::new(action, vec![MutationStep::done(path, None)]),
+        Err(error) => MutationOutcome::refused(action, describe(&error, &path)),
     }
 }
 
@@ -468,7 +496,7 @@ async fn read_directory(
     session: &mut SftpSession,
     path: String,
 ) -> Result<DirectoryListing, BrowseFailure> {
-    let entries = match session.read_dir(&path).await {
+    let mut entries: Vec<DirEntry> = match session.read_dir(&path).await {
         Ok(read_dir) => read_dir
             .filter_map(|entry| {
                 let name = entry.file_name();
@@ -478,8 +506,11 @@ async fn read_directory(
                     FileKind::Directory => None,
                     _ => metadata.size,
                 };
-                DirEntry::new(name, kind, size)
-                    .map(|entry| entry.with_modified(metadata.mtime.map(u64::from)))
+                DirEntry::new(name, kind, size).map(|entry| {
+                    entry
+                        .with_modified(metadata.mtime.map(u64::from))
+                        .with_permissions(metadata.permissions)
+                })
             })
             .collect(),
         Err(error) => {
@@ -500,6 +531,14 @@ async fn read_directory(
             return Err(failure);
         }
     };
+    for entry in &mut entries {
+        if entry.kind() == FileKind::Symlink {
+            let full = join_path(&path, entry.name());
+            if let Ok(target) = session.read_link(&full).await {
+                *entry = entry.clone().with_link_target(Some(target));
+            }
+        }
+    }
     Ok(DirectoryListing::new(path, entries))
 }
 

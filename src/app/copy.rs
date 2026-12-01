@@ -633,6 +633,14 @@ pub struct Strings {
     pub files_new: &'static str,
     /// Button that opens the rename form of one entry.
     pub files_rename: &'static str,
+    /// Column header of the POSIX permissions cell in the remote listing.
+    pub files_permissions: &'static str,
+    /// Context-menu action and form title that changes POSIX permissions (chmod).
+    pub files_chmod: &'static str,
+    /// Placeholder of the octal POSIX permissions field.
+    pub files_chmod_placeholder: &'static str,
+    /// Confirm button of the POSIX permissions form.
+    pub files_chmod_confirm: &'static str,
     /// Button that asks the delete question about one entry.
     pub files_delete: &'static str,
     /// Placeholder of the field that names a new folder.
@@ -677,6 +685,8 @@ pub struct Strings {
     pub files_problem_missing: &'static str,
     /// Reason: the new name is the old one.
     pub files_problem_unchanged: &'static str,
+    /// Reason: the octal POSIX permissions mode is invalid.
+    pub files_problem_invalid_permissions: &'static str,
     /// Narrow-window button that shows the remote column.
     pub files_show_remote: &'static str,
     /// Said while following waits for a shell that has not reported a directory.
@@ -819,8 +829,6 @@ pub struct Strings {
     pub transfers_problem_no_connection: &'static str,
     /// Reason: the source is a directory and recursion was not chosen.
     pub transfers_problem_needs_recursion: &'static str,
-    /// Reason: the source is a directory and the chosen protocol copies one file.
-    pub transfers_problem_directory_needs_scp: &'static str,
     /// Label of the protocol switch in a transfer question.
     pub transfers_protocol: &'static str,
     /// Protocol name of the SFTP subsystem.
@@ -1647,6 +1655,10 @@ pub static ENGLISH: Strings = Strings {
     files_kind_other: "Other",
     files_new: "New folder",
     files_rename: "Rename",
+    files_permissions: "Permissions",
+    files_chmod: "Permissions (chmod)",
+    files_chmod_placeholder: "Octal mode (0000–07777), e.g. 0755",
+    files_chmod_confirm: "Apply permissions",
     files_delete: "Delete",
     files_new_placeholder: "Folder name",
     files_rename_placeholder: "New name",
@@ -1669,6 +1681,7 @@ pub static ENGLISH: Strings = Strings {
     files_problem_taken: "An entry with that name already exists here.",
     files_problem_missing: "That entry is no longer in this directory.",
     files_problem_unchanged: "The name did not change.",
+    files_problem_invalid_permissions: "Enter a valid octal mode from 0000 to 07777.",
     files_show_remote: "Show remote",
     files_follow_no_report: "The shell has not reported a directory yet. It follows the next change, or browse by hand.",
     files_follow_manual: "Following is off because you browsed by hand. Turn it on to return to the terminal's directory.",
@@ -1739,7 +1752,6 @@ pub static ENGLISH: Strings = Strings {
     transfers_problem_no_directory: "Open a directory first.",
     transfers_problem_no_connection: "The connection cannot take a transfer right now.",
     transfers_problem_needs_recursion: "The source is a directory: choose the recursive copy first.",
-    transfers_problem_directory_needs_scp: "The source is a directory: only traditional SCP copies a directory - choose SCP, then the recursive copy.",
     transfers_protocol: "Protocol",
     transfers_protocol_sftp: "SFTP",
     transfers_protocol_scp: "SCP",
@@ -2287,6 +2299,10 @@ pub static CHINESE: Strings = Strings {
     files_kind_other: "其他",
     files_new: "新建文件夹",
     files_rename: "重命名",
+    files_permissions: "权限",
+    files_chmod: "修改权限 (chmod)",
+    files_chmod_placeholder: "八进制权限（0000–07777），例如 0755",
+    files_chmod_confirm: "应用权限",
     files_delete: "删除",
     files_new_placeholder: "文件夹名称",
     files_rename_placeholder: "新名称",
@@ -2309,6 +2325,7 @@ pub static CHINESE: Strings = Strings {
     files_problem_taken: "这里已经有同名条目。",
     files_problem_missing: "这个条目已不在当前目录中。",
     files_problem_unchanged: "名称没有变化。",
+    files_problem_invalid_permissions: "请输入 0000 到 07777 之间的有效八进制权限。",
     files_show_remote: "显示远程",
     files_follow_no_report: "终端还没有报告目录。切换一次目录后会自动跟随，也可以手动浏览。",
     files_follow_manual: "已按你的浏览手动选择目录，跟随已关闭。重新打开可回到终端目录。",
@@ -2379,7 +2396,6 @@ pub static CHINESE: Strings = Strings {
     transfers_problem_no_directory: "请先打开一个目录。",
     transfers_problem_no_connection: "连接当前无法接受传输。",
     transfers_problem_needs_recursion: "源是一个目录：请先选择递归复制。",
-    transfers_problem_directory_needs_scp: "源是一个目录：只有传统 SCP 能复制目录，请把协议改为 SCP 再勾选递归复制。",
     transfers_protocol: "协议",
     transfers_protocol_sftp: "SFTP",
     transfers_protocol_scp: "SCP",

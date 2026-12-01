@@ -67,6 +67,8 @@ pub struct DirEntry {
     kind: FileKind,
     size: Option<u64>,
     modified: Option<u64>,
+    permissions: Option<u32>,
+    link_target: Option<String>,
 }
 
 impl DirEntry {
@@ -87,6 +89,8 @@ impl DirEntry {
             kind,
             size,
             modified: None,
+            permissions: None,
+            link_target: None,
         })
     }
 
@@ -98,10 +102,107 @@ impl DirEntry {
         self
     }
 
+    /// The entry with its POSIX permission bits (`mode & 0o7777`), when reported.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Option<u32>) -> Self {
+        self.permissions = permissions.map(|mode| mode & 0o7777);
+        self
+    }
+
+    /// The entry with the target of a symbolic link, when resolved.
+    #[must_use]
+    pub fn with_link_target(mut self, link_target: Option<String>) -> Self {
+        self.link_target = link_target.filter(|target| !target.is_empty());
+        self
+    }
+
     /// When the entry was last modified, in seconds since the Unix epoch.
     #[must_use]
     pub fn modified(&self) -> Option<u64> {
         self.modified
+    }
+
+    /// POSIX permission bits (`0o0000..=0o7777`), when the server or file system reported them.
+    #[must_use]
+    pub fn permissions(&self) -> Option<u32> {
+        self.permissions
+    }
+
+    /// Symbolic POSIX permission string (e.g. `rwxr-xr-x`), when permissions were reported.
+    #[must_use]
+    pub fn symbolic_permissions(&self) -> Option<String> {
+        self.permissions.map(Self::format_permissions_symbolic)
+    }
+
+    /// Octal POSIX permission string (e.g. `0755`), when permissions were reported.
+    #[must_use]
+    pub fn octal_permissions(&self) -> Option<String> {
+        self.permissions.map(Self::format_permissions_octal)
+    }
+
+    /// Target path of a symbolic link, when known.
+    #[must_use]
+    pub fn link_target(&self) -> Option<&str> {
+        self.link_target.as_deref()
+    }
+
+    /// Formats POSIX permission bits (`mode & 0o7777`) as a 9-character `rwxr-xr-x` string,
+    /// including setuid (`s`/`S`), setgid (`s`/`S`) and sticky (`t`/`T`) bits.
+    #[must_use]
+    pub fn format_permissions_symbolic(mode: u32) -> String {
+        let mode = mode & 0o7777;
+        let mut out = String::with_capacity(9);
+        out.push(if mode & 0o400 != 0 { 'r' } else { '-' });
+        out.push(if mode & 0o200 != 0 { 'w' } else { '-' });
+        out.push(match (mode & 0o100 != 0, mode & 0o4000 != 0) {
+            (true, true) => 's',
+            (false, true) => 'S',
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+        out.push(if mode & 0o040 != 0 { 'r' } else { '-' });
+        out.push(if mode & 0o020 != 0 { 'w' } else { '-' });
+        out.push(match (mode & 0o010 != 0, mode & 0o2000 != 0) {
+            (true, true) => 's',
+            (false, true) => 'S',
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+        out.push(if mode & 0o004 != 0 { 'r' } else { '-' });
+        out.push(if mode & 0o002 != 0 { 'w' } else { '-' });
+        out.push(match (mode & 0o001 != 0, mode & 0o1000 != 0) {
+            (true, true) => 't',
+            (false, true) => 'T',
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+        out
+    }
+
+    /// Formats POSIX permission bits (`mode & 0o7777`) as a 4-digit octal string (e.g. `0755`).
+    #[must_use]
+    pub fn format_permissions_octal(mode: u32) -> String {
+        format!("{:04o}", mode & 0o7777)
+    }
+
+    /// Parses an octal POSIX mode string (`0000..=7777`, 1 to 4 octal digits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NameProblem::InvalidPermissions`] when the input is empty, longer than
+    /// 4 digits, or contains any non-octal character.
+    pub fn parse_permissions_octal(input: &str) -> Result<u32, NameProblem> {
+        let trimmed = input.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 4
+            || !trimmed.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+        {
+            return Err(NameProblem::InvalidPermissions);
+        }
+        u32::from_str_radix(trimmed, 8)
+            .ok()
+            .filter(|mode| *mode <= 0o7777)
+            .ok_or(NameProblem::InvalidPermissions)
     }
 
     /// The name the server reported, unchanged.
@@ -350,6 +451,15 @@ pub enum BrowseRequest {
         /// What the entry is, as the listing reported it.
         kind: FileKind,
     },
+    /// Change POSIX permissions of one entry of the directory on screen.
+    SetPermissions {
+        /// Request number the answer must carry.
+        request: u64,
+        /// The full path whose permissions are changed.
+        path: String,
+        /// POSIX permission bits (`0o0000..=0o7777`).
+        mode: u32,
+    },
 }
 
 impl BrowseRequest {
@@ -361,7 +471,8 @@ impl BrowseRequest {
             | Self::List { request, .. }
             | Self::CreateDirectory { request, .. }
             | Self::Rename { request, .. }
-            | Self::Delete { request, .. } => *request,
+            | Self::Delete { request, .. }
+            | Self::SetPermissions { request, .. } => *request,
         }
     }
 
@@ -374,7 +485,10 @@ impl BrowseRequest {
             // A mutation names a directory and a name separately, so there is no one
             // path this request is "about" until the server answers; the action
             // carries the target.
-            Self::CreateDirectory { .. } | Self::Rename { .. } | Self::Delete { .. } => None,
+            Self::CreateDirectory { .. }
+            | Self::Rename { .. }
+            | Self::Delete { .. }
+            | Self::SetPermissions { .. } => None,
         }
     }
 
@@ -411,14 +525,23 @@ pub enum MutationAction {
         /// What the entry was, as the listing reported it.
         kind: FileKind,
     },
+    /// Change POSIX permissions of one entry.
+    SetPermissions {
+        /// The full path whose permissions are changed.
+        path: String,
+        /// POSIX permission bits (`0o0000..=0o7777`).
+        mode: u32,
+    },
 }
 
 impl MutationAction {
-    /// The path the change is about: what is created, renamed or deleted.
+    /// The path the change is about: what is created, renamed, deleted or modified.
     #[must_use]
     pub fn target(&self) -> &str {
         match self {
-            Self::CreateDirectory { path } | Self::Delete { path, .. } => path,
+            Self::CreateDirectory { path }
+            | Self::Delete { path, .. }
+            | Self::SetPermissions { path, .. } => path,
             Self::Rename { from, .. } => from,
         }
     }
@@ -514,7 +637,7 @@ impl MutationOutcome {
         let kind = match &action {
             MutationAction::CreateDirectory { .. } => Some(FileKind::Directory),
             MutationAction::Delete { kind, .. } => Some(*kind),
-            MutationAction::Rename { .. } => None,
+            MutationAction::Rename { .. } | MutationAction::SetPermissions { .. } => None,
         };
         Self {
             action,
@@ -612,6 +735,8 @@ pub enum NameProblem {
     Missing,
     /// A rename to the same name changes nothing.
     Unchanged,
+    /// The octal POSIX permission value is not between `0000` and `07777`.
+    InvalidPermissions,
 }
 
 impl std::fmt::Display for NameProblem {
@@ -627,6 +752,12 @@ impl std::fmt::Display for NameProblem {
             Self::Taken => write!(formatter, "an entry with that name already exists here"),
             Self::Missing => write!(formatter, "that entry is not in this directory"),
             Self::Unchanged => write!(formatter, "the name did not change"),
+            Self::InvalidPermissions => {
+                write!(
+                    formatter,
+                    "permissions must be an octal mode from 0000 to 07777"
+                )
+            }
         }
     }
 }
@@ -909,6 +1040,27 @@ impl FileBrowser {
             request,
             path,
             kind,
+        })
+    }
+
+    /// Asks to change POSIX permissions of one entry in the directory on screen.
+    pub fn set_permissions(&mut self, name: &str, mode: u32) -> Result<BrowseRequest, NameProblem> {
+        let directory = self
+            .current_directory()
+            .ok_or(NameProblem::NoDirectory)?
+            .to_owned();
+        if mode > 0o7777 {
+            return Err(NameProblem::InvalidPermissions);
+        }
+        let entry = self.entry(name).ok_or(NameProblem::Missing)?;
+        let path = join_path(&directory, entry.name());
+        let request = self.take_number();
+        self.outcome = None;
+        self.changing = true;
+        Ok(BrowseRequest::SetPermissions {
+            request,
+            path,
+            mode,
         })
     }
 
@@ -1530,5 +1682,76 @@ mod tests {
             }
         );
         assert!(browser.is_waiting());
+    }
+
+    #[test]
+    fn dir_entry_formats_posix_permissions_and_symlink_target() {
+        let file = DirEntry::new("deploy.sh", FileKind::File, Some(128))
+            .expect("valid entry")
+            .with_permissions(Some(0o100755));
+        assert_eq!(file.permissions(), Some(0o755));
+        assert_eq!(file.symbolic_permissions().as_deref(), Some("rwxr-xr-x"));
+        assert_eq!(file.octal_permissions().as_deref(), Some("0755"));
+
+        assert_eq!(DirEntry::format_permissions_symbolic(0o644), "rw-r--r--");
+        assert_eq!(DirEntry::format_permissions_symbolic(0o4755), "rwsr-xr-x");
+        assert_eq!(DirEntry::format_permissions_symbolic(0o4644), "rwSr--r--");
+        assert_eq!(DirEntry::format_permissions_symbolic(0o2755), "rwxr-sr-x");
+        assert_eq!(DirEntry::format_permissions_symbolic(0o1777), "rwxrwxrwt");
+        assert_eq!(DirEntry::format_permissions_symbolic(0o1666), "rw-rw-rwT");
+
+        let link = DirEntry::new("current", FileKind::Symlink, None)
+            .expect("valid link")
+            .with_permissions(Some(0o120777))
+            .with_link_target(Some("/srv/releases/2026".to_owned()));
+        assert_eq!(link.link_target(), Some("/srv/releases/2026"));
+        assert_eq!(link.octal_permissions().as_deref(), Some("0777"));
+    }
+
+    #[test]
+    fn octal_permissions_parser_validates_range_and_digits() {
+        assert_eq!(DirEntry::parse_permissions_octal("755"), Ok(0o755));
+        assert_eq!(DirEntry::parse_permissions_octal("0755"), Ok(0o755));
+        assert_eq!(DirEntry::parse_permissions_octal("0000"), Ok(0o0000));
+        assert_eq!(DirEntry::parse_permissions_octal("7777"), Ok(0o7777));
+        assert_eq!(DirEntry::parse_permissions_octal(" 644 "), Ok(0o644));
+        assert_eq!(
+            DirEntry::parse_permissions_octal(""),
+            Err(NameProblem::InvalidPermissions)
+        );
+        assert_eq!(
+            DirEntry::parse_permissions_octal("0789"),
+            Err(NameProblem::InvalidPermissions)
+        );
+        assert_eq!(
+            DirEntry::parse_permissions_octal("00755"),
+            Err(NameProblem::InvalidPermissions)
+        );
+        assert_eq!(
+            DirEntry::parse_permissions_octal("rwxr-xr-x"),
+            Err(NameProblem::InvalidPermissions)
+        );
+    }
+
+    #[test]
+    fn setting_permissions_checks_listing_and_mode_before_sending() {
+        let mut browser = listed_browser();
+        assert_eq!(
+            browser.set_permissions("notes.txt", 0o10000),
+            Err(NameProblem::InvalidPermissions)
+        );
+        assert_eq!(
+            browser.set_permissions("missing.txt", 0o644),
+            Err(NameProblem::Missing)
+        );
+        assert_eq!(
+            browser.set_permissions("notes.txt", 0o600),
+            Ok(BrowseRequest::SetPermissions {
+                request: 2,
+                path: "/home/deploy/notes.txt".to_owned(),
+                mode: 0o600,
+            })
+        );
+        assert!(browser.is_changing());
     }
 }

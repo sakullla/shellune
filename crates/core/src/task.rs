@@ -71,11 +71,12 @@ impl TransferDirection {
 ///   and the list never offers a resume or an offset for them;
 /// * [`Self::browses`] - false for SCP: listing, creating, renaming and deleting stay
 ///   SFTP operations, and a window must not claim SCP did them;
-/// * [`Self::copies_directories`] - true for SCP, where copying a directory is an
-///   explicit choice the user makes, never something a file copy silently does.
+/// * [`Self::copies_directories`] - true for both SFTP and SCP, where copying a
+///   directory is an explicit choice the user makes, never something a file copy silently
+///   does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferProtocol {
-    /// The SFTP subsystem: browse, resume, copy files.
+    /// The SFTP subsystem: browse, resume, copy files and directories.
     #[default]
     Sftp,
     /// The traditional SCP protocol: copy files and, when chosen, whole directories.
@@ -107,7 +108,7 @@ impl TransferProtocol {
     /// Whether a directory can be copied as a whole, and only when asked.
     #[must_use]
     pub fn copies_directories(self) -> bool {
-        matches!(self, Self::Scp)
+        matches!(self, Self::Sftp | Self::Scp)
     }
 }
 
@@ -243,9 +244,20 @@ pub struct PartialRecord {
     /// SHA-256 of the whole source, lowercase hex, when no mtime was available.
     #[serde(default)]
     pub content_sha256: Option<String>,
-    /// SHA-256 of the confirmed prefix, lowercase hex.
+    /// SHA-256 of the confirmed prefix, lowercase hex. May be empty when a resumed
+    /// checkpoint was advanced using bounded head/tail anchors without re-reading the
+    /// full prefix over the network.
+    #[serde(default)]
     pub prefix_sha256: String,
-    /// Bytes covered by [`Self::prefix_sha256`].
+    /// SHA-256 of the leading bounded anchor window (`0..min(64 KiB, confirmed_offset)`),
+    /// lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha256: Option<String>,
+    /// SHA-256 of the trailing bounded anchor window
+    /// (`confirmed_offset - min(64 KiB, confirmed_offset)..confirmed_offset`), lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_sha256: Option<String>,
+    /// Bytes covered by the checkpoint hashes.
     pub confirmed_offset: u64,
     /// Generation of this partial file. A newer file must not reuse an older one.
     pub generation: u64,
@@ -2243,7 +2255,7 @@ mod tests {
         assert_eq!(TransferProtocol::default(), TransferProtocol::Sftp);
         assert!(TransferProtocol::Sftp.resumes());
         assert!(TransferProtocol::Sftp.browses());
-        assert!(!TransferProtocol::Sftp.copies_directories());
+        assert!(TransferProtocol::Sftp.copies_directories());
         assert!(!TransferProtocol::Scp.resumes());
         assert!(
             !TransferProtocol::Scp.browses(),
@@ -2267,12 +2279,36 @@ mod tests {
     }
 
     #[test]
-    fn recursion_is_a_choice_scp_can_offer_and_sftp_cannot() {
+    fn recursion_is_an_explicit_choice_both_sftp_and_scp_support() {
         let sftp = upload().with_recursive(true);
         assert!(
-            !sftp.is_recursive(),
-            "SFTP copies a file; a directory is not part of that task"
+            sftp.is_recursive(),
+            "SFTP supports native recursive directory transfers when requested"
         );
+        assert!(
+            !upload().is_recursive(),
+            "recursion stays off until explicitly requested"
+        );
+    }
+
+    #[test]
+    fn partial_record_anchor_fields_are_backward_compatible() {
+        let legacy_json = serde_json::json!({
+            "transfer": TransferId::new(),
+            "direction": "Upload",
+            "source": "/tmp/a.bin",
+            "destination": "/remote/a.bin",
+            "source_size": 1024,
+            "source_modified_unix": 1700000000u64,
+            "prefix_sha256": "ab".repeat(32),
+            "confirmed_offset": 512,
+            "generation": 1
+        });
+        let parsed: PartialRecord =
+            serde_json::from_value(legacy_json).expect("legacy record parses");
+        assert_eq!(parsed.head_sha256, None);
+        assert_eq!(parsed.tail_sha256, None);
+        assert_eq!(parsed.prefix_sha256.len(), 64);
     }
 
     #[test]

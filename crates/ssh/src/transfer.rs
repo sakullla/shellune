@@ -24,20 +24,21 @@
 //!   it. Otherwise it reports that refusal and writes nothing, and a restart with no
 //!   checkpoint begins at the first byte.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::{Config, SftpSession};
-use russh_sftp::protocol::{OpenFlags, StatusCode};
+use russh_sftp::client::{Config, RawSftpSession, SftpSession};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
 use sha2::{Digest, Sha256};
 use shellune_core::{
     OverwriteChoice, PartialRecord, ResumeHint, ResumeRefusal, Transfer, TransferDirection,
-    TransferEvent, TransferFailure, TransferId, TransferProtocol, TransferUpdate, parent_path,
+    TransferEvent, TransferFailure, TransferId, TransferProtocol, TransferUpdate, is_single_name,
+    join_path, parent_path,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -59,6 +60,25 @@ pub const PARTIAL_PREFIX: &str = shellune_core::PARTIAL_PREFIX;
 /// Small enough that a cancel is noticed within one chunk, large enough that a transfer
 /// of a few megabytes is not a million round trips.
 const CHUNK: usize = 64 * 1024;
+
+/// Maximum size of each bounded anchor window (leading and trailing) checked during
+/// fast resume when the server does not advertise a server-side hash extension.
+const ANCHOR_LEN: u64 = 64 * 1024;
+
+/// Maximum read size per `SSH_FXP_READ` packet used when reading bounded anchors over
+/// `RawSftpSession` (universally safe across SFTP v3 servers without `limits`).
+const ANCHOR_READ_CHUNK: u32 = 32 * 1024;
+
+/// OpenSSH atomic rename extension (`posix-rename@openssh.com` v1).
+const EXT_POSIX_RENAME: &str = "posix-rename@openssh.com";
+
+/// SFTP server-side file hashing extension names (`draft-ietf-secsh-filexfer-extensions`).
+const EXT_CHECK_FILE: &str = "check-file";
+const EXT_CHECK_FILE_NAME: &str = "check-file-name";
+
+/// Maximum number of per-entry errors included verbatim in a directory transfer failure
+/// summary before reporting the remaining error count.
+const MAX_DIR_ERROR_ITEMS: usize = 6;
 
 /// How often progress is reported at most.
 ///
@@ -387,52 +407,337 @@ async fn scp_transfer(
     }
 }
 
-/// Copies one entry over the SFTP subsystem, which is also the only protocol that
-/// browses and resumes.
+/// Copies one entry (file or recursive directory) over the SFTP subsystem, which is also
+/// the only protocol that browses and resumes.
 async fn sftp_transfer(
     commands: &UnboundedSender<Command>,
     request: &TransferRequest,
     job: &mut Job,
 ) -> End {
-    let session = match open(commands).await {
-        Ok(session) => session,
+    let mut sftp = match TransferSftp::open(commands).await {
+        Ok(sftp) => sftp,
         Err(failure) => return End::Failed(failure, None, None),
     };
     let end = match request.direction {
-        TransferDirection::Upload => upload(&session, request, job).await,
-        TransferDirection::Download => download(&session, request, job).await,
+        TransferDirection::Upload => upload(&mut sftp, request, job).await,
+        TransferDirection::Download => download(&mut sftp, request, job).await,
     };
-    let _ = session.close().await;
+    sftp.close().await;
     end
 }
 
-/// Opens the transfer's own SFTP channel on the live connection.
-async fn open(commands: &UnboundedSender<Command>) -> Result<SftpSession, TransferFailure> {
+/// Opens a raw SSH channel for the SFTP subsystem.
+async fn open_sftp_channel(
+    commands: &UnboundedSender<Command>,
+) -> Result<russh::Channel<russh::client::Msg>, TransferFailure> {
     let (reply, answer) = oneshot::channel();
     if commands.send(Command::Sftp(reply)).is_err() {
         return Err(TransferFailure::ConnectionLost);
     }
-    let channel = match answer.await {
-        Ok(Ok(channel)) => channel,
-        Ok(Err(ChannelFailure::Unavailable { reason })) => {
-            return Err(TransferFailure::Refused { reason });
-        }
-        Ok(Err(ChannelFailure::Lost { .. })) | Err(_) => {
-            return Err(TransferFailure::ConnectionLost);
-        }
-    };
-    let config = Config {
-        request_timeout_secs: REQUEST_TIMEOUT_SECS,
-        ..Config::default()
-    };
-    SftpSession::new_with_config(channel.into_stream(), config)
-        .await
-        .map_err(|error| match error {
-            SftpError::Timeout => TransferFailure::ConnectionLost,
-            other => TransferFailure::Refused {
-                reason: other.to_string(),
-            },
+    match answer.await {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(ChannelFailure::Unavailable { reason })) => Err(TransferFailure::Refused { reason }),
+        Ok(Err(ChannelFailure::Lost { .. })) | Err(_) => Err(TransferFailure::ConnectionLost),
+    }
+}
+
+/// Bounded anchor digests read from a remote or local file.
+struct AnchorProbe {
+    head_sha256: String,
+    tail_sha256: String,
+    head_bytes: Vec<u8>,
+    tail_bytes: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    bytes_read: u64,
+}
+
+/// Lightweight SFTP extension wrapper over `RawSftpSession` that preserves the full
+/// `SSH_FXP_VERSION` extension map (`posix-rename@openssh.com`, `check-file` /
+/// `check-file-name`) and provides non-prefetching bounded range reads.
+struct SftpExtensions {
+    raw: RawSftpSession,
+    posix_rename: bool,
+    check_file_sha256: bool,
+}
+
+impl SftpExtensions {
+    async fn new<S>(stream: S, timeout_secs: u64) -> Result<Self, SftpError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let config = Config {
+            request_timeout_secs: timeout_secs,
+            ..Config::default()
+        };
+        let raw = RawSftpSession::new_with_config(stream, config);
+        let version = raw.init().await?;
+        let posix_rename = version
+            .extensions
+            .get(EXT_POSIX_RENAME)
+            .is_some_and(|ver| ver == "1");
+        let check_file_sha256 = supports_sha256_extension(&version.extensions);
+        Ok(Self {
+            raw,
+            posix_rename,
+            check_file_sha256,
         })
+    }
+
+    fn supports_posix_rename(&self) -> bool {
+        self.posix_rename
+    }
+
+    fn supports_check_file_sha256(&self) -> bool {
+        self.check_file_sha256
+    }
+
+    /// Atomically replaces `newpath` with `oldpath` via `posix-rename@openssh.com`.
+    async fn posix_rename(&self, oldpath: &str, newpath: &str) -> Result<(), SftpError> {
+        let mut data = Vec::with_capacity(oldpath.len() + newpath.len() + 8);
+        encode_sftp_string(&mut data, oldpath);
+        encode_sftp_string(&mut data, newpath);
+        match self.raw.extended(EXT_POSIX_RENAME, data).await? {
+            Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+            Packet::Status(status) => Err(SftpError::Status(status)),
+            _ => Err(SftpError::UnexpectedPacket),
+        }
+    }
+
+    /// Requests a server-side SHA-256 digest of `path[start..start + length]` via
+    /// `check-file-name`, returning `Ok(None)` if unsupported or unparseable.
+    async fn check_file_sha256(
+        &self,
+        path: &str,
+        start: u64,
+        length: u64,
+    ) -> Result<Option<String>, SftpError> {
+        if !self.check_file_sha256 {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(path.len() + 36);
+        encode_sftp_string(&mut data, path);
+        encode_sftp_string(&mut data, "sha256");
+        data.extend_from_slice(&start.to_be_bytes());
+        data.extend_from_slice(&length.to_be_bytes());
+        // block-size = 0 requests a single hash over the entire range.
+        data.extend_from_slice(&0u32.to_be_bytes());
+        match self.raw.extended(EXT_CHECK_FILE_NAME, data).await? {
+            Packet::ExtendedReply(reply) => Ok(parse_check_file_sha256_reply(&reply.data)),
+            Packet::Status(status) if status.status_code == StatusCode::OpUnsupported => Ok(None),
+            Packet::Status(status) => Err(SftpError::Status(status)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads the bounded leading (`0..min(64 KiB, offset)`) and trailing
+    /// (`offset - min(64 KiB, offset)..offset`) anchor windows without speculative prefetch.
+    async fn read_anchors(
+        &self,
+        path: &str,
+        confirmed_offset: u64,
+    ) -> Result<AnchorProbe, SftpError> {
+        let handle = self
+            .raw
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await?
+            .handle;
+        let result = self.read_anchors_handle(&handle, confirmed_offset).await;
+        let _ = self.raw.close(handle).await;
+        result
+    }
+
+    async fn read_anchors_handle(
+        &self,
+        handle: &str,
+        confirmed_offset: u64,
+    ) -> Result<AnchorProbe, SftpError> {
+        let head_len = confirmed_offset.min(ANCHOR_LEN);
+        let head_bytes = self.read_exact_at(handle, 0, head_len).await?;
+        let mut bytes_read = head_bytes.len() as u64;
+
+        let tail_bytes = if confirmed_offset <= ANCHOR_LEN {
+            head_bytes.clone()
+        } else if confirmed_offset < ANCHOR_LEN * 2 {
+            let extra_len = confirmed_offset - ANCHOR_LEN;
+            let extra = self.read_exact_at(handle, ANCHOR_LEN, extra_len).await?;
+            bytes_read += extra.len() as u64;
+            let keep_from = (confirmed_offset - ANCHOR_LEN) as usize;
+            let mut tail = Vec::with_capacity(ANCHOR_LEN as usize);
+            tail.extend_from_slice(&head_bytes[keep_from..]);
+            tail.extend_from_slice(&extra);
+            tail
+        } else {
+            let tail_start = confirmed_offset - ANCHOR_LEN;
+            let tail = self.read_exact_at(handle, tail_start, ANCHOR_LEN).await?;
+            bytes_read += tail.len() as u64;
+            tail
+        };
+
+        Ok(AnchorProbe {
+            head_sha256: sha256_hex(&head_bytes),
+            tail_sha256: sha256_hex(&tail_bytes),
+            head_bytes,
+            tail_bytes,
+            bytes_read,
+        })
+    }
+
+    async fn read_exact_at(
+        &self,
+        handle: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, SftpError> {
+        let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        let mut cursor = start;
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = u32::try_from(remaining.min(u64::from(ANCHOR_READ_CHUNK)))
+                .unwrap_or(ANCHOR_READ_CHUNK);
+            let data = self.raw.read(handle, cursor, want).await?.data;
+            if data.is_empty() {
+                return Err(SftpError::UnexpectedBehavior(
+                    "unexpected EOF while reading anchor".to_owned(),
+                ));
+            }
+            let got = data.len() as u64;
+            if got > remaining {
+                out.extend_from_slice(&data[..remaining as usize]);
+                break;
+            }
+            out.extend_from_slice(&data);
+            cursor += got;
+            remaining -= got;
+        }
+        Ok(out)
+    }
+
+    fn close(self) {
+        let _ = self.raw.close_session();
+    }
+}
+
+fn supports_sha256_extension(extensions: &HashMap<String, String>) -> bool {
+    for key in [EXT_CHECK_FILE, EXT_CHECK_FILE_NAME] {
+        if let Some(value) = extensions.get(key) {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .split(',')
+                    .any(|alg| alg.trim().eq_ignore_ascii_case("sha256"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn encode_sftp_string(buf: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&bytes[..len as usize]);
+}
+
+fn parse_check_file_sha256_reply(data: &[u8]) -> Option<String> {
+    if data.len() < 4 {
+        return None;
+    }
+    let alg_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let rest = data.get(4..)?;
+    let alg_bytes = rest.get(..alg_len)?;
+    let alg = std::str::from_utf8(alg_bytes).ok()?;
+    if !alg.eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    let digest = rest.get(alg_len..)?;
+    if digest.len() != 32 {
+        return None;
+    }
+    Some(hex_encode(digest))
+}
+
+/// An SFTP transfer context pairing `SftpSession` (pipelined I/O) with a lazily opened
+/// `SftpExtensions` handle reused across the whole transfer (including directory trees).
+struct TransferSftp {
+    session: SftpSession,
+    commands: UnboundedSender<Command>,
+    extensions: Option<SftpExtensions>,
+    extensions_probed: bool,
+}
+
+impl TransferSftp {
+    async fn open(commands: &UnboundedSender<Command>) -> Result<Self, TransferFailure> {
+        let channel = open_sftp_channel(commands).await?;
+        let config = Config {
+            request_timeout_secs: REQUEST_TIMEOUT_SECS,
+            ..Config::default()
+        };
+        let session = SftpSession::new_with_config(channel.into_stream(), config)
+            .await
+            .map_err(|error| match error {
+                SftpError::Timeout => TransferFailure::ConnectionLost,
+                other => TransferFailure::Refused {
+                    reason: other.to_string(),
+                },
+            })?;
+        Ok(Self {
+            session,
+            commands: commands.clone(),
+            extensions: None,
+            extensions_probed: false,
+        })
+    }
+
+    fn session(&self) -> &SftpSession {
+        &self.session
+    }
+
+    /// Lazily probes and caches `SftpExtensions` once per transfer task.
+    async fn extensions(&mut self) -> Option<&SftpExtensions> {
+        if !self.extensions_probed {
+            self.extensions_probed = true;
+            if let Ok(channel) = open_sftp_channel(&self.commands).await
+                && let Ok(ext) =
+                    SftpExtensions::new(channel.into_stream(), REQUEST_TIMEOUT_SECS).await
+            {
+                self.extensions = Some(ext);
+            }
+        }
+        self.extensions.as_ref()
+    }
+
+    /// Commits `temporary` onto `target`. When `existing` is true, prefers atomic
+    /// `posix-rename@openssh.com` and only falls back to remove+rename when unsupported.
+    async fn replace_remote(
+        &mut self,
+        temporary: &str,
+        target: &str,
+        existing: bool,
+    ) -> Result<(), SftpError> {
+        if existing {
+            if let Some(ext) = self.extensions().await
+                && ext.supports_posix_rename()
+            {
+                match ext.posix_rename(temporary, target).await {
+                    Ok(()) => return Ok(()),
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::OpUnsupported => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            self.session.remove_file(target).await?;
+        }
+        self.session.rename(temporary, target).await
+    }
+
+    async fn close(self) {
+        if let Some(ext) = self.extensions {
+            ext.close();
+        }
+        let _ = self.session.close().await;
+    }
 }
 
 /// Source identity captured before this attempt writes.
@@ -441,6 +746,114 @@ struct SourceIdentity {
     modified_unix: Option<u64>,
     /// SHA-256 of the whole source, only when no mtime could be recorded.
     content_sha256: Option<String>,
+}
+
+/// Incremental SHA-256 of the leading `0..min(64 KiB, offset)` anchor bytes.
+struct HeadHasher {
+    hasher: Sha256,
+    absorbed: u64,
+    fixed_digest: Option<String>,
+}
+
+impl HeadHasher {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            absorbed: 0,
+            fixed_digest: None,
+        }
+    }
+
+    fn from_resumed(confirmed_offset: u64, head_bytes: &[u8], expected_head: String) -> Self {
+        if confirmed_offset >= ANCHOR_LEN {
+            Self {
+                hasher: Sha256::new(),
+                absorbed: ANCHOR_LEN,
+                fixed_digest: Some(expected_head),
+            }
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(head_bytes);
+            Self {
+                hasher,
+                absorbed: head_bytes.len() as u64,
+                fixed_digest: None,
+            }
+        }
+    }
+
+    fn note(&mut self, bytes: &[u8]) {
+        if self.absorbed >= ANCHOR_LEN {
+            return;
+        }
+        let remaining = (ANCHOR_LEN - self.absorbed) as usize;
+        let take = bytes.len().min(remaining);
+        self.hasher.update(&bytes[..take]);
+        self.absorbed += take as u64;
+    }
+
+    fn hash(&self) -> String {
+        if let Some(fixed) = &self.fixed_digest {
+            return fixed.clone();
+        }
+        hex_encode(&self.hasher.clone().finalize())
+    }
+}
+
+/// Fixed-capacity ring buffer holding the trailing `min(offset, 64 KiB)` bytes.
+struct TailWindow {
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl TailWindow {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; ANCHOR_LEN as usize],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let mut window = Self::new();
+        window.note(bytes);
+        window
+    }
+
+    fn note(&mut self, bytes: &[u8]) {
+        let cap = self.buf.len();
+        if bytes.is_empty() || cap == 0 {
+            return;
+        }
+        if bytes.len() >= cap {
+            let start = bytes.len() - cap;
+            self.buf.copy_from_slice(&bytes[start..]);
+            self.pos = 0;
+            self.filled = cap;
+            return;
+        }
+        let first = (cap - self.pos).min(bytes.len());
+        self.buf[self.pos..self.pos + first].copy_from_slice(&bytes[..first]);
+        let second = bytes.len() - first;
+        if second > 0 {
+            self.buf[..second].copy_from_slice(&bytes[first..]);
+        }
+        self.pos = (self.pos + bytes.len()) % cap;
+        self.filled = (self.filled + bytes.len()).min(cap);
+    }
+
+    fn hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        if self.filled < self.buf.len() {
+            hasher.update(&self.buf[..self.filled]);
+        } else {
+            hasher.update(&self.buf[self.pos..]);
+            hasher.update(&self.buf[..self.pos]);
+        }
+        hex_encode(&hasher.finalize())
+    }
 }
 
 /// Bytes confirmed for one partial file, and the checkpoint that names them.
@@ -452,7 +865,10 @@ struct Ledger {
     identity: SourceIdentity,
     generation: u64,
     offset: u64,
-    hasher: Sha256,
+    hasher: Option<Sha256>,
+    head: HeadHasher,
+    tail: TailWindow,
+    confirmed: Option<PartialRecord>,
     partial: String,
     record_path: PathBuf,
 }
@@ -472,19 +888,29 @@ impl Ledger {
             identity,
             generation: 1,
             offset: 0,
-            hasher: Sha256::new(),
+            hasher: Some(Sha256::new()),
+            head: HeadHasher::new(),
+            tail: TailWindow::new(),
+            confirmed: None,
             partial,
             record_path: resume_record_path(id),
         }
     }
 
     fn note(&mut self, bytes: &[u8]) {
-        self.hasher.update(bytes);
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(bytes);
+        }
+        self.head.note(bytes);
+        self.tail.note(bytes);
         self.offset += bytes.len() as u64;
     }
 
     fn prefix_hash(&self) -> String {
-        hex_encode(&self.hasher.clone().finalize())
+        self.hasher
+            .as_ref()
+            .map(|hasher| hex_encode(&hasher.clone().finalize()))
+            .unwrap_or_default()
     }
 
     fn record(&self) -> PartialRecord {
@@ -497,30 +923,50 @@ impl Ledger {
             source_modified_unix: self.identity.modified_unix,
             content_sha256: self.identity.content_sha256.clone(),
             prefix_sha256: self.prefix_hash(),
+            head_sha256: (self.offset > 0).then(|| self.head.hash()),
+            tail_sha256: (self.offset > 0).then(|| self.tail.hash()),
             confirmed_offset: self.offset,
             generation: self.generation,
         }
     }
 
-    fn hint(&self) -> ResumeHint {
+    /// Snapshots the current offset and hashes as durably confirmed after a flush.
+    fn mark_confirmed(&mut self) {
+        if self.offset > 0 {
+            self.confirmed = Some(self.record());
+        }
+    }
+
+    fn confirmed_offset(&self) -> u64 {
+        self.confirmed
+            .as_ref()
+            .map_or(0, |record| record.confirmed_offset)
+    }
+
+    fn hint_for(partial: &str, record_path: &Path, record: &PartialRecord) -> ResumeHint {
         ResumeHint {
-            partial: self.partial.clone(),
-            record: self.record_path.display().to_string(),
-            offset: self.offset,
-            generation: self.generation,
+            partial: partial.to_owned(),
+            record: record_path.display().to_string(),
+            offset: record.confirmed_offset,
+            generation: record.generation,
         }
     }
 
-    async fn persist(&self) -> bool {
-        if self.offset == 0 {
-            return false;
+    async fn persist_confirmed(&self) -> Option<ResumeHint> {
+        let record = self.confirmed.as_ref()?;
+        if record.confirmed_offset == 0 {
+            return None;
         }
-        write_record(&self.record_path, &self.record()).await
+        if write_record(&self.record_path, record).await {
+            Some(Self::hint_for(&self.partial, &self.record_path, record))
+        } else {
+            None
+        }
     }
 
-    async fn publish(&self, job: &Job) {
-        if self.persist().await {
-            job.checkpoint(self.hint());
+    async fn publish_confirmed(&self, job: &Job) {
+        if let Some(hint) = self.persist_confirmed().await {
+            job.checkpoint(hint);
         }
     }
 }
@@ -533,23 +979,59 @@ struct Prepared<S, D> {
     written: u64,
 }
 
-/// Writes one local file into the remote directory, under a temporary name first.
-async fn upload(session: &SftpSession, request: &TransferRequest, job: &mut Job) -> End {
+/// Writes one local file or directory into the remote directory over SFTP.
+async fn upload(sftp: &mut TransferSftp, request: &TransferRequest, job: &mut Job) -> End {
     let local = PathBuf::from(&request.source);
-    let identity = match local_identity(&local).await {
+    let metadata = match tokio::fs::metadata(&local).await {
+        Ok(metadata) => metadata,
+        Err(_) => return End::Failed(TransferFailure::SourceUnreadable, None, None),
+    };
+    if metadata.is_dir() {
+        if !request.recursive {
+            return End::Failed(
+                TransferFailure::Refused {
+                    reason: "the source is a directory; choose recursive copy to transfer it"
+                        .to_owned(),
+                },
+                None,
+                None,
+            );
+        }
+        if request.resume.is_some() {
+            return End::Failed(
+                TransferFailure::ResumeRefused {
+                    reason: ResumeRefusal::Unsupported,
+                },
+                None,
+                None,
+            );
+        }
+        return upload_directory(sftp, &local, request, job).await;
+    }
+    upload_file(sftp, &local, request, job).await
+}
+
+/// Writes one local file into the remote directory, under a temporary name first.
+async fn upload_file(
+    sftp: &mut TransferSftp,
+    local: &Path,
+    request: &TransferRequest,
+    job: &mut Job,
+) -> End {
+    let identity = match local_identity(local).await {
         Some(identity) => identity,
         None => return End::Failed(TransferFailure::SourceUnreadable, None, None),
     };
     let total = Some(identity.size);
     // A resume is refused before the overwrite question and before any write. The
     // refusal carries no progress, so the old offset cannot be mistaken for this attempt.
-    let prepared = match prepare_upload(session, &local, &identity, request).await {
+    let prepared = match prepare_upload(sftp, local, &identity, request).await {
         Ok(prepared) => prepared,
         Err(end) => return end,
     };
     let target = request.destination.clone();
     let target_directory = parent_path(&target).unwrap_or_else(|| "/".to_owned());
-    let existing = session.symlink_metadata(&target).await.is_ok();
+    let existing = sftp.session().symlink_metadata(&target).await.is_ok();
     match ask_about_target(existing, total, job).await {
         Question::Replace => {}
         // The question itself wrote nothing. A resumed partial belongs to the earlier
@@ -557,7 +1039,7 @@ async fn upload(session: &SftpSession, request: &TransferRequest, job: &mut Job)
         Question::Stop(end) => return end,
     }
     if request.resume.is_some()
-        && local_identity(&local)
+        && local_identity(local)
             .await
             .is_none_or(|again| !identity_matches(&identity, &again))
     {
@@ -584,11 +1066,11 @@ async fn upload(session: &SftpSession, request: &TransferRequest, job: &mut Job)
         }
         None => {
             let temporary = remote_partial(&target, job.id);
-            let source = match tokio::fs::File::open(&local).await {
+            let source = match tokio::fs::File::open(local).await {
                 Ok(file) => file,
                 Err(_) => return End::Failed(TransferFailure::SourceUnreadable, None, None),
             };
-            let remote = match session.create(&temporary).await {
+            let remote = match sftp.session().create(&temporary).await {
                 Ok(file) => file,
                 Err(error) => return End::Failed(failure_of(&error), None, None),
             };
@@ -601,16 +1083,23 @@ async fn upload(session: &SftpSession, request: &TransferRequest, job: &mut Job)
     let mut reported = Instant::now();
     loop {
         if job.interrupted() {
+            if remote.flush().await.is_ok() {
+                ledger.mark_confirmed();
+            }
             drop(remote);
-            let (residue, resume) = settle_remote(session, &ledger, &temporary, true).await;
+            let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, true).await;
             return End::Cancelled(residue, resume);
         }
         let read = match source.read(&mut buffer).await {
             Ok(read) => read,
             Err(_) => {
+                if remote.flush().await.is_ok() {
+                    ledger.mark_confirmed();
+                }
                 drop(remote);
+                let keep = ledger.confirmed_offset() > 0;
                 let (residue, resume) =
-                    settle_remote(session, &ledger, &temporary, ledger.offset > 0).await;
+                    settle_remote(sftp.session(), &ledger, &temporary, keep).await;
                 return End::Failed(TransferFailure::SourceUnreadable, residue, resume);
             }
         };
@@ -619,74 +1108,113 @@ async fn upload(session: &SftpSession, request: &TransferRequest, job: &mut Job)
         }
         if let Err(error) = remote.write_all(&buffer[..read]).await {
             drop(remote);
-            let failure = write_failure(session, &target_directory, &error).await;
-            let (residue, resume) =
-                settle_remote(session, &ledger, &temporary, ledger.offset > 0).await;
-            return End::Failed(failure, residue, resume);
-        }
-        // The server has acknowledged the bytes. Only then are they confirmed.
-        if let Err(error) = remote.flush().await {
-            drop(remote);
-            let failure = write_failure(session, &target_directory, &error).await;
-            let (residue, resume) =
-                settle_remote(session, &ledger, &temporary, ledger.offset > 0).await;
+            let failure = write_failure(sftp.session(), &target_directory, &error).await;
+            let keep = ledger.confirmed_offset() > 0;
+            let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, keep).await;
             return End::Failed(failure, residue, resume);
         }
         ledger.note(&buffer[..read]);
         written += read as u64;
         if reported.elapsed() >= PROGRESS_INTERVAL {
-            ledger.publish(job).await;
+            // Drain the write pipeline only at checkpoint cadence rather than every 64 KiB
+            // chunk so pipelined writes run at full throughput while every published
+            // checkpoint remains durably acknowledged on the server.
+            if let Err(error) = remote.flush().await {
+                drop(remote);
+                let failure = write_failure(sftp.session(), &target_directory, &error).await;
+                let keep = ledger.confirmed_offset() > 0;
+                let (residue, resume) =
+                    settle_remote(sftp.session(), &ledger, &temporary, keep).await;
+                return End::Failed(failure, residue, resume);
+            }
+            ledger.mark_confirmed();
+            ledger.publish_confirmed(job).await;
             job.progress(written, total);
             reported = Instant::now();
         }
     }
-    ledger.publish(job).await;
+    if let Err(error) = remote.flush().await {
+        drop(remote);
+        let failure = write_failure(sftp.session(), &target_directory, &error).await;
+        let keep = ledger.confirmed_offset() > 0;
+        let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, keep).await;
+        return End::Failed(failure, residue, resume);
+    }
+    ledger.mark_confirmed();
+    ledger.publish_confirmed(job).await;
     job.progress(written, total);
     if let Err(error) = remote.shutdown().await {
-        let failure = write_failure(session, &target_directory, &error).await;
-        let (residue, resume) =
-            settle_remote(session, &ledger, &temporary, ledger.offset > 0).await;
+        let failure = write_failure(sftp.session(), &target_directory, &error).await;
+        let keep = ledger.confirmed_offset() > 0;
+        let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, keep).await;
         return End::Failed(failure, residue, resume);
     }
 
-    match session.metadata(&temporary).await {
+    match sftp.session().metadata(&temporary).await {
         Ok(metadata) if metadata.size.is_some_and(|size| size == written) => {}
         Ok(_) => {
-            let (residue, _) = settle_remote(session, &ledger, &temporary, false).await;
+            let (residue, _) = settle_remote(sftp.session(), &ledger, &temporary, false).await;
             return End::Failed(TransferFailure::FinalizeFailed, residue, None);
         }
         Err(error) => {
-            let (residue, resume) =
-                settle_remote(session, &ledger, &temporary, ledger.offset > 0).await;
+            let keep = ledger.confirmed_offset() > 0;
+            let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, keep).await;
             return End::Failed(failure_of(&error), residue, resume);
         }
     }
 
-    if existing && session.remove_file(&target).await.is_err() {
-        let (residue, resume) = settle_remote(session, &ledger, &temporary, true).await;
-        return End::Failed(TransferFailure::FinalizeFailed, residue, resume);
-    }
-    match session.rename(&temporary, &target).await {
+    match sftp.replace_remote(&temporary, &target, existing).await {
         Ok(()) => {
             let _ = tokio::fs::remove_file(&ledger.record_path).await;
             End::Completed(written)
         }
         Err(_) => {
-            let (residue, resume) = settle_remote(session, &ledger, &temporary, true).await;
+            let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, true).await;
             End::Failed(TransferFailure::FinalizeFailed, residue, resume)
         }
     }
 }
 
-/// Reads one remote file into the local directory, under a temporary name first.
-async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Job) -> End {
+/// Reads one remote file or directory into the local directory over SFTP.
+async fn download(sftp: &mut TransferSftp, request: &TransferRequest, job: &mut Job) -> End {
     let source_path = request.source.clone();
-    let identity = match remote_identity(session, &source_path).await {
+    let metadata = match sftp.session().metadata(&source_path).await {
+        Ok(metadata) => metadata,
+        Err(error) => return End::Failed(failure_of(&error), None, None),
+    };
+    if metadata.is_dir() {
+        if !request.recursive {
+            return End::Failed(
+                TransferFailure::Refused {
+                    reason: "the source is a directory, not a file".to_owned(),
+                },
+                None,
+                None,
+            );
+        }
+        if request.resume.is_some() {
+            return End::Failed(
+                TransferFailure::ResumeRefused {
+                    reason: ResumeRefusal::Unsupported,
+                },
+                None,
+                None,
+            );
+        }
+        return download_directory(sftp, request, job).await;
+    }
+    download_file(sftp, request, job).await
+}
+
+/// Reads one remote file into the local directory, under a temporary name first.
+async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: &mut Job) -> End {
+    let source_path = request.source.clone();
+    let identity = match remote_identity(sftp.session(), &source_path).await {
         Ok(identity) => identity,
         Err(failure) => return End::Failed(failure, None, None),
     };
     let total = Some(identity.size);
-    let prepared = match prepare_download(session, &identity, request).await {
+    let prepared = match prepare_download(sftp, &identity, request).await {
         Ok(prepared) => prepared,
         Err(end) => return end,
     };
@@ -697,7 +1225,7 @@ async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Jo
         Question::Stop(end) => return end,
     }
     if request.resume.is_some() {
-        match remote_identity(session, &source_path).await {
+        match remote_identity(sftp.session(), &source_path).await {
             Ok(again) if identity_matches(&identity, &again) => {}
             _ => {
                 return End::Failed(
@@ -729,7 +1257,7 @@ async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Jo
                 Ok(file) => file,
                 Err(_) => return End::Failed(TransferFailure::DestinationUnwritable, None, None),
             };
-            let remote = match session.open(&source_path).await {
+            let remote = match sftp.session().open(&source_path).await {
                 Ok(file) => file,
                 Err(error) => {
                     let residue = discard_local(&temporary).await;
@@ -745,6 +1273,9 @@ async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Jo
     let mut reported = Instant::now();
     loop {
         if job.interrupted() {
+            if destination.flush().await.is_ok() {
+                ledger.mark_confirmed();
+            }
             drop(destination);
             let (residue, resume) = settle_local(&ledger, &temporary, true).await;
             return End::Cancelled(residue, resume);
@@ -752,8 +1283,12 @@ async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Jo
         let read = match remote.read(&mut buffer).await {
             Ok(read) => read,
             Err(error) => {
+                if destination.flush().await.is_ok() {
+                    ledger.mark_confirmed();
+                }
                 drop(destination);
-                let (residue, resume) = settle_local(&ledger, &temporary, ledger.offset > 0).await;
+                let keep = ledger.confirmed_offset() > 0;
+                let (residue, resume) = settle_local(&ledger, &temporary, keep).await;
                 return End::Failed(io_failure(&error), residue, resume);
             }
         };
@@ -762,36 +1297,36 @@ async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Jo
         }
         if destination.write_all(&buffer[..read]).await.is_err() {
             drop(destination);
-            let (residue, resume) = settle_local(&ledger, &temporary, ledger.offset > 0).await;
-            return End::Failed(TransferFailure::DestinationUnwritable, residue, resume);
-        }
-        if destination.flush().await.is_err() {
-            drop(destination);
-            let (residue, resume) = settle_local(&ledger, &temporary, ledger.offset > 0).await;
+            let keep = ledger.confirmed_offset() > 0;
+            let (residue, resume) = settle_local(&ledger, &temporary, keep).await;
             return End::Failed(TransferFailure::DestinationUnwritable, residue, resume);
         }
         ledger.note(&buffer[..read]);
         written += read as u64;
         if reported.elapsed() >= PROGRESS_INTERVAL {
-            ledger.publish(job).await;
+            if destination.flush().await.is_err() {
+                drop(destination);
+                let keep = ledger.confirmed_offset() > 0;
+                let (residue, resume) = settle_local(&ledger, &temporary, keep).await;
+                return End::Failed(TransferFailure::DestinationUnwritable, residue, resume);
+            }
+            ledger.mark_confirmed();
+            ledger.publish_confirmed(job).await;
             job.progress(written, total);
             reported = Instant::now();
         }
     }
-    ledger.publish(job).await;
-    job.progress(written, total);
     if destination.flush().await.is_err() || destination.set_len(written).await.is_err() {
         drop(destination);
         let (residue, resume) = settle_local(&ledger, &temporary, false).await;
         return End::Failed(TransferFailure::DestinationUnwritable, residue, resume);
     }
+    ledger.mark_confirmed();
+    ledger.publish_confirmed(job).await;
+    job.progress(written, total);
     drop(destination);
 
-    if existing && tokio::fs::remove_file(&target).await.is_err() {
-        let (residue, resume) = settle_local(&ledger, &temporary, true).await;
-        return End::Failed(TransferFailure::FinalizeFailed, residue, resume);
-    }
-    match tokio::fs::rename(&temporary, &target).await {
+    match replace_local(&temporary, &target, existing).await {
         Ok(()) => {
             let _ = tokio::fs::remove_file(&ledger.record_path).await;
             End::Completed(written)
@@ -800,6 +1335,658 @@ async fn download(session: &SftpSession, request: &TransferRequest, job: &mut Jo
             let (residue, resume) = settle_local(&ledger, &temporary, true).await;
             End::Failed(TransferFailure::FinalizeFailed, residue, resume)
         }
+    }
+}
+
+/// Replaces `target` with `temporary`, preferring atomic rename on Unix and falling back
+/// to remove+rename on platforms (such as Windows) where rename cannot replace an existing file.
+async fn replace_local(temporary: &Path, target: &Path, existing: bool) -> std::io::Result<()> {
+    match tokio::fs::rename(temporary, target).await {
+        Ok(()) => Ok(()),
+        Err(error) if existing => {
+            tokio::fs::remove_file(target).await?;
+            tokio::fs::rename(temporary, target)
+                .await
+                .map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Iteratively uploads a local directory tree over native SFTP, preserving empty
+/// directories, detecting symlink cycles, responding to cancellation, and explicitly
+/// reporting per-entry failures without silently discarding them.
+async fn upload_directory(
+    sftp: &mut TransferSftp,
+    local_root: &Path,
+    request: &TransferRequest,
+    job: &mut Job,
+) -> End {
+    let remote_root = request.destination.clone();
+    let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+    #[cfg(unix)]
+    let mut visited_inodes: HashSet<(u64, u64)> = HashSet::new();
+
+    let mut dirs_to_create: Vec<String> = Vec::new();
+    let mut files_to_copy: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    let mut stack: Vec<(PathBuf, String)> = vec![(local_root.to_path_buf(), remote_root.clone())];
+    while let Some((local_dir, remote_dir)) = stack.pop() {
+        if job.interrupted() {
+            return End::Cancelled(None, None);
+        }
+        let is_root = local_dir == local_root;
+        match tokio::fs::canonicalize(&local_dir).await {
+            Ok(canonical) => {
+                if !visited_paths.insert(canonical) {
+                    errors.push(format!("symlink loop skipped: {}", local_dir.display()));
+                    continue;
+                }
+            }
+            Err(error) => {
+                if is_root {
+                    return End::Failed(TransferFailure::SourceUnreadable, None, None);
+                }
+                errors.push(format!("{}: {error}", local_dir.display()));
+                continue;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = tokio::fs::metadata(&local_dir).await
+                && !visited_inodes.insert((meta.dev(), meta.ino()))
+            {
+                errors.push(format!("symlink loop skipped: {}", local_dir.display()));
+                continue;
+            }
+        }
+
+        let mut read_dir = match tokio::fs::read_dir(&local_dir).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                if is_root {
+                    return End::Failed(TransferFailure::SourceUnreadable, None, None);
+                }
+                errors.push(format!("{}: {error}", local_dir.display()));
+                continue;
+            }
+        };
+        dirs_to_create.push(remote_dir.clone());
+
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        loop {
+            if job.interrupted() {
+                return End::Cancelled(None, None);
+            }
+            match read_dir.next_entry().await {
+                Ok(Some(entry)) => {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_single_name(&name) {
+                        children.push((name, entry.path()));
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", local_dir.display()));
+                    break;
+                }
+            }
+        }
+        children.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for (name, child_local) in children {
+            let child_remote = join_path(&remote_dir, &name);
+            let sym_meta = match tokio::fs::symlink_metadata(&child_local).await {
+                Ok(meta) => meta,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", child_local.display()));
+                    continue;
+                }
+            };
+            let file_type = sym_meta.file_type();
+            if file_type.is_symlink() {
+                let target_meta = match tokio::fs::metadata(&child_local).await {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        errors.push(format!("broken symlink {}: {error}", child_local.display()));
+                        continue;
+                    }
+                };
+                if target_meta.is_dir() {
+                    match tokio::fs::canonicalize(&child_local).await {
+                        Ok(canonical) if visited_paths.contains(&canonical) => {
+                            errors.push(format!("symlink loop skipped: {}", child_local.display()));
+                        }
+                        Ok(_) => subdirs.push((child_local, child_remote)),
+                        Err(error) => {
+                            errors.push(format!("{}: {error}", child_local.display()));
+                        }
+                    }
+                } else if target_meta.is_file() {
+                    total_bytes = total_bytes.saturating_add(target_meta.len());
+                    files_to_copy.push((child_local, child_remote, target_meta.len()));
+                } else {
+                    errors.push(format!("unsupported entry: {}", child_local.display()));
+                }
+            } else if file_type.is_dir() {
+                subdirs.push((child_local, child_remote));
+            } else if file_type.is_file() {
+                total_bytes = total_bytes.saturating_add(sym_meta.len());
+                files_to_copy.push((child_local, child_remote, sym_meta.len()));
+            } else {
+                errors.push(format!("unsupported entry: {}", child_local.display()));
+            }
+        }
+        // Push in reverse so lexicographically earlier subdirectories are popped first.
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    let existing = sftp.session().symlink_metadata(&remote_root).await.is_ok();
+    match ask_about_target(existing, Some(total_bytes), job).await {
+        Question::Replace => {}
+        Question::Stop(end) => return end,
+    }
+
+    for remote_dir in &dirs_to_create {
+        if job.interrupted() {
+            return End::Cancelled(None, None);
+        }
+        match ensure_remote_dir(sftp.session(), remote_dir).await {
+            Ok(()) => {}
+            Err(TransferFailure::ConnectionLost) => {
+                return End::Failed(TransferFailure::ConnectionLost, None, None);
+            }
+            Err(failure) => {
+                errors.push(format!("{remote_dir}: {failure}"));
+            }
+        }
+    }
+
+    let mut transferred: u64 = 0;
+    let mut reported = Instant::now();
+    job.progress(0, Some(total_bytes));
+
+    for (index, (local_file, remote_file, _size)) in files_to_copy.iter().enumerate() {
+        if job.interrupted() {
+            return End::Cancelled(None, None);
+        }
+        match upload_directory_file(
+            sftp,
+            local_file,
+            remote_file,
+            job,
+            index,
+            &mut transferred,
+            total_bytes,
+            &mut reported,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(DirFileOutcome::Cancelled) => return End::Cancelled(None, None),
+            Err(DirFileOutcome::Failed(TransferFailure::ConnectionLost)) => {
+                return End::Failed(TransferFailure::ConnectionLost, None, None);
+            }
+            Err(DirFileOutcome::Failed(failure)) => {
+                errors.push(format!("{remote_file}: {failure}"));
+            }
+        }
+    }
+
+    job.progress(transferred, Some(total_bytes));
+    if errors.is_empty() {
+        End::Completed(transferred)
+    } else {
+        End::Failed(
+            TransferFailure::Refused {
+                reason: summarize_dir_errors(&errors),
+            },
+            None,
+            None,
+        )
+    }
+}
+
+/// Iteratively downloads a remote directory tree over native SFTP, preserving empty
+/// directories, detecting symlink cycles, responding to cancellation, and explicitly
+/// reporting per-entry failures without silently discarding them.
+async fn download_directory(
+    sftp: &mut TransferSftp,
+    request: &TransferRequest,
+    job: &mut Job,
+) -> End {
+    let remote_root = request.source.clone();
+    let local_root = PathBuf::from(&request.destination);
+    let mut visited_remote: HashSet<String> = HashSet::new();
+    let mut dirs_to_create: Vec<PathBuf> = Vec::new();
+    let mut files_to_copy: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    let mut stack: Vec<(String, PathBuf)> = vec![(remote_root.clone(), local_root.clone())];
+    while let Some((remote_dir, local_dir)) = stack.pop() {
+        if job.interrupted() {
+            return End::Cancelled(None, None);
+        }
+        let is_root = remote_dir == remote_root;
+        match sftp.session().canonicalize(&remote_dir).await {
+            Ok(canonical) => {
+                if !visited_remote.insert(canonical) {
+                    errors.push(format!("symlink loop skipped: {remote_dir}"));
+                    continue;
+                }
+            }
+            Err(error) => {
+                let failure = failure_of(&error);
+                if failure.is_connection_lost() {
+                    return End::Failed(TransferFailure::ConnectionLost, None, None);
+                }
+                if is_root {
+                    return End::Failed(failure, None, None);
+                }
+                errors.push(format!("{remote_dir}: {failure}"));
+                continue;
+            }
+        }
+
+        let read_dir = match sftp.session().read_dir(&remote_dir).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                let failure = failure_of(&error);
+                if failure.is_connection_lost() {
+                    return End::Failed(TransferFailure::ConnectionLost, None, None);
+                }
+                if is_root {
+                    return End::Failed(failure, None, None);
+                }
+                errors.push(format!("{remote_dir}: {failure}"));
+                continue;
+            }
+        };
+        dirs_to_create.push(local_dir.clone());
+
+        let mut children: Vec<(String, FileType, Option<u64>)> = read_dir
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                if !is_single_name(&name) {
+                    return None;
+                }
+                let meta = entry.metadata();
+                Some((name, meta.file_type(), meta.size))
+            })
+            .collect();
+        children.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+        for (name, file_type, size) in children {
+            if job.interrupted() {
+                return End::Cancelled(None, None);
+            }
+            if !is_safe_local_component(&name) {
+                errors.push(format!(
+                    "unsafe entry name skipped: {}",
+                    join_path(&remote_dir, &name)
+                ));
+                continue;
+            }
+            let child_remote = join_path(&remote_dir, &name);
+            let child_local = local_dir.join(&name);
+            match file_type {
+                FileType::Dir => subdirs.push((child_remote, child_local)),
+                FileType::File => {
+                    let len = size.unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(len);
+                    files_to_copy.push((child_remote, child_local, len));
+                }
+                FileType::Symlink => match sftp.session().metadata(&child_remote).await {
+                    Ok(target_meta) if target_meta.is_dir() => {
+                        match sftp.session().canonicalize(&child_remote).await {
+                            Ok(canonical) if visited_remote.contains(&canonical) => {
+                                errors.push(format!("symlink loop skipped: {child_remote}"));
+                            }
+                            Ok(_) => subdirs.push((child_remote, child_local)),
+                            Err(error) => {
+                                let failure = failure_of(&error);
+                                if failure.is_connection_lost() {
+                                    return End::Failed(
+                                        TransferFailure::ConnectionLost,
+                                        None,
+                                        None,
+                                    );
+                                }
+                                errors.push(format!("{child_remote}: {failure}"));
+                            }
+                        }
+                    }
+                    Ok(target_meta) if target_meta.is_regular() => {
+                        let len = target_meta.size.unwrap_or(0);
+                        total_bytes = total_bytes.saturating_add(len);
+                        files_to_copy.push((child_remote, child_local, len));
+                    }
+                    Ok(_) => {
+                        errors.push(format!("unsupported entry: {child_remote}"));
+                    }
+                    Err(error) => {
+                        let failure = failure_of(&error);
+                        if failure.is_connection_lost() {
+                            return End::Failed(TransferFailure::ConnectionLost, None, None);
+                        }
+                        errors.push(format!("broken symlink {child_remote}: {failure}"));
+                    }
+                },
+                FileType::Other => {
+                    errors.push(format!("unsupported entry: {child_remote}"));
+                }
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    let existing = tokio::fs::symlink_metadata(&local_root).await.is_ok();
+    match ask_about_target(existing, Some(total_bytes), job).await {
+        Question::Replace => {}
+        Question::Stop(end) => return end,
+    }
+
+    for local_dir in &dirs_to_create {
+        if job.interrupted() {
+            return End::Cancelled(None, None);
+        }
+        match tokio::fs::symlink_metadata(local_dir).await {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                errors.push(format!(
+                    "{}: exists and is not a directory",
+                    local_dir.display()
+                ));
+            }
+            Err(_) => {
+                if let Err(error) = tokio::fs::create_dir_all(local_dir).await {
+                    errors.push(format!("{}: {error}", local_dir.display()));
+                }
+            }
+        }
+    }
+
+    let mut transferred: u64 = 0;
+    let mut reported = Instant::now();
+    job.progress(0, Some(total_bytes));
+
+    for (index, (remote_file, local_file, _size)) in files_to_copy.iter().enumerate() {
+        if job.interrupted() {
+            return End::Cancelled(None, None);
+        }
+        match download_directory_file(
+            sftp.session(),
+            remote_file,
+            local_file,
+            job,
+            index,
+            &mut transferred,
+            total_bytes,
+            &mut reported,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(DirFileOutcome::Cancelled) => return End::Cancelled(None, None),
+            Err(DirFileOutcome::Failed(TransferFailure::ConnectionLost)) => {
+                return End::Failed(TransferFailure::ConnectionLost, None, None);
+            }
+            Err(DirFileOutcome::Failed(failure)) => {
+                errors.push(format!("{remote_file}: {failure}"));
+            }
+        }
+    }
+
+    job.progress(transferred, Some(total_bytes));
+    if errors.is_empty() {
+        End::Completed(transferred)
+    } else {
+        End::Failed(
+            TransferFailure::Refused {
+                reason: summarize_dir_errors(&errors),
+            },
+            None,
+            None,
+        )
+    }
+}
+
+enum DirFileOutcome {
+    Cancelled,
+    Failed(TransferFailure),
+}
+
+async fn ensure_remote_dir(session: &SftpSession, remote_dir: &str) -> Result<(), TransferFailure> {
+    match session.symlink_metadata(remote_dir).await {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(TransferFailure::Refused {
+            reason: "target exists and is not a directory".to_owned(),
+        }),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            session.create_dir(remote_dir).await.map_err(|error| {
+                // Re-check in case another task created it concurrently.
+                failure_of(&error)
+            })
+        }
+        Err(error) => Err(failure_of(&error)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_directory_file(
+    sftp: &mut TransferSftp,
+    local_file: &Path,
+    remote_file: &str,
+    job: &mut Job,
+    index: usize,
+    transferred: &mut u64,
+    total_bytes: u64,
+    reported: &mut Instant,
+) -> Result<(), DirFileOutcome> {
+    let mut source = tokio::fs::File::open(local_file)
+        .await
+        .map_err(|_| DirFileOutcome::Failed(TransferFailure::SourceUnreadable))?;
+    let target_dir = parent_path(remote_file).unwrap_or_else(|| "/".to_owned());
+    let temp_name = format!("{PARTIAL_PREFIX}{}-{index}", job.id);
+    let temporary = join_path(&target_dir, &temp_name);
+    let existing = match sftp.session().symlink_metadata(remote_file).await {
+        Ok(meta) if meta.is_dir() => {
+            return Err(DirFileOutcome::Failed(TransferFailure::Refused {
+                reason: "target exists and is a directory".to_owned(),
+            }));
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    let mut remote = sftp
+        .session()
+        .create(&temporary)
+        .await
+        .map_err(|error| DirFileOutcome::Failed(failure_of(&error)))?;
+
+    let mut buffer = vec![0u8; CHUNK];
+    let mut file_written: u64 = 0;
+    loop {
+        if job.interrupted() {
+            drop(remote);
+            let _ = sftp.session().remove_file(&temporary).await;
+            return Err(DirFileOutcome::Cancelled);
+        }
+        let read = match source.read(&mut buffer).await {
+            Ok(read) => read,
+            Err(_) => {
+                drop(remote);
+                let _ = sftp.session().remove_file(&temporary).await;
+                return Err(DirFileOutcome::Failed(TransferFailure::SourceUnreadable));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        if let Err(error) = remote.write_all(&buffer[..read]).await {
+            drop(remote);
+            let failure = write_failure(sftp.session(), &target_dir, &error).await;
+            let _ = sftp.session().remove_file(&temporary).await;
+            return Err(DirFileOutcome::Failed(failure));
+        }
+        file_written += read as u64;
+        *transferred += read as u64;
+        if reported.elapsed() >= PROGRESS_INTERVAL {
+            job.progress(*transferred, Some(total_bytes));
+            *reported = Instant::now();
+        }
+    }
+    if let Err(error) = remote.flush().await {
+        drop(remote);
+        let failure = write_failure(sftp.session(), &target_dir, &error).await;
+        let _ = sftp.session().remove_file(&temporary).await;
+        return Err(DirFileOutcome::Failed(failure));
+    }
+    if let Err(error) = remote.shutdown().await {
+        let failure = write_failure(sftp.session(), &target_dir, &error).await;
+        let _ = sftp.session().remove_file(&temporary).await;
+        return Err(DirFileOutcome::Failed(failure));
+    }
+    match sftp.session().metadata(&temporary).await {
+        Ok(meta) if meta.size == Some(file_written) => {}
+        Ok(_) => {
+            let _ = sftp.session().remove_file(&temporary).await;
+            return Err(DirFileOutcome::Failed(TransferFailure::FinalizeFailed));
+        }
+        Err(error) => {
+            let _ = sftp.session().remove_file(&temporary).await;
+            return Err(DirFileOutcome::Failed(failure_of(&error)));
+        }
+    }
+    if let Err(error) = sftp.replace_remote(&temporary, remote_file, existing).await {
+        let _ = sftp.session().remove_file(&temporary).await;
+        return Err(DirFileOutcome::Failed(failure_of(&error)));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_directory_file(
+    session: &SftpSession,
+    remote_file: &str,
+    local_file: &Path,
+    job: &mut Job,
+    index: usize,
+    transferred: &mut u64,
+    total_bytes: u64,
+    reported: &mut Instant,
+) -> Result<(), DirFileOutcome> {
+    let existing = match tokio::fs::symlink_metadata(local_file).await {
+        Ok(meta) if meta.is_dir() => {
+            return Err(DirFileOutcome::Failed(TransferFailure::Refused {
+                reason: "local target exists and is a directory".to_owned(),
+            }));
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    let mut remote = session
+        .open(remote_file)
+        .await
+        .map_err(|error| DirFileOutcome::Failed(failure_of(&error)))?;
+    let temp_name = format!("{PARTIAL_PREFIX}{}-{index}", job.id);
+    let temporary = match local_file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&temp_name),
+        _ => PathBuf::from(&temp_name),
+    };
+    let mut dest = tokio::fs::File::create(&temporary)
+        .await
+        .map_err(|_| DirFileOutcome::Failed(TransferFailure::DestinationUnwritable))?;
+
+    let mut buffer = vec![0u8; CHUNK];
+    let mut file_written: u64 = 0;
+    loop {
+        if job.interrupted() {
+            drop(dest);
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(DirFileOutcome::Cancelled);
+        }
+        let read = match remote.read(&mut buffer).await {
+            Ok(read) => read,
+            Err(error) => {
+                drop(dest);
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(DirFileOutcome::Failed(io_failure(&error)));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        if dest.write_all(&buffer[..read]).await.is_err() {
+            drop(dest);
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(DirFileOutcome::Failed(
+                TransferFailure::DestinationUnwritable,
+            ));
+        }
+        file_written += read as u64;
+        *transferred += read as u64;
+        if reported.elapsed() >= PROGRESS_INTERVAL {
+            job.progress(*transferred, Some(total_bytes));
+            *reported = Instant::now();
+        }
+    }
+    if dest.flush().await.is_err() || dest.set_len(file_written).await.is_err() {
+        drop(dest);
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(DirFileOutcome::Failed(
+            TransferFailure::DestinationUnwritable,
+        ));
+    }
+    drop(dest);
+    if replace_local(&temporary, local_file, existing)
+        .await
+        .is_err()
+    {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(DirFileOutcome::Failed(TransferFailure::FinalizeFailed));
+    }
+    Ok(())
+}
+
+fn is_safe_local_component(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut chars = name.chars();
+    if chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) && chars.next() == Some(':') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn summarize_dir_errors(errors: &[String]) -> String {
+    let shown: Vec<&str> = errors
+        .iter()
+        .take(MAX_DIR_ERROR_ITEMS)
+        .map(String::as_str)
+        .collect();
+    if errors.len() > MAX_DIR_ERROR_ITEMS {
+        format!(
+            "{} entry error(s): {}; (+{} more)",
+            errors.len(),
+            shown.join("; "),
+            errors.len() - MAX_DIR_ERROR_ITEMS
+        )
+    } else {
+        format!("{} entry error(s): {}", errors.len(), shown.join("; "))
     }
 }
 
@@ -827,7 +2014,7 @@ pub(crate) async fn ask_about_target(
 }
 
 async fn prepare_upload(
-    session: &SftpSession,
+    sftp: &mut TransferSftp,
     local: &Path,
     identity: &SourceIdentity,
     request: &TransferRequest,
@@ -835,14 +2022,14 @@ async fn prepare_upload(
     let Some(hint) = &request.resume else {
         return Ok(None);
     };
-    match open_upload_resume(session, local, identity, request, hint).await {
+    match open_upload_resume(sftp, local, identity, request, hint).await {
         Ok(prepared) => Ok(Some(prepared)),
         Err(reason) => {
             if matches!(
                 reason,
                 ResumeRefusal::SourceChanged | ResumeRefusal::PartialDamaged
             ) {
-                let _ = discard_remote(session, &hint.partial).await;
+                let _ = discard_remote(sftp.session(), &hint.partial).await;
                 let _ = tokio::fs::remove_file(&hint.record).await;
             }
             Err(End::Failed(
@@ -854,8 +2041,67 @@ async fn prepare_upload(
     }
 }
 
+/// Verifies a remote file against `record` using the server-side `check-file-name`
+/// extension (0 data bytes read over the network). Returns `Ok(true)` when verified by
+/// the extension, `Ok(false)` when the server does not support the extension (caller
+/// should fall back to bounded anchor reads), or `Err(mismatch_refusal)` when verified
+/// to differ.
+async fn verify_remote_via_check_file(
+    ext: &SftpExtensions,
+    path: &str,
+    record: &PartialRecord,
+    mismatch: ResumeRefusal,
+) -> Result<bool, ResumeRefusal> {
+    if !ext.supports_check_file_sha256() {
+        return Ok(false);
+    }
+    if is_sha256_hex(&record.prefix_sha256) {
+        match ext
+            .check_file_sha256(path, 0, record.confirmed_offset)
+            .await
+        {
+            Ok(Some(remote_hash)) => {
+                if remote_hash != record.prefix_sha256 {
+                    return Err(mismatch);
+                }
+                return Ok(true);
+            }
+            Ok(None) => return Ok(false),
+            Err(_) => return Err(mismatch),
+        }
+    }
+    if let (Some(expected_head), Some(expected_tail)) =
+        (record.head_sha256.as_deref(), record.tail_sha256.as_deref())
+    {
+        let head_len = record.confirmed_offset.min(ANCHOR_LEN);
+        match ext.check_file_sha256(path, 0, head_len).await {
+            Ok(Some(remote_head)) => {
+                if remote_head != expected_head {
+                    return Err(mismatch);
+                }
+            }
+            Ok(None) => return Ok(false),
+            Err(_) => return Err(mismatch),
+        }
+        if record.confirmed_offset > ANCHOR_LEN {
+            let tail_start = record.confirmed_offset - ANCHOR_LEN;
+            match ext.check_file_sha256(path, tail_start, ANCHOR_LEN).await {
+                Ok(Some(remote_tail)) => {
+                    if remote_tail != expected_tail {
+                        return Err(mismatch);
+                    }
+                }
+                Ok(None) => return Ok(false),
+                Err(_) => return Err(mismatch),
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn open_upload_resume(
-    session: &SftpSession,
+    sftp: &mut TransferSftp,
     local: &Path,
     identity: &SourceIdentity,
     request: &TransferRequest,
@@ -868,26 +2114,107 @@ async fn open_upload_resume(
         identity.modified_unix,
         identity.content_sha256.as_deref(),
     )?;
-    let partial_len = remote_len(session, &hint.partial).await?;
-    let partial_hash = hash_remote_prefix(session, &hint.partial, record.confirmed_offset)
-        .await
-        .ok_or(ResumeRefusal::PartialDamaged)?;
-    let mut source = tokio::fs::File::open(local)
-        .await
-        .map_err(|_| ResumeRefusal::Unverifiable)?;
-    let mut hasher = Sha256::new();
-    if !absorb(&mut source, &mut hasher, record.confirmed_offset).await {
-        return Err(ResumeRefusal::Unverifiable);
+    let partial_len = remote_len(sftp.session(), &hint.partial).await?;
+    if partial_len < record.confirmed_offset || partial_len > record.source_size {
+        return Err(ResumeRefusal::PartialDamaged);
     }
-    let source_hash = hex_encode(&hasher.clone().finalize());
-    assess_prefix(&record, partial_len, &partial_hash, &source_hash)?;
-    let mut remote = match session
+
+    let (mut source, head_hasher, tail_window, prefix_hasher) =
+        if let (Some(expected_head), Some(expected_tail)) =
+            (record.head_sha256.as_deref(), record.tail_sha256.as_deref())
+        {
+            // Fast bounded resume: verify <= 128 KiB head/tail anchors locally, and on
+            // the remote side prefer server-side check-file-name (0 data bytes) or else
+            // read <= 128 KiB bounded anchors via RawSftpSession without prefetch.
+            let local_anchors = read_local_anchors(local, record.confirmed_offset)
+                .await
+                .ok_or(ResumeRefusal::Unverifiable)?;
+            if local_anchors.head_sha256 != expected_head
+                || local_anchors.tail_sha256 != expected_tail
+            {
+                return Err(ResumeRefusal::SourceChanged);
+            }
+            let checked_by_ext = if let Some(ext) = sftp.extensions().await {
+                verify_remote_via_check_file(
+                    ext,
+                    &hint.partial,
+                    &record,
+                    ResumeRefusal::PartialDamaged,
+                )
+                .await?
+            } else {
+                false
+            };
+            if !checked_by_ext {
+                let remote_anchors = if let Some(ext) = sftp.extensions().await {
+                    ext.read_anchors(&hint.partial, record.confirmed_offset)
+                        .await
+                        .map_err(|_| ResumeRefusal::PartialDamaged)?
+                } else {
+                    read_remote_anchors_fallback(
+                        sftp.session(),
+                        &hint.partial,
+                        record.confirmed_offset,
+                    )
+                    .await
+                    .ok_or(ResumeRefusal::PartialDamaged)?
+                };
+                if remote_anchors.head_sha256 != expected_head
+                    || remote_anchors.tail_sha256 != expected_tail
+                {
+                    return Err(ResumeRefusal::PartialDamaged);
+                }
+            }
+            let mut source = tokio::fs::File::open(local)
+                .await
+                .map_err(|_| ResumeRefusal::Unverifiable)?;
+            source
+                .seek(SeekFrom::Start(record.confirmed_offset))
+                .await
+                .map_err(|_| ResumeRefusal::Unsupported)?;
+            let head = HeadHasher::from_resumed(
+                record.confirmed_offset,
+                &local_anchors.head_bytes,
+                expected_head.to_owned(),
+            );
+            let tail = TailWindow::from_bytes(&local_anchors.tail_bytes);
+            (source, head, tail, None)
+        } else {
+            // Backward compatibility with legacy checkpoints containing only prefix_sha256.
+            let partial_hash =
+                hash_remote_prefix(sftp.session(), &hint.partial, record.confirmed_offset)
+                    .await
+                    .ok_or(ResumeRefusal::PartialDamaged)?;
+            let mut source = tokio::fs::File::open(local)
+                .await
+                .map_err(|_| ResumeRefusal::Unverifiable)?;
+            let mut hasher = Sha256::new();
+            let mut head = HeadHasher::new();
+            let mut tail = TailWindow::new();
+            if !absorb_with_anchors(
+                &mut source,
+                &mut hasher,
+                &mut head,
+                &mut tail,
+                record.confirmed_offset,
+            )
+            .await
+            {
+                return Err(ResumeRefusal::Unverifiable);
+            }
+            let source_hash = hex_encode(&hasher.clone().finalize());
+            assess_prefix(&record, partial_len, &partial_hash, &source_hash)?;
+            (source, head, tail, Some(hasher))
+        };
+
+    let mut remote = match sftp
+        .session()
         .open_with_flags(&hint.partial, OpenFlags::WRITE)
         .await
     {
         Ok(file) => file,
         Err(_) => {
-            return Err(if session.metadata(&hint.partial).await.is_ok() {
+            return Err(if sftp.session().metadata(&hint.partial).await.is_ok() {
                 ResumeRefusal::Unsupported
             } else {
                 ResumeRefusal::PartialDamaged
@@ -901,6 +2228,7 @@ async fn open_upload_resume(
     {
         return Err(ResumeRefusal::Unsupported);
     }
+    let _ = &mut source;
     let mut ledger = Ledger::fresh(
         record.transfer,
         request,
@@ -909,9 +2237,12 @@ async fn open_upload_resume(
     );
     ledger.generation = record.generation;
     ledger.offset = record.confirmed_offset;
-    ledger.hasher = hasher;
+    ledger.hasher = prefix_hasher;
+    ledger.head = head_hasher;
+    ledger.tail = tail_window;
     ledger.record_path = PathBuf::from(&hint.record);
     ledger.partial = hint.partial.clone();
+    ledger.confirmed = Some(record.clone());
     Ok(Prepared {
         source,
         destination: remote,
@@ -921,14 +2252,14 @@ async fn open_upload_resume(
 }
 
 async fn prepare_download(
-    session: &SftpSession,
+    sftp: &mut TransferSftp,
     identity: &SourceIdentity,
     request: &TransferRequest,
 ) -> Result<Option<Prepared<russh_sftp::client::fs::File, tokio::fs::File>>, End> {
     let Some(hint) = &request.resume else {
         return Ok(None);
     };
-    match open_download_resume(session, identity, request, hint).await {
+    match open_download_resume(sftp, identity, request, hint).await {
         Ok(prepared) => Ok(Some(prepared)),
         Err(reason) => {
             if matches!(
@@ -948,7 +2279,7 @@ async fn prepare_download(
 }
 
 async fn open_download_resume(
-    session: &SftpSession,
+    sftp: &mut TransferSftp,
     identity: &SourceIdentity,
     request: &TransferRequest,
     hint: &ResumeHint,
@@ -965,19 +2296,100 @@ async fn open_download_resume(
         .await
         .map_err(|_| ResumeRefusal::PartialDamaged)?
         .len();
-    let partial_hash = hash_local_prefix(&partial_path, record.confirmed_offset)
-        .await
-        .ok_or(ResumeRefusal::PartialDamaged)?;
-    let mut remote = session
-        .open(&request.source)
-        .await
-        .map_err(|_| ResumeRefusal::Unverifiable)?;
-    let mut hasher = Sha256::new();
-    if !absorb(&mut remote, &mut hasher, record.confirmed_offset).await {
-        return Err(ResumeRefusal::Unverifiable);
+    if partial_len < record.confirmed_offset || partial_len > record.source_size {
+        return Err(ResumeRefusal::PartialDamaged);
     }
-    let source_hash = hex_encode(&hasher.clone().finalize());
-    assess_prefix(&record, partial_len, &partial_hash, &source_hash)?;
+
+    let (remote, head_hasher, tail_window, prefix_hasher) =
+        if let (Some(expected_head), Some(expected_tail)) =
+            (record.head_sha256.as_deref(), record.tail_sha256.as_deref())
+        {
+            let local_anchors = read_local_anchors(&partial_path, record.confirmed_offset)
+                .await
+                .ok_or(ResumeRefusal::PartialDamaged)?;
+            if local_anchors.head_sha256 != expected_head
+                || local_anchors.tail_sha256 != expected_tail
+            {
+                return Err(ResumeRefusal::PartialDamaged);
+            }
+            let checked_by_ext = if let Some(ext) = sftp.extensions().await {
+                verify_remote_via_check_file(
+                    ext,
+                    &request.source,
+                    &record,
+                    ResumeRefusal::SourceChanged,
+                )
+                .await?
+            } else {
+                false
+            };
+            if !checked_by_ext {
+                let remote_anchors = if let Some(ext) = sftp.extensions().await {
+                    ext.read_anchors(&request.source, record.confirmed_offset)
+                        .await
+                        .map_err(|_| ResumeRefusal::Unverifiable)?
+                } else {
+                    read_remote_anchors_fallback(
+                        sftp.session(),
+                        &request.source,
+                        record.confirmed_offset,
+                    )
+                    .await
+                    .ok_or(ResumeRefusal::Unverifiable)?
+                };
+                if remote_anchors.head_sha256 != expected_head
+                    || remote_anchors.tail_sha256 != expected_tail
+                {
+                    return Err(ResumeRefusal::SourceChanged);
+                }
+            }
+            let mut remote = sftp
+                .session()
+                .open(&request.source)
+                .await
+                .map_err(|_| ResumeRefusal::Unverifiable)?;
+            if remote
+                .seek(SeekFrom::Start(record.confirmed_offset))
+                .await
+                .is_err()
+            {
+                return Err(ResumeRefusal::Unsupported);
+            }
+            let head = HeadHasher::from_resumed(
+                record.confirmed_offset,
+                &local_anchors.head_bytes,
+                expected_head.to_owned(),
+            );
+            let tail = TailWindow::from_bytes(&local_anchors.tail_bytes);
+            (remote, head, tail, None)
+        } else {
+            let partial_hash = hash_local_prefix(&partial_path, record.confirmed_offset)
+                .await
+                .ok_or(ResumeRefusal::PartialDamaged)?;
+            let mut remote = sftp
+                .session()
+                .open(&request.source)
+                .await
+                .map_err(|_| ResumeRefusal::Unverifiable)?;
+            let mut hasher = Sha256::new();
+            let mut head = HeadHasher::new();
+            let mut tail = TailWindow::new();
+            if !absorb_with_anchors(
+                &mut remote,
+                &mut hasher,
+                &mut head,
+                &mut tail,
+                record.confirmed_offset,
+            )
+            .await
+            {
+                return Err(ResumeRefusal::Unverifiable);
+            }
+            let source_hash = hex_encode(&hasher.clone().finalize());
+            assess_prefix(&record, partial_len, &partial_hash, &source_hash)?;
+            (remote, head, tail, Some(hasher))
+        };
+
     let mut destination = tokio::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1001,8 +2413,11 @@ async fn open_download_resume(
     );
     ledger.generation = record.generation;
     ledger.offset = record.confirmed_offset;
-    ledger.hasher = hasher;
+    ledger.hasher = prefix_hasher;
+    ledger.head = head_hasher;
+    ledger.tail = tail_window;
     ledger.record_path = PathBuf::from(&hint.record);
+    ledger.confirmed = Some(record.clone());
     Ok(Prepared {
         source: remote,
         destination,
@@ -1020,17 +2435,27 @@ async fn load_matching_record(
     Ok(record)
 }
 
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn has_valid_anchors(record: &PartialRecord) -> bool {
+    record.head_sha256.as_deref().is_some_and(is_sha256_hex)
+        && record.tail_sha256.as_deref().is_some_and(is_sha256_hex)
+}
+
 fn assess_hint(
     record: &PartialRecord,
     hint: &ResumeHint,
     request: &TransferRequest,
 ) -> Result<(), ResumeRefusal> {
+    let verifiable = has_valid_anchors(record) || is_sha256_hex(&record.prefix_sha256);
     if record.direction != request.direction
         || record.source != request.source
         || record.destination != request.destination
         || record.generation != hint.generation
         || record.confirmed_offset != hint.offset
-        || record.prefix_sha256.len() != 64
+        || !verifiable
         || hint.offset == 0
         || hint.partial.is_empty()
     {
@@ -1150,6 +2575,70 @@ async fn remote_len(session: &SftpSession, path: &str) -> Result<u64, ResumeRefu
     metadata.size.ok_or(ResumeRefusal::PartialDamaged)
 }
 
+async fn read_local_anchors(path: &Path, confirmed_offset: u64) -> Option<AnchorProbe> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    read_seekable_anchors(&mut file, confirmed_offset).await
+}
+
+async fn read_remote_anchors_fallback(
+    session: &SftpSession,
+    path: &str,
+    confirmed_offset: u64,
+) -> Option<AnchorProbe> {
+    let mut file = session.open(path).await.ok()?;
+    read_seekable_anchors(&mut file, confirmed_offset).await
+}
+
+async fn read_seekable_anchors(
+    reader: &mut (impl AsyncReadExt + AsyncSeekExt + Unpin),
+    confirmed_offset: u64,
+) -> Option<AnchorProbe> {
+    let head_len = confirmed_offset.min(ANCHOR_LEN);
+    let head_bytes = read_exact_len(reader, head_len).await?;
+    let mut bytes_read = head_bytes.len() as u64;
+
+    let tail_bytes = if confirmed_offset <= ANCHOR_LEN {
+        head_bytes.clone()
+    } else if confirmed_offset < ANCHOR_LEN * 2 {
+        let extra_len = confirmed_offset - ANCHOR_LEN;
+        let extra = read_exact_len(reader, extra_len).await?;
+        bytes_read += extra.len() as u64;
+        let keep_from = (confirmed_offset - ANCHOR_LEN) as usize;
+        let mut tail = Vec::with_capacity(ANCHOR_LEN as usize);
+        tail.extend_from_slice(&head_bytes[keep_from..]);
+        tail.extend_from_slice(&extra);
+        tail
+    } else {
+        let tail_start = confirmed_offset - ANCHOR_LEN;
+        reader.seek(SeekFrom::Start(tail_start)).await.ok()?;
+        let tail = read_exact_len(reader, ANCHOR_LEN).await?;
+        bytes_read += tail.len() as u64;
+        tail
+    };
+
+    Some(AnchorProbe {
+        head_sha256: sha256_hex(&head_bytes),
+        tail_sha256: sha256_hex(&tail_bytes),
+        head_bytes,
+        tail_bytes,
+        bytes_read,
+    })
+}
+
+async fn read_exact_len(reader: &mut (impl AsyncReadExt + Unpin), len: u64) -> Option<Vec<u8>> {
+    let target = usize::try_from(len).ok()?;
+    let mut out = vec![0u8; target];
+    let mut filled = 0;
+    while filled < target {
+        let read = reader.read(&mut out[filled..]).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        filled += read;
+    }
+    Some(out)
+}
+
 async fn hash_remote_prefix(session: &SftpSession, path: &str, len: u64) -> Option<String> {
     let mut file = session.open(path).await.ok()?;
     let mut hasher = Sha256::new();
@@ -1214,6 +2703,33 @@ async fn absorb(reader: &mut (impl AsyncReadExt + Unpin), hasher: &mut Sha256, l
     true
 }
 
+async fn absorb_with_anchors(
+    reader: &mut (impl AsyncReadExt + Unpin),
+    hasher: &mut Sha256,
+    head: &mut HeadHasher,
+    tail: &mut TailWindow,
+    len: u64,
+) -> bool {
+    let mut left = len;
+    let mut buffer = vec![0u8; CHUNK];
+    while left > 0 {
+        let want = usize::try_from(left.min(CHUNK as u64)).unwrap_or(CHUNK);
+        let read = match reader.read(&mut buffer[..want]).await {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        if read == 0 {
+            return false;
+        }
+        let chunk = &buffer[..read];
+        hasher.update(chunk);
+        head.note(chunk);
+        tail.note(chunk);
+        left -= read as u64;
+    }
+    true
+}
+
 fn resume_record_path(id: TransferId) -> PathBuf {
     std::env::temp_dir()
         .join("shellune-transfers")
@@ -1252,9 +2768,9 @@ async fn settle_remote(
     partial: &str,
     keep: bool,
 ) -> (Option<String>, Option<ResumeHint>) {
-    if keep && ledger.offset > 0 {
-        if ledger.persist().await {
-            return (Some(partial.to_owned()), Some(ledger.hint()));
+    if keep && ledger.confirmed_offset() > 0 {
+        if let Some(hint) = ledger.persist_confirmed().await {
+            return (Some(partial.to_owned()), Some(hint));
         }
         return (Some(partial.to_owned()), None);
     }
@@ -1269,9 +2785,9 @@ async fn settle_local(
     partial: &Path,
     keep: bool,
 ) -> (Option<String>, Option<ResumeHint>) {
-    if keep && ledger.offset > 0 {
-        if ledger.persist().await {
-            return (Some(partial.display().to_string()), Some(ledger.hint()));
+    if keep && ledger.confirmed_offset() > 0 {
+        if let Some(hint) = ledger.persist_confirmed().await {
+            return (Some(partial.display().to_string()), Some(hint));
         }
         return (Some(partial.display().to_string()), None);
     }
@@ -1284,6 +2800,12 @@ fn unix_secs(time: SystemTime) -> Option<u64> {
     time.duration_since(UNIX_EPOCH)
         .ok()
         .map(|elapsed| elapsed.as_secs())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1574,6 +3096,8 @@ mod tests {
             source_modified_unix: Some(10),
             content_sha256: None,
             prefix_sha256: "ab".repeat(32),
+            head_sha256: None,
+            tail_sha256: None,
             confirmed_offset: offset,
             generation: 1,
         }
@@ -1659,5 +3183,408 @@ mod tests {
             assess_identity(&record, 8, None, None),
             Err(ResumeRefusal::Unverifiable)
         );
+    }
+
+    #[test]
+    fn head_hasher_and_tail_window_match_slices_across_boundaries() {
+        let total_len = (ANCHOR_LEN as usize) * 3 + 1234;
+        let data: Vec<u8> = (0..total_len).map(|i| ((i * 31) % 251) as u8).collect();
+        let mut head = HeadHasher::new();
+        let mut tail = TailWindow::new();
+        for chunk in data.chunks(17_000) {
+            head.note(chunk);
+            tail.note(chunk);
+        }
+        assert_eq!(head.hash(), sha256_hex(&data[..ANCHOR_LEN as usize]));
+        assert_eq!(
+            tail.hash(),
+            sha256_hex(&data[total_len - ANCHOR_LEN as usize..])
+        );
+
+        // Resumed ledger at offset < ANCHOR_LEN continues hashing up to ANCHOR_LEN.
+        let split = 10_000usize;
+        let mut resumed_head =
+            HeadHasher::from_resumed(split as u64, &data[..split], sha256_hex(&data[..split]));
+        let mut resumed_tail = TailWindow::from_bytes(&data[..split]);
+        for chunk in data[split..].chunks(23_000) {
+            resumed_head.note(chunk);
+            resumed_tail.note(chunk);
+        }
+        assert_eq!(resumed_head.hash(), head.hash());
+        assert_eq!(resumed_tail.hash(), tail.hash());
+    }
+
+    #[test]
+    fn assess_hint_accepts_anchor_only_records_after_bounded_resume() {
+        let mut rec = record(256 * 1024, 1024 * 1024);
+        rec.prefix_sha256 = String::new();
+        rec.head_sha256 = Some("11".repeat(32));
+        rec.tail_sha256 = Some("22".repeat(32));
+        let request = request_for(&rec);
+        let hint = hint_for(&rec);
+        assert_eq!(assess_hint(&rec, &hint, &request), Ok(()));
+
+        rec.tail_sha256 = None;
+        assert_eq!(
+            assess_hint(&rec, &hint, &request),
+            Err(ResumeRefusal::Unverifiable)
+        );
+    }
+
+    /// Minimal in-memory SFTP v3 server for testing `SftpExtensions` wire encoding,
+    /// `posix-rename@openssh.com`, `check-file-name`, and exact bounded anchor reads.
+    async fn run_mock_sftp_server(
+        mut stream: tokio::io::DuplexStream,
+        extensions: Vec<(String, String)>,
+        files: std::sync::Arc<tokio::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        read_bytes_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        posix_rename_calls: std::sync::Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+        fail_posix_rename: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        fn read_u32(slice: &[u8], pos: &mut usize) -> Option<u32> {
+            let bytes = slice.get(*pos..*pos + 4)?;
+            *pos += 4;
+            Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        fn read_u64(slice: &[u8], pos: &mut usize) -> Option<u64> {
+            let bytes = slice.get(*pos..*pos + 8)?;
+            *pos += 8;
+            Some(u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]))
+        }
+        fn read_str(slice: &[u8], pos: &mut usize) -> Option<String> {
+            let len = read_u32(slice, pos)? as usize;
+            let bytes = slice.get(*pos..*pos + len)?;
+            *pos += len;
+            std::str::from_utf8(bytes).ok().map(str::to_owned)
+        }
+        async fn send_packet(stream: &mut tokio::io::DuplexStream, kind: u8, body: &[u8]) {
+            let len = (1 + body.len()) as u32;
+            let mut frame = Vec::with_capacity(4 + 1 + body.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.push(kind);
+            frame.extend_from_slice(body);
+            let _ = stream.write_all(&frame).await;
+            let _ = stream.flush().await;
+        }
+        async fn send_status(stream: &mut tokio::io::DuplexStream, id: u32, code: u32, msg: &str) {
+            let mut body = Vec::new();
+            body.extend_from_slice(&id.to_be_bytes());
+            body.extend_from_slice(&code.to_be_bytes());
+            encode_sftp_string(&mut body, msg);
+            encode_sftp_string(&mut body, "");
+            send_packet(stream, 101, &body).await; // SSH_FXP_STATUS
+        }
+
+        let mut handles: HashMap<String, String> = HashMap::new();
+        let mut next_handle = 1u32;
+
+        loop {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let pkt_len = u32::from_be_bytes(len_buf) as usize;
+            let mut pkt = vec![0u8; pkt_len];
+            if stream.read_exact(&mut pkt).await.is_err() {
+                break;
+            }
+            let kind = pkt[0];
+            let payload = &pkt[1..];
+            let mut pos = 0usize;
+            match kind {
+                1 => {
+                    // SSH_FXP_INIT -> SSH_FXP_VERSION (2)
+                    let mut body = Vec::new();
+                    body.extend_from_slice(&3u32.to_be_bytes());
+                    for (k, v) in &extensions {
+                        encode_sftp_string(&mut body, k);
+                        encode_sftp_string(&mut body, v);
+                    }
+                    send_packet(&mut stream, 2, &body).await;
+                }
+                3 => {
+                    // SSH_FXP_OPEN -> SSH_FXP_HANDLE (102)
+                    let id = read_u32(payload, &mut pos).unwrap();
+                    let path = read_str(payload, &mut pos).unwrap();
+                    if files.lock().await.contains_key(&path) {
+                        let handle = format!("h{next_handle}");
+                        next_handle += 1;
+                        handles.insert(handle.clone(), path);
+                        let mut body = Vec::new();
+                        body.extend_from_slice(&id.to_be_bytes());
+                        encode_sftp_string(&mut body, &handle);
+                        send_packet(&mut stream, 102, &body).await;
+                    } else {
+                        send_status(&mut stream, id, 2, "No such file").await;
+                    }
+                }
+                4 => {
+                    // SSH_FXP_CLOSE
+                    let id = read_u32(payload, &mut pos).unwrap();
+                    let handle = read_str(payload, &mut pos).unwrap();
+                    handles.remove(&handle);
+                    send_status(&mut stream, id, 0, "OK").await;
+                }
+                5 => {
+                    // SSH_FXP_READ -> SSH_FXP_DATA (103)
+                    let id = read_u32(payload, &mut pos).unwrap();
+                    let handle = read_str(payload, &mut pos).unwrap();
+                    let offset = read_u64(payload, &mut pos).unwrap() as usize;
+                    let len = read_u32(payload, &mut pos).unwrap() as usize;
+                    if let Some(path) = handles.get(&handle) {
+                        let map = files.lock().await;
+                        if let Some(content) = map.get(path) {
+                            if offset >= content.len() {
+                                send_status(&mut stream, id, 1, "EOF").await;
+                            } else {
+                                let end = (offset + len).min(content.len());
+                                let slice = &content[offset..end];
+                                read_bytes_counter.fetch_add(slice.len() as u64, Ordering::SeqCst);
+                                let mut body = Vec::with_capacity(8 + slice.len());
+                                body.extend_from_slice(&id.to_be_bytes());
+                                body.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+                                body.extend_from_slice(slice);
+                                send_packet(&mut stream, 103, &body).await;
+                            }
+                        } else {
+                            send_status(&mut stream, id, 2, "No such file").await;
+                        }
+                    } else {
+                        send_status(&mut stream, id, 4, "Invalid handle").await;
+                    }
+                }
+                200 => {
+                    // SSH_FXP_EXTENDED
+                    let id = read_u32(payload, &mut pos).unwrap();
+                    let req = read_str(payload, &mut pos).unwrap();
+                    if req == EXT_POSIX_RENAME {
+                        let oldpath = read_str(payload, &mut pos).unwrap();
+                        let newpath = read_str(payload, &mut pos).unwrap();
+                        posix_rename_calls
+                            .lock()
+                            .await
+                            .push((oldpath.clone(), newpath.clone()));
+                        if fail_posix_rename {
+                            send_status(&mut stream, id, 3, "Permission denied").await;
+                        } else {
+                            let mut map = files.lock().await;
+                            if let Some(bytes) = map.remove(&oldpath) {
+                                map.insert(newpath, bytes);
+                                send_status(&mut stream, id, 0, "OK").await;
+                            } else {
+                                send_status(&mut stream, id, 2, "No such file").await;
+                            }
+                        }
+                    } else if req == EXT_CHECK_FILE_NAME {
+                        let path = read_str(payload, &mut pos).unwrap();
+                        let _algs = read_str(payload, &mut pos).unwrap();
+                        let start = read_u64(payload, &mut pos).unwrap() as usize;
+                        let length = read_u64(payload, &mut pos).unwrap() as usize;
+                        let _block = read_u32(payload, &mut pos).unwrap();
+                        let map = files.lock().await;
+                        if let Some(content) = map.get(&path) {
+                            let end = if length == 0 {
+                                content.len()
+                            } else {
+                                (start + length).min(content.len())
+                            };
+                            let mut hasher = Sha256::new();
+                            hasher.update(&content[start..end]);
+                            let digest = hasher.finalize();
+                            let mut body = Vec::new();
+                            body.extend_from_slice(&id.to_be_bytes());
+                            encode_sftp_string(&mut body, "sha256");
+                            body.extend_from_slice(&digest);
+                            send_packet(&mut stream, 201, &body).await; // SSH_FXP_EXTENDED_REPLY
+                        } else {
+                            send_status(&mut stream, id, 2, "No such file").await;
+                        }
+                    } else {
+                        send_status(&mut stream, id, 8, "Unsupported").await;
+                    }
+                }
+                _ => {
+                    let id = read_u32(payload, &mut pos).unwrap_or(0);
+                    send_status(&mut stream, id, 8, "Unsupported").await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_extensions_atomic_posix_rename_and_bounded_anchor_reads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let file_size = 2 * 1024 * 1024;
+        let confirmed_offset = (1536 * 1024) as u64; // 1.5 MiB
+        let payload: Vec<u8> = (0..file_size).map(|i| ((i * 17) % 251) as u8).collect();
+
+        let files = Arc::new(tokio::sync::Mutex::new(HashMap::from([
+            ("/srv/target.bin".to_owned(), b"old-content".to_vec()),
+            ("/srv/.shellune-part-1".to_owned(), payload.clone()),
+        ])));
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(run_mock_sftp_server(
+            server_io,
+            vec![(EXT_POSIX_RENAME.to_owned(), "1".to_owned())],
+            files.clone(),
+            read_bytes.clone(),
+            renames.clone(),
+            false,
+        ));
+
+        let ext = SftpExtensions::new(client_io, 5)
+            .await
+            .expect("extensions init");
+        assert!(ext.supports_posix_rename());
+        assert!(!ext.supports_check_file_sha256());
+
+        // Bounded anchor probe on a 1.5 MiB checkpoint reads EXACTLY 128 KiB over the wire.
+        let probe = ext
+            .read_anchors("/srv/.shellune-part-1", confirmed_offset)
+            .await
+            .expect("anchor probe succeeds");
+        assert_eq!(probe.bytes_read, ANCHOR_LEN * 2);
+        assert_eq!(read_bytes.load(Ordering::SeqCst), ANCHOR_LEN * 2);
+        assert!(
+            read_bytes.load(Ordering::SeqCst) <= 128 * 1024,
+            "bounded anchor check must read at most 128 KiB, far less than 1.5 MiB prefix"
+        );
+        assert_eq!(
+            probe.head_sha256,
+            sha256_hex(&payload[..ANCHOR_LEN as usize])
+        );
+        assert_eq!(
+            probe.tail_sha256,
+            sha256_hex(
+                &payload[(confirmed_offset - ANCHOR_LEN) as usize..confirmed_offset as usize]
+            )
+        );
+
+        // Atomic posix-rename@openssh.com replaces existing target directly.
+        ext.posix_rename("/srv/.shellune-part-1", "/srv/target.bin")
+            .await
+            .expect("posix-rename succeeds");
+        assert_eq!(
+            renames.lock().await.as_slice(),
+            &[(
+                "/srv/.shellune-part-1".to_owned(),
+                "/srv/target.bin".to_owned()
+            )]
+        );
+        assert_eq!(
+            files.lock().await.get("/srv/target.bin").map(Vec::len),
+            Some(file_size)
+        );
+        assert!(!files.lock().await.contains_key("/srv/.shellune-part-1"));
+
+        ext.close();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn sftp_extensions_check_file_name_verifies_with_zero_data_bytes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let confirmed_offset = (1536 * 1024) as u64; // 1.5 MiB
+        let payload: Vec<u8> = (0..2 * 1024 * 1024)
+            .map(|i| ((i * 29) % 251) as u8)
+            .collect();
+        let expected_prefix = sha256_hex(&payload[..confirmed_offset as usize]);
+
+        let files = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+            "/srv/big.bin".to_owned(),
+            payload,
+        )])));
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_mock_sftp_server(
+            server_io,
+            vec![(EXT_CHECK_FILE.to_owned(), "md5,sha1,sha256".to_owned())],
+            files,
+            read_bytes.clone(),
+            renames,
+            false,
+        ));
+
+        let ext = SftpExtensions::new(client_io, 5)
+            .await
+            .expect("extensions init");
+        assert!(!ext.supports_posix_rename());
+        assert!(ext.supports_check_file_sha256());
+
+        let mut rec = record(confirmed_offset, 2 * 1024 * 1024);
+        rec.prefix_sha256 = expected_prefix;
+        let verified =
+            verify_remote_via_check_file(&ext, "/srv/big.bin", &rec, ResumeRefusal::PartialDamaged)
+                .await
+                .expect("server hash matches");
+        assert!(verified);
+        assert_eq!(
+            read_bytes.load(Ordering::SeqCst),
+            0,
+            "server-side check-file-name reads zero file data bytes over the wire"
+        );
+
+        // Tampered expected digest is rejected explicitly.
+        rec.prefix_sha256 = "00".repeat(32);
+        let refused =
+            verify_remote_via_check_file(&ext, "/srv/big.bin", &rec, ResumeRefusal::PartialDamaged)
+                .await;
+        assert_eq!(refused, Err(ResumeRefusal::PartialDamaged));
+
+        ext.close();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn sftp_extensions_failed_posix_rename_preserves_existing_target() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let files = Arc::new(tokio::sync::Mutex::new(HashMap::from([
+            ("/srv/target.bin".to_owned(), b"original".to_vec()),
+            ("/srv/.shellune-part-1".to_owned(), b"replacement".to_vec()),
+        ])));
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_mock_sftp_server(
+            server_io,
+            vec![(EXT_POSIX_RENAME.to_owned(), "1".to_owned())],
+            files.clone(),
+            read_bytes,
+            renames,
+            true,
+        ));
+
+        let ext = SftpExtensions::new(client_io, 5)
+            .await
+            .expect("extensions init");
+        assert!(
+            ext.posix_rename("/srv/.shellune-part-1", "/srv/target.bin")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            files.lock().await.get("/srv/target.bin").map(Vec::as_slice),
+            Some(b"original".as_slice()),
+            "a failed atomic replace must leave the existing target intact"
+        );
+
+        ext.close();
+        let _ = server_task.await;
     }
 }

@@ -1958,3 +1958,297 @@ fn a_resumed_upload_that_loses_the_connection_names_the_original_partial() {
     let _ = shell(server, &format!("rm -rf '{}'", held.directory));
     let _ = std::fs::remove_dir_all(&held.scratch);
 }
+
+fn start_recursive_sftp(
+    link: &mut TransferLink,
+    direction: TransferDirection,
+    source: &str,
+    destination: &str,
+) -> TransferId {
+    let id = TransferId::new();
+    assert!(
+        link.send(TransferCommand::Start(TransferRequest {
+            transfer: id,
+            direction,
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            resume: None,
+            protocol: TransferProtocol::Sftp,
+            recursive: true,
+        })),
+        "recursive SFTP transfer reaches the connection"
+    );
+    id
+}
+
+#[test]
+fn an_upload_resume_checks_bounded_anchors_and_rejects_tail_tampering() {
+    if skip("bounded anchor resume") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let (mut session, mut link) = live_with_link(server);
+    let (mut recorder, held) = hold_upload(server, &mut link, "anchor-tail", 16 * 1024 * 1024);
+    let record = read_checkpoint(&held.hint);
+    assert!(
+        record.head_sha256.as_ref().is_some_and(|h| h.len() == 64),
+        "checkpoint records bounded leading 64 KiB anchor hash: {record:?}"
+    );
+    assert!(
+        record.tail_sha256.as_ref().is_some_and(|h| h.len() == 64),
+        "checkpoint records bounded trailing 64 KiB anchor hash: {record:?}"
+    );
+
+    // Tamper with the very last byte of the confirmed prefix (inside the trailing 64 KiB
+    // anchor, far past the leading 64 KiB anchor).
+    let tail_byte_offset = held.hint.offset - 1;
+    let original = held.bytes[tail_byte_offset as usize];
+    let flipped = original ^ 0xff;
+    shell(
+        server,
+        &format!(
+            "printf '\\{:03o}' | dd of='{}' bs=1 seek={} count=1 conv=notrunc status=none",
+            flipped, held.partial, tail_byte_offset
+        ),
+    )
+    .expect("corrupt trailing anchor byte");
+
+    let refused = start_from(
+        &mut link,
+        TransferDirection::Upload,
+        held.local.to_string_lossy().as_ref(),
+        &held.remote,
+        Some(held.hint.clone()),
+    );
+    let update = recorder.until_finished(&mut link, refused);
+    assert_refused(&update, shellune_core::ResumeRefusal::PartialDamaged);
+    assert_no_fake_progress(&recorder, refused);
+
+    session.close();
+    let _ = shell(server, &format!("rm -rf '{}'", held.directory));
+    let _ = std::fs::remove_dir_all(&held.scratch);
+}
+
+#[test]
+fn sftp_recursively_uploads_and_downloads_nested_and_empty_directories() {
+    if skip("SFTP native recursive directory upload and download") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let remote_base = own_directory(server, "sftp-dir-tree");
+    let src_scratch = scratch_directory("sftp-dir-src");
+    let src_root = src_scratch.join("bundle");
+
+    let root_bytes = sample(19_000);
+    let deep_bytes = sample(140_000);
+    let chinese_bytes = b"chinese nested content\n".to_vec();
+
+    std::fs::create_dir_all(src_root.join("nested/deep")).expect("create nested/deep");
+    std::fs::create_dir_all(src_root.join("empty_dir")).expect("create empty_dir");
+    std::fs::create_dir_all(src_root.join("nested/empty_child")).expect("create empty_child");
+    std::fs::create_dir_all(src_root.join("文档 与 空格")).expect("create chinese dir");
+
+    std::fs::write(src_root.join("top.bin"), &root_bytes).expect("write top.bin");
+    std::fs::write(src_root.join("nested/deep/payload.bin"), &deep_bytes)
+        .expect("write payload.bin");
+    std::fs::write(src_root.join("文档 与 空格/说明.txt"), &chinese_bytes)
+        .expect("write chinese file");
+    let expected_total = (root_bytes.len() + deep_bytes.len() + chinese_bytes.len()) as u64;
+
+    let (mut session, mut link) = live_with_link(server);
+    let mut recorder = Recorder::default();
+
+    let remote_root = format!("{remote_base}/bundle");
+    let up = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Upload,
+        src_root.to_string_lossy().as_ref(),
+        &remote_root,
+    );
+    match recorder.until_finished(&mut link, up) {
+        TransferUpdate::Completed { bytes } => assert_eq!(bytes, expected_total),
+        other => panic!("recursive SFTP upload did not complete: {other:?}"),
+    }
+
+    assert!(server_is_directory(server, &remote_root));
+    assert!(server_is_directory(
+        server,
+        &format!("{remote_root}/empty_dir")
+    ));
+    assert!(server_is_directory(
+        server,
+        &format!("{remote_root}/nested/empty_child")
+    ));
+    assert_eq!(
+        server_size(server, &format!("{remote_root}/nested/deep/payload.bin")),
+        Some(deep_bytes.len() as u64)
+    );
+
+    // Download the entire tree back over native SFTP recursion.
+    let dst_scratch = scratch_directory("sftp-dir-dst");
+    let dst_root = dst_scratch.join("bundle");
+    let down = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Download,
+        &remote_root,
+        dst_root.to_string_lossy().as_ref(),
+    );
+    match recorder.until_finished(&mut link, down) {
+        TransferUpdate::Completed { bytes } => assert_eq!(bytes, expected_total),
+        other => panic!("recursive SFTP download did not complete: {other:?}"),
+    }
+
+    assert!(dst_root.join("empty_dir").is_dir(), "empty_dir preserved");
+    assert!(
+        dst_root.join("nested/empty_child").is_dir(),
+        "nested empty dir preserved"
+    );
+    assert_eq!(
+        std::fs::read(dst_root.join("top.bin")).expect("top.bin"),
+        root_bytes
+    );
+    assert_eq!(
+        std::fs::read(dst_root.join("nested/deep/payload.bin")).expect("payload.bin"),
+        deep_bytes
+    );
+    assert_eq!(
+        std::fs::read(dst_root.join("文档 与 空格/说明.txt")).expect("chinese file"),
+        chinese_bytes
+    );
+
+    session.close();
+    let _ = shell(server, &format!("rm -rf '{remote_base}'"));
+    let _ = std::fs::remove_dir_all(&src_scratch);
+    let _ = std::fs::remove_dir_all(&dst_scratch);
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_recursive_directory_transfer_reports_symlink_loops_and_broken_links_explicitly() {
+    use std::os::unix::fs::symlink;
+
+    if skip("SFTP recursive symlink loop and broken link handling") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let remote_base = own_directory(server, "sftp-dir-faults");
+    let src_scratch = scratch_directory("sftp-dir-faults");
+    let src_root = src_scratch.join("faulty");
+    std::fs::create_dir_all(src_root.join("sub")).expect("create sub");
+    std::fs::write(src_root.join("good.txt"), b"valid-file").expect("write good.txt");
+    symlink(&src_root, src_root.join("sub/loop_back")).expect("create symlink loop");
+    symlink("/nonexistent/shellune/target", src_root.join("dangling"))
+        .expect("create broken symlink");
+
+    let (mut session, mut link) = live_with_link(server);
+    let mut recorder = Recorder::default();
+
+    let remote_root = format!("{remote_base}/faulty");
+    let up = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Upload,
+        src_root.to_string_lossy().as_ref(),
+        &remote_root,
+    );
+    match recorder.until_finished(&mut link, up) {
+        TransferUpdate::Failed {
+            failure: TransferFailure::Refused { reason },
+            ..
+        } => {
+            assert!(
+                reason.contains("symlink loop") && reason.contains("broken symlink"),
+                "failure explicitly reports both the loop and broken link: {reason}"
+            );
+        }
+        other => panic!("faulty tree upload must fail explicitly, got {other:?}"),
+    }
+    assert_eq!(
+        server_size(server, &format!("{remote_root}/good.txt")),
+        Some(10),
+        "unaffected valid files are still copied cleanly"
+    );
+
+    // Now create a symlink loop and dangling symlink on the server and test recursive download.
+    let remote_dl = format!("{remote_base}/remote-faulty");
+    shell(
+        server,
+        &format!(
+            "set -e
+mkdir -p '{remote_dl}/sub'
+printf 'ok-download' > '{remote_dl}/ok.txt'
+ln -s '{remote_dl}' '{remote_dl}/sub/cycle'
+ln -s '/no/such/shellune/path' '{remote_dl}/broken'"
+        ),
+    )
+    .expect("create remote faulty tree");
+
+    let dst_scratch = scratch_directory("sftp-dir-faults-dl");
+    let dst_root = dst_scratch.join("remote-faulty");
+    let down = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Download,
+        &remote_dl,
+        dst_root.to_string_lossy().as_ref(),
+    );
+    match recorder.until_finished(&mut link, down) {
+        TransferUpdate::Failed {
+            failure: TransferFailure::Refused { reason },
+            ..
+        } => {
+            assert!(
+                reason.contains("symlink loop") && reason.contains("broken symlink"),
+                "download failure explicitly reports loop and broken symlink: {reason}"
+            );
+        }
+        other => panic!("faulty tree download must fail explicitly, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(dst_root.join("ok.txt")).expect("ok.txt downloaded"),
+        b"ok-download"
+    );
+
+    session.close();
+    let _ = shell(server, &format!("rm -rf '{remote_base}'"));
+    let _ = std::fs::remove_dir_all(&src_scratch);
+    let _ = std::fs::remove_dir_all(&dst_scratch);
+}
+
+#[test]
+fn sftp_recursive_directory_transfer_can_be_cancelled() {
+    if skip("SFTP recursive directory cancel") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let remote_base = own_directory(server, "sftp-dir-cancel");
+    let src_scratch = scratch_directory("sftp-dir-cancel");
+    let src_root = src_scratch.join("big-tree");
+    std::fs::create_dir_all(&src_root).expect("create big-tree");
+    let chunk = sample(4 * 1024 * 1024);
+    for idx in 0..5 {
+        std::fs::write(src_root.join(format!("part-{idx}.bin")), &chunk).expect("write part");
+    }
+
+    let (mut session, mut link) = live_with_link(server);
+    let mut recorder = Recorder::default();
+    let remote_root = format!("{remote_base}/big-tree");
+    let id = start_recursive_sftp(
+        &mut link,
+        TransferDirection::Upload,
+        src_root.to_string_lossy().as_ref(),
+        &remote_root,
+    );
+    recorder.until_progress(&mut link, id);
+    cancel(&mut link, id);
+    match recorder.until_finished(&mut link, id) {
+        TransferUpdate::Cancelled { .. } => {}
+        other => panic!("cancelled directory upload must end Cancelled, got {other:?}"),
+    }
+    assert!(
+        !has_partial(&server_listing(server, &remote_root)),
+        "cancelling directory upload cleans up in-flight temp files"
+    );
+
+    session.close();
+    let _ = shell(server, &format!("rm -rf '{remote_base}'"));
+    let _ = std::fs::remove_dir_all(&src_scratch);
+}

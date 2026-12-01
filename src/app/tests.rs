@@ -13769,8 +13769,8 @@ async fn a_transfer_question_copies_over_the_chosen_protocol_and_only_a_chosen_d
         "the question starts at the directory on screen"
     );
     assert!(
-        cx.debug_bounds("files.question.recursive").is_none(),
-        "SFTP copies a file, so it has no directory to offer"
+        cx.debug_bounds("files.question.recursive").is_some(),
+        "SFTP natively supports recursive directory transfers, so it offers the choice"
     );
 
     // Switching to SCP is a decision about this task, and it sends nothing.
@@ -14651,11 +14651,12 @@ async fn every_control_the_keyboard_stops_on_is_turned_into_its_column(cx: &mut 
         "the field the question opens at",
     );
 
-    // The rest of the question: the remote path, the protocol, and the two buttons at its
-    // end. Each one is turned into the slice as the keyboard reaches it.
+    // The rest of the question: the remote path, the protocol, the recursive switch, and
+    // the two buttons at its end. Each one is turned into the slice as the keyboard reaches it.
     for (steps, selector) in [
         (1, "files.question.remote"),
         (2, "files.question.protocol"),
+        (1, "files.question.recursive"),
         (1, "files.question.cancel"),
         (1, "files.question.confirm"),
     ] {
@@ -14845,23 +14846,18 @@ async fn a_directory_over_sftp_names_the_protocol_that_can_copy_it(cx: &mut Test
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).files_question_path_problem()),
-        Some(crate::app::transfers::PathProblem::DirectoryNeedsScp),
-        "a directory over SFTP names the protocol that can copy it, not a missing name"
+        Some(crate::app::transfers::PathProblem::NeedsRecursion),
+        "a directory over SFTP without recursion asks the user to choose recursive copy"
     );
     let reason = crate::app::copy::Locale::English
         .strings()
-        .transfers_problem_directory_needs_scp;
-    assert!(
-        reason.contains("SCP"),
-        "the reason names the protocol that can copy a directory: {reason}"
-    );
+        .transfers_problem_needs_recursion;
     assert!(
         !reason.contains("no file"),
         "a directory is not a path without a name: {reason}"
     );
 
-    // The next step really works: SCP with the recursive choice copies the tree.
-    click(cx, "files.question.protocol.scp");
+    // Checking recursion starts a native recursive SFTP transfer.
     click(cx, "files.question.recursive");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -14872,7 +14868,7 @@ async fn a_directory_over_sftp_names_the_protocol_that_can_copy_it(cx: &mut Test
     cx.run_until_parked();
     let starts = transfers.starts();
     assert_eq!(starts.len(), 1, "the chosen copy started: {starts:?}");
-    assert_eq!(starts[0].protocol, shellune_core::TransferProtocol::Scp);
+    assert_eq!(starts[0].protocol, shellune_core::TransferProtocol::Sftp);
     assert!(starts[0].recursive);
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -55005,7 +55001,7 @@ async fn t4_batch_drag_mixed_external_drop_and_folder_context_menu_keyboard_nav(
         cx.debug_bounds("files.menu.download").is_some(),
         "remote folder context menu offers recursive download dialog"
     );
-    // First item is Open, second item is Send to local (recursive SCP).
+    // First item is Open, second item is Send to local (native recursive SFTP).
     press_key(cx, "down");
     press_key(cx, "enter");
     assert!(
@@ -55018,11 +55014,11 @@ async fn t4_batch_drag_mixed_external_drop_and_folder_context_menu_keyboard_nav(
             cmd,
             shellune_ssh::TransferCommand::Start(req)
                 if req.direction == shellune_core::TransferDirection::Download
-                    && req.protocol == shellune_core::TransferProtocol::Scp
+                    && req.protocol == shellune_core::TransferProtocol::Sftp
                     && req.recursive
                     && req.source == "/home/deploy/docs"
         )),
-        "keyboard-selected folder menu action starts recursive SCP download: {cmds:?}"
+        "keyboard-selected folder menu action starts native recursive SFTP download: {cmds:?}"
     );
 
     // 2. Batch drag of multiple entries starts one transfer per entry.
@@ -55043,10 +55039,10 @@ async fn t4_batch_drag_mixed_external_drop_and_folder_context_menu_keyboard_nav(
     assert_eq!(
         transfers.starts().len(),
         before_batch + 2,
-        "batch drag starts transfers for both dropped entries (including folder via recursive SCP)"
+        "batch drag starts transfers for both dropped entries (including folder via recursive SFTP)"
     );
 
-    // 3. External mixed drop of a file and a folder uploads the file and recursively uploads the folder over SCP.
+    // 3. External mixed drop of a file and a folder uploads the file and recursively uploads the folder over SFTP.
     let drop_file = dir.path().join("hello.txt");
     let drop_dir = dir.path().join("bundle");
     std::fs::write(&drop_file, b"hi").expect("write drop file");
@@ -55063,10 +55059,10 @@ async fn t4_batch_drag_mixed_external_drop_and_folder_context_menu_keyboard_nav(
             cmd,
             shellune_ssh::TransferCommand::Start(req)
                 if req.direction == shellune_core::TransferDirection::Upload
-                    && req.protocol == shellune_core::TransferProtocol::Scp
+                    && req.protocol == shellune_core::TransferProtocol::Sftp
                     && req.recursive
         )),
-        "dropped folder is queued as a recursive SCP upload rather than silently dropped: {cmds:?}"
+        "dropped folder is queued as a recursive SFTP upload rather than silently dropped: {cmds:?}"
     );
 }
 
@@ -55284,11 +55280,11 @@ async fn t4_terminal_pane_mixed_drop_uploads_folders_recursively_and_warns_unsup
     assert!(
         starts.iter().any(|req| {
             req.direction == shellune_core::TransferDirection::Upload
-                && req.protocol == shellune_core::TransferProtocol::Scp
+                && req.protocol == shellune_core::TransferProtocol::Sftp
                 && req.recursive
                 && req.source.ends_with("configs")
         }),
-        "dropped folder is uploaded recursively over SCP instead of silently skipped: {starts:?}"
+        "dropped folder is uploaded recursively over SFTP instead of silently skipped: {starts:?}"
     );
     let toasts = cx.update(|_window, app| view.read(app).toast_titles());
     assert!(
@@ -60017,5 +60013,115 @@ async fn cancelling_auth_challenge_after_transport_ended_fails_instead_of_connec
     assert_eq!(
         cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
         0
+    );
+}
+
+#[gpui::test]
+async fn t6_remote_files_display_permissions_and_symlink_targets_and_chmod_validates_octal(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let answers = FileAnswers::accepting();
+    let channel = answers.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(channel), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "session.files");
+    answers
+        .0
+        .lock()
+        .expect("free lock")
+        .answers
+        .push(shellune_core::BrowseResponse::Listed {
+            request: 1,
+            path: "/home/deploy".to_owned(),
+            entries: vec![
+                shellune_core::DirEntry::new("docs", shellune_core::FileKind::Directory, None)
+                    .expect("docs")
+                    .with_permissions(Some(0o755)),
+                shellune_core::DirEntry::new("current", shellune_core::FileKind::Symlink, None)
+                    .expect("current")
+                    .with_permissions(Some(0o777))
+                    .with_link_target(Some("/srv/releases/v2".to_owned())),
+                shellune_core::DirEntry::new("notes.txt", shellune_core::FileKind::File, Some(42))
+                    .expect("notes")
+                    .with_permissions(Some(0o644)),
+            ],
+        });
+    pump_files(cx, &view);
+
+    // Permissions header, per-row permissions cells, and symlink target indicator are rendered.
+    assert!(
+        cx.debug_bounds("files.header.permissions").is_some(),
+        "remote file header renders the POSIX permissions column"
+    );
+    assert!(cx.debug_bounds("files.perms.0").is_some());
+    assert!(cx.debug_bounds("files.perms.1").is_some());
+    assert!(cx.debug_bounds("files.perms.2").is_some());
+    assert!(
+        cx.debug_bounds("files.link.1").is_some(),
+        "symlink row renders its link target"
+    );
+
+    // Right-click notes.txt (index 2: docs=0, current=1, notes.txt=2) and open chmod dialog.
+    right_click(cx, "files.row.2");
+    assert!(
+        cx.debug_bounds("files.menu.chmod").is_some(),
+        "remote context menu exposes chmod"
+    );
+    click(cx, "files.menu.chmod");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).files_question_text().map(str::to_owned)),
+        Some("0644".to_owned()),
+        "chmod form pre-fills the entry's current octal permissions"
+    );
+    assert!(
+        cx.debug_bounds("files.question.chmod.preview").is_some(),
+        "valid octal input displays symbolic preview"
+    );
+
+    // Invalid octal input is rejected inline without sending an SFTP request.
+    let sent_before = answers.0.lock().expect("free lock").sent.len();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_question_set_text_for_test("0789");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("files.question.problem").is_some(),
+        "invalid octal mode surfaces an inline validation error"
+    );
+    assert_eq!(
+        answers.0.lock().expect("free lock").sent.len(),
+        sent_before,
+        "invalid octal mode must not send any SFTP request"
+    );
+
+    // Valid octal mode sends BrowseRequest::SetPermissions and closes the form.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_question_set_text_for_test("0600");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    let requests = answers.0.lock().expect("free lock").sent.clone();
+    assert!(
+        requests.iter().any(|req| matches!(
+            req,
+            shellune_core::BrowseRequest::SetPermissions { path, mode: 0o600, .. }
+                if path == "/home/deploy/notes.txt"
+        )),
+        "valid octal mode dispatches SFTP SetPermissions: {requests:?}"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).files_question_open()),
+        "chmod dialog closes once the request is dispatched"
     );
 }

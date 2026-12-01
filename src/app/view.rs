@@ -486,6 +486,9 @@ const FILES_SIZE_WIDTH: f32 = 80.0;
 /// The width of a file listing's modified column, before text scale.
 const FILES_MODIFIED_WIDTH: f32 = 96.0;
 
+/// The width of a remote file listing's POSIX permissions column, before text scale.
+const FILES_PERMISSIONS_WIDTH: f32 = 84.0;
+
 /// The narrowest one column of the file view is when it still has room for the
 /// modified time beside the names, before text scale.
 const FILES_MODIFIED_MIN_COLUMN: f32 = 560.0;
@@ -6714,11 +6717,7 @@ impl ShelluneView {
         let mut typed = Vec::new();
         let protocol = self.session_protocol(id);
         for (local, is_dir) in &locals {
-            let (item_protocol, recursive) = if *is_dir {
-                (TransferProtocol::Scp, true)
-            } else {
-                (protocol, false)
-            };
+            let (item_protocol, recursive) = (protocol, *is_dir);
             match self.transfers.upload_over(
                 id,
                 local,
@@ -7231,7 +7230,8 @@ impl ShelluneView {
         self.files_ask_download_into(id, name, None, cx);
     }
 
-    /// Opens the download dialog pre-configured for recursive SCP download of a folder.
+    /// Opens the download dialog pre-configured for recursive folder download over the
+    /// session's transfer protocol (SFTP by default, or SCP when configured on the host).
     fn files_ask_download_folder(&mut self, id: SessionId, name: &str, cx: &mut Context<Self>) {
         let directory = self
             .files
@@ -7242,6 +7242,7 @@ impl ShelluneView {
             Some(directory) => join_path(directory, name),
             None => name.to_owned(),
         };
+        let protocol = self.session_protocol(id);
         let placeholder = self.strings().transfers_download_placeholder;
         let suggested = self
             .files
@@ -7261,7 +7262,7 @@ impl ShelluneView {
                 source: FileSource::Remote,
                 remote,
                 text: suggested,
-                protocol: TransferProtocol::Scp,
+                protocol,
                 recursive: true,
                 problem: None,
             },
@@ -7453,10 +7454,6 @@ impl ShelluneView {
                     // was typed, so the field says so; a connection that could not take
                     // the command is not, and is reported beside the list instead.
                     TransferProblem::DirectoryNeedsRecursion => Some(PathProblem::NeedsRecursion),
-                    // A directory over a protocol that copies one file has its own next
-                    // step - the other protocol - so the question names it instead of
-                    // calling the directory a path without a name.
-                    TransferProblem::DirectoryNeedsScp => Some(PathProblem::DirectoryNeedsScp),
                 };
                 match (field_problem, self.files_dialog.as_mut()) {
                     (Some(field_problem), Some(dialog)) => dialog.fail_path(field_problem),
@@ -18276,13 +18273,10 @@ impl ShelluneView {
             }
         }
         for local in &dirs {
-            match self.transfers.upload_over(
-                id,
-                local,
-                directory.as_deref(),
-                TransferProtocol::Scp,
-                true,
-            ) {
+            match self
+                .transfers
+                .upload_over(id, local, directory.as_deref(), protocol, true)
+            {
                 Ok(_) => started += 1,
                 Err(problem) => {
                     self.transfer_problem = Some((id, problem));
@@ -18568,9 +18562,7 @@ impl ShelluneView {
                 Ok(()) => started += 1,
                 // A folder that reached the transfer after all is still a folder this
                 // batch left out, so it is said the same way.
-                Err(
-                    TransferProblem::DirectoryNeedsRecursion | TransferProblem::DirectoryNeedsScp,
-                ) => folders += 1,
+                Err(TransferProblem::DirectoryNeedsRecursion) => folders += 1,
                 Err(problem) => refused = refused.or(Some(problem)),
             }
         }
@@ -18818,6 +18810,36 @@ impl ShelluneView {
                 source,
                 from: name.to_owned(),
                 text: name.to_owned(),
+                problem: None,
+            },
+            field,
+            cx,
+        );
+    }
+
+    /// Asks for new octal POSIX permissions (`0000..=07777`) for one remote entry.
+    fn files_ask_chmod(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(browser) = self.files.browser_in(id, source) else {
+            return;
+        };
+        let initial = browser
+            .entry(name)
+            .and_then(shellune_core::DirEntry::octal_permissions)
+            .unwrap_or_default();
+        let placeholder = self.strings().files_chmod_placeholder;
+        let field = cx.new(|cx| TextField::with_text(placeholder, &initial, cx));
+        self.open_files_dialog(
+            FilesDialog::SetPermissions {
+                session: id,
+                source,
+                name: name.to_owned(),
+                text: initial,
                 problem: None,
             },
             field,
@@ -19074,7 +19096,8 @@ impl ShelluneView {
             }
             FilesDialog::NewDirectory { .. }
             | FilesDialog::Rename { .. }
-            | FilesDialog::Delete { .. } => {}
+            | FilesDialog::Delete { .. }
+            | FilesDialog::SetPermissions { .. } => {}
         }
         let sent = match &dialog {
             FilesDialog::NewDirectory {
@@ -19115,6 +19138,22 @@ impl ShelluneView {
                     .delete_many(*session, *source, &names)
                     .map(|_| ())
             }
+            FilesDialog::SetPermissions {
+                session,
+                source,
+                name,
+                text,
+                ..
+            } => match shellune_core::DirEntry::parse_permissions_octal(text) {
+                Ok(mode) => {
+                    if *source == FileSource::Remote {
+                        self.files.set_permissions(*session, name, mode)
+                    } else {
+                        self.files.set_permissions_in(*session, *source, name, mode)
+                    }
+                }
+                Err(problem) => Err(problem),
+            },
             FilesDialog::Upload { .. }
             | FilesDialog::Download { .. }
             | FilesDialog::GoTo { .. } => Ok(()),
@@ -19354,7 +19393,8 @@ impl ShelluneView {
         }
     }
 
-    /// Recursively uploads a local folder into the on-screen remote directory over SCP.
+    /// Recursively uploads a local folder into the on-screen remote directory over the
+    /// session's transfer protocol (SFTP by default, or SCP when configured on the host).
     fn transfer_folder_to_remote(
         &mut self,
         id: SessionId,
@@ -19369,17 +19409,19 @@ impl ShelluneView {
         };
         let path = folder.join(name);
         let remote_dir = self.on_screen_remote_directory(id);
+        let protocol = self.session_protocol(id);
         let started = self.transfers.upload_over(
             id,
             &path.to_string_lossy(),
             remote_dir.as_deref(),
-            TransferProtocol::Scp,
+            protocol,
             true,
         );
         self.finish_transfer_question(id, started, cx)
     }
 
-    /// Recursively downloads a remote folder into the on-screen local directory over SCP.
+    /// Recursively downloads a remote folder into the on-screen local directory over the
+    /// session's transfer protocol (SFTP by default, or SCP when configured on the host).
     fn transfer_folder_to_local(
         &mut self,
         id: SessionId,
@@ -19393,13 +19435,10 @@ impl ShelluneView {
             cx.notify();
             return Err(TransferProblem::DirectoryUnknown);
         };
-        let started = self.transfers.download_over(
-            id,
-            &remote,
-            &folder.to_string_lossy(),
-            TransferProtocol::Scp,
-            true,
-        );
+        let protocol = self.session_protocol(id);
+        let started =
+            self.transfers
+                .download_over(id, &remote, &folder.to_string_lossy(), protocol, true);
         self.finish_transfer_question(id, started, cx)
     }
 
@@ -19796,7 +19835,7 @@ impl ShelluneView {
         if let Some(protocol) = dialog.protocol() {
             stops.push(FilesStop::QuestionSftp);
             stops.push(FilesStop::QuestionScp);
-            if protocol == TransferProtocol::Scp {
+            if protocol.copies_directories() {
                 stops.push(FilesStop::QuestionRecursive);
             }
         }
@@ -21904,6 +21943,7 @@ impl ShelluneView {
             FilesDialog::Upload { .. } => (strings.transfers_upload, Icon::Upload),
             FilesDialog::Download { .. } => (strings.transfers_download, Icon::Download),
             FilesDialog::GoTo { .. } => (ux.files_go_to_title, Icon::FolderOpen),
+            FilesDialog::SetPermissions { .. } => (strings.files_chmod, Icon::Lock),
         };
         // The question stays in its column, where the keyboard already is, and is headed
         // the way a dialog is: the action's icon in its tone and the plain words (R6).
@@ -21918,7 +21958,8 @@ impl ShelluneView {
             | FilesDialog::Rename { .. }
             | FilesDialog::Upload { .. }
             | FilesDialog::Download { .. }
-            | FilesDialog::GoTo { .. } => {
+            | FilesDialog::GoTo { .. }
+            | FilesDialog::SetPermissions { .. } => {
                 // Each question names the object it would act on: a new folder goes into
                 // the directory on screen, a rename keeps the entry's full path, an upload
                 // names the directory its file would land in, and a download names the
@@ -21927,6 +21968,9 @@ impl ShelluneView {
                     FilesDialog::Rename { from, .. } => directory
                         .as_deref()
                         .map_or_else(|| from.clone(), |directory| join_path(directory, from)),
+                    FilesDialog::SetPermissions { name, .. } => directory
+                        .as_deref()
+                        .map_or_else(|| name.clone(), |directory| join_path(directory, name)),
                     FilesDialog::Upload {
                         directory,
                         text: typed,
@@ -22004,6 +22048,24 @@ impl ShelluneView {
                             .child(field.clone()),
                     ));
                 }
+                if let FilesDialog::SetPermissions { text, .. } = dialog
+                    && let Ok(mode) = shellune_core::DirEntry::parse_permissions_octal(text)
+                {
+                    let preview = format!(
+                        "{} ({})",
+                        shellune_core::DirEntry::format_permissions_symbolic(mode),
+                        shellune_core::DirEntry::format_permissions_octal(mode)
+                    );
+                    rows.push((
+                        Vec::new(),
+                        div()
+                            .font_family(terminal::monospace_family())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(|| "files.question.chmod.preview".to_owned())
+                            .child(SharedString::from(preview)),
+                    ));
+                }
                 if let Some(chosen) = dialog.protocol() {
                     // The switch is as wide as its choices, not the form.
                     rows.push((
@@ -22022,6 +22084,8 @@ impl ShelluneView {
                                 .debug_selector(|| "files.question.protocol.note".to_owned())
                                 .child(SharedString::from(strings.transfers_protocol_note)),
                         ));
+                    }
+                    if chosen.copies_directories() {
                         rows.push((
                             vec![FilesStop::QuestionRecursive],
                             div().flex_none().child(
@@ -22079,6 +22143,7 @@ impl ShelluneView {
                     FilesDialog::Upload { .. } => strings.transfers_upload_confirm,
                     FilesDialog::Download { .. } => strings.transfers_download_confirm,
                     FilesDialog::GoTo { .. } => ux.files_go_to_action,
+                    FilesDialog::SetPermissions { .. } => strings.files_chmod_confirm,
                     _ => strings.files_create,
                 };
                 rows.push((
@@ -22452,6 +22517,16 @@ impl ShelluneView {
             .text_color(theme::swatch(palette::TEXT_MUTED))
             .child(div().flex_none().w(metrics.hit_target()))
             .child(self.files_sort_cell(id, source, SortKey::Name, cx))
+            .when(source == FileSource::Remote, |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .w(metrics.scale(FILES_PERMISSIONS_WIDTH))
+                        .truncate()
+                        .debug_selector(|| "files.header.permissions".to_owned())
+                        .child(SharedString::from(self.strings().files_permissions)),
+                )
+            })
             .when(self.files_modified_shown(), |header| {
                 header.child(self.files_sort_cell(id, source, SortKey::Modified, cx))
             })
@@ -22806,6 +22881,14 @@ impl ShelluneView {
                 )
             })
             .unwrap_or_default();
+        let perms_text = entry.symbolic_permissions().unwrap_or_default();
+        let perms_tip = match (entry.symbolic_permissions(), entry.octal_permissions()) {
+            (Some(sym), Some(oct)) => Some(format!("{sym} ({oct})")),
+            _ => None,
+        };
+        let perms_selector = format!("{prefix}.perms.{index}");
+        let link_target = entry.link_target().map(str::to_owned);
+        let link_selector = format!("{prefix}.link.{index}");
         // A dotfile is listed like any other entry, but quieter: in a home directory
         // they are most of the rows and rarely what a reader came for.
         let hidden = name.starts_with('.');
@@ -22829,18 +22912,54 @@ impl ShelluneView {
             ))
             .child(
                 div()
+                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(theme::swatch(if hidden {
-                        palette::TEXT_SECONDARY
-                    } else {
-                        palette::TEXT_PRIMARY
-                    }))
-                    .when(openable, |name| name.font_weight(FontWeight::MEDIUM))
-                    .debug_selector(move || name_selector.clone())
-                    .child(SharedString::from(name.to_owned())),
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::swatch(if hidden {
+                                palette::TEXT_SECONDARY
+                            } else {
+                                palette::TEXT_PRIMARY
+                            }))
+                            .when(openable, |name| name.font_weight(FontWeight::MEDIUM))
+                            .debug_selector(move || name_selector.clone())
+                            .child(SharedString::from(name.to_owned())),
+                    )
+                    .when_some(link_target, |cell, target| {
+                        cell.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(terminal::monospace_family())
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .debug_selector(move || link_selector.clone())
+                                .child(SharedString::from(format!("-> {target}"))),
+                        )
+                    }),
             )
+            .when(source == FileSource::Remote, |row| {
+                let mut cell = div()
+                    .id(SharedString::from(perms_selector.clone()))
+                    .flex_none()
+                    .w(metrics.scale(FILES_PERMISSIONS_WIDTH))
+                    .truncate()
+                    .font_family(terminal::monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(move || perms_selector.clone())
+                    .child(SharedString::from(perms_text));
+                if let Some(tip) = perms_tip {
+                    cell = cell.tooltip(components::tooltip(SharedString::from(tip)));
+                }
+                row.child(cell)
+            })
             .when(self.files_modified_shown(), |row| {
                 row.child(
                     div()

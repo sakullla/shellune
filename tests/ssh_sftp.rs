@@ -999,3 +999,108 @@ fn an_empty_directory_is_empty_and_the_shell_stays_authenticated() {
     shell_echo(&mut session, "shellune-empty-dir");
     session.close();
 }
+
+#[test]
+fn sftp_listing_reports_posix_permissions_and_symlink_targets_and_chmod_updates_them() {
+    if skip("permissions, symlink targets and chmod") {
+        return;
+    }
+    let server = shared().as_ref().expect("a server");
+    let home = server.home();
+    let dir = format!("{home}/chmod-fixture");
+    server
+        .as_user(&format!(
+            "set -e
+rm -rf '{dir}'
+mkdir -p '{dir}/subdir'
+printf 'script\n' > '{dir}/deploy.sh'
+chmod 0751 '{dir}/deploy.sh'
+chmod 0750 '{dir}/subdir'
+ln -s 'deploy.sh' '{dir}/current'"
+        ))
+        .expect("prepare chmod fixture");
+
+    let mut session = live(server);
+    let mut link = session
+        .take_file_link()
+        .expect("a live session is browsable");
+
+    let entries = list(&mut link, 1, &dir).expect("fixture directory lists");
+    let script = entries
+        .iter()
+        .find(|entry| entry.name() == "deploy.sh")
+        .expect("deploy.sh listed");
+    assert_eq!(script.permissions(), Some(0o751));
+    assert_eq!(script.symbolic_permissions().as_deref(), Some("rwxr-x--x"));
+    assert_eq!(script.octal_permissions().as_deref(), Some("0751"));
+
+    let subdir = entries
+        .iter()
+        .find(|entry| entry.name() == "subdir")
+        .expect("subdir listed");
+    assert_eq!(subdir.permissions(), Some(0o750));
+    assert_eq!(subdir.symbolic_permissions().as_deref(), Some("rwxr-x---"));
+
+    let symlink = entries
+        .iter()
+        .find(|entry| entry.name() == "current")
+        .expect("symlink listed");
+    assert_eq!(symlink.kind(), FileKind::Symlink);
+    assert_eq!(symlink.link_target(), Some("deploy.sh"));
+
+    // Apply chmod 0600 via SFTP setstat.
+    let target = format!("{dir}/deploy.sh");
+    assert!(link.send(BrowseRequest::SetPermissions {
+        request: 2,
+        path: target.clone(),
+        mode: 0o600,
+    }));
+    match answer(&mut link) {
+        BrowseResponse::Changed {
+            request: 2,
+            outcome,
+        } => {
+            assert!(outcome.succeeded(), "chmod succeeded: {outcome}");
+        }
+        other => panic!("expected Changed response for chmod, got {other:?}"),
+    }
+
+    // Re-list and confirm server mode agrees.
+    let updated = list(&mut link, 3, &dir).expect("updated listing");
+    let script_after = updated
+        .iter()
+        .find(|entry| entry.name() == "deploy.sh")
+        .expect("deploy.sh still listed");
+    assert_eq!(script_after.permissions(), Some(0o600));
+    assert_eq!(
+        script_after.symbolic_permissions().as_deref(),
+        Some("rw-------")
+    );
+    let stat_mode = server
+        .as_user(&format!("stat -c %a '{target}'"))
+        .expect("server stat");
+    assert_eq!(stat_mode.trim(), "600");
+
+    // chmod on a missing file reports explicit NotFound failure.
+    assert!(link.send(BrowseRequest::SetPermissions {
+        request: 4,
+        path: format!("{dir}/does-not-exist"),
+        mode: 0o644,
+    }));
+    match answer(&mut link) {
+        BrowseResponse::Changed {
+            request: 4,
+            outcome,
+        } => {
+            assert!(!outcome.succeeded(), "missing path chmod must fail");
+            assert!(matches!(
+                outcome.first_failure(),
+                Some(BrowseFailure::NotFound { .. })
+            ));
+        }
+        other => panic!("expected Changed failure for missing chmod, got {other:?}"),
+    }
+
+    let _ = server.as_user(&format!("rm -rf '{dir}'"));
+    session.close();
+}

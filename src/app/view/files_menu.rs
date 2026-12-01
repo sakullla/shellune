@@ -238,6 +238,16 @@ impl ShelluneView {
                     "files.menu.rename",
                     Box::new(move |view, cx| view.files_ask_rename(id, source, &rename, cx)),
                 )));
+                if source == FileSource::Remote {
+                    let chmod = name.clone();
+                    lines.push(Some((
+                        strings.files_chmod,
+                        Icon::Lock,
+                        false,
+                        "files.menu.chmod",
+                        Box::new(move |view, cx| view.files_ask_chmod(id, source, &chmod, cx)),
+                    )));
+                }
                 let copied = name.clone();
                 lines.push(Some((
                     ux.files_copy_path,
