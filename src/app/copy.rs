@@ -2762,6 +2762,12 @@ pub fn next_step_text(english: &str, locale: Locale) -> &str {
             "Check the credentials, or change the authentication method." => {
                 "检查凭据，或者换一种登录方式。"
             }
+            "Connect again and complete the interactive authentication prompt." => {
+                "重新连接，并完成交互式认证提示。"
+            }
+            "Connect again and answer the verification prompt before it expires." => {
+                "重新连接，并在验证提示过期前作答。"
+            }
             "Choose a key file this account can read." => "选择一个本账号可以读取的私钥文件。",
             "Enter the key passphrase to continue." => "输入私钥口令后继续。",
             "Enter the correct passphrase for this key." => "输入这个私钥的正确口令。",
