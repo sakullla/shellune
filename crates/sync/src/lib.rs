@@ -43,5 +43,6 @@ pub use engine::{
 };
 pub use webdav::{
     Download, Precondition, REMOTE_FILE_NAME, RemoteFile, WebDavClient, WebDavError,
-    is_strong_etag, normalize_etag,
+    check_transport_security, is_loopback_host, is_strong_etag, normalize_etag,
+    requires_insecure_http_confirmation,
 };

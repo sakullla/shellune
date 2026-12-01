@@ -656,7 +656,14 @@ impl SyncService {
         config: &SyncConfig,
         password: Option<&SecretString>,
     ) -> Result<(), WebDavError> {
-        WebDavClient::new(&config.url, &config.remote_dir, &config.username, password)?.test()
+        WebDavClient::with_insecure_http(
+            &config.url,
+            &config.remote_dir,
+            &config.username,
+            password,
+            config.allow_insecure_http,
+        )?
+        .test()
     }
 
     /// Syncs in whichever direction the comparison says (automatic sync).
@@ -697,10 +704,10 @@ impl SyncService {
         if resolution == Resolution::Cancel {
             return self.record(Ok(SyncOutcome::ConflictKept));
         }
-        let outcome = self.connect().and_then(|(_config, client)| {
+        let outcome = self.connect().and_then(|(config, client)| {
             self.repeat(|service| match resolution {
-                Resolution::UseRemote => service.use_remote(&client),
-                Resolution::UseLocal => service.use_local(&client),
+                Resolution::UseRemote => service.use_remote(&config, &client),
+                Resolution::UseLocal => service.use_local(&config, &client),
                 Resolution::Cancel => Ok(Step::Done(SyncOutcome::ConflictKept)),
             })
         });
@@ -718,8 +725,8 @@ impl SyncService {
     ///
     /// See [`SyncError`].
     pub fn resolve_vault(&self, choices: &[VaultChoice]) -> Result<SyncOutcome, SyncError> {
-        let outcome = self.connect().and_then(|(_config, client)| {
-            self.repeat(|service| service.attempt_with(Direction::Auto, &client, choices))
+        let outcome = self.connect().and_then(|(config, client)| {
+            self.repeat(|service| service.attempt_with(Direction::Auto, &config, &client, choices))
         });
         self.record(outcome)
     }
@@ -739,9 +746,9 @@ impl SyncService {
         vault: &[VaultChoice],
         document: &BTreeMap<String, MergeSide>,
     ) -> Result<SyncOutcome, SyncError> {
-        let outcome = self.connect().and_then(|(_config, client)| {
+        let outcome = self.connect().and_then(|(config, client)| {
             self.repeat(|service| {
-                service.attempt_answered(Direction::Auto, &client, vault, document)
+                service.attempt_answered(Direction::Auto, &config, &client, vault, document)
             })
         });
         self.record(outcome)
@@ -759,13 +766,13 @@ impl SyncService {
     ///
     /// See [`SyncError`].
     pub fn repair_rollback(&self) -> Result<SyncOutcome, SyncError> {
-        let outcome = self.connect().and_then(|(_config, client)| {
+        let outcome = self.connect().and_then(|(config, client)| {
             let local = self.open_local_vault()?;
             let remote = match self.fetch(&client)? {
                 Some(remote) => match remote.document.as_ref().ok().and_then(ShelluneData::vault) {
                     Some(cipher) => Some(
                         cipher
-                            .open(&self.vault_source()?.key_source())
+                            .open(&self.vault_source(&config)?.key_source())
                             .map_err(SyncError::Vault)?,
                     ),
                     None => None,
@@ -781,14 +788,14 @@ impl SyncService {
                 _ => None,
             };
             store.save(&state)?;
-            self.repeat(|service| service.attempt_with(Direction::Auto, &client, &[]))
+            self.repeat(|service| service.attempt_with(Direction::Auto, &config, &client, &[]))
         });
         self.record(outcome)
     }
 
     fn run(&self, direction: Direction) -> Result<SyncOutcome, SyncError> {
-        let outcome = self.connect().and_then(|(_config, client)| {
-            self.repeat(|service| service.attempt_with(direction, &client, &[]))
+        let outcome = self.connect().and_then(|(config, client)| {
+            self.repeat(|service| service.attempt_with(direction, &config, &client, &[]))
         });
         self.record(outcome)
     }
@@ -839,11 +846,12 @@ impl SyncService {
             .filter(SyncConfig::is_configured)
             .ok_or(SyncError::NotConfigured)?;
         let password = self.password().map_err(SyncError::Credentials)?;
-        let client = WebDavClient::new(
+        let client = WebDavClient::with_insecure_http(
             &config.url,
             &config.remote_dir,
             &config.username,
             password.as_ref(),
+            config.allow_insecure_http,
         )?;
         Ok((config, client))
     }
@@ -854,16 +862,18 @@ impl SyncService {
     fn attempt_with(
         &self,
         direction: Direction,
+        config: &SyncConfig,
         client: &WebDavClient,
         choices: &[VaultChoice],
     ) -> Result<Step, SyncError> {
-        self.attempt_answered(direction, client, choices, &BTreeMap::new())
+        self.attempt_answered(direction, config, client, choices, &BTreeMap::new())
     }
 
     /// [`Self::attempt_with`] with the user's answers to document conflicts.
     fn attempt_answered(
         &self,
         direction: Direction,
+        config: &SyncConfig,
         client: &WebDavClient,
         choices: &[VaultChoice],
         answers: &BTreeMap<String, MergeSide>,
@@ -905,7 +915,7 @@ impl SyncService {
                     if let Some(local_vault) = local_vault {
                         // The first upload with a vault: the document becomes a
                         // version 2 one that carries the ciphertext.
-                        let source = self.vault_source()?;
+                        let source = self.vault_source(config)?;
                         let device_id = state.device_id.clone().unwrap_or_else(new_device_id);
                         let merged = merge_vault(
                             Some(&local_vault),
@@ -957,6 +967,7 @@ impl SyncService {
         if local_vault.is_some() || document.has_vault() || document.has_secrets() {
             return self.attempt_vault(
                 direction,
+                config,
                 client,
                 &remote_id,
                 &state,
@@ -1052,6 +1063,7 @@ impl SyncService {
     fn attempt_vault(
         &self,
         direction: Direction,
+        config: &SyncConfig,
         client: &WebDavClient,
         remote_id: &str,
         state: &SyncState,
@@ -1065,7 +1077,7 @@ impl SyncService {
         choices: &[VaultChoice],
         answers: &BTreeMap<String, MergeSide>,
     ) -> Result<Step, SyncError> {
-        let source = self.vault_source()?;
+        let source = self.vault_source(config)?;
         let remote_vault = match document.vault() {
             Some(cipher) => {
                 let content = cipher
@@ -1349,17 +1361,24 @@ impl SyncService {
         }
     }
 
-    /// The secret that protects the travelling vault (R5, ADR-2): the non-empty
-    /// WebDAV password when there is one, otherwise the sync passphrase.
+    /// The secret that protects the travelling vault (R5, R6, ADR-2, ADR-6):
     ///
-    /// A password that cannot be read is not "no password": refusing beats
-    /// quietly falling back to the weaker arrangement. Reusing the WebDAV
-    /// password is the user's confirmed choice — the server sees it in every
-    /// Basic authorization header, so it can decrypt and forge valid vault
-    /// ciphertext; this mode is not zero-knowledge towards the WebDAV server,
-    /// and neither this code nor any wording around it may claim it is. A
-    /// passwordless server never receives the sync passphrase.
-    fn vault_source(&self) -> Result<VaultSource, SyncError> {
+    /// * When `config.separate_vault_passphrase` is enabled, **only** the
+    ///   dedicated `AppSecret::SyncPassphrase` is used — missing or blank
+    ///   returns [`SyncError::PassphraseMissing`] without ever falling back to
+    ///   the WebDAV login password, so the WebDAV server cannot decrypt the v2
+    ///   vault ciphertext.
+    /// * Otherwise (legacy default), the non-empty WebDAV password is used
+    ///   when present, falling back to the sync passphrase for passwordless
+    ///   accounts.
+    fn vault_source(&self, config: &SyncConfig) -> Result<VaultSource, SyncError> {
+        if config.separate_vault_passphrase {
+            let passphrase = self.passphrase().map_err(SyncError::Credentials)?;
+            return passphrase
+                .filter(|passphrase| !passphrase.expose().trim().is_empty())
+                .map(VaultSource::SyncPassphrase)
+                .ok_or(SyncError::PassphraseMissing);
+        }
         let password = self.password().map_err(SyncError::Credentials)?;
         if let Some(password) = password.filter(|password| !password.expose().trim().is_empty()) {
             return Ok(VaultSource::WebDavPassword(password));
@@ -1948,7 +1967,7 @@ impl SyncService {
         )))))
     }
 
-    fn use_remote(&self, client: &WebDavClient) -> Result<Step, SyncError> {
+    fn use_remote(&self, config: &SyncConfig, client: &WebDavClient) -> Result<Step, SyncError> {
         let local = self.data.load().map_err(SyncError::Local)?;
         let remote = self.fetch(client)?.ok_or(SyncError::NothingInCloud)?;
         let document = remote
@@ -1962,7 +1981,7 @@ impl SyncService {
         // refuse — an explicit "use the cloud" is not a choice to roll back to
         // an older one (R6).
         if local_vault.is_some() || document.has_vault() || document.has_secrets() {
-            let source = self.vault_source()?;
+            let source = self.vault_source(config)?;
             let remote_vault = match document.vault() {
                 Some(cipher) => {
                     let content = cipher
@@ -2051,7 +2070,7 @@ impl SyncService {
         self.apply_remote(&remote_id, &local, &remote, "sync-use-remote")
     }
 
-    fn use_local(&self, client: &WebDavClient) -> Result<Step, SyncError> {
+    fn use_local(&self, config: &SyncConfig, client: &WebDavClient) -> Result<Step, SyncError> {
         let local = self.data.load().map_err(SyncError::Local)?;
         let remote = self.fetch(client)?;
         let remote_snapshot = match &remote {
@@ -2077,7 +2096,7 @@ impl SyncService {
             // or the choice would delete the only ciphertext in passing (R5) —
             // and a version 1 block the cloud still holds moves into it first,
             // so its passwords are not dropped by the choice either (R7).
-            let source = self.vault_source()?;
+            let source = self.vault_source(config)?;
             let state = self.state();
             let device_id = state.device_id.clone().unwrap_or_else(new_device_id);
             let local_vault = match cloud_block {

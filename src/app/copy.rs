@@ -6097,14 +6097,33 @@ sync_strings! {
     on: "On", "开";
     /// A switch that is off
     off: "Off", "关";
+    /// Switch: encrypt synced vault with separate sync passphrase
+    separate_passphrase: "Encrypt vault with separate sync passphrase", "使用独立同步口令加密密码库";
+    /// Under it
+    separate_passphrase_hint: "When on, the synced vault is encrypted only with the sync passphrase below instead of your WebDAV password, so the WebDAV server cannot decrypt it.",
+        "开启后，同步的密码库仅使用下方的独立同步口令加密，不再复用 WebDAV 登录密码，WebDAV 服务器无法解密密码库内容。";
     /// Field: the sync passphrase
     passphrase: "Sync passphrase", "同步口令";
     /// Under it
-    passphrase_hint: "Needed only when the WebDAV account has no password: saved passwords are encrypted with it. Kept in this computer's credential store.",
-        "仅在 WebDAV 账户没有密码时需要，用于加密已保存的密码；保存在本机凭据库中。";
-    /// Saving refused: no passphrase
+    passphrase_hint: "Required when the WebDAV account has no password or when separate sync passphrase encryption is enabled. Kept in this computer's credential store.",
+        "在 WebDAV 账户没有密码或开启独立同步口令加密时必填；保存在本机凭据库中。";
+    /// Saving refused: no passphrase (passwordless WebDAV)
     passphrase_required: "The WebDAV account has no password; enter a sync passphrase to encrypt the saved passwords",
         "WebDAV 账户没有密码，请输入用于加密已保存密码的同步口令";
+    /// Saving refused: separate sync passphrase mode enabled without passphrase
+    separate_passphrase_required: "Separate sync passphrase is enabled; enter a sync passphrase to encrypt the vault",
+        "已开启独立同步口令，请输入用于加密密码库的同步口令";
+    /// Switch: explicit confirmation for non-loopback plaintext HTTP
+    allow_insecure_http: "Allow unencrypted HTTP for this server", "允许向此服务器使用明文 HTTP";
+    /// Under it
+    allow_insecure_http_hint: "Plaintext HTTP exposes WebDAV credentials and metadata on the network. Enable only if you explicitly accept this risk.",
+        "明文 HTTP 会在网络中暴露 WebDAV 凭据和元数据。仅在你明确知晓并接受此风险时开启。";
+    /// Saving refused: non-loopback HTTP not confirmed
+    insecure_http_required: "Refused: \"{host}\" uses unencrypted http://. Confirm the risk toggle below or switch to https://.",
+        "已拒绝：“{host}”使用未加密的 http://。请先开启下方风险确认开关，或改用 https://。";
+    /// Persistent warning banner when non-loopback HTTP is confirmed
+    insecure_http_warning: "Warning: syncing with \"{host}\" over unencrypted http://. Credentials and metadata are sent in plaintext.",
+        "警告：当前正通过未加密的 http:// 与“{host}”同步，凭据和元数据将以明文传输。";
     /// Refused: no address
     url_required: "Enter the server address first", "请先输入服务器地址";
     /// Refused: nothing saved yet
@@ -6207,6 +6226,12 @@ sync_strings! {
     error_not_writable: "The folder \"{path}\" cannot be written.", "目录“{path}”不可写入。";
     /// Bad address
     error_address: "The server address cannot be used.", "服务器地址无效。";
+    /// Plaintext non-loopback HTTP was not confirmed
+    error_insecure_http: "Refused to connect over unencrypted http:// to \"{host}\" until you confirm the risk in Sync settings.",
+        "已拒绝通过未加密的 http:// 连接“{host}”，请先在同步设置中确认明文传输风险。";
+    /// Remote vault could not be decrypted with the current sync secret
+    error_vault_passphrase: "The cloud vault could not be decrypted: the sync passphrase does not match, or a separate sync passphrase is required.",
+        "无法解密云端密码库：同步口令不匹配，或需要开启并输入独立同步口令。";
     /// Another HTTP failure
     error_server: "The server answered with an error.", "服务器返回了错误。";
     /// Not set up

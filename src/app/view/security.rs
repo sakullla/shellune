@@ -5415,12 +5415,26 @@ impl ShelluneView {
         let epoch = self.security.verify_epoch;
         self.security.lock.verifying = true;
         let authenticator = self.security.lock.authenticator.clone();
-        let prompt = VerificationPrompt::new(self.security_strings().lock_unlock.to_owned());
-        let work = cx
-            .background_executor()
-            .spawn(async move { authenticator.verify(&prompt) });
+        let reason = self.security_strings().lock_unlock.to_owned();
+        let window_handle = self
+            .window_handle
+            .or(self.own_window)
+            .or_else(|| cx.active_window());
+        let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let answer = work.await;
+            let parent_window = window_handle
+                .and_then(|handle| {
+                    cx.update_window(handle, |_, window, _| security_parent_hwnd(window))
+                        .ok()
+                })
+                .flatten();
+            let mut prompt = VerificationPrompt::new(reason);
+            if let Some(hwnd) = parent_window {
+                prompt = prompt.with_parent_window(hwnd);
+            }
+            let answer = background
+                .spawn(async move { authenticator.verify(&prompt) })
+                .await;
             let _ = this.update(cx, |view, cx| {
                 view.security_verify_finished(epoch, answer, cx);
             });
@@ -7960,6 +7974,24 @@ fn security_check(
         .child(components::checkbox_box(checked, metrics))
         .child(label.into())
         .on_click(cx.listener(move |this, _event, _window, cx| on_click(this, cx)))
+}
+
+/// Extracts the Win32 parent `HWND` for Windows Hello consent parenting so a
+/// verification prompt triggered from a background thread stays parented to
+/// this application window. Returns `None` in tests (where GPUI test windows
+/// have no OS window handle) and on non-Windows platforms.
+#[cfg(all(target_os = "windows", not(test)))]
+fn security_parent_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(test))))]
+fn security_parent_hwnd(_window: &Window) -> Option<isize> {
+    None
 }
 
 // ---------------------------------------------------------------------------

@@ -128,7 +128,7 @@ pub use ssh_config::{
     ImportPreview, ImportedForward, ImportedHost, JumpSpec, NoteKind, PlannedForward, SkippedHost,
     default_config_path, home_directory, resolve_path,
 };
-pub use store::{FILE_NAME, HostStore};
+pub use store::{FILE_NAME, HostStore, StorageLock, write_atomic_file};
 pub use trust::{
     HostKey, HostTrust, TRUST_FILE_NAME, TRUST_FORMAT_VERSION, TrustEntry, TrustError, TrustStore,
     TrustVerdict, is_sha256_fingerprint,

@@ -395,6 +395,7 @@ impl GroupService {
     /// failed second write answers with what actually happened instead of claiming the
     /// change was saved or silently leaving a tree that disagrees with the hosts.
     fn commit(&self, hosts: &HostBook, groups: &GroupBook) -> Result<(), GroupError> {
+        let _lock = store::StorageLock::acquire(self.hosts.root())?;
         let previous_hosts = std::fs::read(self.hosts.path()).ok();
         self.hosts.save(hosts)?;
         if let Err(error) = self.groups.save(groups) {

@@ -1631,3 +1631,48 @@ fn a_version_two_document_carries_the_vault_and_not_the_old_secrets() {
         Err(PortableError::Encrypt { .. })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn apply_enforces_private_unix_permissions_on_data_files_and_snapshots() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = scratch("unix-apply-perms");
+    let fixture = windows_machine();
+    let document =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Linux), None, None)
+            .expect("exported")
+            .document;
+    let data = LocalData::at(&root);
+    let local = data.load().expect("empty local");
+    let plan = document
+        .plan(&local, Platform::Linux, ApplyMode::Replace, None)
+        .expect("planned");
+    let outcome = plan.apply(&data, "import").expect("applied");
+
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&root), 0o700, "data directory must be 0o700");
+    assert_eq!(
+        mode(&root.join(shellune_storage::FILE_NAME)),
+        0o600,
+        "hosts.json must be 0o600"
+    );
+    assert_eq!(
+        mode(&root.join(shellune_storage::TRUST_FILE_NAME)),
+        0o600,
+        "known_hosts.json must be 0o600"
+    );
+    let snapshot_dir = outcome.snapshot.expect("snapshot created");
+    assert_eq!(
+        mode(&root.join(shellune_storage::SNAPSHOT_DIRECTORY)),
+        0o700
+    );
+    assert_eq!(mode(&snapshot_dir), 0o700);
+    let _ = std::fs::remove_dir_all(&root);
+}

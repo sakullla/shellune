@@ -334,10 +334,24 @@ impl BatchStore {
         at_unix: u64,
     ) -> Result<BatchEvent, PersistError> {
         let directory = self.runs_dir();
-        std::fs::create_dir_all(&directory).map_err(|error| PersistError::CreateDirectory {
+        let dir_error = |path: PathBuf, error: std::io::Error| PersistError::CreateDirectory {
             label: LOG_LABEL,
-            path: directory.clone(),
+            path,
             reason: error.to_string(),
+        };
+        crate::store::ensure_private_dir(&self.root)
+            .map_err(|error| dir_error(self.root.clone(), error))?;
+        let batch_dir = self.directory();
+        crate::store::ensure_private_dir(&batch_dir)
+            .map_err(|error| dir_error(batch_dir, error))?;
+        crate::store::ensure_private_dir(&directory)
+            .map_err(|error| dir_error(directory.clone(), error))?;
+        let _lock = crate::store::StorageLock::acquire(&directory).map_err(|error| {
+            PersistError::Write {
+                label: LOG_LABEL,
+                path: self.log_path(run),
+                reason: error.to_string(),
+            }
         })?;
         let path = self.log_path(run);
         let (mut file, next) = open_for_append(&path)?;
@@ -600,13 +614,17 @@ fn open_for_append(path: &Path) -> Result<(std::fs::File, u64), PersistError> {
         path: path.to_owned(),
         reason,
     };
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(path)
         .map_err(|error| write(error.to_string()))?;
+    crate::store::tighten_file_permissions(&file).map_err(|error| write(error.to_string()))?;
     let length = file
         .metadata()
         .map_err(|error| read(error.to_string()))?

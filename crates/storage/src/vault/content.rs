@@ -767,10 +767,22 @@ struct WireKey {
     private_key: String,
 }
 
+impl Drop for WireKey {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct WireCredential {
     meta: CredentialMeta,
     secret: String,
+}
+
+impl Drop for WireCredential {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 /// Serializes the content into the bytes that will be sealed. The bytes are
@@ -853,23 +865,23 @@ pub(super) fn decode(bytes: &mut [u8]) -> Result<VaultContent, VaultStoreError> 
         })?;
         wire.trust.validate().map_err(corrupt)?;
         let mut content = VaultContent::new();
-        for key in wire.keys {
+        for mut key in wire.keys {
+            // Moved out, not destructured: `WireKey` wipes on drop, so keys not
+            // yet reached when an earlier insert fails are wiped too.
+            let private_key = SecretString::new(std::mem::take(&mut key.private_key));
             content
-                .insert_key(VaultKeyRecord::new(
-                    key.meta,
-                    SecretString::new(key.private_key),
-                ))
+                .insert_key(VaultKeyRecord::new(key.meta.clone(), private_key))
                 .map_err(|error| match error {
                     VaultStoreError::Invalid { reason } => corrupt(reason),
                     other => other,
                 })?;
         }
-        for credential in wire.credentials {
+        for mut credential in wire.credentials {
+            // Moved out, not destructured: `WireCredential` wipes on drop, so
+            // credentials not yet reached when an insert fails are wiped too.
+            let secret = SecretString::new(std::mem::take(&mut credential.secret));
             content
-                .insert_credential(VaultCredentialRecord::new(
-                    credential.meta,
-                    SecretString::new(credential.secret),
-                ))
+                .insert_credential(VaultCredentialRecord::new(credential.meta.clone(), secret))
                 .map_err(|error| match error {
                     VaultStoreError::Invalid { reason } => corrupt(reason),
                     other => other,
@@ -1451,5 +1463,53 @@ mod tests {
             decode(&mut bytes),
             Err(VaultStoreError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn wire_keys_and_credentials_drop_zeroize_and_mid_decode_failure_wipes_buffer() {
+        assert!(std::mem::needs_drop::<WireKey>());
+        assert!(std::mem::needs_drop::<WireCredential>());
+        assert!(std::mem::needs_drop::<WireHostSecret>());
+
+        // Duplicate key id fails mid-decode; the plaintext buffer is wiped and
+        // remaining WireKey/WireCredential entries drop cleanly through Drop.
+        let key_id = KeyId::new();
+        let cred_id = CredentialId::new();
+        let body = serde_json::json!({
+            "keys": [
+                { "meta": key(key_id, "first"), "private_key": "secret-key-one" },
+                { "meta": key(key_id, "second"), "private_key": "secret-key-two" },
+            ],
+            "credentials": [
+                { "meta": credential(cred_id), "secret": "secret-cred-one" },
+            ],
+        });
+        let mut bytes = serde_json::to_vec(&body).expect("json");
+        assert!(matches!(
+            decode(&mut bytes),
+            Err(VaultStoreError::Corrupt { .. })
+        ));
+        assert!(
+            bytes.iter().all(|byte| *byte == 0),
+            "plaintext decode buffer must be zeroed even on mid-decode error"
+        );
+
+        // Duplicate credential id fails mid-decode as well.
+        let dup_cred = serde_json::json!({
+            "keys": [],
+            "credentials": [
+                { "meta": credential(cred_id), "secret": "cred-a" },
+                { "meta": credential(cred_id), "secret": "cred-b" },
+            ],
+        });
+        let mut bytes = serde_json::to_vec(&dup_cred).expect("json");
+        assert!(matches!(
+            decode(&mut bytes),
+            Err(VaultStoreError::Corrupt { .. })
+        ));
+        assert!(
+            bytes.iter().all(|byte| *byte == 0),
+            "plaintext decode buffer must be zeroed on duplicate credential error"
+        );
     }
 }

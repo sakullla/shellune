@@ -1286,3 +1286,67 @@ fn a_cached_store_reads_the_local_unseal_secret_once_per_unlock() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn vault_directory_file_and_snapshots_enforce_private_unix_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = scratch("unix-perms");
+    // Even a pre-existing directory with permissive 0o755 gets tightened to 0o700.
+    std::fs::create_dir_all(&root).expect("dir");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+    let store = VaultStore::at(&root);
+    let secrets = MemorySecrets::new();
+    let (vault, hosts) = content();
+    store
+        .save(
+            &vault,
+            &hosts,
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("first save");
+    // Second save creates the snapshots directory and copies the previous ciphertext.
+    store
+        .save(
+            &vault,
+            &hosts,
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("second save");
+
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&root), 0o700, "data directory must be 0o700");
+    assert_eq!(mode(&store.path()), 0o600, "vault.json must be 0o600");
+
+    let snapshots_dir = root.join(shellune_storage::SNAPSHOT_DIRECTORY);
+    assert_eq!(
+        mode(&snapshots_dir),
+        0o700,
+        "snapshots directory must be 0o700"
+    );
+    let snapshots = shellune_storage::SnapshotStore::at(&root).list();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(
+        mode(snapshots[0].path()),
+        0o700,
+        "snapshot subdirectory must be 0o700"
+    );
+    assert_eq!(
+        mode(&snapshots[0].path().join(VAULT_FILE_NAME)),
+        0o600,
+        "snapshot vault copy must be 0o600"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

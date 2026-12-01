@@ -2970,3 +2970,190 @@ fn a_rolled_back_cloud_is_repaired_by_merging_both_vaults() {
         Some(VAULT_SECRET_2)
     );
 }
+
+#[test]
+fn separate_vault_passphrase_wraps_v2_vault_without_webdav_password_and_refuses_when_missing() {
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("sep-pass-a", Platform::Linux);
+    a.connect(&server);
+    let credential = CredentialId::new();
+    let mut vault = VaultContent::new();
+    vault
+        .insert_credential(credential_named(credential, "Prod login", 1, VAULT_SECRET))
+        .expect("inserts");
+    VaultStore::at(&a.root)
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &*a.secrets,
+        )
+        .expect("saved local vault");
+
+    // Enabling separate_vault_passphrase without saving SyncPassphrase must fail
+    // explicitly and NEVER silently fall back to the WebDAV password.
+    a.update_config(|config| config.separate_vault_passphrase = true);
+    assert_eq!(
+        a.service.sync().unwrap_err(),
+        SyncError::PassphraseMissing,
+        "missing separate sync passphrase must not fall back to WebDAV password"
+    );
+    assert!(
+        server.file(REMOTE_PATH).is_none(),
+        "nothing is uploaded when separate passphrase is missing"
+    );
+
+    // Once SyncPassphrase is set, sync uploads a v2 document whose vault is
+    // wrapped ONLY with SyncPassphrase (not WebDavPassword).
+    let separate = SecretString::new("separate-zero-knowledge-passphrase");
+    a.service
+        .set_passphrase(Some(&separate))
+        .expect("saved passphrase");
+    expect_uploaded(a.service.sync());
+
+    let remote_bytes = server.file(REMOTE_PATH).expect("uploaded remote file");
+    let remote_doc = ShelluneData::from_json(&remote_bytes).expect("valid v2 document");
+    assert_eq!(
+        remote_doc.version(),
+        2,
+        "sync stays on compatible v2 format"
+    );
+    let remote_cipher = remote_doc.vault().expect("v2 document carries vault");
+    assert!(
+        matches!(
+            remote_cipher.open(&shellune_storage::KeySource::Passphrase {
+                purpose: shellune_storage::PassphrasePurpose::WebDavPassword,
+                value: SecretString::new(DAV_PASSWORD),
+            }),
+            Err(VaultStoreError::Sealed)
+        ),
+        "WebDAV server password must NOT decrypt a vault sealed with a separate sync passphrase"
+    );
+    let opened = remote_cipher
+        .open(&shellune_storage::KeySource::Passphrase {
+            purpose: shellune_storage::PassphrasePurpose::SyncPassphrase,
+            value: separate.clone(),
+        })
+        .expect("separate sync passphrase opens the v2 vault");
+    assert_eq!(
+        secret_of(&opened, credential).as_deref(),
+        Some(VAULT_SECRET)
+    );
+
+    // Machine B without separate passphrase mode (using only WebDAV password)
+    // fails cleanly with Vault(Sealed) without corrupting local state.
+    let b = Machine::new("sep-pass-b", Platform::Windows);
+    b.connect(&server);
+    let b_before = data_files(&b.root);
+    assert_eq!(
+        b.service.sync().unwrap_err(),
+        SyncError::Vault(VaultStoreError::Sealed)
+    );
+    assert_eq!(data_files(&b.root), b_before);
+
+    // Enabling separate passphrase mode on B with the matching passphrase pulls cleanly.
+    b.update_config(|config| config.separate_vault_passphrase = true);
+    b.service
+        .set_passphrase(Some(&separate))
+        .expect("saved passphrase on B");
+    expect_pulled(b.service.sync());
+    assert_eq!(
+        secret_of(&open_vault(&b), credential).as_deref(),
+        Some(VAULT_SECRET)
+    );
+}
+
+#[test]
+fn non_loopback_http_is_refused_until_explicitly_confirmed() {
+    let dir = scratch("insecure-http");
+    let store = crate::SyncConfigStore::at(&dir);
+    let secrets = Arc::new(MemorySecrets::new());
+    let service = SyncService::new(LocalData::at(&dir), Platform::Linux, secrets);
+
+    // Non-loopback http:// is rejected on save and test_connection until confirmed.
+    let unconfirmed = SyncConfig::new("http://example.com/dav/", USER);
+    assert!(matches!(
+        store.save(&unconfirmed),
+        Err(crate::ConfigError::InsecureHttpNotConfirmed { ref host }) if host == "example.com"
+    ));
+    assert!(matches!(
+        SyncService::test_connection(&unconfirmed, None),
+        Err(WebDavError::InsecureHttpNotConfirmed { ref host }) if host == "example.com"
+    ));
+
+    // A legacy sync.json written by an older build without allow_insecure_http
+    // loads cleanly with allow_insecure_http = false, and sync() refuses it.
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(
+        store.path(),
+        r#"{"version":1,"url":"http://example.com/dav/","username":"me","remote_dir":"Shellune","auto":false}"#,
+    )
+    .expect("write legacy sync.json");
+    let loaded = store.load().expect("loads").expect("present");
+    assert!(!loaded.allow_insecure_http);
+    assert!(!loaded.separate_vault_passphrase);
+    assert!(matches!(
+        service.sync(),
+        Err(SyncError::Remote(WebDavError::InsecureHttpNotConfirmed { ref host }))
+            if host == "example.com"
+    ));
+
+    // Loopback HTTP and HTTPS save cleanly without allow_insecure_http.
+    for allowed_url in [
+        "http://127.0.0.1:8080/dav/",
+        "http://127.0.0.2:8080/dav/",
+        "http://localhost:8080/dav/",
+        "http://[::1]:8080/dav/",
+        "https://example.com/dav/",
+    ] {
+        let cfg = SyncConfig::new(allowed_url, USER);
+        store.save(&cfg).expect("loopback or https saves cleanly");
+    }
+
+    // Explicit confirmation allows saving non-loopback http:// and persists across reloads.
+    let mut confirmed = unconfirmed;
+    confirmed.allow_insecure_http = true;
+    store.save(&confirmed).expect("confirmed http saves");
+    assert_eq!(store.load().expect("reloads"), Some(confirmed));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_files_enforce_private_unix_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("unix-sync-perms", Platform::Linux);
+    a.connect(&server);
+    let mut state = a.service.data().load().expect("loads");
+    add_host(&mut state, "web");
+    a.save(&state);
+    expect_uploaded(a.service.sync());
+
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&a.root), 0o700, "data directory must be 0o700");
+    assert_eq!(
+        mode(&a.root.join(crate::CONFIG_FILE_NAME)),
+        0o600,
+        "sync.json must be 0o600"
+    );
+    assert_eq!(
+        mode(&a.root.join(crate::STATE_FILE_NAME)),
+        0o600,
+        "sync-state.json must be 0o600"
+    );
+    assert_eq!(
+        mode(&a.root.join(crate::BASE_FILE_NAME)),
+        0o600,
+        "sync-base.json must be 0o600"
+    );
+}

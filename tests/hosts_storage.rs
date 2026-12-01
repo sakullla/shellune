@@ -3162,3 +3162,117 @@ fn importing_three_hundred_remembered_passwords_fills_the_vault_and_no_host_entr
     );
     assert!(secrets.is_empty(), "no host-<uuid> entry exists");
 }
+
+#[test]
+fn storage_lock_serializes_concurrent_writers_and_reports_external_contention() {
+    use std::time::Duration;
+
+    let dir = TempDir::new("storage-lock");
+    let store = dir.store();
+    saved(&store, host("seed", "10.0.0.1", 22, "deploy", None));
+
+    // Multiple threads writing concurrently must never corrupt hosts.json or
+    // leave stray temporary/lock files behind.
+    let mut handles = Vec::new();
+    for worker in 0..6 {
+        let store = store.clone();
+        handles.push(std::thread::spawn(move || {
+            for step in 0..8 {
+                let mut book = HostBook::new();
+                book.insert(host(
+                    &format!("w{worker}-s{step}"),
+                    "10.0.0.2",
+                    22,
+                    "deploy",
+                    None,
+                ))
+                .expect("valid host");
+                store.save(&book).expect("concurrent save succeeds");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker thread finishes cleanly");
+    }
+    let loaded = store.load().expect("hosts.json remains valid JSON");
+    assert_eq!(loaded.hosts().len(), 1);
+    assert_eq!(
+        dir.entries(),
+        vec![shellune_storage::FILE_NAME.to_owned()],
+        "no stray lock or temp files remain after concurrent saves"
+    );
+
+    // Simulating another OS process holding the advisory lock on .shellune.lock:
+    // acquiring the storage lock must fail explicitly on timeout and leave
+    // hosts.json untouched.
+    let before = dir.read_file();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.path().join(".shellune.lock"))
+        .expect("open lock file");
+    lock_file.lock().expect("external OS lock acquired");
+
+    let error =
+        shellune_storage::StorageLock::acquire_with_timeout(dir.path(), Duration::from_millis(60))
+            .expect_err("contended lock must fail explicitly");
+    assert!(
+        matches!(&error, StorageError::Write { reason, .. } if reason.contains("lock")),
+        "expected lock contention StorageError::Write, got {error:?}"
+    );
+    assert_eq!(
+        dir.read_file(),
+        before,
+        "contended lock failure must leave hosts.json untouched"
+    );
+
+    lock_file.unlock().expect("release external OS lock");
+    drop(lock_file);
+    let _ = std::fs::remove_file(dir.path().join(".shellune.lock"));
+
+    let _guard =
+        shellune_storage::StorageLock::acquire_with_timeout(dir.path(), Duration::from_secs(1))
+            .expect("lock succeeds immediately once released");
+    drop(_guard);
+    assert_eq!(
+        dir.entries(),
+        vec![shellune_storage::FILE_NAME.to_owned()],
+        "lock file is cleaned up on drop"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_and_trust_stores_enforce_private_unix_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new("unix-host-trust-perms");
+    let store = dir.store();
+    saved(&store, host("web", "10.0.0.5", 22, "deploy", None));
+
+    let trust_store = shellune_storage::TrustStore::at(dir.path());
+    let mut trust = shellune_storage::HostTrust::new();
+    let key = shellune_storage::HostKey::new(
+        "ssh-ed25519",
+        shellune_core::sha256_fingerprint(&[9; 32]).expect("fingerprint"),
+        "public-key",
+    )
+    .expect("host key");
+    trust
+        .accept("10.0.0.5", 22, &key, 1_700_000_000)
+        .expect("accept");
+    trust_store.save(&trust).expect("save trust");
+
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(dir.path()), 0o700);
+    assert_eq!(mode(&store.path()), 0o600);
+    assert_eq!(mode(&trust_store.path()), 0o600);
+}

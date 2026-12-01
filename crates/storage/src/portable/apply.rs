@@ -593,9 +593,6 @@ impl ApplyPlan {
         reason: &str,
         write: &mut FileWriter<'_>,
     ) -> Result<ApplyOutcome, PortableError> {
-        if data.load()? != self.base {
-            return Err(PortableError::Changed);
-        }
         if vault.is_none() && !self.secrets.is_empty() {
             return Err(PortableError::Local {
                 label: "encrypted vault",
@@ -603,20 +600,31 @@ impl ApplyPlan {
                     .to_owned(),
             });
         }
+        if self.files.is_empty() && vault.is_none() {
+            if data.load()? != self.base {
+                return Err(PortableError::Changed);
+            }
+            return Ok(ApplyOutcome {
+                snapshot: None,
+                files_written: Vec::new(),
+                secrets_saved: 0,
+                secrets_forgotten: 0,
+                secrets_not_forgotten: Vec::new(),
+                state: self.next.clone(),
+            });
+        }
         let root = data.root();
+        let _lock =
+            crate::store::StorageLock::acquire(root).map_err(|error| PortableError::Local {
+                label: "storage lock",
+                reason: error.to_string(),
+            })?;
+        if data.load()? != self.base {
+            return Err(PortableError::Changed);
+        }
         let mut written: Vec<&'static str> = Vec::new();
         let mut previous: Vec<(&'static str, Option<Vec<u8>>)> = Vec::new();
         let snapshot = if self.files.is_empty() {
-            if vault.is_none() {
-                return Ok(ApplyOutcome {
-                    snapshot: None,
-                    files_written: Vec::new(),
-                    secrets_saved: 0,
-                    secrets_forgotten: 0,
-                    secrets_not_forgotten: Vec::new(),
-                    state: self.next.clone(),
-                });
-            }
             None
         } else {
             for name in DATA_FILES {

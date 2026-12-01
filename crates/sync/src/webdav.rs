@@ -49,6 +49,14 @@ pub enum WebDavError {
         /// Why.
         reason: String,
     },
+    /// Plaintext `http://` to a non-loopback host was not explicitly confirmed.
+    #[error(
+        "refusing to connect over unencrypted http:// to non-loopback host \"{host}\" without explicit confirmation"
+    )]
+    InsecureHttpNotConfirmed {
+        /// The non-loopback host name or IP address.
+        host: String,
+    },
     /// The server refused the user name or password (401), or refused access to
     /// the folder (403 on reading it).
     #[error("the server refused the user name or password (HTTP {status})")]
@@ -175,20 +183,43 @@ impl WebDavClient {
     ///
     /// `url` is the account's WebDAV address (`http` or `https`); `remote_dir` is a
     /// folder path under it, `/`-separated, and may be empty for the address
-    /// itself. With an empty `username` no authorization is sent.
+    /// itself. With an empty `username` no authorization is sent. Plaintext
+    /// `http://` is only permitted for loopback hosts unless
+    /// [`Self::with_insecure_http`] is called with `allow_insecure_http = true`.
     ///
     /// # Errors
     ///
     /// Returns [`WebDavError::InvalidAddress`] for an address that is not an
     /// `http`/`https` URL, that carries a user name or password, a query or a
-    /// fragment, or for a folder with a `.` or `..` segment.
+    /// fragment, or for a folder with a `.` or `..` segment, and
+    /// [`WebDavError::InsecureHttpNotConfirmed`] for a non-loopback `http://`
+    /// address.
     pub fn new(
         url: &str,
         remote_dir: &str,
         username: &str,
         password: Option<&SecretString>,
     ) -> Result<Self, WebDavError> {
+        Self::with_insecure_http(url, remote_dir, username, password, false)
+    }
+
+    /// A client for `remote_dir` under `url`, optionally allowing explicitly
+    /// confirmed plaintext `http://` to non-loopback hosts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`]; returns [`WebDavError::InsecureHttpNotConfirmed`] when
+    /// `url` uses `http://` on a non-loopback host and `allow_insecure_http` is
+    /// `false`.
+    pub fn with_insecure_http(
+        url: &str,
+        remote_dir: &str,
+        username: &str,
+        password: Option<&SecretString>,
+        allow_insecure_http: bool,
+    ) -> Result<Self, WebDavError> {
         let base = normalize_base(url)?;
+        check_transport_security(&base, allow_insecure_http)?;
         let segments = folder_segments(remote_dir)?;
         let proxy = proxy_for(&base, &|name| std::env::var(name).ok())
             .map(|proxy| {
@@ -546,6 +577,67 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// Whether `host` names the local loopback interface (`localhost`, any address in
+/// `127.0.0.0/8`, `::1`, or an IPv4-mapped IPv6 loopback address).
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns the non-loopback host name when `url` is a plaintext `http://` URL
+/// that requires explicit user confirmation before saving or syncing.
+#[must_use]
+pub fn requires_insecure_http_confirmation(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('#') || trimmed.contains('?') {
+        return None;
+    }
+    let encoded = percent_encode(trimmed, |byte| byte.is_ascii_graphic());
+    let uri: http::Uri = encoded.parse().ok()?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
+    {
+        return None;
+    }
+    let authority = uri.authority()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    if host.is_empty() || is_loopback_host(host) {
+        return None;
+    }
+    Some(
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned(),
+    )
+}
+
+/// Checks whether `url` is allowed under the current `allow_insecure_http` flag.
+///
+/// # Errors
+///
+/// Returns [`WebDavError::InsecureHttpNotConfirmed`] when `url` uses plaintext
+/// `http://` for a non-loopback host and `allow_insecure_http` is `false`.
+pub fn check_transport_security(url: &str, allow_insecure_http: bool) -> Result<(), WebDavError> {
+    if !allow_insecure_http && let Some(host) = requires_insecure_http_confirmation(url) {
+        return Err(WebDavError::InsecureHttpNotConfirmed { host });
+    }
+    Ok(())
+}
+
 /// The account address with a trailing `/`, characters a URL cannot hold encoded.
 fn normalize_base(url: &str) -> Result<String, WebDavError> {
     let invalid = |reason: &str| WebDavError::InvalidAddress {
@@ -823,8 +915,36 @@ mod tests {
             "https://dav.example.com/remote.php/dav/files/me/Shellune%20data/%E4%BA%91%E7%AB%AF/shellune-data.json"
         );
         assert_eq!(client.display_dir, "Shellune data/云端");
-        let root = WebDavClient::new("http://nas.local:5005/", "", "", None).expect("usable");
+        assert!(matches!(
+            WebDavClient::new("http://nas.local:5005/", "", "", None),
+            Err(WebDavError::InsecureHttpNotConfirmed { ref host }) if host == "nas.local"
+        ));
+        let root = WebDavClient::with_insecure_http("http://nas.local:5005/", "", "", None, true)
+            .expect("confirmed non-loopback http is usable");
         assert_eq!(root.file_url(), "http://nas.local:5005/shellune-data.json");
+        let loopback = WebDavClient::new("http://127.0.0.2:5005/", "", "", None)
+            .expect("loopback http is allowed without confirmation");
+        assert_eq!(
+            loopback.file_url(),
+            "http://127.0.0.2:5005/shellune-data.json"
+        );
+        let loopback_v6 = WebDavClient::new("http://[::1]:5005/", "", "", None)
+            .expect("IPv6 loopback http is allowed without confirmation");
+        assert_eq!(
+            loopback_v6.file_url(),
+            "http://[::1]:5005/shellune-data.json"
+        );
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.255.255.254"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("0:0:0:0:0:0:0:1"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(!is_loopback_host("192.168.1.10"));
+        assert!(!is_loopback_host("128.0.0.1"));
 
         for (url, dir) in [
             ("ftp://dav.example.com/", "x"),

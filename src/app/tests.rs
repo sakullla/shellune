@@ -60125,3 +60125,118 @@ async fn t6_remote_files_display_permissions_and_symlink_targets_and_chmod_valid
         "chmod dialog closes once the request is dispatched"
     );
 }
+
+#[gpui::test]
+fn sync_settings_enforces_separate_passphrase_and_non_loopback_http_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("sync-hardening-ui");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.sync");
+    cx.run_until_parked();
+
+    // 1. Non-loopback http:// refuses Save until explicitly confirmed.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_sync_form_for_test("http://example.com/dav/", "alice", "webdav-pw", "", cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.sync.allow-insecure-http")
+            .is_some(),
+        "non-loopback http:// exposes the explicit risk confirmation switch"
+    );
+    assert!(
+        cx.debug_bounds("settings.sync.insecure-http.warning")
+            .is_none(),
+        "warning banner appears once insecure HTTP is confirmed"
+    );
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).sync_config_for_test().is_none()),
+        "unconfirmed non-loopback http:// must not save"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).sync_form_problem_for_test().is_some()),
+        "unconfirmed non-loopback http:// shows an inline validation error"
+    );
+
+    // 2. Confirming non-loopback http:// allows Save and persistently displays the warning banner.
+    click(cx, "settings.sync.allow-insecure-http");
+    cx.run_until_parked();
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    let saved = cx
+        .update(|_window, app| view.read(app).sync_config_for_test())
+        .expect("confirmed non-loopback http:// saves");
+    assert!(saved.allow_insecure_http);
+    assert!(!saved.separate_vault_passphrase);
+    assert!(
+        cx.debug_bounds("settings.sync.insecure-http.warning")
+            .is_some(),
+        "confirmed non-loopback http:// keeps a persistent warning banner on the sync page"
+    );
+
+    // 3. Enabling separate sync passphrase without a passphrase blocks Save even when a WebDAV
+    //    password is already saved.
+    click(cx, "settings.sync.separate-passphrase");
+    cx.run_until_parked();
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| {
+            view.read(app)
+                .sync_config_for_test()
+                .expect("previous config")
+                .separate_vault_passphrase
+        }),
+        "separate sync passphrase mode must not save without a passphrase"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).sync_form_problem_for_test().is_some()),
+        "missing separate passphrase shows inline error"
+    );
+
+    // 4. Providing a sync passphrase lets separate passphrase mode save cleanly.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_sync_form_for_test(
+                "http://127.0.0.1:8080/dav/",
+                "alice",
+                "webdav-pw",
+                "my-separate-passphrase",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.sync.allow-insecure-http");
+    cx.run_until_parked();
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    let updated = cx
+        .update(|_window, app| view.read(app).sync_config_for_test())
+        .expect("saved with separate passphrase");
+    assert!(updated.separate_vault_passphrase);
+    assert!(!updated.allow_insecure_http);
+
+    // 5. Reopening the window on the same data directory confirms persistence
+    //    and verifies loopback http:// renders without the non-loopback warning banner.
+    drop(view);
+    let (reopened, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.sync");
+    cx.run_until_parked();
+    let reloaded = cx
+        .update(|_window, app| reopened.read(app).sync_config_for_test())
+        .expect("reloaded config");
+    assert!(reloaded.separate_vault_passphrase);
+    assert!(!reloaded.allow_insecure_http);
+    assert!(
+        cx.debug_bounds("settings.sync.insecure-http.warning")
+            .is_none(),
+        "loopback http:// does not display the non-loopback plaintext warning banner"
+    );
+}

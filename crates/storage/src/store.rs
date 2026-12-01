@@ -5,11 +5,15 @@
 //! leaves the previous file exactly as it was: the store never reports a save that
 //! did not finish, and it never leaves a half-written host file behind.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -20,6 +24,359 @@ use crate::error::{PersistError, StorageError};
 
 /// Name of the file inside the data directory.
 pub const FILE_NAME: &str = "hosts.json";
+
+/// Name of the advisory cross-process lock file inside a storage directory.
+const LOCK_FILE_NAME: &str = ".shellune.lock";
+
+/// Maximum wait time when another writer holds a storage directory lock.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting for another process to release a storage lock.
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
+
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
+struct LocalLockEntry {
+    state: Mutex<LocalLockState>,
+    condvar: Condvar,
+}
+
+struct LocalLockState {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+fn lock_registry() -> &'static Mutex<HashMap<PathBuf, Arc<LocalLockEntry>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<LocalLockEntry>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Exclusive in-process and cross-process write lock for a storage directory.
+///
+/// The same thread may acquire the lock re-entrantly (for example, a multi-file
+/// commit that writes hosts, groups and snapshots inside one transaction);
+/// competing threads in this process and other processes wait up to a bounded
+/// timeout and receive an explicit [`StorageError`] rather than deadlocking or
+/// silently overwriting each other's writes.
+pub struct StorageLock {
+    entry: Arc<LocalLockEntry>,
+    lock_path: PathBuf,
+    file: Option<File>,
+    owns_os_lock: bool,
+}
+
+impl fmt::Debug for StorageLock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StorageLock")
+            .field("lock_path", &self.lock_path)
+            .field("owns_os_lock", &self.owns_os_lock)
+            .finish()
+    }
+}
+
+impl StorageLock {
+    /// Acquires the exclusive write lock for `root`, waiting up to the default
+    /// timeout before failing explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CreateDirectory`] if `root` cannot be created or
+    /// [`StorageError::Write`] if the lock cannot be acquired before timeout.
+    pub fn acquire(root: &Path) -> Result<Self, StorageError> {
+        Self::acquire_with_timeout(root, LOCK_TIMEOUT)
+    }
+
+    /// Acquires the exclusive write lock for `root`, waiting up to `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CreateDirectory`] if `root` cannot be created or
+    /// [`StorageError::Write`] if the lock cannot be acquired before `timeout`.
+    pub fn acquire_with_timeout(root: &Path, timeout: Duration) -> Result<Self, StorageError> {
+        ensure_private_dir(root).map_err(|error| StorageError::CreateDirectory {
+            path: root.to_owned(),
+            reason: error.to_string(),
+        })?;
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let lock_path = canonical.join(LOCK_FILE_NAME);
+        let entry = {
+            let mut registry = lock_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(registry.entry(canonical).or_insert_with(|| {
+                Arc::new(LocalLockEntry {
+                    state: Mutex::new(LocalLockState {
+                        owner: None,
+                        depth: 0,
+                    }),
+                    condvar: Condvar::new(),
+                })
+            }))
+        };
+
+        let deadline = Instant::now() + timeout;
+        let current = std::thread::current().id();
+        {
+            let mut state = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.owner == Some(current) {
+                state.depth += 1;
+                return Ok(Self {
+                    entry: Arc::clone(&entry),
+                    lock_path,
+                    file: None,
+                    owns_os_lock: false,
+                });
+            }
+            loop {
+                if state.owner.is_none() {
+                    state.owner = Some(current);
+                    state.depth = 1;
+                    break;
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(StorageError::Write {
+                        path: lock_path,
+                        reason:
+                            "could not acquire storage lock within timeout: another writer is active"
+                                .to_owned(),
+                    });
+                };
+                let (next_state, _) = entry
+                    .condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next_state;
+            }
+        }
+
+        // Guard ensures the in-process lock is released if acquiring the OS lock
+        // fails or panics.
+        let mut guard = Self {
+            entry,
+            lock_path: lock_path.clone(),
+            file: None,
+            owns_os_lock: false,
+        };
+        let file = acquire_os_lock(&lock_path, deadline)?;
+        guard.file = Some(file);
+        guard.owns_os_lock = true;
+        Ok(guard)
+    }
+}
+
+impl Drop for StorageLock {
+    fn drop(&mut self) {
+        let mut state = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            if self.owns_os_lock {
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&self.lock_path);
+                if let Some(file) = self.file.take() {
+                    let _ = file.unlock();
+                    drop(file);
+                }
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(&self.lock_path);
+            }
+            state.owner = None;
+            self.entry.condvar.notify_all();
+        }
+    }
+}
+
+fn acquire_os_lock(lock_path: &Path, deadline: Instant) -> Result<File, StorageError> {
+    loop {
+        let opened = open_lock_file(lock_path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(LOCK_RETRY_INTERVAL.min(remaining));
+                continue;
+            }
+            Err(error) => {
+                return Err(StorageError::Write {
+                    path: lock_path.to_owned(),
+                    reason: format!("could not open storage lock file: {error}"),
+                });
+            }
+        };
+
+        match file.try_lock() {
+            Ok(()) => {
+                if same_lock_file(lock_path, &file) {
+                    return Ok(file);
+                }
+                // Another process unlinked the lock file before we locked its
+                // inode; close this stale descriptor and retry on the path.
+                let _ = file.unlock();
+                drop(file);
+                if Instant::now() >= deadline {
+                    return Err(StorageError::Write {
+                        path: lock_path.to_owned(),
+                        reason:
+                            "could not acquire storage lock within timeout: another process holds the lock"
+                                .to_owned(),
+                    });
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                drop(file);
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(StorageError::Write {
+                        path: lock_path.to_owned(),
+                        reason:
+                            "could not acquire storage lock within timeout: another process holds the lock"
+                                .to_owned(),
+                    });
+                };
+                std::thread::sleep(LOCK_RETRY_INTERVAL.min(remaining));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(StorageError::Write {
+                    path: lock_path.to_owned(),
+                    reason: format!("could not lock storage directory: {error}"),
+                });
+            }
+        }
+    }
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn same_lock_file(path: &Path, file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(path_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(file_meta) = file.metadata() else {
+        return false;
+    };
+    path_meta.dev() == file_meta.dev() && path_meta.ino() == file_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn same_lock_file(_path: &Path, _file: &File) -> bool {
+    true
+}
+
+/// Ensures `dir` exists and, on Unix, restricts its permissions to `0o700`
+/// (skipping shared/system directories such as `/tmp` or `/`).
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.exists();
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(PRIVATE_DIR_MODE);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !existed || should_tighten_existing_dir(dir) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn should_tighten_existing_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if dir == Path::new("/") || dir == Path::new(".") || dir == std::env::temp_dir() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::metadata(dir) else {
+        return false;
+    };
+    // Never tighten shared sticky directories such as /tmp or /var/tmp.
+    metadata.permissions().mode() & 0o1000 == 0
+}
+
+/// Creates a fresh private directory (`0o700` on Unix) without `recursive`.
+pub(crate) fn create_private_dir_once(dir: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(PRIVATE_DIR_MODE);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+    }
+    Ok(())
+}
+
+/// Tightens an already-open file to `0o600` on Unix.
+pub(crate) fn tighten_file_permissions(file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// Opens `path` for writing with `0o600` permissions on Unix.
+pub(crate) fn open_private_file_for_write(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+    let file = options.open(path)?;
+    tighten_file_permissions(&file)?;
+    Ok(file)
+}
+
+/// Writes `bytes` to `path` with `0o600` permissions on Unix and syncs it.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut file = open_private_file_for_write(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
 
 /// Where a store sends its log lines.
 type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -180,22 +537,22 @@ impl HostStore {
     }
 }
 
-/// Writes `bytes` to `name` inside `root`, atomically.
+/// Writes `bytes` to `name` inside `root`, atomically, under the shared
+/// [`StorageLock`] and with restrictive Unix permissions (`0o700` directory,
+/// `0o600` file).
 ///
-/// Shared with the trust store: both files are user data that a crash must not
-/// leave half written, and both need the same temporary-file-then-rename dance.
-/// A failure removes the temporary file, so a rejected save does not leave a stray
-/// file beside the real one.
+/// Shared across storage and sync stores: every data file is user state that a
+/// crash or concurrent writer must not leave half written, and every write needs
+/// the same locked temporary-file-then-rename dance. A failure removes the
+/// temporary file, so a rejected save does not leave a stray file beside the
+/// real one.
 ///
 /// # Errors
 ///
-/// Returns the directory, write or replace failure, keeping the previous file.
-pub(crate) fn write_atomic_file(root: &Path, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
+/// Returns the directory, lock, write or replace failure, keeping the previous file.
+pub fn write_atomic_file(root: &Path, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    let _lock = StorageLock::acquire(root)?;
     let path = root.join(name);
-    std::fs::create_dir_all(root).map_err(|error| StorageError::CreateDirectory {
-        path: root.to_owned(),
-        reason: error.to_string(),
-    })?;
 
     let temp = root.join(format!(
         ".{name}.tmp-{}-{}",
@@ -209,16 +566,18 @@ pub(crate) fn write_atomic_file(root: &Path, name: &str, bytes: &[u8]) -> Result
     outcome
 }
 
-/// Writes the bytes to `temp`, flushes them, and then moves the file over `path`.
+/// Writes the bytes to `temp` with private permissions, flushes them, and then
+/// moves the file over `path`.
 fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     {
         use std::io::Write as _;
 
-        let mut file = std::fs::File::create(temp).map_err(|error| StorageError::Write {
+        let mut file = open_private_file_for_write(temp).map_err(|error| StorageError::Write {
             path: path.to_owned(),
             reason: error.to_string(),
         })?;
         file.write_all(bytes)
+            .and_then(|()| tighten_file_permissions(&file))
             .and_then(|()| file.sync_all())
             .map_err(|error| StorageError::Write {
                 path: path.to_owned(),

@@ -89,12 +89,19 @@ impl SnapshotStore {
         created_unix: u64,
         files: &[(&str, &[u8])],
     ) -> Result<PathBuf, PortableError> {
+        let _lock = crate::store::StorageLock::acquire(&self.root).map_err(|error| {
+            PortableError::Snapshot {
+                path: self.directory(),
+                reason: error.to_string(),
+            }
+        })?;
         let path = self.reserve(reason, created_unix)?;
         for (name, bytes) in files {
             let outcome = if name.contains(['/', '\\']) || name.is_empty() || *name == ".." {
                 Err(format!("\"{name}\" is not a plain file name"))
             } else {
-                std::fs::write(path.join(name), bytes).map_err(|error| error.to_string())
+                crate::store::write_private_file(&path.join(name), bytes)
+                    .map_err(|error| error.to_string())
             };
             if let Err(reason) = outcome {
                 let _ = std::fs::remove_dir_all(&path);
@@ -160,8 +167,12 @@ impl SnapshotStore {
 
     /// Creates a fresh, empty snapshot directory with a name no other one has.
     fn reserve(&self, reason: &str, created_unix: u64) -> Result<PathBuf, PortableError> {
+        crate::store::ensure_private_dir(&self.root).map_err(|error| PortableError::Snapshot {
+            path: self.root.clone(),
+            reason: error.to_string(),
+        })?;
         let directory = self.directory();
-        std::fs::create_dir_all(&directory).map_err(|error| PortableError::Snapshot {
+        crate::store::ensure_private_dir(&directory).map_err(|error| PortableError::Snapshot {
             path: directory.clone(),
             reason: error.to_string(),
         })?;
@@ -194,7 +205,7 @@ impl SnapshotStore {
                 format!("{base}-{attempt}")
             };
             let path = directory.join(name);
-            match std::fs::create_dir(&path) {
+            match crate::store::create_private_dir_once(&path) {
                 Ok(()) => return Ok(path),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {

@@ -28,14 +28,19 @@ pub const DEFAULT_REMOTE_DIR: &str = "Shellune";
 
 const CONFIG_VERSION: u32 = 1;
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Where and how this machine syncs.
 ///
 /// There is no setting for the passwords: with a server set, every sync
 /// carries the encrypted vault — managed keys, shared passwords, remembered
 /// host passwords and accepted server identities — unsealed by the WebDAV
-/// password or, on an account without one, by the sync passphrase (R7). A
-/// `sync_secrets` field an older build wrote is read and ignored, whatever it
-/// said.
+/// password or, when `separate_vault_passphrase` is enabled or the account has
+/// no password, by the sync passphrase (R6, R7). A `sync_secrets` field an
+/// older build wrote is read and ignored, whatever it said.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncConfig {
@@ -47,6 +52,15 @@ pub struct SyncConfig {
     pub remote_dir: String,
     /// Whether changes are uploaded and the cloud is checked without asking.
     pub auto: bool,
+    /// Whether the syncing vault is wrapped only with the separate sync
+    /// passphrase (`AppSecret::SyncPassphrase`) instead of reusing the WebDAV
+    /// account password. Defaults to `false` for backward compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separate_vault_passphrase: bool,
+    /// Whether the user explicitly confirmed the risk of syncing over
+    /// plaintext `http://` to a non-loopback server. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_insecure_http: bool,
 }
 
 impl Default for SyncConfig {
@@ -56,6 +70,8 @@ impl Default for SyncConfig {
             username: String::new(),
             remote_dir: DEFAULT_REMOTE_DIR.to_owned(),
             auto: true,
+            separate_vault_passphrase: false,
+            allow_insecure_http: false,
         }
     }
 }
@@ -112,6 +128,14 @@ pub enum ConfigError {
         path: PathBuf,
         /// Why.
         reason: String,
+    },
+    /// Plaintext `http://` to a non-loopback host was not explicitly confirmed.
+    #[error(
+        "refusing to save unencrypted http:// sync settings for non-loopback host \"{host}\" without explicit confirmation"
+    )]
+    InsecureHttpNotConfirmed {
+        /// The non-loopback host name or IP address.
+        host: String,
     },
 }
 
@@ -178,9 +202,15 @@ impl SyncConfigStore {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Write`] when the file could not be written; the
-    /// previous file is left as it was.
+    /// Returns [`ConfigError::InsecureHttpNotConfirmed`] for an unconfirmed
+    /// non-loopback `http://` URL and [`ConfigError::Write`] when the file
+    /// could not be written; the previous file is left as it was.
     pub fn save(&self, config: &SyncConfig) -> Result<(), ConfigError> {
+        if let Err(crate::webdav::WebDavError::InsecureHttpNotConfirmed { host }) =
+            crate::webdav::check_transport_security(&config.url, config.allow_insecure_http)
+        {
+            return Err(ConfigError::InsecureHttpNotConfirmed { host });
+        }
         let bytes = serde_json::to_vec_pretty(&ConfigFile {
             version: CONFIG_VERSION,
             config: config.clone(),
@@ -388,35 +418,13 @@ impl SyncStateStore {
     }
 }
 
-/// Writes a file through a temporary file in the same directory and a rename.
+/// Writes a file atomically through `shellune-storage`'s shared locked,
+/// private-permission writer (`0o700` directory / `0o600` file on Unix).
 pub(crate) fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> Result<(), ConfigError> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    let path = root.join(name);
-    let error = |reason: String| ConfigError::Write {
-        path: path.clone(),
-        reason,
-    };
-    std::fs::create_dir_all(root).map_err(|failure| error(failure.to_string()))?;
-    let temp = root.join(format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let outcome = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, &path)
-    })();
-    if let Err(failure) = outcome {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error(failure.to_string()));
-    }
-    Ok(())
+    shellune_storage::write_atomic_file(root, name, bytes).map_err(|error| ConfigError::Write {
+        path: root.join(name),
+        reason: error.to_string(),
+    })
 }
 
 #[cfg(test)]

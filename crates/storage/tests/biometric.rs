@@ -257,3 +257,31 @@ fn an_idle_setting_the_build_cannot_honour_is_reported_not_corrected() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn verification_prompt_carries_optional_nonzero_parent_window_handle() {
+    let plain = VerificationPrompt::new("unlock vault");
+    assert_eq!(plain.reason(), "unlock vault");
+    assert_eq!(plain.parent_window(), None);
+
+    let zero = VerificationPrompt::new("unlock vault").with_parent_window(0);
+    assert_eq!(zero.parent_window(), None);
+
+    let parented = VerificationPrompt::new("unlock vault").with_parent_window(0x1234_isize);
+    assert_eq!(parented.parent_window(), Some(0x1234_isize));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_system_authenticator_reports_capability_consistent_with_verify() {
+    let system = shellune_storage::SystemAuthenticator;
+    assert_eq!(
+        system.capability(),
+        BiometricCapability::Unavailable,
+        "Linux must not advertise verification capability when verify() cannot prompt"
+    );
+    assert!(matches!(
+        system.verify(&prompt("unlock vault")),
+        Err(BiometricError::Unavailable { .. })
+    ));
+}

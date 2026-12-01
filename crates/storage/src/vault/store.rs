@@ -361,6 +361,12 @@ impl VaultStore {
         }
         content.validate_for_records(records)?;
 
+        let _lock = crate::store::StorageLock::acquire(&self.root).map_err(|error| {
+            VaultStoreError::Write {
+                path: self.path(),
+                reason: error.to_string(),
+            }
+        })?;
         let previous = self.read_previous()?;
         let vault_id = previous.as_ref().map(|(id, _, _)| id.clone());
         let previous_bytes = previous.map(|(_, _, bytes)| bytes);

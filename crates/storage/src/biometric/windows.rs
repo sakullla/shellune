@@ -16,6 +16,7 @@ use std::time::Duration;
 use windows::Security::Credentials::UI::{
     UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -30,6 +31,7 @@ pub struct SystemAuthenticator;
 
 impl SystemAuthenticator {
     fn availability(&self) -> windows::core::Result<UserConsentVerifierAvailability> {
+        ensure_com_apartment();
         // CheckAvailabilityAsync asks the device, not the user: no prompt.
         let operation = UserConsentVerifier::CheckAvailabilityAsync()?;
         wait(operation)
@@ -52,8 +54,10 @@ impl BiometricAuthenticator for SystemAuthenticator {
     fn verify(&self, prompt: &VerificationPrompt) -> Result<(), BiometricError> {
         ensure_com_apartment();
         let message = HSTRING::from(prompt.reason());
-        let result = consent(&message).map_err(|error| BiometricError::Unavailable {
-            reason: error.to_string(),
+        let result = consent(&message, prompt.parent_window()).map_err(|error| {
+            BiometricError::Unavailable {
+                reason: error.to_string(),
+            }
         })?;
         match result {
             UserConsentVerificationResult::Verified => Ok(()),
@@ -78,11 +82,19 @@ impl BiometricAuthenticator for SystemAuthenticator {
 ///
 /// Each call starts its own operation; nothing about one answer can satisfy
 /// the next call.
-fn consent(message: &HSTRING) -> windows::core::Result<UserConsentVerificationResult> {
+fn consent(
+    message: &HSTRING,
+    parent_window: Option<isize>,
+) -> windows::core::Result<UserConsentVerificationResult> {
     // Desktop apps parent the prompt to a window through the interop
-    // interface; a thread without a window of its own (the null handle here)
-    // takes the plain WinRT call instead.
-    let window = unsafe { GetActiveWindow() };
+    // interface: prefer an explicit parent HWND captured on the UI thread
+    // (since verification runs on a background thread where GetActiveWindow()
+    // returns null), falling back to GetActiveWindow() and then the plain
+    // WinRT call when no window is available.
+    let window = parent_window
+        .filter(|&hwnd| hwnd != 0)
+        .map(|hwnd| HWND(hwnd as *mut std::ffi::c_void))
+        .unwrap_or_else(|| unsafe { GetActiveWindow() });
     let operation: IAsyncOperation<UserConsentVerificationResult> = if window.is_invalid() {
         UserConsentVerifier::RequestVerificationAsync(message)?
     } else {

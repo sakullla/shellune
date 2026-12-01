@@ -1,29 +1,26 @@
-//! Linux: the Secret Service is the system's user verification, and no
-//! biometric claim is made.
+//! Linux: no standalone desktop user verification prompt is available.
 //!
-//! Reading a locked collection is what asks the user to unlock — the prompt
-//! the desktop shows may be a password or, where the desktop wired it into
-//! that flow, a fingerprint. That prompt belongs to the credential store
-//! ([`crate::SecretStore`]), not to a standalone verification this module
-//! could raise, so [`verify`](SystemAuthenticator::verify) reports
-//! [`BiometricError::Unavailable`] and the caller falls back to the current
-//! passphrase or the store's own unlock. This build reads no fprintd device,
-//! stores no fingerprint, and does not present the three platforms as having
-//! the same strength.
+//! Reading a locked Secret Service collection may trigger the desktop's own
+//! keyring unlock prompt inside [`crate::SecretStore`], but Linux offers no
+//! standalone, repeatable user-verification dialog that this module can raise
+//! on demand. Reporting [`BiometricCapability::Unavailable`] here matches
+//! [`verify`](SystemAuthenticator::verify) honestly so callers take the
+//! explicit fallback path instead of entering a verification gate that can
+//! only fail. This build reads no fprintd device, stores no fingerprint, and
+//! does not present the three platforms as having the same strength.
 
 use super::{BiometricAuthenticator, BiometricCapability, BiometricError, VerificationPrompt};
 
-/// The desktop's own unlock prompt, reached through the credential store.
+/// Linux system verifier: honestly reports no standalone verification prompt.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemAuthenticator;
 
 impl BiometricAuthenticator for SystemAuthenticator {
     fn capability(&self) -> BiometricCapability {
-        // The desktop's keyring unlock prompt is the user verification this
-        // platform offers. Whether it actually appears is the desktop's
-        // decision at read time; a machine without a Secret Service fails in
-        // the credential store, where the passphrase fallback already lives.
-        BiometricCapability::SystemUserVerification
+        // Because `verify()` cannot raise a standalone desktop verification
+        // prompt on Linux, `capability()` must report `Unavailable` so callers
+        // never advertise or enter a verification path that always fails.
+        BiometricCapability::Unavailable
     }
 
     fn verify(&self, _prompt: &VerificationPrompt) -> Result<(), BiometricError> {

@@ -109,6 +109,7 @@ impl LocalOnlyFallback {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationPrompt {
     reason: String,
+    parent_window: Option<isize>,
 }
 
 impl VerificationPrompt {
@@ -117,13 +118,29 @@ impl VerificationPrompt {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
+            parent_window: None,
         }
+    }
+
+    /// Associates a platform parent window handle (e.g. a Win32 `HWND`) with
+    /// this prompt so desktop verification dialogs parent cleanly to the
+    /// window even when verification runs on a background thread.
+    #[must_use]
+    pub fn with_parent_window(mut self, handle: isize) -> Self {
+        self.parent_window = (handle != 0).then_some(handle);
+        self
     }
 
     /// The localized reason handed to the system prompt.
     #[must_use]
     pub fn reason(&self) -> &str {
         &self.reason
+    }
+
+    /// Optional platform parent window handle (e.g. a Win32 `HWND`).
+    #[must_use]
+    pub const fn parent_window(&self) -> Option<isize> {
+        self.parent_window
     }
 }
 

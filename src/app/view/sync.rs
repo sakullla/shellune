@@ -45,11 +45,11 @@ use shellune_core::{ForwardBook, SecretString};
 use shellune_storage::{
     ForwardStore, GroupService, HostBook, KdfParams, LocalData, LocalState, PersistError,
     Platform as DataPlatform, PortableError, Preferences, PreferencesStore, SecretStore,
-    StorageError, Touched,
+    StorageError, Touched, VaultStoreError,
 };
 use shellune_sync::{
-    ConflictReport, LastResult, PullReport, Resolution, SyncConfig, SyncError, SyncOutcome,
-    SyncService, SyncState, WebDavError,
+    ConfigError, ConflictReport, LastResult, PullReport, Resolution, SyncConfig, SyncError,
+    SyncOutcome, SyncService, SyncState, WebDavError,
 };
 
 use super::ShelluneView;
@@ -182,6 +182,12 @@ pub(super) struct SyncCenter {
     passphrase: Entity<TextField>,
     /// The automatic switch as shown (saved at once when a server is saved).
     draft_auto: bool,
+    /// Whether the syncing vault uses a separate sync passphrase instead of the
+    /// WebDAV login password.
+    draft_separate_passphrase: bool,
+    /// Whether the user explicitly confirmed plaintext `http://` for a
+    /// non-loopback server.
+    draft_allow_insecure_http: bool,
     password_saved: bool,
     passphrase_saved: bool,
     /// The job on the background executor.
@@ -275,6 +281,9 @@ fn webdav_error_text(error: &WebDavError, strings: &SyncStrings) -> String {
         WebDavError::InvalidAddress { reason } => {
             format!("{} {}", strings.error_address, detail(reason))
         }
+        WebDavError::InsecureHttpNotConfirmed { host } => {
+            copy::fill(strings.error_insecure_http, &[("host", host)])
+        }
         WebDavError::Conflict => strings.error_busy.to_owned(),
         WebDavError::Status { .. } | WebDavError::Protocol { .. } => {
             format!("{} {}", strings.error_server, detail(&error.to_string()))
@@ -287,6 +296,9 @@ fn sync_error_text(error: &SyncError, strings: &SyncStrings) -> String {
     let detail = |reason: &str| copy::fill(strings.error_detail, &[("reason", reason)]);
     match error {
         SyncError::NotConfigured => strings.error_not_configured.to_owned(),
+        SyncError::Config(ConfigError::InsecureHttpNotConfirmed { host }) => {
+            copy::fill(strings.error_insecure_http, &[("host", host)])
+        }
         SyncError::Config(error) => {
             format!("{} {}", strings.error_settings, detail(&error.to_string()))
         }
@@ -298,6 +310,7 @@ fn sync_error_text(error: &SyncError, strings: &SyncStrings) -> String {
             )
         }
         SyncError::PassphraseMissing => strings.error_passphrase_missing.to_owned(),
+        SyncError::Vault(VaultStoreError::Sealed) => strings.error_vault_passphrase.to_owned(),
         SyncError::Vault(error) => format!(
             "{} {}",
             strings.error_remote_document,
@@ -380,9 +393,21 @@ fn saved_reason_text(reason: &str, strings: &SyncStrings) -> String {
             SyncError::RemoteDocument(PortableError::WrongPassphrase).to_string(),
             strings.error_remote_passphrase,
         ),
+        (
+            SyncError::Vault(VaultStoreError::Sealed).to_string(),
+            strings.error_vault_passphrase,
+        ),
     ];
     if let Some((_, text)) = exact.iter().find(|(said, _)| said == reason) {
         return (*text).to_owned();
+    }
+    if let Some(host) = inside(
+        WebDavError::InsecureHttpNotConfirmed {
+            host: MARK.to_owned(),
+        }
+        .to_string(),
+    ) {
+        return copy::fill(strings.error_insecure_http, &[("host", &host)]);
     }
     if let Some((found, applied)) = rollback_versions(reason) {
         return copy::fill(
@@ -640,6 +665,8 @@ impl SyncCenter {
         Self {
             service,
             draft_auto: shown.auto,
+            draft_separate_passphrase: shown.separate_vault_passphrase,
+            draft_allow_insecure_http: shown.allow_insecure_http,
             config,
             state,
             url,
@@ -1479,6 +1506,8 @@ impl ShelluneView {
                 remote_dir
             },
             auto: self.sync.draft_auto,
+            separate_vault_passphrase: self.sync.draft_separate_passphrase,
+            allow_insecure_http: self.sync.draft_allow_insecure_http,
         }
     }
 
@@ -1490,9 +1519,10 @@ impl ShelluneView {
         let draft = self.sync_draft(cx);
         let password = self.sync.password.read(cx).text().to_owned();
         let passphrase = self.sync.passphrase.read(cx).text().to_owned();
-        // The vault travels under the WebDAV password when there is one, so
-        // that mode needs no second secret; a passwordless WebDAV must have
-        // the sync passphrase before the vault may travel at all (R5).
+        // The vault travels under the WebDAV password when there is one and
+        // separate passphrase mode is off; when separate sync passphrase mode
+        // is enabled or the WebDAV account has no password, a sync passphrase
+        // is mandatory before saving or syncing (R5, R6).
         let webdav_password = !password.trim().is_empty()
             || self
                 .sync
@@ -1505,11 +1535,27 @@ impl ShelluneView {
         self.sync
             .passphrase
             .update(cx, |f, cx| f.set_invalid(false, cx));
-        if !webdav_password && !self.sync.passphrase_saved && passphrase.trim().is_empty() {
+        if let Err(WebDavError::InsecureHttpNotConfirmed { host }) =
+            shellune_sync::check_transport_security(&draft.url, draft.allow_insecure_http)
+        {
+            self.sync.url.update(cx, |f, cx| f.set_invalid(true, cx));
+            self.sync.form_problem = Some(copy::fill(
+                strings.insecure_http_required,
+                &[("host", &host)],
+            ));
+            cx.notify();
+            return;
+        }
+        let needs_passphrase = draft.separate_vault_passphrase || !webdav_password;
+        if needs_passphrase && !self.sync.passphrase_saved && passphrase.trim().is_empty() {
             self.sync
                 .passphrase
                 .update(cx, |f, cx| f.set_invalid(true, cx));
-            self.sync.form_problem = Some(strings.passphrase_required.to_owned());
+            self.sync.form_problem = Some(if draft.separate_vault_passphrase {
+                strings.separate_passphrase_required.to_owned()
+            } else {
+                strings.passphrase_required.to_owned()
+            });
             cx.notify();
             return;
         }
@@ -1597,6 +1643,19 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Toggles separate sync passphrase encryption in the draft form (applied on Save).
+    pub(super) fn set_sync_separate_passphrase(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.sync.draft_separate_passphrase = on;
+        cx.notify();
+    }
+
+    /// Toggles explicit risk confirmation for non-loopback `http://` in the draft form
+    /// (applied on Save).
+    pub(super) fn set_sync_allow_insecure_http(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.sync.draft_allow_insecure_http = on;
+        cx.notify();
+    }
+
     /// Tests the settings in the form - saved or not - on the background executor:
     /// reaches the server, signs in and writes a probe into the folder (R7).
     pub(super) fn test_sync_connection(&mut self, cx: &mut Context<Self>) {
@@ -1608,6 +1667,14 @@ impl ShelluneView {
         if !draft.is_configured() {
             self.sync.url.update(cx, |f, cx| f.set_invalid(true, cx));
             self.sync.test = TestStatus::Failed(strings.url_required.to_owned());
+            cx.notify();
+            return;
+        }
+        if let Err(error) =
+            shellune_sync::check_transport_security(&draft.url, draft.allow_insecure_http)
+        {
+            self.sync.url.update(cx, |f, cx| f.set_invalid(true, cx));
+            self.sync.test = TestStatus::Failed(webdav_error_text(&error, strings));
             cx.notify();
             return;
         }
@@ -1831,8 +1898,55 @@ impl ShelluneView {
                       pick: fn(&mut Self, bool, &mut Context<Self>)| {
             view.switch_control(id, on, cx, pick)
         };
-        let mut rows = vec![
-            self.sync_field_row("sync-url", strings.url, strings.url_hint, &self.sync.url),
+        let draft_url = self.sync.url.read(cx).text().trim().to_owned();
+        let draft_insecure_host = shellune_sync::requires_insecure_http_confirmation(&draft_url);
+        let saved_insecure_host = self
+            .sync
+            .config
+            .as_ref()
+            .filter(|config| config.allow_insecure_http)
+            .and_then(|config| shellune_sync::requires_insecure_http_confirmation(&config.url));
+        let active_insecure_host = if self.sync.draft_allow_insecure_http {
+            draft_insecure_host.clone().or(saved_insecure_host)
+        } else {
+            saved_insecure_host
+        };
+        let mut rows = Vec::new();
+        if let Some(host) = active_insecure_host {
+            rows.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::TIGHT))
+                    .child(
+                        components::banner(Tone::Warning, metrics)
+                            .whitespace_normal()
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .debug_selector(|| "settings.sync.insecure-http.warning".to_owned())
+                            .child(copy::fill(
+                                strings.insecure_http_warning,
+                                &[("host", &host)],
+                            )),
+                    ),
+            );
+        }
+        rows.push(self.sync_field_row("sync-url", strings.url, strings.url_hint, &self.sync.url));
+        if draft_insecure_host.is_some() || self.sync.draft_allow_insecure_http {
+            rows.push(self.settings_row(
+                "sync-allow-insecure-http",
+                strings.allow_insecure_http,
+                strings.allow_insecure_http_hint,
+                switch(
+                    self,
+                    "settings.sync.allow-insecure-http",
+                    self.sync.draft_allow_insecure_http,
+                    cx,
+                    Self::set_sync_allow_insecure_http,
+                ),
+            ));
+        }
+        rows.extend([
             self.sync_field_row("sync-username", strings.username, "", &self.sync.username),
             self.sync_field_row(
                 "sync-password",
@@ -1858,13 +1972,25 @@ impl ShelluneView {
                     Self::set_sync_auto,
                 ),
             ),
+            self.settings_row(
+                "sync-separate-passphrase",
+                strings.separate_passphrase,
+                strings.separate_passphrase_hint,
+                switch(
+                    self,
+                    "settings.sync.separate-passphrase",
+                    self.sync.draft_separate_passphrase,
+                    cx,
+                    Self::set_sync_separate_passphrase,
+                ),
+            ),
             self.sync_field_row(
                 "sync-passphrase",
                 strings.passphrase,
                 strings.passphrase_hint,
                 &self.sync.passphrase,
             ),
-        ];
+        ]);
         let unsaved = {
             let draft = self.sync_draft(cx);
             let typed_password = !self.sync.password.read(cx).text().is_empty();
@@ -1874,12 +2000,16 @@ impl ShelluneView {
                     draft.url != saved.url
                         || draft.username != saved.username
                         || draft.remote_dir != saved.remote_dir
+                        || draft.separate_vault_passphrase != saved.separate_vault_passphrase
+                        || draft.allow_insecure_http != saved.allow_insecure_http
                         || typed_password
                         || typed_passphrase
                 }
                 None => {
                     !draft.url.is_empty()
                         || !draft.username.is_empty()
+                        || draft.separate_vault_passphrase
+                        || draft.allow_insecure_http
                         || typed_password
                         || typed_passphrase
                 }
@@ -2860,6 +2990,46 @@ impl ShelluneView {
         self.sync_dialog_open()
     }
 
+    /// Sets the sync form fields directly in window tests.
+    #[cfg(test)]
+    pub fn set_sync_form_for_test(
+        &mut self,
+        url: &str,
+        username: &str,
+        password: &str,
+        passphrase: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync.network = false;
+        self.sync
+            .url
+            .update(cx, |f, cx| f.set_text(url.to_owned(), cx));
+        self.sync
+            .username
+            .update(cx, |f, cx| f.set_text(username.to_owned(), cx));
+        self.sync
+            .password
+            .update(cx, |f, cx| f.set_text(password.to_owned(), cx));
+        self.sync
+            .passphrase
+            .update(cx, |f, cx| f.set_text(passphrase.to_owned(), cx));
+        cx.notify();
+    }
+
+    /// The current inline form problem on the sync settings page, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_form_problem_for_test(&self) -> Option<String> {
+        self.sync.form_problem.clone()
+    }
+
+    /// The currently saved sync configuration, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_config_for_test(&self) -> Option<SyncConfig> {
+        self.sync.config.clone()
+    }
+
     /// Stops the next finished job before the window takes it in: what it wrote is on
     /// disk, and the window has not read it back yet.
     #[cfg(test)]
@@ -3167,9 +3337,28 @@ mod tests {
                 SyncError::RemoteDocument(PortableError::WrongPassphrase),
                 zh.error_remote_passphrase,
             ),
+            (
+                SyncError::Vault(VaultStoreError::Sealed),
+                zh.error_vault_passphrase,
+            ),
         ] {
             assert_eq!(saved_reason_text(&error.to_string(), zh), expected);
+            assert_eq!(sync_error_text(&error, zh), expected);
         }
+        let insecure = SyncError::Remote(WebDavError::InsecureHttpNotConfirmed {
+            host: "example.com".to_owned(),
+        });
+        let expected_insecure = copy::fill(zh.error_insecure_http, &[("host", "example.com")]);
+        assert_eq!(
+            saved_reason_text(&insecure.to_string(), zh),
+            expected_insecure
+        );
+        assert_eq!(sync_error_text(&insecure, zh), expected_insecure);
+        let en = copy::sync_for(copy::Locale::English);
+        assert_eq!(
+            sync_error_text(&SyncError::Vault(VaultStoreError::Sealed), en),
+            en.error_vault_passphrase
+        );
         let damaged = SyncError::RemoteDocument(PortableError::Corrupt {
             reason: "bad json".to_owned(),
         })
