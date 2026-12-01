@@ -396,32 +396,51 @@ fn us_layout_char(key: char, shift: bool) -> Option<char> {
     None
 }
 
-/// Returns the Unicode text to route through `TS_UNICODE_KEYBOARD_EVENT` for a
-/// plain keystroke that cannot be faithfully represented by a US scancode.
+/// Whether a plain keystroke should pass through `on_key_down` un-stopped so
+/// GPUI forwards it to the platform input method (`NSTextInputContext` /
+/// `TranslateMessage` / `EntityInputHandler`), enabling OS IME composition and
+/// dead-key input.
 ///
-/// Shortcuts (with Control, Alt or Command held) and function/navigation keys
-/// return `None` so they stay on the scancode path.
-fn unicode_text_for_keystroke(keystroke: &gpui::Keystroke) -> Option<&str> {
-    if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
-        return None;
-    }
-    let text = keystroke.key_char.as_deref()?;
-    if text.is_empty() || text.chars().all(char::is_control) {
-        return None;
-    }
-    if !text.is_ascii() || key_codes(&keystroke.key).is_none() {
-        return Some(text);
-    }
-    if keystroke.key.len() == 1
-        && text.len() == 1
-        && let (Some(key_ch), Some(out_ch)) = (keystroke.key.chars().next(), text.chars().next())
-        && !key_ch.eq_ignore_ascii_case(&out_ch)
-        && let Some(expected) = us_layout_char(key_ch, keystroke.modifiers.shift)
-        && expected != out_ch
+/// Shortcuts (Control, Alt, Command or Function), navigation/editing/function
+/// keys, numpad keys and plain Space (outside an active composition) return
+/// `false` so they travel immediately on the scancode path.
+fn defers_to_input_handler(keystroke: &gpui::Keystroke) -> bool {
+    if keystroke.modifiers.control
+        || keystroke.modifiers.alt
+        || keystroke.modifiers.platform
+        || keystroke.modifiers.function
     {
-        return Some(text);
+        return false;
     }
-    None
+    if keystroke.key == "space" {
+        return false;
+    }
+    if keystroke.key.chars().count() == 1 {
+        return true;
+    }
+    keystroke
+        .key_char
+        .as_deref()
+        .is_some_and(|text| !text.is_empty() && !text.chars().all(char::is_control))
+}
+
+/// Whether a plain ASCII keystroke produced a different ASCII character than
+/// the US keyboard layout would for the same physical key and shift state
+/// (for example German `Shift+2` producing `"` instead of `@`).
+fn keystroke_mismatches_us_layout(keystroke: &gpui::Keystroke) -> bool {
+    let Some(text) = keystroke.key_char.as_deref() else {
+        return false;
+    };
+    if keystroke.key.len() != 1 || text.len() != 1 {
+        return false;
+    }
+    let (Some(key_ch), Some(out_ch)) = (keystroke.key.chars().next(), text.chars().next()) else {
+        return false;
+    };
+    if key_ch.eq_ignore_ascii_case(&out_ch) {
+        return false;
+    }
+    us_layout_char(key_ch, keystroke.modifiers.shift).is_some_and(|expected| expected != out_ch)
 }
 
 /// One remote desktop on screen.
@@ -441,6 +460,9 @@ pub struct DesktopPane {
     input: InputQueue,
     /// Pending IME pre-edit text while an input method is composing.
     marked: Option<String>,
+    /// Whether the most recent deferred keydown produced a non-US remapped ASCII
+    /// character so `replace_text_in_range` routes it through Unicode input.
+    pending_unicode_ascii: bool,
     phase: DesktopPhase,
     /// The step of the connection the status card names (R19).
     stage: DesktopStage,
@@ -599,6 +621,7 @@ impl DesktopPane {
             presented_cursor: CursorStyle::Arrow,
             input: InputQueue::new(),
             marked: None,
+            pending_unicode_ascii: false,
             phase: DesktopPhase::NotStarted,
             stage: DesktopStage::NotStarted,
             connection_wait: None,
@@ -1313,6 +1336,7 @@ impl DesktopPane {
         // frame and atomically replaces it (R5).
         self.input = InputQueue::new();
         self.marked = None;
+        self.pending_unicode_ascii = false;
         self.last_sent = None;
         self.wheel_remainder = [0.0; 2];
         self.send_problem = None;
@@ -1357,6 +1381,7 @@ impl DesktopPane {
         ));
         self.input = InputQueue::new();
         self.marked = None;
+        self.pending_unicode_ascii = false;
         self.last_sent = None;
         self.wheel_remainder = [0.0; 2];
         self.connection_wait = None;
@@ -2149,6 +2174,7 @@ impl DesktopPane {
             self.flush_input();
         }
         self.marked = None;
+        self.pending_unicode_ascii = false;
         self.last_sent = None;
         self.wheel_remainder = [0.0; 2];
     }
@@ -2469,25 +2495,22 @@ impl DesktopPane {
             // cannot carry the offer says so instead of dropping it silently.
             self.share_clipboard(cx);
         }
-        // While an IME composition is active, let plain composition keys reach the
-        // platform input method rather than forwarding premature raw scancodes.
-        if self.marked.is_some()
-            && !keystroke.modifiers.control
+        // While an IME composition is active, or for any plain printable/dead
+        // keystroke without command modifiers, leave propagation open so GPUI
+        // forwards the event to the OS input method (`NSTextInputContext` on macOS,
+        // `TranslateMessage` on Windows, or XIM/Wayland on Linux) and commits the
+        // resulting text through `EntityInputHandler::replace_text_in_range`.
+        if !keystroke.modifiers.control
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
+            && !keystroke.modifiers.function
+            && (self.marked.is_some() || defers_to_input_handler(keystroke))
         {
+            self.pending_unicode_ascii =
+                self.marked.is_none() && keystroke_mismatches_us_layout(keystroke);
             return;
         }
-        // Non-US characters and keys outside the US scancode table travel over the
-        // Unicode input channel when no command modifier (Ctrl/Alt/Cmd) is held;
-        // shortcuts, function keys and standard US keys keep the scancode path.
-        if let Some(text) = unicode_text_for_keystroke(keystroke) {
-            self.input.push_unicode_text(text.to_owned());
-            self.flush_input();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
+        self.pending_unicode_ascii = false;
         let Some(codes) = key_codes(&keystroke.key) else {
             // A key this build does not translate is not sent as something else;
             // leaving propagation open lets the OS input handler commit if needed.
@@ -4120,6 +4143,7 @@ impl EntityInputHandler for DesktopPane {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_unicode_ascii = false;
         if self.marked.take().is_some() {
             cx.notify();
         }
@@ -4132,7 +4156,8 @@ impl EntityInputHandler for DesktopPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = None;
+        let was_marked = self.marked.take().is_some();
+        let force_unicode = std::mem::take(&mut self.pending_unicode_ascii);
         if self.sign_in.is_some()
             || self.certificate.is_some()
             || self.toolbar_cursor.is_some()
@@ -4142,7 +4167,21 @@ impl EntityInputHandler for DesktopPane {
             cx.notify();
             return;
         }
-        self.input.push_unicode_text(text.to_owned());
+        // Single standard US ASCII characters committed outside an IME composition
+        // travel as scancode press/release pairs so RDP servers without
+        // `INPUT_FLAG_UNICODE` and physical-key consumers keep working. Non-ASCII
+        // characters, multi-character IME commits, and non-US layout remappings
+        // travel over the Unicode input channel.
+        if !was_marked
+            && !force_unicode
+            && text.len() == 1
+            && let Some(codes) = key_codes(text)
+        {
+            self.input.push_key(codes, true);
+            self.input.push_key(codes, false);
+        } else {
+            self.input.push_unicode_text(text.to_owned());
+        }
         self.flush_input();
         cx.notify();
     }
@@ -4155,6 +4194,7 @@ impl EntityInputHandler for DesktopPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_unicode_ascii = false;
         self.marked = if new_text.is_empty() {
             None
         } else {
@@ -4644,11 +4684,60 @@ mod tile_tests {
                 assert!(pane.pump_once(cx));
             });
         });
+        cx.refresh().unwrap();
         cx.run_until_parked();
         assert!(log.lock().unwrap().inputs.is_empty());
 
+        // Plain keydown without pre-setting `self.marked` MUST leave propagation open
+        // so GPUI forwards the keystroke to the registered `ElementInputHandler`
+        // (and on macOS/Windows to NSTextInputContext / TranslateMessage so IME
+        // composition can activate). Passing `key: "n"` with `key_char: Some("你")`
+        // proves `on_key_down` did NOT stop propagation on `'n'` to emit a raw Latin
+        // scancode: the only path that delivers `"你"` is `ElementInputHandler`.
+        let before_ime_start = log.lock().unwrap().inputs.len();
+        let handled = cx.update(|window, app| {
+            window.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "n".to_owned(),
+                    key_char: Some("你".to_owned()),
+                },
+                app,
+            )
+        });
+        assert!(handled);
+        assert_eq!(
+            log.lock().unwrap().inputs[before_ime_start..],
+            [DesktopInput::UnicodeText("你".to_owned())],
+            "plain printable keydown must propagate to the registered ElementInputHandler"
+        );
+
+        // Full GPUI `dispatch_keystroke` on a plain US letter propagates through
+        // `on_key_down` into the registered `ElementInputHandler` and sends one
+        // scancode press+release pair (preserving non-Unicode RDP compatibility).
+        let before_ascii = log.lock().unwrap().inputs.len();
+        let a = key_codes("a").expect("a");
+        let handled = cx.update(|window, app| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("a").unwrap(), app)
+        });
+        assert!(handled);
+        assert_eq!(
+            log.lock().unwrap().inputs[before_ascii..],
+            [
+                DesktopInput::Key {
+                    codes: a,
+                    down: true,
+                },
+                DesktopInput::Key {
+                    codes: a,
+                    down: false,
+                },
+            ]
+        );
+
         // IME pre-edit composition marks text without sending premature keys,
         // and final commit delivers UnicodeText.
+        let before_ime = log.lock().unwrap().inputs.len();
         cx.update(|window, app| {
             pane.update(app, |pane, cx| {
                 pane.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
@@ -4658,38 +4747,34 @@ mod tile_tests {
             });
         });
         assert_eq!(
-            log.lock().unwrap().inputs,
-            vec![DesktopInput::UnicodeText("你好，世界！".to_owned())]
+            log.lock().unwrap().inputs[before_ime..],
+            [DesktopInput::UnicodeText("你好，世界！".to_owned())]
         );
 
-        // Non-US characters via KeyDownEvent route to UnicodeText.
+        // Non-US characters and non-US shifted remappings dispatched via GPUI
+        // `window.dispatch_keystroke` flow through `ElementInputHandler` to UnicodeText.
         let before_non_us = log.lock().unwrap().inputs.len();
         cx.update(|window, app| {
-            pane.update(app, |pane, cx| {
-                let euro = KeyDownEvent {
-                    keystroke: gpui::Keystroke {
-                        modifiers: Modifiers::default(),
-                        key: "€".to_owned(),
-                        key_char: Some("€".to_owned()),
+            assert!(window.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "€".to_owned(),
+                    key_char: Some("€".to_owned()),
+                },
+                app,
+            ));
+            // Non-US layout producing '"' on Shift+2 (US produces '@').
+            assert!(window.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: Modifiers {
+                        shift: true,
+                        ..Modifiers::default()
                     },
-                    is_held: false,
-                };
-                pane.on_key_down(&euro, window, cx);
-
-                // Non-US layout producing '"' on Shift+2 (US produces '@').
-                let german_quote = KeyDownEvent {
-                    keystroke: gpui::Keystroke {
-                        modifiers: Modifiers {
-                            shift: true,
-                            ..Modifiers::default()
-                        },
-                        key: "2".to_owned(),
-                        key_char: Some("\"".to_owned()),
-                    },
-                    is_held: false,
-                };
-                pane.on_key_down(&german_quote, window, cx);
-            });
+                    key: "2".to_owned(),
+                    key_char: Some("\"".to_owned()),
+                },
+                app,
+            ));
         });
         assert_eq!(
             log.lock().unwrap().inputs[before_non_us..],
@@ -4699,9 +4784,22 @@ mod tile_tests {
             ]
         );
 
-        // Shortcuts (Ctrl+C, Alt+Tab) still route through the scancode path.
+        // Shortcuts (Ctrl+C, Alt+Tab) are consumed immediately in `on_key_down`
+        // (stopping propagation before `ElementInputHandler`) and stay on scancodes.
         let before_shortcuts = log.lock().unwrap().inputs.len();
-        cx.simulate_keystrokes("ctrl-c");
+        cx.update(|window, app| {
+            assert!(window.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                    key: "c".to_owned(),
+                    key_char: Some("你".to_owned()),
+                },
+                app,
+            ));
+        });
         cx.simulate_keystrokes("alt-tab");
         cx.run_until_parked();
         let c = key_codes("c").expect("c");
@@ -4710,13 +4808,13 @@ mod tile_tests {
             log.lock().unwrap().inputs[before_shortcuts..]
                 .iter()
                 .all(|input| matches!(input, DesktopInput::Key { .. })),
-            "shortcuts must stay on scancode path: {:?}",
+            "shortcuts must stay on scancode path without entering IME: {:?}",
             &log.lock().unwrap().inputs[before_shortcuts..]
         );
         assert!(
             log.lock().unwrap().inputs[before_shortcuts..].contains(&DesktopInput::Key {
                 codes: c,
-                down: true
+                down: true,
             })
         );
         assert!(
