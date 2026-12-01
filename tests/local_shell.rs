@@ -660,6 +660,65 @@ fn history_completion_in_a_local_bash_line_editor() {
     session.close();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_local_pty_receives_real_pixel_dimensions_on_spawn_and_resize() {
+    if !program_exists("python3") {
+        eprintln!("no python3 on this machine, skipping TIOCGWINSZ pixel check");
+        return;
+    }
+    let shell = platform_default();
+    let initial = GridSize::new(90, 28).with_pixels(810, 504);
+    let Ok(pty) = LocalSession::spawn(&shell, initial, None) else {
+        eprintln!("no shell on this machine, skipping");
+        return;
+    };
+    let mut session = Session {
+        shell,
+        pty,
+        core: TerminalCore::new(initial.cols, initial.rows, 2000),
+        exited: None,
+        bytes_read: 0,
+    };
+
+    let probe = r#"python3 -c "import fcntl,termios,struct; r,c,x,y=struct.unpack('HHHH',fcntl.ioctl(0,termios.TIOCGWINSZ,b'\0'*8)); print(f'WINSZ:{c}x{r}:{x}x{y}')""#;
+    session.run(probe);
+    let screen = session.wait_for("initial PTY pixel size", contains("WINSZ:90x28:810x504"));
+    assert!(
+        screen.contains("WINSZ:90x28:810x504"),
+        "spawned PTY did not report expected pixel dimensions:\n{screen}"
+    );
+
+    // Resize both cells and pixels.
+    let resized = GridSize::new(110, 32).with_pixels(990, 576);
+    session.pty.resize(resized).expect("PTY resize succeeds");
+    session.core.resize(resized);
+    session.run(probe);
+    let screen = session.wait_for("resized PTY pixel size", contains("WINSZ:110x32:990x576"));
+    assert!(
+        screen.contains("WINSZ:110x32:990x576"),
+        "resized PTY did not report updated pixel dimensions:\n{screen}"
+    );
+
+    // Pixel-only resize (same cols/rows, e.g. font/DPI change).
+    let pixel_only = GridSize::new(110, 32).with_pixels(1100, 640);
+    session
+        .pty
+        .resize(pixel_only)
+        .expect("pixel-only PTY resize succeeds");
+    session.core.resize(pixel_only);
+    session.run(probe);
+    let screen = session.wait_for(
+        "pixel-only resized PTY size",
+        contains("WINSZ:110x32:1100x640"),
+    );
+    assert!(
+        screen.contains("WINSZ:110x32:1100x640"),
+        "pixel-only resize did not reach the PTY:\n{screen}"
+    );
+    session.close();
+}
+
 fn osc(payload: &str) -> String {
     format!("\u{1b}]{payload}\u{7}")
 }

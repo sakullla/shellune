@@ -74,35 +74,56 @@ impl Default for CellSize {
     }
 }
 
-/// Grid dimensions: how many cells the terminal has.
+/// Grid dimensions: how many cells the terminal has, plus optional pixel size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridSize {
     /// Columns, at least `MIN_COLUMNS`.
     pub cols: usize,
     /// Rows, at least `MIN_ROWS`.
     pub rows: usize,
+    /// Grid width in pixels (`cols * cell_width`), or `0` before layout.
+    pub pixel_width: u16,
+    /// Grid height in pixels (`rows * cell_height`), or `0` before layout.
+    pub pixel_height: u16,
 }
 
 impl GridSize {
-    /// A grid clamped to the smallest usable size.
+    /// A grid clamped to the smallest usable size, with `0x0` pixels until laid out.
     #[must_use]
     pub fn new(cols: usize, rows: usize) -> Self {
         Self {
             cols: cols.max(MIN_COLUMNS),
             rows: rows.max(MIN_ROWS),
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    /// The same grid with explicit pixel dimensions attached.
+    #[must_use]
+    pub fn with_pixels(self, pixel_width: u16, pixel_height: u16) -> Self {
+        Self {
+            pixel_width,
+            pixel_height,
+            ..self
         }
     }
 
     /// The size a terminal starts with before a window has been measured.
     #[must_use]
     pub fn initial() -> Self {
-        Self { cols: 80, rows: 24 }
+        Self {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
     }
 
-    /// The same grid with both dimensions clamped.
+    /// The same grid with both cell dimensions clamped and its pixel size kept.
     #[must_use]
     pub fn clamped(self) -> Self {
-        Self::new(self.cols, self.rows)
+        Self::new(self.cols, self.rows).with_pixels(self.pixel_width, self.pixel_height)
     }
 
     /// Total cells, used by the view to size what it draws.
@@ -145,7 +166,17 @@ pub fn grid_for(available_width: f32, available_height: f32, cell: CellSize) -> 
     }
     let cols = (available_width / cell.width).floor().max(0.0) as usize;
     let rows = (available_height / cell.height).floor().max(0.0) as usize;
-    GridSize::new(cols, rows)
+    let grid = GridSize::new(cols, rows);
+    if available_width <= 0.0 || available_height <= 0.0 {
+        return grid;
+    }
+    let pixel_width = (grid.cols as f32 * cell.width)
+        .round()
+        .clamp(0.0, f32::from(u16::MAX)) as u16;
+    let pixel_height = (grid.rows as f32 * cell.height)
+        .round()
+        .clamp(0.0, f32::from(u16::MAX)) as u16;
+    grid.with_pixels(pixel_width, pixel_height)
 }
 
 /// The font size one step up or down, clamped to the allowed range.
@@ -179,7 +210,9 @@ mod tests {
             GridSize::new(0, 0),
             GridSize {
                 cols: MIN_COLUMNS,
-                rows: MIN_ROWS
+                rows: MIN_ROWS,
+                pixel_width: 0,
+                pixel_height: 0,
             }
         );
         let tiny = grid_for(1.0, 1.0, CellSize::for_font_size(DEFAULT_FONT_SIZE));
@@ -196,6 +229,28 @@ mod tests {
         let grid = grid_for(109.0, 99.0, cell);
         assert_eq!(grid.cols, 10, "109px holds ten 10px cells, not eleven");
         assert_eq!(grid.rows, 4, "99px holds four 20px lines");
+        assert_eq!(grid.pixel_width, 100);
+        assert_eq!(grid.pixel_height, 80);
+    }
+
+    #[test]
+    fn unmeasured_and_zero_layouts_fall_back_to_zero_pixels() {
+        assert_eq!(GridSize::initial().pixel_width, 0);
+        assert_eq!(GridSize::initial().pixel_height, 0);
+        let zero = grid_for(0.0, 0.0, CellSize::default());
+        assert_eq!(zero.pixel_width, 0);
+        assert_eq!(zero.pixel_height, 0);
+        let clamped = GridSize {
+            cols: 0,
+            rows: 0,
+            pixel_width: 320,
+            pixel_height: 240,
+        }
+        .clamped();
+        assert_eq!(clamped.cols, MIN_COLUMNS);
+        assert_eq!(clamped.rows, MIN_ROWS);
+        assert_eq!(clamped.pixel_width, 320);
+        assert_eq!(clamped.pixel_height, 240);
     }
 
     #[test]

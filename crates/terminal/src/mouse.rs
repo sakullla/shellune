@@ -21,6 +21,8 @@ pub enum MouseButton {
     None,
     WheelUp,
     WheelDown,
+    WheelLeft,
+    WheelRight,
 }
 
 /// What happened.
@@ -62,7 +64,13 @@ pub fn encode_mouse(
     if !mouse_reporting(mode) {
         return None;
     }
-    let wheel = matches!(button, MouseButton::WheelUp | MouseButton::WheelDown);
+    let wheel = matches!(
+        button,
+        MouseButton::WheelUp
+            | MouseButton::WheelDown
+            | MouseButton::WheelLeft
+            | MouseButton::WheelRight
+    );
     match action {
         // The wheel only presses.
         MouseAction::Release if wheel => return None,
@@ -86,6 +94,8 @@ pub fn encode_mouse(
         MouseButton::None => 3,
         MouseButton::WheelUp => 64,
         MouseButton::WheelDown => 65,
+        MouseButton::WheelLeft => 66,
+        MouseButton::WheelRight => 67,
     };
     if action == MouseAction::Motion {
         code += 32;
@@ -196,6 +206,48 @@ mod tests {
         assert_eq!(
             press(MouseButton::WheelDown, mode),
             Some(b"\x1b[<65;10;5M".to_vec())
+        );
+        assert_eq!(
+            press(MouseButton::WheelLeft, mode),
+            Some(b"\x1b[<66;10;5M".to_vec())
+        );
+        assert_eq!(
+            press(MouseButton::WheelRight, mode),
+            Some(b"\x1b[<67;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseButton::WheelLeft,
+                MouseAction::Release,
+                4,
+                9,
+                MouseModifiers::default(),
+                mode
+            ),
+            None,
+            "horizontal wheel only presses"
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseButton::WheelRight,
+                MouseAction::Motion,
+                4,
+                9,
+                MouseModifiers::default(),
+                TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE
+            ),
+            None,
+            "horizontal wheel does not report motion"
+        );
+        assert_eq!(
+            press(MouseButton::WheelLeft, TermMode::MOUSE_REPORT_CLICK),
+            Some(b"\x1b[Mb*%".to_vec()),
+            "X10 encodes horizontal wheel left as 66 + 32 = 'b'"
+        );
+        assert_eq!(
+            press(MouseButton::WheelRight, TermMode::MOUSE_REPORT_CLICK),
+            Some(b"\x1b[Mc*%".to_vec()),
+            "X10 encodes horizontal wheel right as 67 + 32 = 'c'"
         );
     }
 

@@ -923,6 +923,7 @@ fn pty_size(grid: GridSize) -> shellune_ssh::PtySize {
         u32::try_from(grid.cols).unwrap_or(u32::MAX),
         u32::try_from(grid.rows).unwrap_or(u32::MAX),
     )
+    .with_pixels(grid.pixel_width, grid.pixel_height)
 }
 
 /// What a pane is running, for labels and for the reason a failure names.
@@ -1317,6 +1318,9 @@ pub struct TerminalPane {
     /// settle — a whole line of its own, which reads as the view scrolling by
     /// itself. The fraction waits until it adds up.
     scroll_fraction: f32,
+    /// Horizontal columns a trackpad has scrolled that did not add up to a whole
+    /// step yet, for mouse-reporting programs (66/67).
+    scroll_fraction_x: f32,
     /// A phased trackpad gesture stays at the bottom once it reaches it. Its
     /// settling/momentum events can reverse direction; only a new gesture may
     /// leave the bottom again. Unphased mouse wheels do not use this latch.
@@ -1785,6 +1789,7 @@ impl TerminalPane {
             search_options: SearchOptions::literal(),
             search_scroll: None,
             scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
             block_filter: BlockFilter::All,
@@ -1917,6 +1922,7 @@ impl TerminalPane {
             search_options: SearchOptions::literal(),
             search_scroll: None,
             scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
             block_filter: BlockFilter::All,
@@ -2048,6 +2054,7 @@ impl TerminalPane {
             search_options: SearchOptions::literal(),
             search_scroll: None,
             scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
             block_filter: BlockFilter::All,
@@ -2284,6 +2291,7 @@ impl TerminalPane {
                 device, settings, local_echo, newline,
             )),
             scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
         }
@@ -2635,6 +2643,7 @@ impl TerminalPane {
             search_options: SearchOptions::literal(),
             search_scroll: None,
             scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
             scroll_gesture_active: false,
             scroll_gesture_pinned: false,
             block_filter: BlockFilter::All,
@@ -3695,6 +3704,7 @@ impl TerminalPane {
     fn reveal_input(&mut self, cx: &mut Context<Self>) {
         self.core.scroll_to_bottom();
         self.scroll_fraction = 0.0;
+        self.scroll_fraction_x = 0.0;
         self.scroll_gesture_pinned = self.scroll_gesture_active;
         self.unseen_output = false;
         cx.notify();
@@ -3707,6 +3717,7 @@ impl TerminalPane {
         }
         self.core.clear_screen_and_scrollback();
         self.scroll_fraction = 0.0;
+        self.scroll_fraction_x = 0.0;
         self.scroll_gesture_pinned = false;
         self.unseen_output = false;
         self.hovered_link = None;
@@ -6082,18 +6093,21 @@ impl TerminalPane {
         if grid == self.grid {
             return;
         }
+        let cells_changed = grid.cols != self.grid.cols || grid.rows != self.grid.rows;
         self.grid = grid;
         self.core.resize(grid);
-        // A new width clears the selection; a capture's is laid on the new grid again.
-        #[cfg(feature = "ui-capture")]
-        {
-            self.apply_capture_selection();
-            self.apply_capture_hover();
+        if cells_changed {
+            // A new width clears the selection; a capture's is laid on the new grid again.
+            #[cfg(feature = "ui-capture")]
+            {
+                self.apply_capture_selection();
+                self.apply_capture_hover();
+            }
+            // A narrower or wider grid re-wraps the primary screen, so rows the find bar
+            // counted are split or joined: the count and the places it steps through are
+            // counted again, without moving the reader (R1).
+            self.recount_after_layout();
         }
-        // A narrower or wider grid re-wraps the primary screen, so rows the find bar
-        // counted are split or joined: the count and the places it steps through are
-        // counted again, without moving the reader (R1).
-        self.recount_after_layout();
         if let Some(source) = self.source.as_mut()
             && let Err(_reason) = source.resize(grid)
         {
@@ -6122,6 +6136,7 @@ impl TerminalPane {
         }
         self.font_size = size;
         self.cell = CellSize::for_font_size(size);
+        self.core.set_cell_pixels(self.cell.width, self.cell.height);
         if let Some(bounds) = self.viewport {
             self.resize_grid(bounds.size, cx);
         }
@@ -6665,43 +6680,78 @@ impl TerminalPane {
             self.scroll_gesture_active = true;
             self.scroll_gesture_pinned = false;
             self.scroll_fraction = 0.0;
+            self.scroll_fraction_x = 0.0;
         }
         if self.scroll_gesture_pinned {
             return;
         }
-        let scrolled = match event.delta {
-            ScrollDelta::Lines(delta) => delta.y,
-            ScrollDelta::Pixels(delta) => f32::from(delta.y) / self.cell.sanitized().height,
+        let cell = self.cell.sanitized();
+        let (scrolled_x, scrolled_y) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x, delta.y),
+            ScrollDelta::Pixels(delta) => (
+                f32::from(delta.x) / cell.width,
+                f32::from(delta.y) / cell.height,
+            ),
         };
+        let mode = self.core.mode();
+        // A program that took the mouse gets both vertical and horizontal wheel
+        // events as button presses (64/65 and 66/67).
+        if mouse_reporting(mode) && !event.modifiers.shift {
+            self.scroll_fraction += scrolled_y;
+            let whole_y = self.scroll_fraction.trunc();
+            self.scroll_fraction -= whole_y;
+            let lines = whole_y as i32;
+
+            self.scroll_fraction_x += scrolled_x;
+            let whole_x = self.scroll_fraction_x.trunc();
+            self.scroll_fraction_x -= whole_x;
+            let cols = whole_x as i32;
+
+            if lines != 0 {
+                let button = if lines > 0 {
+                    TerminalMouseButton::WheelUp
+                } else {
+                    TerminalMouseButton::WheelDown
+                };
+                for _ in 0..lines.unsigned_abs().min(10) {
+                    self.report_mouse(
+                        button,
+                        MouseAction::Press,
+                        event.position,
+                        &event.modifiers,
+                        cx,
+                    );
+                }
+            }
+            if cols != 0 {
+                let button = if cols > 0 {
+                    TerminalMouseButton::WheelLeft
+                } else {
+                    TerminalMouseButton::WheelRight
+                };
+                for _ in 0..cols.unsigned_abs().min(10) {
+                    self.report_mouse(
+                        button,
+                        MouseAction::Press,
+                        event.position,
+                        &event.modifiers,
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
+        self.scroll_fraction_x = 0.0;
         // The fraction is kept rather than rounded up: a trackpad sends a gesture as
         // many deltas smaller than a line, and moving a line for each of them would
         // both make the scroll jump and turn the last, near-zero events of a gesture
         // into lines of their own — the view would go on scrolling after the fingers
         // stopped, and climb back out of the bottom it had just reached.
-        self.scroll_fraction += scrolled;
+        self.scroll_fraction += scrolled_y;
         let whole = self.scroll_fraction.trunc();
         self.scroll_fraction -= whole;
         let lines = whole as i32;
         if lines == 0 {
-            return;
-        }
-        let mode = self.core.mode();
-        // A program that took the mouse gets the wheel as button presses.
-        if mouse_reporting(mode) && !event.modifiers.shift {
-            let button = if lines > 0 {
-                TerminalMouseButton::WheelUp
-            } else {
-                TerminalMouseButton::WheelDown
-            };
-            for _ in 0..lines.unsigned_abs().min(10) {
-                self.report_mouse(
-                    button,
-                    MouseAction::Press,
-                    event.position,
-                    &event.modifiers,
-                    cx,
-                );
-            }
             return;
         }
         // A full-screen program that did not gets it as the arrow keys, so `less`,
@@ -11108,7 +11158,13 @@ impl Render for TerminalPane {
         let tools = Metrics::default();
         // The advance width comes from the font the window actually resolved, so
         // the grid matches what is drawn even when the platform substitutes a face.
-        let _ = self.measure_cell(window);
+        let previous_cell = self.cell;
+        let cell = self.measure_cell(window);
+        if cell != previous_cell
+            && let Some(bounds) = self.viewport
+        {
+            self.resize_grid(bounds.size, cx);
+        }
         if self.hovered_link.is_some() {
             self.refresh_hovered_link();
         }
@@ -12980,5 +13036,121 @@ mod search_isolation_tests {
                 "the chord {chord} must reach the full-screen program, sent {after:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn horizontal_scroll_wheel_reports_66_and_67_in_mouse_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = test_pane(cx);
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                // Enable click reporting (1000) + SGR mouse (1006).
+                pane.feed_for_test(b"\x1b[?1000h\x1b[?1006h", cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let center = cx
+            .debug_bounds("terminal.row.0")
+            .expect("terminal grid laid out")
+            .center();
+        let cell = cx.update(|_, app| pane.read(app).cell_size());
+
+        // Positive delta.x -> WheelLeft (66).
+        cx.simulate_event(ScrollWheelEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(1.0, 0.0)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        let sent = String::from_utf8(cx.update(|_, app| pane.read(app).sent().to_vec()))
+            .expect("SGR mouse sequence is ASCII");
+        assert!(
+            sent.contains("\x1b[<66;"),
+            "positive horizontal scroll must report WheelLeft (66), got {sent:?}"
+        );
+
+        // Negative delta.x in pixels (sub-cell then completing a whole cell) -> WheelRight (67).
+        cx.simulate_event(ScrollWheelEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(-0.6 * cell.width), px(0.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Started,
+        });
+        cx.simulate_event(ScrollWheelEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(-0.6 * cell.width), px(0.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        let sent = String::from_utf8(cx.update(|_, app| pane.read(app).sent().to_vec()))
+            .expect("SGR mouse sequence is ASCII");
+        assert!(
+            sent.contains("\x1b[<67;"),
+            "negative horizontal scroll must accumulate and report WheelRight (67), got {sent:?}"
+        );
+
+        // Shift suppresses mouse reporting.
+        let before_shift = cx.update(|_, app| pane.read(app).sent().len());
+        cx.simulate_event(ScrollWheelEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(2.0, 0.0)),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| pane.read(app).sent().len()),
+            before_shift,
+            "Shift+wheel must not send horizontal mouse reports"
+        );
+    }
+
+    #[gpui::test]
+    async fn viewport_layout_and_font_size_changes_propagate_real_pixel_sizes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = test_pane(cx);
+        let (grid, cell) = cx.update(|_, app| {
+            let pane = pane.read(app);
+            (pane.grid(), pane.cell_size())
+        });
+        assert!(
+            grid.pixel_width > 0 && grid.pixel_height > 0,
+            "laid-out pane must compute non-zero PTY pixel dimensions, got {grid:?}"
+        );
+        let expected_w = (grid.cols as f32 * cell.width).round() as u16;
+        let expected_h = (grid.rows as f32 * cell.height).round() as u16;
+        assert_eq!(grid.pixel_width, expected_w);
+        assert_eq!(grid.pixel_height, expected_h);
+        let ssh_pty = pty_size(grid);
+        assert_eq!(ssh_pty.pixel_width, expected_w);
+        assert_eq!(ssh_pty.pixel_height, expected_h);
+
+        // Changing font size recomputes grid and pixel dimensions.
+        let before = grid;
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| pane.set_font_size(22.0, cx));
+        });
+        cx.run_until_parked();
+        let (after, after_cell) = cx.update(|_, app| {
+            let pane = pane.read(app);
+            (pane.grid(), pane.cell_size())
+        });
+        assert_ne!(after, before);
+        assert_eq!(
+            after.pixel_width,
+            (after.cols as f32 * after_cell.width).round() as u16
+        );
+        assert_eq!(
+            after.pixel_height,
+            (after.rows as f32 * after_cell.height).round() as u16
+        );
     }
 }

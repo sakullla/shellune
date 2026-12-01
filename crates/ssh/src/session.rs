@@ -108,32 +108,59 @@ pub(crate) fn disconnect_detail(lost: &tokio::sync::watch::Receiver<Option<Strin
         .unwrap_or_else(|| "the SSH connection closed".to_owned())
 }
 
-/// Size of a remote pseudo terminal, in characters.
+/// Size of a remote pseudo terminal, in characters and optional pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PtySize {
     /// Columns.
     pub cols: u32,
     /// Rows.
     pub rows: u32,
+    /// Viewport grid width in pixels, or `0` before layout.
+    pub pixel_width: u16,
+    /// Viewport grid height in pixels, or `0` before layout.
+    pub pixel_height: u16,
 }
 
 impl PtySize {
     /// Largest size a server is asked for.
     pub const MAX: u32 = 1000;
 
-    /// A size, kept inside the range a terminal server accepts.
+    /// A size, kept inside the range a terminal server accepts, with `0x0` pixels until laid out.
     #[must_use]
     pub fn new(cols: u32, rows: u32) -> Self {
         Self {
             cols: cols.clamp(1, Self::MAX),
             rows: rows.clamp(1, Self::MAX),
+            pixel_width: 0,
+            pixel_height: 0,
         }
+    }
+
+    /// The same character size with explicit pixel dimensions attached.
+    #[must_use]
+    pub fn with_pixels(self, pixel_width: u16, pixel_height: u16) -> Self {
+        Self {
+            pixel_width,
+            pixel_height,
+            ..self
+        }
+    }
+
+    /// This size clamped to the character range a server accepts while keeping its pixel size.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self::new(self.cols, self.rows).with_pixels(self.pixel_width, self.pixel_height)
     }
 }
 
 impl Default for PtySize {
     fn default() -> Self {
-        Self { cols: 80, rows: 24 }
+        Self {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
     }
 }
 
@@ -424,7 +451,7 @@ impl RemoteSession {
         // The X11 side exists before the connection does: the handler has to know it
         // before a server can open the first display channel.
         let (x11_gate, x11_events) = X11Gate::channel(request.x11);
-        let size = request.size;
+        let size = request.size.clamped();
         // The file browser asks the loop for its channel through the same command
         // channel the terminal uses, so it needs a sender of its own.
         let open_commands = commands.clone();
@@ -576,7 +603,7 @@ impl RemoteSession {
     ///
     /// Returns the reason when the connection thread is gone.
     pub fn resize(&mut self, size: PtySize) -> Result<(), String> {
-        let size = PtySize::new(size.cols, size.rows);
+        let size = size.clamped();
         if size == self.size {
             return Ok(());
         }
@@ -797,15 +824,15 @@ async fn connect_and_shell(
                 .map_err(|error| ConnectError::PtyRejected {
                     reason: error.to_string(),
                 })?;
-        let size = request.size;
+        let size = request.size.clamped();
         channel
             .request_pty(
                 true,
                 TERM_VALUE,
                 size.cols,
                 size.rows,
-                0,
-                0,
+                u32::from(size.pixel_width),
+                u32::from(size.pixel_height),
                 &[] as &[(russh::Pty, u32)],
             )
             .await
@@ -980,7 +1007,12 @@ async fn connect_and_shell(
                         }
                         Command::Resize(next) => {
                             if let Err(error) = write_half
-                                .window_change(next.cols, next.rows, 0, 0)
+                                .window_change(
+                                    next.cols,
+                                    next.rows,
+                                    u32::from(next.pixel_width),
+                                    u32::from(next.pixel_height),
+                                )
                                 .await
                             {
                                 forwards.shutdown(&handle).await;
@@ -1734,15 +1766,46 @@ mod tests {
 
     #[test]
     fn a_size_is_kept_inside_what_a_terminal_server_accepts() {
-        assert_eq!(PtySize::new(0, 0), PtySize { cols: 1, rows: 1 });
+        assert_eq!(
+            PtySize::new(0, 0),
+            PtySize {
+                cols: 1,
+                rows: 1,
+                pixel_width: 0,
+                pixel_height: 0,
+            }
+        );
         assert_eq!(
             PtySize::new(4000, 4000),
             PtySize {
                 cols: PtySize::MAX,
-                rows: PtySize::MAX
+                rows: PtySize::MAX,
+                pixel_width: 0,
+                pixel_height: 0,
             }
         );
-        assert_eq!(PtySize::default(), PtySize { cols: 80, rows: 24 });
+        assert_eq!(
+            PtySize::default(),
+            PtySize {
+                cols: 80,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            }
+        );
+        let sized = PtySize {
+            cols: 4000,
+            rows: 0,
+            pixel_width: 1280,
+            pixel_height: 720,
+        }
+        .clamped();
+        assert_eq!(sized, PtySize::new(PtySize::MAX, 1).with_pixels(1280, 720));
+        assert_ne!(
+            PtySize::new(80, 24).with_pixels(640, 384),
+            PtySize::new(80, 24).with_pixels(720, 432),
+            "pixel-only size changes must not be skipped"
+        );
     }
 
     #[test]

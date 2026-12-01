@@ -9,6 +9,8 @@
 //! Nothing in this module writes a shell startup file. Recognising markers is
 //! not an installer.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::core::{Matcher, SearchFailure, SearchOptions};
@@ -430,6 +432,11 @@ impl WorkingDirectory {
     /// is checked here.
     fn parse(body: &[u8]) -> Option<Self> {
         let rest = body.strip_prefix(b"file://")?;
+        // A Windows shell occasionally omits the third slash (`file://C:/...`).
+        if starts_with_windows_drive(rest) {
+            let path = decode_path(rest)?;
+            return Some(Self { path });
+        }
         // The authority ends at the first slash; an empty host is allowed, because a
         // shell does not always know its own name.
         let slash = rest.iter().position(|byte| *byte == b'/')?;
@@ -438,8 +445,31 @@ impl WorkingDirectory {
     }
 }
 
-/// Percent-decodes one path and refuses it unless it is an absolute POSIX path of
-/// visible characters.
+fn starts_with_windows_drive(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Normalizes `/C:/...`, `/C:`, `/C:\...`, or `C:/...` into a clean Windows drive
+/// path (`C:/...`), returning `None` when the text is not a Windows drive path.
+fn normalize_windows_drive(text: &str) -> Option<String> {
+    let stripped = text.strip_prefix('/').unwrap_or(text);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 {
+            return Some(format!("{stripped}/"));
+        }
+        if matches!(bytes[2], b'/' | b'\\') {
+            return Some(stripped.replace('\\', "/"));
+        }
+    }
+    None
+}
+
+/// Percent-decodes one path and refuses it unless it is an absolute POSIX or
+/// Windows drive path of visible characters.
 fn decode_path(raw: &[u8]) -> Option<String> {
     if raw.len() > MAX_DIRECTORY_PATH {
         return None;
@@ -458,22 +488,26 @@ fn decode_path(raw: &[u8]) -> Option<String> {
         }
     }
     let text = String::from_utf8(decoded).ok()?;
-    // A relative path is not a directory: it says nothing about where the shell is.
-    if !text.starts_with('/') {
+    let path = if let Some(windows) = normalize_windows_drive(&text) {
+        windows
+    } else if text.starts_with('/') {
+        text
+    } else {
+        // A relative path is not a directory: it says nothing about where the shell is.
         return None;
-    }
-    if text.len() > MAX_DIRECTORY_PATH {
+    };
+    if path.len() > MAX_DIRECTORY_PATH {
         return None;
     }
     // A path with a control character cannot be shown or requested as one name, and a
     // percent-encoded NUL lands here too.
-    if text
+    if path
         .chars()
         .any(|character| (character as u32) < 0x20 || character == '\u{7f}')
     {
         return None;
     }
-    Some(text)
+    Some(path)
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -856,13 +890,18 @@ enum Phase {
     Output,
 }
 
+#[derive(Debug, Default)]
+struct RunningOutput {
+    text: String,
+    omitted: bool,
+}
+
 #[derive(Debug)]
 struct OpenBlock {
     id: CommandBlockId,
     explicit: Option<String>,
     command: String,
-    output: String,
-    output_omitted: bool,
+    output: Mutex<RunningOutput>,
     input_at: Option<GridAnchor>,
     output_at: Option<GridAnchor>,
     phase: Phase,
@@ -875,8 +914,7 @@ impl OpenBlock {
             id,
             explicit: None,
             command: String::new(),
-            output: String::new(),
-            output_omitted: false,
+            output: Mutex::new(RunningOutput::default()),
             input_at: None,
             output_at: None,
             phase: Phase::Prompt,
@@ -885,22 +923,30 @@ impl OpenBlock {
     }
 
     fn snapshot(&self) -> CommandBlock {
+        let output = self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         CommandBlock {
             id: self.id,
             command: self.command.clone(),
-            output: self.output.clone(),
-            output_omitted: self.output_omitted,
+            output: output.text.clone(),
+            output_omitted: output.omitted,
             status: BlockStatus::Running,
             duration: None,
         }
     }
 
     fn close(self, status: BlockStatus, duration: Option<Duration>) -> CommandBlock {
+        let output = self
+            .output
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         CommandBlock {
             id: self.id,
             command: self.command,
-            output: self.output,
-            output_omitted: self.output_omitted,
+            output: output.text,
+            output_omitted: output.omitted,
             status,
             duration,
         }
@@ -917,7 +963,7 @@ pub(crate) struct BlockBook {
     seen: bool,
     failed: bool,
     /// Changes whenever a block is added, changed or evicted (R5).
-    generation: u64,
+    generation: AtomicU64,
 }
 
 impl BlockBook {
@@ -933,7 +979,7 @@ impl BlockBook {
     pub(crate) fn cleared(&self) -> Self {
         Self {
             next_id: self.next_id,
-            generation: self.generation.wrapping_add(1),
+            generation: AtomicU64::new(self.generation().wrapping_add(1)),
             ..Self::default()
         }
     }
@@ -943,11 +989,11 @@ impl BlockBook {
     /// Equal numbers mean the same blocks with the same text and status, so a list
     /// built from [`BlockBook::search_ids`] can be reused while it stays the same.
     pub(crate) fn generation(&self) -> u64 {
-        self.generation
+        self.generation.load(Ordering::Relaxed)
     }
 
-    fn changed(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -1026,8 +1072,12 @@ impl BlockBook {
             .is_some_and(|open| open.phase == Phase::Output)
     }
 
-    pub(crate) fn set_running_output(&mut self, tail: Option<OutputTail>) {
-        let Some(open) = self.open.as_mut() else {
+    pub(crate) fn is_open_id(&self, id: CommandBlockId) -> bool {
+        self.listed_open().is_some_and(|open| open.id == id)
+    }
+
+    pub(crate) fn set_running_output_shared(&self, tail: Option<OutputTail>) {
+        let Some(open) = self.open.as_ref() else {
             return;
         };
         if open.phase != Phase::Output {
@@ -1035,12 +1085,22 @@ impl BlockBook {
         }
         if let Some(tail) = tail {
             let (text, omitted) = tidy_output(&tail);
-            if text != open.output || omitted != open.output_omitted {
-                open.output = text;
-                open.output_omitted = omitted;
+            let mut current = open
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if text != current.text || omitted != current.omitted {
+                current.text = text;
+                current.omitted = omitted;
+                drop(current);
                 self.changed();
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running_output(&mut self, tail: Option<OutputTail>) {
+        self.set_running_output_shared(tail);
     }
 
     pub(crate) fn set_scraped_command(&mut self, text: Option<String>) {
@@ -1103,8 +1163,14 @@ impl BlockBook {
             open.command = tidy_command(&scraped);
         }
         open.output_at = Some(anchor);
-        open.output.clear();
-        open.output_omitted = false;
+        {
+            let mut output = open
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            output.text.clear();
+            output.omitted = false;
+        }
         open.phase = Phase::Output;
         open.started = Some(now);
         self.changed();
@@ -1127,7 +1193,7 @@ impl BlockBook {
             self.failed = true;
             self.changed();
         }
-        let Some(mut open) = self.open.take() else {
+        let Some(open) = self.open.take() else {
             // An end marker with no command does not invent a successful block.
             return false;
         };
@@ -1135,7 +1201,13 @@ impl BlockBook {
         // A block that never left the prompt has no command to report as ended.
         let ended_a_command = open.phase != Phase::Prompt || !open.command.is_empty();
         if let Some(output) = output {
-            (open.output, open.output_omitted) = tidy_output(&output);
+            let (text, omitted) = tidy_output(&output);
+            let mut current = open
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            current.text = text;
+            current.omitted = omitted;
         }
         let duration = open
             .started
@@ -1183,10 +1255,21 @@ impl BlockBook {
             .filter(|block| matches(block.status, &block.command, &block.output))
             .cloned()
             .collect();
-        if let Some(open) = self.listed_open()
-            && matches(BlockStatus::Running, &open.command, &open.output)
-        {
-            found.push(open.snapshot());
+        if let Some(open) = self.listed_open() {
+            let output = open
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches(BlockStatus::Running, &open.command, &output.text) {
+                found.push(CommandBlock {
+                    id: open.id,
+                    command: open.command.clone(),
+                    output: output.text.clone(),
+                    output_omitted: output.omitted,
+                    status: BlockStatus::Running,
+                    duration: None,
+                });
+            }
         }
         Ok(found)
     }
@@ -1206,10 +1289,14 @@ impl BlockBook {
             .filter(|block| matches(block.status, &block.command, &block.output))
             .map(|block| block.id)
             .collect();
-        if let Some(open) = self.listed_open()
-            && matches(BlockStatus::Running, &open.command, &open.output)
-        {
-            found.push(open.id);
+        if let Some(open) = self.listed_open() {
+            let output = open
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches(BlockStatus::Running, &open.command, &output.text) {
+                found.push(open.id);
+            }
         }
         Ok(found)
     }
@@ -1723,6 +1810,42 @@ mod tests {
                 .iter()
                 .any(|segment| matches!(segment, Segment::Directory(_)))
         );
+    }
+
+    #[test]
+    fn a_windows_osc_7_drive_path_is_normalized() {
+        for (body, expected) in [
+            ("7;file:///C:/Users/demo", "C:/Users/demo"),
+            ("7;file://localhost/C:/Users/demo", "C:/Users/demo"),
+            ("7;file://DESKTOP-01/D:/work/my%20repo", "D:/work/my repo"),
+            ("7;file:///C%3A/Users/demo", "C:/Users/demo"),
+            ("7;file:///C:/", "C:/"),
+            ("7;file:///C:", "C:/"),
+            ("7;file:///C:\\Users\\demo", "C:/Users/demo"),
+            ("7;file://C:/Users/demo", "C:/Users/demo"),
+        ] {
+            let segments = events(&osc(body));
+            assert_eq!(
+                segments,
+                vec![Segment::Directory(WorkingDirectory {
+                    path: expected.to_owned(),
+                })],
+                "failed for {body}"
+            );
+        }
+        for invalid in [
+            "7;file:///C:/Users/%00",
+            "7;file:///C:/Users/\u{1}ctrl",
+            "7;file:///C:/Users/%zz",
+            "7;file://C:relative",
+        ] {
+            assert!(
+                !events(&osc(invalid))
+                    .iter()
+                    .any(|segment| matches!(segment, Segment::Directory(_))),
+                "{invalid} must be rejected"
+            );
+        }
     }
 
     #[test]

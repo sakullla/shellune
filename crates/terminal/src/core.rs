@@ -20,8 +20,9 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -30,7 +31,7 @@ use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::color::COUNT as COLOR_COUNT;
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::{CursorShape, Processor, Rgb, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
 use regex::{Regex, RegexBuilder};
 use shellune_core::TerminalMode;
 use smol_str::SmolStr;
@@ -1116,6 +1117,25 @@ fn prefix_hash(text: &str) -> DefaultHasher {
     hash
 }
 
+/// Minimum interval between background refreshes of a running block's preview
+/// during streaming output. Explicit block queries and lifecycle markers still
+/// sync immediately when dirty.
+const RUNNING_OUTPUT_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Tracks whether an escape sequence on the alternate screen spanned a chunk
+/// boundary, so bulk plain-text scanning never swallows primary output that
+/// immediately follows a split leave-alternate-screen sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AltSeqState {
+    #[default]
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
 /// Terminal state for one session.
 pub struct TerminalCore {
     term: Term<EffectSink>,
@@ -1133,6 +1153,13 @@ pub struct TerminalCore {
     directory: Option<WorkingDirectory>,
     /// Command blocks built from those markers. Not from prompt text.
     blocks: BlockBook,
+    /// Whether primary-screen output arrived while a command block is running
+    /// and has not yet been scraped into `blocks`.
+    running_output_dirty: AtomicBool,
+    /// When the running block preview was last refreshed.
+    running_output_refreshed_at: Mutex<Option<Instant>>,
+    /// Lightweight escape-sequence state while on the alternate screen.
+    alt_seq: AltSeqState,
     completion_echo: CompletionEcho,
     /// Classic, or command blocks when the shell actually reports them.
     presentation: TerminalMode,
@@ -1188,6 +1215,10 @@ pub struct TerminalCore {
     /// started: the reference the line table is tested against.
     #[cfg(test)]
     resizes: Vec<(u64, Reflow)>,
+    #[cfg(test)]
+    alt_advance_calls: usize,
+    #[cfg(test)]
+    running_output_refreshes: std::sync::atomic::AtomicUsize,
 }
 
 impl TerminalCore {
@@ -1210,6 +1241,9 @@ impl TerminalCore {
             splitter: IntegrationSplitter::new(),
             directory: None,
             blocks: BlockBook::new(),
+            running_output_dirty: AtomicBool::new(false),
+            running_output_refreshed_at: Mutex::new(None),
+            alt_seq: AltSeqState::Ground,
             completion_echo: CompletionEcho::Ready,
             presentation: TerminalMode::Classic,
             highlight: true,
@@ -1230,6 +1264,10 @@ impl TerminalCore {
             origin_epoch: 0,
             #[cfg(test)]
             resizes: Vec::new(),
+            #[cfg(test)]
+            alt_advance_calls: 0,
+            #[cfg(test)]
+            running_output_refreshes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1366,7 +1404,10 @@ impl TerminalCore {
             replace_all(&mut effects.writes, PARSER_DA1, SIXEL_DA1);
         }
         self.note_history();
-        self.refresh_running_output();
+        if !self.on_alternate_screen() && self.blocks.in_output() {
+            self.running_output_dirty.store(true, Ordering::Release);
+            self.refresh_running_output_throttled();
+        }
         effects
     }
 
@@ -1381,7 +1422,9 @@ impl TerminalCore {
     /// Decodes and places one Sixel image at the cursor, then moves the cursor to
     /// the row under it, as xterm does with Sixel scrolling on (R4).
     fn place_sixel(&mut self, params: &[u8], data: &[u8]) -> TerminalEffects {
-        let background = palette::BACKGROUND;
+        let background = self
+            .queried_color(NamedColor::Background as usize)
+            .unwrap_or(palette::BACKGROUND);
         let Ok(image) =
             crate::sixel::decode(params, data, [background.r, background.g, background.b])
         else {
@@ -1521,6 +1564,10 @@ impl TerminalCore {
     pub fn resize(&mut self, grid: GridSize) {
         let grid = grid.clamped();
         if grid == self.grid {
+            return;
+        }
+        if grid.cols == self.grid.cols && grid.rows == self.grid.rows {
+            self.grid = grid;
             return;
         }
         let rewrapped = grid.cols != self.grid.cols;
@@ -1797,6 +1844,8 @@ impl TerminalCore {
         self.term.scroll_display(Scroll::Bottom);
         self.term.selection = None;
         self.blocks = self.blocks.cleared();
+        self.running_output_dirty.store(false, Ordering::Release);
+        self.alt_seq = AltSeqState::Ground;
         self.completion_echo = CompletionEcho::Ready;
         self.lines_dropped = 0;
         self.last_history = 0;
@@ -1974,6 +2023,16 @@ impl TerminalCore {
         } else {
             Vec::new()
         };
+        let mut has_plain = if highlight {
+            vec![false; self.grid.rows]
+        } else {
+            Vec::new()
+        };
+        let mut has_non_space = if highlight {
+            vec![false; self.grid.rows]
+        } else {
+            Vec::new()
+        };
 
         for indexed in content.display_iter {
             let point = indexed.point;
@@ -1999,21 +2058,25 @@ impl TerminalCore {
                 push_link_span(&mut row.links, point.column.0, width, &link);
             }
 
+            let hidden = cell.flags.contains(Flags::HIDDEN);
             if highlight {
-                plain[viewport.line * self.grid.cols + row.cells.len()] =
-                    matches!(
-                        cell.fg,
-                        alacritty_terminal::vte::ansi::Color::Named(
-                            alacritty_terminal::vte::ansi::NamedColor::Foreground
-                        )
-                    ) && !cell.flags.contains(Flags::INVERSE);
+                let is_plain = matches!(
+                    cell.fg,
+                    alacritty_terminal::vte::ansi::Color::Named(NamedColor::Foreground)
+                ) && !cell.flags.contains(Flags::INVERSE);
+                plain[viewport.line * self.grid.cols + row.cells.len()] = is_plain;
+                if is_plain {
+                    has_plain[viewport.line] = true;
+                }
+                if !hidden && ((cell.c != ' ' && cell.c != '\t') || cell.zerowidth().is_some()) {
+                    has_non_space[viewport.line] = true;
+                }
             }
             let mut foreground = palette::resolve(cell.fg, content.colors);
             let mut background = palette::resolve(cell.bg, content.colors);
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut foreground, &mut background);
             }
-            let hidden = cell.flags.contains(Flags::HIDDEN);
 
             let text = if hidden {
                 SmolStr::new_inline(" ")
@@ -2055,8 +2118,17 @@ impl TerminalCore {
         }
 
         if highlight {
-            for (row, plain) in rows.iter_mut().zip(plain.chunks(self.grid.cols)) {
-                highlight_row(row, plain);
+            let mut line_buf = String::with_capacity(self.grid.cols);
+            let mut owner_buf = Vec::with_capacity(self.grid.cols);
+            for (row_index, (row, plain)) in rows
+                .iter_mut()
+                .zip(plain.chunks(self.grid.cols))
+                .enumerate()
+            {
+                if !has_non_space[row_index] || !has_plain[row_index] {
+                    continue;
+                }
+                highlight_row(row, plain, &mut line_buf, &mut owner_buf);
             }
         }
 
@@ -2181,6 +2253,10 @@ impl TerminalCore {
     /// The grid and the recorded blocks stay. A running command becomes unknown,
     /// never success.
     pub fn invalidate_integration(&mut self) {
+        if self.blocks.in_output() {
+            self.sync_running_output();
+        }
+        self.running_output_dirty.store(false, Ordering::Release);
         self.blocks.fail();
     }
 
@@ -2190,6 +2266,7 @@ impl TerminalCore {
     /// started them.
     #[must_use]
     pub fn command_blocks(&self) -> Vec<CommandBlock> {
+        self.sync_running_output();
         self.blocks.blocks()
     }
 
@@ -2199,6 +2276,7 @@ impl TerminalCore {
     /// this number and the query, filter and options it was built for are the same.
     #[must_use]
     pub fn block_generation(&self) -> u64 {
+        self.sync_running_output();
         self.blocks.generation()
     }
 
@@ -2213,6 +2291,7 @@ impl TerminalCore {
         filter: BlockFilter,
         options: SearchOptions,
     ) -> Result<Vec<CommandBlockId>, SearchFailure> {
+        self.sync_running_output();
         self.blocks.search_ids(query, filter, options)
     }
 
@@ -2224,6 +2303,9 @@ impl TerminalCore {
     /// for list rows (R5).
     #[must_use]
     pub fn command_block(&self, id: CommandBlockId) -> Option<CommandBlock> {
+        if self.blocks.is_open_id(id) {
+            self.sync_running_output();
+        }
         self.blocks.get(id)
     }
 
@@ -2251,6 +2333,7 @@ impl TerminalCore {
         filter: BlockFilter,
         options: SearchOptions,
     ) -> Result<Vec<CommandBlock>, SearchFailure> {
+        self.sync_running_output();
         self.blocks.search(query, filter, options)
     }
 
@@ -2442,9 +2525,10 @@ impl TerminalCore {
                         self.blocks.set_scraped_command(scraped);
                     }
                     if self.blocks.in_output() {
-                        self.refresh_running_output();
+                        self.sync_running_output();
                     }
                 }
+                self.running_output_dirty.store(false, Ordering::Release);
                 self.blocks.prompt_start();
                 false
             }
@@ -2465,6 +2549,10 @@ impl TerminalCore {
                         .input_anchor()
                         .and_then(|anchor| self.command_between(anchor, self.anchor_now()))
                 };
+                self.running_output_dirty.store(false, Ordering::Release);
+                if let Ok(mut last) = self.running_output_refreshed_at.lock() {
+                    *last = Some(now);
+                }
                 self.blocks.output_start(scraped, self.anchor_now(), now);
                 false
             }
@@ -2476,6 +2564,7 @@ impl TerminalCore {
                         .output_anchor()
                         .and_then(|anchor| self.output_between(anchor, self.anchor_now()))
                 };
+                self.running_output_dirty.store(false, Ordering::Release);
                 self.blocks.finish(output, exit, now)
             }
         }
@@ -2485,15 +2574,45 @@ impl TerminalCore {
         self.mode().contains(TermMode::ALT_SCREEN)
     }
 
-    fn refresh_running_output(&mut self) {
+    fn refresh_running_output_throttled(&self) {
+        if !self.running_output_dirty.load(Ordering::Acquire) || self.on_alternate_screen() {
+            return;
+        }
+        if self.presentation != TerminalMode::Integrated {
+            return;
+        }
+        let due = self
+            .running_output_refreshed_at
+            .lock()
+            .ok()
+            .is_some_and(|last| {
+                last.is_none_or(|instant| instant.elapsed() >= RUNNING_OUTPUT_REFRESH_INTERVAL)
+            });
+        if due {
+            self.sync_running_output();
+        }
+    }
+
+    fn sync_running_output(&self) {
+        if !self.running_output_dirty.load(Ordering::Acquire) {
+            return;
+        }
         if self.on_alternate_screen() {
             return;
         }
         let Some(anchor) = self.blocks.output_anchor() else {
+            self.running_output_dirty.store(false, Ordering::Release);
             return;
         };
         let text = self.output_between(anchor, self.anchor_now());
-        self.blocks.set_running_output(text);
+        self.blocks.set_running_output_shared(text);
+        self.running_output_dirty.store(false, Ordering::Release);
+        if let Ok(mut last) = self.running_output_refreshed_at.lock() {
+            *last = Some(Instant::now());
+        }
+        #[cfg(test)]
+        self.running_output_refreshes
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn anchor_now(&self) -> GridAnchor {
@@ -2869,12 +2988,29 @@ impl TerminalCore {
         let ascii_depth = plain_ascii.then(|| self.scroll_bound(bytes));
         while !bytes.is_empty() {
             if self.on_alternate_screen() {
-                // One byte at a time so a sequence that leaves the alternate grid
-                // does not swallow the primary output that follows it.
-                let n = Self::alt_step(bytes).clamp(1, bytes.len());
+                // Bulk-advance plain text up to the next hazard byte while keeping
+                // escape sequences isolated so leaving the alternate grid never
+                // swallows primary output that follows.
+                let n = if self.alt_seq == AltSeqState::Ground {
+                    let step = Self::alt_step(bytes).clamp(1, bytes.len());
+                    if Self::is_hazard(bytes[0]) {
+                        self.alt_seq =
+                            Self::next_alt_seq_state(AltSeqState::Ground, &bytes[..step]);
+                    }
+                    step
+                } else {
+                    let step = Self::alt_pending_step(self.alt_seq, bytes).clamp(1, bytes.len());
+                    self.alt_seq = Self::next_alt_seq_state(self.alt_seq, &bytes[..step]);
+                    step
+                };
                 self.parser.advance(&mut self.term, &bytes[..n]);
+                #[cfg(test)]
+                {
+                    self.alt_advance_calls += 1;
+                }
                 bytes = &bytes[n..];
                 if !self.on_alternate_screen() {
+                    self.alt_seq = AltSeqState::Ground;
                     self.note_history();
                 }
                 continue;
@@ -2924,11 +3060,11 @@ impl TerminalCore {
         }
     }
 
-    /// How many leading bytes to parse while the alternate grid is showing.
+    /// How many leading bytes to parse while the alternate grid is showing and
+    /// no escape sequence is already in flight.
     ///
-    /// A sequence is taken whole. Any other byte is taken alone: it may be the
-    /// final byte of a sequence started earlier, including the one that returns
-    /// to the primary grid, and the bytes after it must be counted there.
+    /// A hazard byte (`0x1b` or C1 `0x80..=0x9f`) takes one whole sequence;
+    /// plain bytes advance in bulk up to the next hazard byte.
     fn alt_step(bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
@@ -2936,7 +3072,98 @@ impl TerminalCore {
         if Self::is_hazard(bytes[0]) {
             return sequence_len(bytes);
         }
-        1
+        bytes
+            .iter()
+            .position(|&byte| Self::is_hazard(byte))
+            .unwrap_or(bytes.len())
+    }
+
+    /// How many leading bytes finish a control sequence that spanned a previous
+    /// chunk boundary while on the alternate screen.
+    fn alt_pending_step(state: AltSeqState, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        if Self::is_hazard(bytes[0]) {
+            return sequence_len(bytes);
+        }
+        match state {
+            AltSeqState::Ground => Self::alt_step(bytes),
+            AltSeqState::Esc => match bytes[0] {
+                b'[' => csi_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
+                b']' => osc_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
+                0x20..=0x2f => Self::esc_intermediate_len(bytes),
+                _ => 1,
+            },
+            AltSeqState::EscIntermediate => Self::esc_intermediate_len(bytes),
+            AltSeqState::Csi => csi_len(bytes).max(1),
+            AltSeqState::Osc => osc_len(bytes).max(1),
+            AltSeqState::OscEsc => match bytes[0] {
+                b'\\' => 1,
+                b'[' => csi_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
+                b']' => osc_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
+                0x20..=0x2f => Self::esc_intermediate_len(bytes),
+                _ => 1,
+            },
+        }
+    }
+
+    fn esc_intermediate_len(bytes: &[u8]) -> usize {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if Self::is_hazard(byte) {
+                return index.max(1);
+            }
+            if !(0x20..=0x2f).contains(&byte) && byte >= 0x20 {
+                return index + 1;
+            }
+        }
+        bytes.len()
+    }
+
+    fn next_alt_seq_state(mut state: AltSeqState, bytes: &[u8]) -> AltSeqState {
+        for &byte in bytes {
+            state = match byte {
+                0x18 | 0x1a => AltSeqState::Ground,
+                0x1b => match state {
+                    AltSeqState::Osc => AltSeqState::OscEsc,
+                    _ => AltSeqState::Esc,
+                },
+                0x9b => AltSeqState::Csi,
+                0x9d => AltSeqState::Osc,
+                0x9c => AltSeqState::Ground,
+                _ => match state {
+                    AltSeqState::Ground => AltSeqState::Ground,
+                    AltSeqState::Esc => match byte {
+                        b'[' => AltSeqState::Csi,
+                        b']' => AltSeqState::Osc,
+                        0x20..=0x2f => AltSeqState::EscIntermediate,
+                        0x00..=0x1f => AltSeqState::Esc,
+                        _ => AltSeqState::Ground,
+                    },
+                    AltSeqState::EscIntermediate => match byte {
+                        0x00..=0x2f => AltSeqState::EscIntermediate,
+                        _ => AltSeqState::Ground,
+                    },
+                    AltSeqState::Csi => match byte {
+                        0x40..=0x7e => AltSeqState::Ground,
+                        _ => AltSeqState::Csi,
+                    },
+                    AltSeqState::Osc => match byte {
+                        0x07 => AltSeqState::Ground,
+                        _ => AltSeqState::Osc,
+                    },
+                    AltSeqState::OscEsc => match byte {
+                        b'\\' => AltSeqState::Ground,
+                        b'[' => AltSeqState::Csi,
+                        b']' => AltSeqState::Osc,
+                        0x20..=0x2f => AltSeqState::EscIntermediate,
+                        0x00..=0x1f => AltSeqState::Esc,
+                        _ => AltSeqState::Ground,
+                    },
+                },
+            };
+        }
+        state
     }
 
     /// A slice whose scroll is bounded, and how many rows that bound covers.
@@ -3237,22 +3464,21 @@ fn merge_effects(into: &mut TerminalEffects, next: TerminalEffects) {
     }
 }
 
-/// Colours the highlighted spans of one drawn row, in the cells left in default ink.
-fn highlight_row(row: &mut RenderedRow, plain: &[bool]) {
-    if !plain.iter().any(|plain| *plain) {
-        return;
+/// Colours the highlighted spans of one drawn row, in the cells left in default ink,
+/// reusing the caller's scratch buffers to avoid per-row heap allocations.
+fn highlight_row(row: &mut RenderedRow, plain: &[bool], line: &mut String, owner: &mut Vec<usize>) {
+    line.clear();
+    for cell in &row.cells {
+        line.push_str(cell.text.as_str());
     }
-    let line: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
-    let spans = crate::highlight::spans(&line);
+    let spans = crate::highlight::spans(line);
     if spans.is_empty() {
         return;
     }
-    let owner: Vec<_> = row
-        .cells
-        .iter()
-        .enumerate()
-        .flat_map(|(index, cell)| std::iter::repeat_n(index, cell.text.len()))
-        .collect();
+    owner.clear();
+    for (index, cell) in row.cells.iter().enumerate() {
+        owner.extend(std::iter::repeat_n(index, cell.text.len()));
+    }
     for (range, kind) in spans {
         let colour = kind.colour();
         let first = owner.get(range.start).copied();
@@ -5089,7 +5315,7 @@ mod tests {
         let mut terminal = core();
         terminal.feed(b"\x1b[2;1H");
         terminal.feed(&osc8(None, "https://example.com", "link"));
-        terminal.resize(GridSize { cols: 20, rows: 5 });
+        terminal.resize(GridSize::new(20, 5));
         let snapshot = terminal.snapshot();
         let linked: Vec<_> = snapshot
             .rows
@@ -6538,5 +6764,282 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alt_step_batches_plain_text_until_next_hazard_byte() {
+        assert_eq!(TerminalCore::alt_step(b""), 0);
+        assert_eq!(TerminalCore::alt_step(b"plain text without escapes"), 26);
+        assert_eq!(TerminalCore::alt_step(b"hello world\x1b[31mred"), 11);
+        assert_eq!(TerminalCore::alt_step(b"\x1b[31mred"), 5);
+        assert_eq!(TerminalCore::alt_step(b"prefix\x9b2Jtail"), 6);
+        assert_eq!(TerminalCore::alt_step(b"\x9b2Jtail"), 3);
+        assert_eq!(TerminalCore::alt_step(b"abc\x80def"), 3);
+    }
+
+    #[test]
+    fn alternate_screen_high_throughput_stream_batches_parsing_and_preserves_primary_scrollback() {
+        let mut terminal = TerminalCore::new(80, 24, 128);
+        for index in 0..200 {
+            terminal.feed(format!("primary-line-{index:04}\r\n").as_bytes());
+        }
+        let primary_before = terminal.snapshot().text();
+        let history_before = terminal.history();
+        let anchor_before = terminal.anchor_line(-(history_before as i32) + 5, 0);
+        assert_eq!(history_before, 128);
+
+        // Build ~1 MiB of realistic mixed ANSI/text TUI frames on the alternate screen.
+        let mut frame = Vec::with_capacity(2048);
+        frame.extend_from_slice(b"\x1b[H");
+        for row in 0..24 {
+            frame.extend_from_slice(
+                format!(
+                    "\x1b[{};1H\x1b[38;5;{}mRow {:02} | cpu=42.5% mem=61.2% status=RUNNING   tasks=128\x1b[0m",
+                    row + 1,
+                    32 + (row % 200),
+                    row
+                )
+                .as_bytes(),
+            );
+        }
+        let repeats = (1024 * 1024) / frame.len() + 1;
+        let mut payload = Vec::with_capacity(frame.len() * repeats + 32);
+        for _ in 0..repeats {
+            payload.extend_from_slice(&frame);
+        }
+        let total_bytes = payload.len();
+        assert!(total_bytes >= 1024 * 1024);
+
+        terminal.feed(b"\x1b[?1049h");
+        terminal.alt_advance_calls = 0;
+        let started = Instant::now();
+        terminal.feed(&payload);
+        let elapsed = started.elapsed();
+
+        // Byte-by-byte would have called parser.advance on every plain byte (~800k+ times).
+        // Batching to hazard bytes cuts calls by more than an order of magnitude.
+        assert!(
+            terminal.alt_advance_calls < total_bytes / 15,
+            "expected batched alt_step calls << total_bytes, got {} calls for {} bytes (took {:?})",
+            terminal.alt_advance_calls,
+            total_bytes,
+            elapsed
+        );
+
+        let alt_snapshot = terminal.snapshot().text();
+        let mut reference = TerminalCore::new(80, 24, 0);
+        reference.feed(b"\x1b[?1049h");
+        reference.feed(&frame);
+        assert_eq!(
+            alt_snapshot,
+            reference.snapshot().text(),
+            "batched alternate-screen rendering must match reference"
+        );
+
+        terminal.feed(b"\x1b[?1049l");
+        assert!(!terminal.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(terminal.history(), history_before);
+        assert_eq!(terminal.snapshot().text(), primary_before);
+        assert_eq!(
+            terminal.line_of(anchor_before),
+            Some(-(history_before as i32) + 5),
+            "primary scrollback anchor must survive high-throughput alternate-screen output"
+        );
+    }
+
+    #[test]
+    fn split_leave_alternate_screen_sequences_do_not_swallow_primary_output() {
+        for (part1, part2) in [
+            (b"\x1b[?1049".as_slice(), b"l".as_slice()),
+            (b"\x1b[?10".as_slice(), b"49l".as_slice()),
+            (b"\x1b[".as_slice(), b"?1049l".as_slice()),
+            (b"\x1b".as_slice(), b"[?1049l".as_slice()),
+            (b"\x1b".as_slice(), b"c".as_slice()),
+        ] {
+            let mut terminal = TerminalCore::new(30, 5, 10);
+            for i in 0..20 {
+                terminal.feed(format!("before-{i:02}\r\n").as_bytes());
+            }
+            let tracked = terminal.anchor_line(-5, 0);
+            let tracked_text = terminal.line_text(Line(-5));
+
+            terminal.feed(b"\x1b[?1049h\x1b[Halt-content");
+            assert!(terminal.mode().contains(TermMode::ALT_SCREEN));
+
+            terminal.feed(part1);
+            assert!(terminal.mode().contains(TermMode::ALT_SCREEN));
+
+            // Immediately follow the completing byte with primary-screen output that
+            // scrolls the full primary history ring.
+            let mut tail = part2.to_vec();
+            tail.extend_from_slice(b"after-1\r\nafter-2\r\nafter-3\r\n");
+            terminal.feed(&tail);
+
+            assert!(
+                !terminal.mode().contains(TermMode::ALT_SCREEN),
+                "expected to leave alt screen after {part1:?} + {part2:?}"
+            );
+            let joined = terminal.snapshot().text().join("\n");
+            assert!(joined.contains("after-3"), "got:\n{joined}");
+
+            if part2 != b"c" {
+                let relocated = terminal
+                    .line_of(tracked)
+                    .expect("primary anchor stayed tracked across split exit");
+                assert_eq!(
+                    terminal.line_text(Line(relocated)),
+                    tracked_text,
+                    "primary lines_dropped accounting must stay exact after split leave ({part1:?} + {part2:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alternate_screen_utf8_with_c1_continuation_bytes_matches_reference() {
+        // '一' is [0xe4, 0xb8, 0x80] (contains 0x80, inside 0x80..=0x9f).
+        let text = "标题: 一二三四五 \x1b[32m正常\x1b[0m 一切就绪";
+        let mut terminal = TerminalCore::new(40, 6, 50);
+        let mut reference = TerminalCore::new(40, 6, 0);
+        let seq = format!("\x1b[?1049h\x1b[H{text}");
+        terminal.feed(seq.as_bytes());
+        reference.feed(seq.as_bytes());
+        assert_eq!(terminal.snapshot().text(), reference.snapshot().text());
+    }
+
+    #[test]
+    fn snapshot_skips_blank_rows_and_highlights_non_blank_rows_identically() {
+        let mut terminal = TerminalCore::new(40, 8, 50);
+        terminal.feed(b"ok 10.0.0.5\r\n\r\n   \r\nError: denied https://example.com\r\n");
+        let snapshot = terminal.snapshot();
+        // Row 0 has address highlight; rows 1 and 2 are blank/spaces; row 3 has Failure + Link.
+        assert_eq!(
+            colours_of(&terminal, "10.0.0.5"),
+            vec![crate::highlight::Kind::Address.colour(); "10.0.0.5".len()]
+        );
+        assert!(
+            snapshot.rows[1]
+                .cells
+                .iter()
+                .all(|cell| cell.foreground == palette::FOREGROUND)
+        );
+        assert!(
+            snapshot.rows[2]
+                .cells
+                .iter()
+                .all(|cell| cell.foreground == palette::FOREGROUND)
+        );
+        let row3_text: String = snapshot.rows[3]
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        let err_at = row3_text.find("Error").expect("Error on row 3");
+        assert_eq!(
+            snapshot.rows[3].cells[err_at].foreground,
+            crate::highlight::Kind::Failure.colour()
+        );
+        let url_at = row3_text.find("https://example.com").expect("url on row 3");
+        assert_eq!(
+            snapshot.rows[3].cells[url_at].foreground,
+            crate::highlight::Kind::Link.colour()
+        );
+    }
+
+    #[test]
+    fn running_output_refresh_is_dirty_tracked_and_throttled_during_bursts() {
+        let mut terminal = TerminalCore::new(60, 12, 500);
+        terminal.set_presentation(TerminalMode::Integrated);
+        terminal.feed(&osc("133;A"));
+        terminal.feed(&osc("133;B"));
+        terminal.feed(b"stream-cmd");
+        terminal.feed(&osc("133;C"));
+        terminal.feed(b"\r\n");
+
+        terminal
+            .running_output_refreshes
+            .store(0, Ordering::Relaxed);
+        for index in 0..200 {
+            terminal.feed(format!("burst-line-{index:03}\r\n").as_bytes());
+        }
+        let refreshes_during_burst = terminal.running_output_refreshes.load(Ordering::Relaxed);
+        assert!(
+            refreshes_during_burst < 20,
+            "200 rapid chunks must not trigger 200 grid scrapes, got {refreshes_during_burst}"
+        );
+
+        // Explicitly querying blocks flushes the dirty running output immediately.
+        let blocks = terminal.command_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].status, BlockStatus::Running);
+        assert!(
+            blocks[0].output.contains("burst-line-199"),
+            "querying running block must sync latest output, got: {}",
+            blocks[0].output
+        );
+
+        // Querying again without new output does not re-scrape.
+        let after_sync = terminal.running_output_refreshes.load(Ordering::Relaxed);
+        let _ = terminal.block_generation();
+        let _ = terminal.command_blocks();
+        assert_eq!(
+            terminal.running_output_refreshes.load(Ordering::Relaxed),
+            after_sync
+        );
+
+        terminal.feed(&osc("133;D;0"));
+        let finished = terminal.command_blocks();
+        assert_eq!(finished[0].status, BlockStatus::Exited(0));
+        assert!(finished[0].output.contains("burst-line-199"));
+    }
+
+    #[test]
+    fn sixel_opaque_background_follows_shown_palette_and_osc11() {
+        let light_bg = Rgb {
+            r: 245,
+            g: 247,
+            b: 250,
+        };
+        let mut terminal = core_with_cells();
+        terminal.set_shown_palette(ShownPalette::mapped(|color| {
+            if color == palette::BACKGROUND {
+                light_bg
+            } else {
+                color
+            }
+        }));
+        // P2 = 0 (opaque background): top pixel drawn black ('@' = bit 0), bottom 5 untouched.
+        terminal.feed(b"\x1bP0;0q#1;2;0;0;0#1@\x1b\\");
+        let snapshot = terminal.snapshot();
+        assert_eq!(snapshot.images.len(), 1);
+        let image = &snapshot.images[0].image;
+        assert_eq!(&image.rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(
+            &image.rgba[4..8],
+            &[light_bg.r, light_bg.g, light_bg.b, 255],
+            "opaque Sixel background must follow the current light terminal background"
+        );
+
+        // OSC 11 dynamic background overrides ShownPalette for subsequent Sixel images.
+        terminal.feed(b"\x1b]11;#112233\x07");
+        terminal.feed(b"\x1bP0;0q#1;2;100;100;100#1@\x1b\\");
+        let snapshot = terminal.snapshot();
+        assert_eq!(snapshot.images.len(), 2);
+        let second = &snapshot.images[1].image;
+        assert_eq!(&second.rgba[4..8], &[0x11, 0x22, 0x33, 255]);
+
+        // P2 = 1 (transparent background) keeps untouched pixels transparent.
+        terminal.feed(b"\x1bP0;1q#1;2;100;0;0#1@\x1b\\");
+        let snapshot = terminal.snapshot();
+        let third = &snapshot.images[2].image;
+        assert_eq!(third.rgba[7], 0, "P2=1 must remain transparent");
+    }
+
+    #[test]
+    fn windows_osc_7_drive_path_reaches_terminal_core() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b]7;file:///C:/Users/demo\x07");
+        assert_eq!(effects.directory.as_deref(), Some("C:/Users/demo"));
+        assert_eq!(terminal.directory(), Some("C:/Users/demo"));
     }
 }

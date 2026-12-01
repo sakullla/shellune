@@ -271,7 +271,7 @@ impl ChainSession {
         // to know it before the connection is made, because the server may open its
         // first `x11` channel the moment the request is accepted.
         let (x11_gate, x11_events) = X11Gate::channel(request.x11);
-        let size = request.size;
+        let size = request.size.clamped();
         let open_commands = commands.clone();
         let failure_sender = events_tx.clone();
         let attempt = Attempt {
@@ -426,7 +426,7 @@ impl ChainSession {
     ///
     /// Returns the reason when the chain thread is gone.
     pub fn resize(&mut self, size: PtySize) -> Result<(), String> {
-        let size = PtySize::new(size.cols, size.rows);
+        let size = size.clamped();
         if size == self.size {
             return Ok(());
         }
@@ -1426,14 +1426,15 @@ async fn drive_shell(
                     reason: error.to_string(),
                 }),
             })?;
+        let size = size.clamped();
         channel
             .request_pty(
                 true,
                 TERM_VALUE,
                 size.cols,
                 size.rows,
-                0,
-                0,
+                u32::from(size.pixel_width),
+                u32::from(size.pixel_height),
                 &[] as &[(russh::Pty, u32)],
             )
             .await
@@ -1603,7 +1604,15 @@ async fn drive_shell(
                             let _ = reply.send(open_exec_channel(handle, &command).await);
                         }
                         Command::Resize(next) => {
-                            if let Err(error) = write_half.window_change(next.cols, next.rows, 0, 0).await {
+                            if let Err(error) = write_half
+                                .window_change(
+                                    next.cols,
+                                    next.rows,
+                                    u32::from(next.pixel_width),
+                                    u32::from(next.pixel_height),
+                                )
+                                .await
+                            {
                                 forwards.shutdown(handle).await;
                                 return Err(ChainFailure::Hop {
                                     hop: Box::new(location.clone()),
@@ -1978,5 +1987,27 @@ mod tests {
             "a closed hop does not accept a late answer"
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn chain_session_keeps_pixel_dimensions_and_resizes_on_pixel_only_changes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+        let port = listener.local_addr().expect("addr").port();
+        let target = host("target", "127.0.0.1", port);
+        let initial = PtySize::new(90, 28).with_pixels(810, 504);
+        let request = ChainRequest::new(
+            vec![target.clone()],
+            target.id(),
+            vec![password(target.id())],
+            initial,
+        );
+        let mut session = ChainSession::connect(request);
+        assert_eq!(session.size(), initial);
+        let pixel_only = PtySize::new(90, 28).with_pixels(900, 560);
+        session
+            .resize(pixel_only)
+            .expect("pixel-only resize queues while dialing");
+        assert_eq!(session.size(), pixel_only);
+        session.close();
     }
 }

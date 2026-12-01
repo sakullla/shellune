@@ -1023,8 +1023,8 @@ fn pty_size(grid: GridSize) -> PtySize {
     PtySize {
         rows: u16::try_from(grid.rows).unwrap_or(u16::MAX),
         cols: u16::try_from(grid.cols).unwrap_or(u16::MAX),
-        pixel_width: 0,
-        pixel_height: 0,
+        pixel_width: grid.pixel_width,
+        pixel_height: grid.pixel_height,
     }
 }
 
@@ -2146,5 +2146,52 @@ mod tests {
             libc::kill(stranger_pid, libc::SIGKILL);
         }
         drop(stranger);
+    }
+
+    #[test]
+    fn pty_size_preserves_pixel_dimensions() {
+        let grid = GridSize::new(100, 30).with_pixels(900, 540);
+        let size = pty_size(grid);
+        assert_eq!(size.cols, 100);
+        assert_eq!(size.rows, 30);
+        assert_eq!(size.pixel_width, 900);
+        assert_eq!(size.pixel_height, 540);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_session_propagates_pixel_dimensions_on_spawn_and_resize() {
+        let (program, command) = idle_shell();
+        let initial = GridSize::new(80, 24).with_pixels(640, 384);
+        let mut session = LocalSession::spawn_command(command, initial, program)
+            .expect("a system shell is available");
+        assert_eq!(session.grid(), initial);
+        let master_size = session
+            .master
+            .as_ref()
+            .expect("master PTY open")
+            .get_size()
+            .expect("master size readable");
+        assert_eq!(master_size.cols, 80);
+        assert_eq!(master_size.rows, 24);
+        assert_eq!(master_size.pixel_width, 640);
+        assert_eq!(master_size.pixel_height, 384);
+
+        // Pixel-only resize (same cols/rows, e.g. font/DPI change) must still be sent.
+        let pixel_only = GridSize::new(80, 24).with_pixels(720, 432);
+        session
+            .resize(pixel_only)
+            .expect("pixel-only resize succeeds");
+        assert_eq!(session.grid(), pixel_only);
+        let master_size = session
+            .master
+            .as_ref()
+            .expect("master PTY open")
+            .get_size()
+            .expect("master size readable");
+        assert_eq!(master_size.pixel_width, 720);
+        assert_eq!(master_size.pixel_height, 432);
+
+        session.close();
     }
 }
