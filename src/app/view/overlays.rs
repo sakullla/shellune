@@ -39,6 +39,11 @@ const TAB_SWATCH_SIZE: f32 = 16.0;
 
 /// The edge of the check on the chosen drop and of the cross on "no colour".
 const TAB_SWATCH_MARK_SIZE: f32 = 10.0;
+/// The width of the leading accent bar on the selected palette row.
+const PALETTE_MARK_WIDTH: f32 = 2.0;
+/// The corner radius of the leading accent bar on the selected palette row.
+const PALETTE_MARK_CORNER: f32 = 1.0;
+
 /// The height of the palette's "no result" line.
 const PALETTE_EMPTY_HEIGHT: f32 = 72.0;
 /// The widest a palette result's title is drawn before its detail.
@@ -1521,8 +1526,8 @@ impl ShelluneView {
                         .left(px(0.0))
                         .top(metrics.scale(spacing::TIGHT))
                         .bottom(metrics.scale(spacing::TIGHT))
-                        .w(px(2.0))
-                        .rounded(px(1.0))
+                        .w(px(PALETTE_MARK_WIDTH))
+                        .rounded(px(PALETTE_MARK_CORNER))
                         .bg(theme::swatch(colors::ACCENT)),
                 )
             })
