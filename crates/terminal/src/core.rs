@@ -1122,18 +1122,121 @@ fn prefix_hash(text: &str) -> DefaultHasher {
 /// sync immediately when dirty.
 const RUNNING_OUTPUT_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Tracks whether an escape sequence on the alternate screen spanned a chunk
-/// boundary, so bulk plain-text scanning never swallows primary output that
-/// immediately follows a split leave-alternate-screen sequence.
+/// Mirror of `vte 0.15.0`'s parser state machine (collapsing the four CSI states,
+/// which share identical exit/reset transitions). Kept strictly in sync across
+/// every `self.parser.advance()` call when scrollback tracking is active so
+/// alternate-screen bulk scanning never swallows primary output after a split or
+/// mid-sequence leave-alternate-screen escape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum AltSeqState {
+enum ParserState {
     #[default]
     Ground,
-    Esc,
-    EscIntermediate,
+    Escape,
+    EscapeIntermediate,
     Csi,
-    Osc,
-    OscEsc,
+    OscString,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsIgnore,
+    DcsPassthrough,
+    SosPmApcString,
+}
+
+impl ParserState {
+    #[inline]
+    fn step(self, byte: u8) -> Self {
+        match self {
+            Self::Ground => match byte {
+                0x1b => Self::Escape,
+                _ => Self::Ground,
+            },
+            Self::Escape => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                0x20..=0x2f => Self::EscapeIntermediate,
+                0x50 => Self::DcsEntry,
+                0x58 | 0x5e..=0x5f => Self::SosPmApcString,
+                0x5b => Self::Csi,
+                0x5d => Self::OscString,
+                0x30..=0x4f | 0x51..=0x57 | 0x59..=0x5a | 0x5c | 0x60..=0x7e => Self::Ground,
+                _ => Self::Escape,
+            },
+            Self::EscapeIntermediate => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                0x30..=0x7e => Self::Ground,
+                _ => Self::EscapeIntermediate,
+            },
+            Self::Csi => match byte {
+                0x18 | 0x1a | 0x40..=0x7e => Self::Ground,
+                0x1b => Self::Escape,
+                _ => Self::Csi,
+            },
+            Self::OscString => match byte {
+                0x07 | 0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                _ => Self::OscString,
+            },
+            Self::DcsEntry => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                0x20..=0x2f => Self::DcsIntermediate,
+                0x30..=0x3f => Self::DcsParam,
+                0x40..=0x7e => Self::DcsPassthrough,
+                _ => Self::DcsEntry,
+            },
+            Self::DcsParam => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                0x20..=0x2f => Self::DcsIntermediate,
+                0x3c..=0x3f => Self::DcsIgnore,
+                0x40..=0x7e => Self::DcsPassthrough,
+                _ => Self::DcsParam,
+            },
+            Self::DcsIntermediate => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                0x30..=0x3f => Self::DcsIgnore,
+                0x40..=0x7e => Self::DcsPassthrough,
+                _ => Self::DcsIntermediate,
+            },
+            Self::DcsIgnore => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                _ => Self::DcsIgnore,
+            },
+            Self::DcsPassthrough => match byte {
+                0x18 | 0x1a | 0x9c => Self::Ground,
+                0x1b => Self::Escape,
+                _ => Self::DcsPassthrough,
+            },
+            Self::SosPmApcString => match byte {
+                0x18 | 0x1a => Self::Ground,
+                0x1b => Self::Escape,
+                _ => Self::SosPmApcString,
+            },
+        }
+    }
+
+    fn advance(mut self, mut bytes: &[u8]) -> Self {
+        while !bytes.is_empty() {
+            if self == Self::Ground {
+                match bytes.iter().position(|&byte| byte == 0x1b) {
+                    Some(esc) => {
+                        self = Self::Escape;
+                        bytes = &bytes[esc + 1..];
+                    }
+                    None => return Self::Ground,
+                }
+                continue;
+            }
+            let byte = bytes[0];
+            bytes = &bytes[1..];
+            self = self.step(byte);
+        }
+        self
+    }
 }
 
 /// Terminal state for one session.
@@ -1158,8 +1261,8 @@ pub struct TerminalCore {
     running_output_dirty: AtomicBool,
     /// When the running block preview was last refreshed.
     running_output_refreshed_at: Mutex<Option<Instant>>,
-    /// Lightweight escape-sequence state while on the alternate screen.
-    alt_seq: AltSeqState,
+    /// Exact mirror of `self.parser`'s `vte` state while scrollback tracking is active.
+    parser_state: ParserState,
     completion_echo: CompletionEcho,
     /// Classic, or command blocks when the shell actually reports them.
     presentation: TerminalMode,
@@ -1243,7 +1346,7 @@ impl TerminalCore {
             blocks: BlockBook::new(),
             running_output_dirty: AtomicBool::new(false),
             running_output_refreshed_at: Mutex::new(None),
-            alt_seq: AltSeqState::Ground,
+            parser_state: ParserState::Ground,
             completion_echo: CompletionEcho::Ready,
             presentation: TerminalMode::Classic,
             highlight: true,
@@ -1845,7 +1948,7 @@ impl TerminalCore {
         self.term.selection = None;
         self.blocks = self.blocks.cleared();
         self.running_output_dirty.store(false, Ordering::Release);
-        self.alt_seq = AltSeqState::Ground;
+        self.parser_state = ParserState::Ground;
         self.completion_echo = CompletionEcho::Ready;
         self.lines_dropped = 0;
         self.last_history = 0;
@@ -2989,28 +3092,26 @@ impl TerminalCore {
         while !bytes.is_empty() {
             if self.on_alternate_screen() {
                 // Bulk-advance plain text up to the next hazard byte while keeping
-                // escape sequences isolated so leaving the alternate grid never
-                // swallows primary output that follows.
-                let n = if self.alt_seq == AltSeqState::Ground {
-                    let step = Self::alt_step(bytes).clamp(1, bytes.len());
-                    if Self::is_hazard(bytes[0]) {
-                        self.alt_seq =
-                            Self::next_alt_seq_state(AltSeqState::Ground, &bytes[..step]);
+                // escape sequences isolated to the exact byte `vte` returns to Ground,
+                // so leaving the alternate grid never swallows primary output.
+                let (n, next_state) = if self.parser_state == ParserState::Ground {
+                    if bytes[0] == 0x1b {
+                        Self::alt_control_step(ParserState::Ground, bytes)
+                    } else {
+                        let step = Self::alt_step(bytes).clamp(1, bytes.len());
+                        (step, ParserState::Ground)
                     }
-                    step
                 } else {
-                    let step = Self::alt_pending_step(self.alt_seq, bytes).clamp(1, bytes.len());
-                    self.alt_seq = Self::next_alt_seq_state(self.alt_seq, &bytes[..step]);
-                    step
+                    Self::alt_control_step(self.parser_state, bytes)
                 };
                 self.parser.advance(&mut self.term, &bytes[..n]);
+                self.parser_state = next_state;
                 #[cfg(test)]
                 {
                     self.alt_advance_calls += 1;
                 }
                 bytes = &bytes[n..];
                 if !self.on_alternate_screen() {
-                    self.alt_seq = AltSeqState::Ground;
                     self.note_history();
                 }
                 continue;
@@ -3023,7 +3124,7 @@ impl TerminalCore {
                 // rotate anything out yet.
                 if room >= rows {
                     let n = (room / rows).min(bytes.len()).max(1);
-                    self.parser.advance(&mut self.term, &bytes[..n]);
+                    self.advance_parser(&bytes[..n]);
                     bytes = &bytes[n..];
                     self.note_history();
                     continue;
@@ -3035,6 +3136,12 @@ impl TerminalCore {
             };
             self.advance_measured(&mut bytes, n, depth);
         }
+    }
+
+    #[inline]
+    fn advance_parser(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+        self.parser_state = self.parser_state.advance(bytes);
     }
 
     /// Bytes that can start a control sequence, as opposed to plain text.
@@ -3061,10 +3168,10 @@ impl TerminalCore {
     }
 
     /// How many leading bytes to parse while the alternate grid is showing and
-    /// no escape sequence is already in flight.
+    /// `vte` is in `Ground`.
     ///
-    /// A hazard byte (`0x1b` or C1 `0x80..=0x9f`) takes one whole sequence;
-    /// plain bytes advance in bulk up to the next hazard byte.
+    /// A hazard byte (`0x1b` or `0x80..=0x9f`) takes one control sequence (or one
+    /// byte); plain bytes advance in bulk up to the next hazard byte.
     fn alt_step(bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
@@ -3078,92 +3185,17 @@ impl TerminalCore {
             .unwrap_or(bytes.len())
     }
 
-    /// How many leading bytes finish a control sequence that spanned a previous
-    /// chunk boundary while on the alternate screen.
-    fn alt_pending_step(state: AltSeqState, bytes: &[u8]) -> usize {
-        if bytes.is_empty() {
-            return 0;
-        }
-        if Self::is_hazard(bytes[0]) {
-            return sequence_len(bytes);
-        }
-        match state {
-            AltSeqState::Ground => Self::alt_step(bytes),
-            AltSeqState::Esc => match bytes[0] {
-                b'[' => csi_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
-                b']' => osc_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
-                0x20..=0x2f => Self::esc_intermediate_len(bytes),
-                _ => 1,
-            },
-            AltSeqState::EscIntermediate => Self::esc_intermediate_len(bytes),
-            AltSeqState::Csi => csi_len(bytes).max(1),
-            AltSeqState::Osc => osc_len(bytes).max(1),
-            AltSeqState::OscEsc => match bytes[0] {
-                b'\\' => 1,
-                b'[' => csi_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
-                b']' => osc_len(&bytes[1..]).saturating_add(1).min(bytes.len()),
-                0x20..=0x2f => Self::esc_intermediate_len(bytes),
-                _ => 1,
-            },
-        }
-    }
-
-    fn esc_intermediate_len(bytes: &[u8]) -> usize {
+    /// Advances through an in-flight or newly started `0x1b` escape sequence on
+    /// the alternate screen using the exact `vte 0.15.0` state machine, stopping
+    /// at the first byte that returns `vte` to `Ground`.
+    fn alt_control_step(mut state: ParserState, bytes: &[u8]) -> (usize, ParserState) {
         for (index, &byte) in bytes.iter().enumerate() {
-            if Self::is_hazard(byte) {
-                return index.max(1);
-            }
-            if !(0x20..=0x2f).contains(&byte) && byte >= 0x20 {
-                return index + 1;
+            state = state.step(byte);
+            if state == ParserState::Ground {
+                return (index + 1, ParserState::Ground);
             }
         }
-        bytes.len()
-    }
-
-    fn next_alt_seq_state(mut state: AltSeqState, bytes: &[u8]) -> AltSeqState {
-        for &byte in bytes {
-            state = match byte {
-                0x18 | 0x1a => AltSeqState::Ground,
-                0x1b => match state {
-                    AltSeqState::Osc => AltSeqState::OscEsc,
-                    _ => AltSeqState::Esc,
-                },
-                0x9b => AltSeqState::Csi,
-                0x9d => AltSeqState::Osc,
-                0x9c => AltSeqState::Ground,
-                _ => match state {
-                    AltSeqState::Ground => AltSeqState::Ground,
-                    AltSeqState::Esc => match byte {
-                        b'[' => AltSeqState::Csi,
-                        b']' => AltSeqState::Osc,
-                        0x20..=0x2f => AltSeqState::EscIntermediate,
-                        0x00..=0x1f => AltSeqState::Esc,
-                        _ => AltSeqState::Ground,
-                    },
-                    AltSeqState::EscIntermediate => match byte {
-                        0x00..=0x2f => AltSeqState::EscIntermediate,
-                        _ => AltSeqState::Ground,
-                    },
-                    AltSeqState::Csi => match byte {
-                        0x40..=0x7e => AltSeqState::Ground,
-                        _ => AltSeqState::Csi,
-                    },
-                    AltSeqState::Osc => match byte {
-                        0x07 => AltSeqState::Ground,
-                        _ => AltSeqState::Osc,
-                    },
-                    AltSeqState::OscEsc => match byte {
-                        b'\\' => AltSeqState::Ground,
-                        b'[' => AltSeqState::Csi,
-                        b']' => AltSeqState::Osc,
-                        0x20..=0x2f => AltSeqState::EscIntermediate,
-                        0x00..=0x1f => AltSeqState::Esc,
-                        _ => AltSeqState::Ground,
-                    },
-                },
-            };
-        }
-        state
+        (bytes.len(), state)
     }
 
     /// A slice whose scroll is bounded, and how many rows that bound covers.
@@ -3239,7 +3271,7 @@ impl TerminalCore {
         let mut rows = std::mem::take(&mut self.row_addresses);
         let mut wraps = std::mem::take(&mut self.row_wraps);
         self.line_addrs(depth, &mut rows, &mut wraps);
-        self.parser.advance(&mut self.term, &bytes[..n]);
+        self.advance_parser(&bytes[..n]);
         *bytes = &bytes[n..];
         if self.on_alternate_screen() || self.on_alternate_screen() != before_alt {
             self.row_addresses = rows;
@@ -6897,14 +6929,125 @@ mod tests {
 
     #[test]
     fn alternate_screen_utf8_with_c1_continuation_bytes_matches_reference() {
-        // '一' is [0xe4, 0xb8, 0x80] (contains 0x80, inside 0x80..=0x9f).
-        let text = "标题: 一二三四五 \x1b[32m正常\x1b[0m 一切就绪";
+        // '一' = [0xe4, 0xb8, 0x80], '丛' = [0xe4, 0xb8, 0x9b], '丝' = [0xe4, 0xb8, 0x9d]
+        // all carry continuation bytes inside 0x80..=0x9f (including 0x9b / 0x9d).
+        let text = "标题: 一丛丝二三 \x1b[32m正常\x1b[0m 丛丝就绪";
         let mut terminal = TerminalCore::new(40, 6, 50);
         let mut reference = TerminalCore::new(40, 6, 0);
         let seq = format!("\x1b[?1049h\x1b[H{text}");
         terminal.feed(seq.as_bytes());
         reference.feed(seq.as_bytes());
+        assert_eq!(terminal.parser_state, ParserState::Ground);
         assert_eq!(terminal.snapshot().text(), reference.snapshot().text());
+
+        // Leaving alt screen right after '丛'/'丝' must still keep primary tracking intact.
+        terminal.feed(b"\x1b[?1049l");
+        assert!(!terminal.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(terminal.parser_state, ParserState::Ground);
+    }
+
+    #[test]
+    fn room_fast_path_mid_sequence_transition_keeps_primary_scrollback_accounting() {
+        // Reproduces the exact `room >= rows` mid-sequence transition:
+        // history = 5, scrollback = 60, rows = 5 -> room / rows = 11 bytes, which splits
+        // `b"\x1b[?1049h\x1b[?1049l"` right after `b"\x1b[?1049h\x1b[?"` (byte 11),
+        // leaving vte on the alternate screen in CsiParam state.
+        let mut terminal = TerminalCore::new(30, 5, 60);
+        let mut reference = TerminalCore::new(30, 5, 60);
+        for index in 0..9 {
+            let line = format!("before-{index:02}\r\n");
+            terminal.feed(line.as_bytes());
+            reference.feed(line.as_bytes());
+        }
+        assert_eq!(terminal.history(), 5);
+        let anchor_term = terminal.anchor_line(0, 0);
+        let anchor_ref = reference.anchor_line(0, 0);
+        let expected_line_text = terminal.line_text(Line(0));
+
+        let mut chunk = b"\x1b[?1049h\x1b[?1049l".to_vec();
+        for index in 0..100 {
+            chunk.extend_from_slice(format!("after-{index:03}\r\n").as_bytes());
+        }
+        terminal.feed(&chunk);
+        for byte in &chunk {
+            reference.feed(std::slice::from_ref(byte));
+        }
+
+        assert!(!terminal.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(terminal.history(), reference.history());
+        assert_eq!(terminal.lines_dropped, reference.lines_dropped);
+        assert_eq!(terminal.top_start, reference.top_start);
+        assert_eq!(terminal.snapshot().text(), reference.snapshot().text());
+        assert_eq!(terminal.line_of(anchor_term), reference.line_of(anchor_ref));
+        assert_eq!(
+            terminal.offset_of(anchor_term),
+            reference.offset_of(anchor_ref)
+        );
+        if let Some(line) = terminal.line_of(anchor_term) {
+            assert_eq!(terminal.line_text(Line(line)), expected_line_text);
+        }
+    }
+
+    #[test]
+    fn vte_ignored_bytes_in_escape_and_csi_do_not_desync_alt_screen_exit() {
+        // Cases where `vte 0.15.0` stays inside Escape/EscapeIntermediate/Csi/SOS/DCS
+        // across bytes that naive state machines misclassify:
+        // 1. 0x7f / 0x80 ignored in Escape before `[?1049l`
+        // 2. 0x7f ignored in EscapeIntermediate before final byte + `\x1b[?1049l`
+        // 3. 0x9c ignored in CsiParam across chunk boundary before `49l`
+        // 4. SOS string aborted directly by `\x1b[?1049l`
+        // 5. DCS passthrough ended by 0x9c followed by `\x1b[?1049l`
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b"\x1b\x7f[?1049l"),
+            (b"", b"\x1b\x80[?1049l"),
+            (b"\x1b(\x7f", b"B\x1b[?1049l"),
+            (b"\x1b[?10\x9c", b"49l"),
+            (b"\x1bXpayload", b"\x1b[?1049l"),
+            (b"\x1bP$qdata\x9c", b"\x1b[?1049l"),
+        ];
+        for &(part1, part2) in cases {
+            let mut terminal = TerminalCore::new(30, 5, 10);
+            let mut reference = TerminalCore::new(30, 5, 10);
+            for index in 0..20 {
+                let line = format!("before-{index:02}\r\n");
+                terminal.feed(line.as_bytes());
+                reference.feed(line.as_bytes());
+            }
+            let tracked = terminal.anchor_line(-5, 0);
+            let tracked_ref = reference.anchor_line(-5, 0);
+            let tracked_text = terminal.line_text(Line(-5));
+
+            let enter = b"\x1b[?1049h\x1b[Halt-body";
+            terminal.feed(enter);
+            reference.feed(enter);
+            assert!(terminal.mode().contains(TermMode::ALT_SCREEN));
+
+            if !part1.is_empty() {
+                terminal.feed(part1);
+                for byte in part1 {
+                    reference.feed(std::slice::from_ref(byte));
+                }
+            }
+
+            let mut tail = part2.to_vec();
+            tail.extend_from_slice(b"after-1\r\nafter-2\r\nafter-3\r\n");
+            terminal.feed(&tail);
+            for byte in &tail {
+                reference.feed(std::slice::from_ref(byte));
+            }
+
+            assert!(
+                !terminal.mode().contains(TermMode::ALT_SCREEN),
+                "expected to leave alt screen for ({part1:?}, {part2:?})"
+            );
+            assert_eq!(terminal.lines_dropped, reference.lines_dropped);
+            assert_eq!(terminal.top_start, reference.top_start);
+            assert_eq!(terminal.line_of(tracked), reference.line_of(tracked_ref));
+            let relocated = terminal
+                .line_of(tracked)
+                .expect("primary anchor remains tracked");
+            assert_eq!(terminal.line_text(Line(relocated)), tracked_text);
+        }
     }
 
     #[test]

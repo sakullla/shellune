@@ -2010,4 +2010,165 @@ mod tests {
         assert_eq!(session.size(), pixel_only);
         session.close();
     }
+
+    #[test]
+    fn chain_server_receives_initial_and_pixel_only_pty_pixel_dimensions() {
+        use russh::server;
+
+        struct SizePeer {
+            tx: std::sync::mpsc::Sender<(&'static str, u32, u32, u32, u32)>,
+            channels: Vec<russh::Channel<server::Msg>>,
+        }
+
+        impl server::Handler for SizePeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                self.channels.push(channel);
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                col_width: u32,
+                row_height: u32,
+                pix_width: u32,
+                pix_height: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let _ = self
+                    .tx
+                    .send(("pty", col_width, row_height, pix_width, pix_height));
+                session.channel_success(channel)
+            }
+
+            async fn window_change_request(
+                &mut self,
+                _: russh::ChannelId,
+                col_width: u32,
+                row_height: u32,
+                pix_width: u32,
+                pix_height: u32,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let _ = self
+                    .tx
+                    .send(("resize", col_width, row_height, pix_width, pix_height));
+                Ok(())
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[23; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            inactivity_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server_task = runtime.spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let running = server::run_stream(
+                config,
+                socket,
+                SizePeer {
+                    tx,
+                    channels: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = running.await;
+        });
+
+        let target = host("target", "127.0.0.1", port);
+        let initial = PtySize::new(92, 26).with_pixels(828, 468);
+        let request = ChainRequest::new(
+            vec![target.clone()],
+            target.id(),
+            vec![HopAuth::new(
+                target.id(),
+                AuthMethod::password("secret"),
+                known,
+            )],
+            initial,
+        );
+        let mut session = ChainSession::connect(request);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if session
+                .drain()
+                .iter()
+                .any(|event| matches!(event, ChainEvent::Connected { .. }))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "chain SSH session did not connect"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("pty", 92, 26, 828, 468)
+        );
+
+        let full_resize = PtySize::new(112, 34).with_pixels(1008, 612);
+        session.resize(full_resize).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("resize", 112, 34, 1008, 612)
+        );
+
+        let pixel_only = PtySize::new(112, 34).with_pixels(1120, 680);
+        session.resize(pixel_only).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("resize", 112, 34, 1120, 680)
+        );
+
+        session.close();
+        let _ = runtime.block_on(server_task);
+    }
 }
