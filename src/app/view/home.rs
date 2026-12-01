@@ -163,11 +163,23 @@ pub(crate) enum HostLayout {
 }
 
 /// The height of one host card, before zoom: its padding, the tile beside the two
-/// lines of name and address, and the line of facts and actions under them.
-const HOST_CARD_HEIGHT: f32 = 96.0;
+/// lines of name and address, a subtle divider, and the line of facts and actions under them.
+const HOST_CARD_HEIGHT: f32 = 108.0;
 
 /// The narrowest a card becomes before the grid drops a column, before zoom.
-const HOST_CARD_MIN_WIDTH: f32 = 248.0;
+const HOST_CARD_MIN_WIDTH: f32 = 264.0;
+
+/// Compact icon target size inside a host card's header and footer, before zoom.
+const CARD_TOOL_SIZE: f32 = 24.0;
+
+/// The hover group scoped to a host's avatar tile so hovering the card keeps the
+/// avatar visible and only pointing directly at the tile offers the selection checkbox.
+const AVATAR_SELECT_GROUP: &str = "host-avatar-select";
+
+/// Character thresholds above which a card's title or target may truncate and benefits
+/// from a hover tooltip; short cards stay unobscured.
+const CARD_TOOLTIP_NAME_CHARS: usize = 18;
+const CARD_TOOLTIP_TARGET_CHARS: usize = 24;
 
 /// The room between two cards, across and down, before zoom.
 const HOST_GRID_GAP: f32 = spacing::SNUG;
@@ -872,6 +884,7 @@ impl ShelluneView {
             .when(folded, |bar| bar.items_center());
 
         let ring = theme::swatch(palette::FOCUS_RING);
+        let keyboard_ring = self.sidebar_keyboard_focus;
         let places = [
             (
                 0usize,
@@ -911,9 +924,12 @@ impl ShelluneView {
                     .track_focus(&focus)
                     .border_1()
                     .border_color(theme::clear())
-                    .focus(move |style| style.border_color(ring))
+                    .when(keyboard_ring, |item| {
+                        item.focus(move |style| style.border_color(ring))
+                    })
                     .when(folded, |item| item.tooltip(components::tooltip(label)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.sidebar_keyboard_focus = false;
                         window.focus(&focus_click);
                         this.show_home_section(place.clone(), cx);
                     })),
@@ -962,9 +978,12 @@ impl ShelluneView {
                 .track_focus(&vault_focus)
                 .border_1()
                 .border_color(theme::clear())
-                .focus(move |style| style.border_color(ring))
+                .when(keyboard_ring, |item| {
+                    item.focus(move |style| style.border_color(ring))
+                })
                 .when(folded, |item| item.tooltip(components::tooltip(vault_tip)))
                 .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.sidebar_keyboard_focus = false;
                     window.focus(&vault_focus_click);
                     this.show_home_section(HomeSection::Vault, cx);
                 })),
@@ -992,9 +1011,12 @@ impl ShelluneView {
                     .track_focus(&groups_focus)
                     .border_1()
                     .border_color(theme::clear())
-                    .focus(move |style| style.border_color(ring))
+                    .when(keyboard_ring, |item| {
+                        item.focus(move |style| style.border_color(ring))
+                    })
                     .tooltip(components::tooltip(ux.hosts_groups_title))
                     .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.sidebar_keyboard_focus = false;
                         window.focus(&groups_focus_click);
                         this.home_sidebar_fold = Some(false);
                         this.persist_preferences();
@@ -1037,7 +1059,9 @@ impl ShelluneView {
                             .track_focus(&local_focus)
                             .border_1()
                             .border_color(theme::clear())
-                            .focus(move |style| style.border_color(ring))
+                            .when(keyboard_ring, |item| {
+                                item.focus(move |style| style.border_color(ring))
+                            })
                             .when(!local_open, |item| {
                                 item.tooltip(components::tooltip(if folded {
                                     ux.home_local_button
@@ -1046,6 +1070,7 @@ impl ShelluneView {
                                 }))
                             })
                             .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.sidebar_keyboard_focus = false;
                                 window.focus(&local_focus_click);
                                 this.home_menu = None;
                                 this.toggle_home_local_menu(cx);
@@ -1174,8 +1199,9 @@ impl ShelluneView {
             let count = rows_rc.len();
             let weak = cx.entity().downgrade();
             let section_clone = section.clone();
-            let list_focused = self.group_list_focus.is_focused(window)
-                || self.group_search.read(cx).focus_handle().is_focused(window);
+            let list_focused = self.sidebar_keyboard_focus
+                && (self.group_list_focus.is_focused(window)
+                    || self.group_search.read(cx).focus_handle().is_focused(window));
             let focused_path = self.focused_group_path.clone();
             let drawn = self.group_rows_drawn.clone();
             let row_height = metrics.control_height() + metrics.scale(spacing::HALF);
@@ -1397,6 +1423,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.sidebar_keyboard_focus = true;
         let drawn = if self.home_sidebar_folded() {
             Vec::new()
         } else {
@@ -1470,6 +1497,7 @@ impl ShelluneView {
                     (None, _) => drawn.len() - 1,
                     _ => 0,
                 };
+                self.sidebar_keyboard_focus = true;
                 self.focused_group_path = Some(drawn[next_idx].clone());
                 self.group_scroll
                     .scroll_to_item(next_idx, gpui::ScrollStrategy::Center);
@@ -1516,6 +1544,7 @@ impl ShelluneView {
                     return true;
                 }
                 "down" => {
+                    self.sidebar_keyboard_focus = true;
                     if let Some(first) = drawn.first().cloned() {
                         self.focus_group_row(&first, window, cx);
                     } else {
@@ -1525,6 +1554,7 @@ impl ShelluneView {
                     return true;
                 }
                 "up" => {
+                    self.sidebar_keyboard_focus = true;
                     if let Some(last) = drawn.last().cloned() {
                         self.focus_group_row(&last, window, cx);
                     } else {
@@ -1641,6 +1671,7 @@ impl ShelluneView {
                 true
             }
             (_, "up" | "down") => {
+                self.sidebar_keyboard_focus = true;
                 if let Some(here) = stops.iter().position(|stop| *stop == current) {
                     let next = if key == "up" {
                         here.saturating_sub(1)
@@ -2050,7 +2081,7 @@ impl ShelluneView {
                             Variant::Primary,
                             metrics,
                         )
-                        .h(metrics.compact_control_height())
+                        .h(metrics.control_height())
                         .id("hosts.new")
                         .debug_selector(|| "hosts.new".to_owned())
                         .tooltip(components::tooltip(SharedString::from(new_tip)))
@@ -4163,6 +4194,7 @@ fn group_tree_row_element(
         )
         .on_click(move |_event, window, cx| {
             let _ = pick_weak.update(cx, |this, cx| {
+                this.sidebar_keyboard_focus = false;
                 this.focus_group_row(&pick_path, window, cx);
                 this.show_home_section(HomeSection::Group(pick_path.clone()), cx);
             });
@@ -4718,11 +4750,9 @@ fn host_row_element(
     } else {
         ControlState::Resting
     };
-    // The checkbox shares the avatar's place, as in a mail client: the avatar shows at
-    // rest, and the box takes its place under the pointer or once a selection has
-    // started. The keyboard's row keeps its avatar: its accent bar and tools already
-    // mark it, and a box there made it look picked - so picking hosts costs the list no column of empty
-    // boxes.
+    // The checkbox shares the avatar's place without erasing the host's identity when
+    // simply hovering the card: the avatar stays visible on card hover, and the checkbox
+    // appears when pointing directly at the avatar tile or once a selection has started.
     let picking = selected || host.selecting;
     let avatar = super::host_avatar(
         host.name.as_ref(),
@@ -4732,12 +4762,13 @@ fn host_row_element(
         metrics,
     );
     let leading = div()
+        .group(AVATAR_SELECT_GROUP)
         .relative()
         .flex_none()
         .child(if picking {
             avatar.opacity(0.0)
         } else {
-            avatar.group_hover(components::ROW_GROUP, |style| style.opacity(0.0))
+            avatar.group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(0.0))
         })
         .child(
             div()
@@ -4751,7 +4782,7 @@ fn host_row_element(
                         .when(!picking, |boxed| {
                             boxed
                                 .opacity(0.0)
-                                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
+                                .group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(1.0))
                         })
                         .id(SharedString::from(format!("hosts.select.{number}")))
                         .debug_selector(move || format!("hosts.select.{number}"))
@@ -4762,18 +4793,12 @@ fn host_row_element(
                         }),
                 ),
         );
-    let beside = {
+    let beside = (host.key_missing.is_some() || host.vault_missing.is_some()).then(|| {
         let mut badges = div()
             .flex()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
-            .min_w_0()
-            .when(card && host.favorite, |badges| {
-                badges.child(favorite_mark(
-                    format!("hosts.favorite-mark.{number}"),
-                    metrics,
-                ))
-            });
+            .min_w_0();
         if let Some((label, tip)) = host.key_missing.clone() {
             badges = badges.child(
                 div()
@@ -4796,8 +4821,8 @@ fn host_row_element(
                     .child(components::chip_within(label, Tone::Warning, metrics)),
             );
         }
-        Some(badges.into_any_element())
-    };
+        badges.into_any_element()
+    });
     let last = host
         .last
         .clone()
@@ -4806,9 +4831,11 @@ fn host_row_element(
     // The tools of a host are quiet icons and the one thing a row is for - connecting -
     // is the labelled button at its end. Every press stops at its button, so a quick
     // double press on an icon never also opens the host underneath it.
+    let card_tool_size = metrics.scale(CARD_TOOL_SIZE);
     let tools = row_tools()
         .child(
             components::icon_only_button(Icon::Pencil, metrics)
+                .when(card, |btn| btn.size(card_tool_size))
                 .id(SharedString::from(format!("hosts.edit.{number}")))
                 .debug_selector(move || format!("hosts.edit.{number}"))
                 .tooltip(components::tooltip(strings.host_edit))
@@ -4820,6 +4847,7 @@ fn host_row_element(
         .when(host.show_duplicate, |tools| {
             tools.child(
                 components::icon_only_button(Icon::Copy, metrics)
+                    .when(card, |btn| btn.size(card_tool_size))
                     .id(SharedString::from(format!("hosts.duplicate.{number}")))
                     .debug_selector(move || format!("hosts.duplicate.{number}"))
                     .tooltip(components::tooltip(strings.connection_duplicate))
@@ -4832,6 +4860,7 @@ fn host_row_element(
         })
         .child(
             components::danger_icon_button(Icon::Trash, metrics)
+                .when(card, |btn| btn.size(card_tool_size))
                 .id(SharedString::from(format!("hosts.delete.{number}")))
                 .debug_selector(move || format!("hosts.delete.{number}"))
                 .tooltip(components::tooltip(strings.host_delete))
@@ -4844,6 +4873,9 @@ fn host_row_element(
         components::row_action_button(strings.remote_connect, cursor || host.enter, metrics)
             .id(SharedString::from(format!("hosts.connect.{number}")))
             .debug_selector(move || format!("hosts.connect.{number}"))
+            .when(card, |btn| {
+                btn.h(card_tool_size).px(metrics.scale(spacing::TIGHT))
+            })
             .tooltip(components::tooltip(ux.hosts_connect_hint))
             .on_click(move |_event, _window, cx| {
                 cx.stop_propagation();
@@ -4851,7 +4883,7 @@ fn host_row_element(
             });
 
     let frame = if card {
-        card_frame(state, selected, metrics)
+        card_frame(state, selected, host.open, metrics)
     } else {
         components::list_row_frame(state, metrics)
             // A picked row is a soft tint: picked rows sit next to each other, and an
@@ -4907,15 +4939,18 @@ fn host_row_element(
         id,
         weak,
         metrics,
-    );
-    let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics);
+    )
+    .when(card, |btn| btn.size(card_tool_size));
+    let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics)
+        .when(card, |btn| btn.size(card_tool_size));
     if card {
         return frame
             .child(card_head(
                 leading,
                 text,
                 format!("hosts.card.text.{number}"),
-                card_tooltip(&host.name, &host.target, host.last_exact.as_ref()),
+                card_tooltip_if_needed(&host.name, &host.target),
+                star,
                 more,
                 metrics,
             ))
@@ -4932,10 +4967,7 @@ fn host_row_element(
                     ux,
                 ),
                 tools,
-                star,
                 connect_button,
-                shown,
-                card_cover(state, selected),
                 metrics,
             ));
     }
@@ -5011,12 +5043,6 @@ fn connection_row_element(
             .items_center()
             .gap(metrics.scale(spacing::HALF))
             .min_w_0()
-            .when(card && connection.favorite, |badges| {
-                badges.child(favorite_mark(
-                    format!("hosts.connection.favorite-mark.{number}"),
-                    metrics,
-                ))
-            })
             .child(proto_tag);
         if let Some((label, tip)) = connection.vault_missing.clone() {
             badges = badges.child(
@@ -5033,9 +5059,11 @@ fn connection_row_element(
         }
         badges.into_any_element()
     };
+    let card_tool_size = metrics.scale(CARD_TOOL_SIZE);
     let tools = row_tools()
         .child(
             components::icon_only_button(Icon::Pencil, metrics)
+                .when(card, |btn| btn.size(card_tool_size))
                 .id(SharedString::from(format!(
                     "hosts.connection.edit.{number}"
                 )))
@@ -5051,6 +5079,7 @@ fn connection_row_element(
         .when(connection.show_duplicate, |tools| {
             tools.child(
                 components::icon_only_button(Icon::Copy, metrics)
+                    .when(card, |btn| btn.size(card_tool_size))
                     .id(SharedString::from(format!(
                         "hosts.connection.copy.{number}"
                     )))
@@ -5064,6 +5093,7 @@ fn connection_row_element(
         })
         .child(
             components::danger_icon_button(Icon::Trash, metrics)
+                .when(card, |btn| btn.size(card_tool_size))
                 .id(SharedString::from(format!(
                     "hosts.connection.delete.{number}"
                 )))
@@ -5080,13 +5110,16 @@ fn connection_row_element(
                 "hosts.connection.connect.{number}"
             )))
             .debug_selector(move || format!("hosts.connection.connect.{number}"))
+            .when(card, |btn| {
+                btn.h(card_tool_size).px(metrics.scale(spacing::TIGHT))
+            })
             .tooltip(components::tooltip(ux.hosts_connect_hint))
             .on_click(move |_event, _window, cx| {
                 cx.stop_propagation();
                 let _ = connect.update(cx, |view, cx| view.connect_saved_connection(id, cx));
             });
     let frame = if card {
-        card_frame(state, false, metrics)
+        card_frame(state, false, connection.open, metrics)
     } else {
         components::list_row_frame(state, metrics)
     };
@@ -5160,19 +5193,18 @@ fn connection_row_element(
         id,
         weak,
         metrics,
-    );
-    let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics);
+    )
+    .when(card, |btn| btn.size(card_tool_size));
+    let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics)
+        .when(card, |btn| btn.size(card_tool_size));
     if card {
         return frame
             .child(card_head(
                 leading,
                 text,
                 format!("hosts.connection.card.text.{number}"),
-                card_tooltip(
-                    &connection.name,
-                    &connection.target,
-                    connection.last_exact.as_ref(),
-                ),
+                card_tooltip_if_needed(&connection.name, &connection.target),
+                star,
                 more,
                 metrics,
             ))
@@ -5189,10 +5221,7 @@ fn connection_row_element(
                     ux,
                 ),
                 tools,
-                star,
                 connect_button,
-                shown,
-                card_cover(state, false),
                 metrics,
             ));
     }
@@ -5222,8 +5251,9 @@ fn connection_row_element(
 }
 
 /// The frame of one record's card: a white sheet in the light, the panel layer in the
-/// dark, with the keyboard's card outlined in the accent and a picked card tinted.
-fn card_frame(state: ControlState, picked: bool, metrics: Metrics) -> Div {
+/// dark, with the keyboard's card outlined in the accent, a live session gently rimmed
+/// in the positive tone, and a picked card tinted.
+fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -> Div {
     let chosen = state != ControlState::Resting;
     let fill = if picked {
         theme::swatch(palette::ACCENT_TINT)
@@ -5233,9 +5263,11 @@ fn card_frame(state: ControlState, picked: bool, metrics: Metrics) -> Div {
         theme::swatch(palette::CARD)
     };
     let edge = if chosen {
-        palette::ACCENT
+        theme::swatch(palette::ACCENT)
+    } else if open && !picked {
+        theme::faded(theme::swatch(palette::POSITIVE), 0.38)
     } else {
-        palette::BORDER
+        theme::swatch(palette::BORDER)
     };
     div()
         .group(components::ROW_GROUP)
@@ -5245,11 +5277,12 @@ fn card_frame(state: ControlState, picked: bool, metrics: Metrics) -> Div {
         .justify_between()
         .flex_1()
         .min_w_0()
-        .p(metrics.scale(spacing::SNUG))
+        .px(metrics.scale(spacing::SNUG))
+        .py(metrics.scale(spacing::TIGHT + 2.0))
         .rounded(px(radius::LARGE))
         .bg(fill)
         .border_1()
-        .border_color(theme::swatch(edge))
+        .border_color(edge)
         .cursor_pointer()
         .when(!picked && !chosen, |card| {
             card.hover(|style| {
@@ -5263,63 +5296,33 @@ fn card_frame(state: ControlState, picked: bool, metrics: Metrics) -> Div {
         })
 }
 
-/// What a card's actions are laid on while they cover its facts: the card's own fill
-/// in the state that shows them, so they read as part of the card.
-fn card_cover(state: ControlState, picked: bool) -> gpui::Rgba {
-    if picked {
-        theme::swatch(palette::ACCENT_TINT)
-    } else if state == ControlState::Resting {
-        theme::swatch_over(palette::SURFACE_HOVER, palette::CARD)
-    } else {
-        theme::swatch_over(palette::SURFACE_SELECTED, palette::CARD)
-    }
-}
-
 /// The protocol a host card names at its foot. It is a protocol's name, the same in
 /// every language.
 const SSH_LABEL: &str = "SSH";
 
-/// The small filled star beside a favourite card's name. It only says so; the star
-/// that changes it is among the card's actions, so the mark never takes the room the
-/// address needs.
-fn favorite_mark(selector: String, metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .debug_selector(move || selector.clone())
-        .child(icons::icon(
-            Icon::StarFilled,
-            metrics.small_icon_size(),
-            theme::swatch(palette::ACCENT),
-        ))
+/// Only returns a full name/target tooltip when a card's words are long enough to
+/// potentially truncate; short cards stay clean and unobscured under the pointer.
+fn card_tooltip_if_needed(name: &str, target: &str) -> Option<String> {
+    (name.chars().count() > CARD_TOOLTIP_NAME_CHARS
+        || target.chars().count() > CARD_TOOLTIP_TARGET_CHARS)
+        .then(|| format!("{name}\n{target}"))
 }
 
-/// What a card's words say in full: its name, its address and, once it was reached,
-/// when and how often - the facts line gives its place to the actions under the
-/// pointer, so the exact time is kept here too.
-fn card_tooltip(name: &str, target: &str, last_exact: Option<&SharedString>) -> String {
-    match last_exact {
-        Some(exact) if !exact.is_empty() => format!("{name}\n{target}\n{exact}"),
-        _ => format!("{name}\n{target}"),
-    }
-}
-
-/// The head of a card: the tile, the name and address, and the menu. A card is
-/// narrower than a row, so a long name or address ends in an ellipsis; the whole of
-/// both is in the tooltip of the words.
+/// The head of a card: the tile, the name and address, the favourite star and the menu.
+/// Hovering keeps every element in place so resting and hovered states read as one object.
 fn card_head(
     leading: impl IntoElement,
     text: Div,
     id: String,
-    whole: String,
+    whole: Option<String>,
+    star: Stateful<Div>,
     more: Stateful<Div>,
     metrics: Metrics,
 ) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(metrics.scale(spacing::SNUG))
+        .gap(metrics.scale(spacing::TIGHT + 2.0))
         .w_full()
         .min_w_0()
         .child(leading)
@@ -5329,52 +5332,44 @@ fn card_head(
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .tooltip(components::tooltip(SharedString::from(whole)))
+                .when_some(whole, |el, whole| {
+                    el.tooltip(components::tooltip(SharedString::from(whole)))
+                })
                 .child(text.w_full()),
         )
-        .child(div().flex().flex_none().items_center().child(more))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HALF))
+                .child(star)
+                .child(more),
+        )
 }
 
-/// The foot of a card: its facts at rest, and the tools and Connect laid over them
-/// under the pointer or on the keyboard's card. The facts keep the whole line while
-/// they are shown, so a short card never truncates them for buttons nobody sees.
-fn card_foot(
-    facts: Div,
-    tools: Div,
-    star: Stateful<Div>,
-    connect: Stateful<Div>,
-    shown: bool,
-    cover: gpui::Rgba,
-    metrics: Metrics,
-) -> Div {
-    // The actions take the whole line while they are shown: a fact half covered by
-    // them read as a broken tag, and a press on it would land on a tool it cannot see.
+/// The foot of a card: its facts on the left and its tools and Connect on the right in
+/// a non-overlapping layout separated from the head by a quiet hairline. Metadata stays
+/// visible on hover and keyboard focus instead of being wiped out by an overlay.
+fn card_foot(facts: Div, tools: Div, connect: Stateful<Div>, metrics: Metrics) -> Div {
     let actions = div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .right_0()
         .flex()
+        .flex_none()
         .items_center()
         .justify_end()
-        .gap(metrics.scale(spacing::TIGHT))
-        .bg(cover)
-        .when(!shown, |actions| {
-            actions
-                .opacity(0.0)
-                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-        })
+        .gap(metrics.scale(spacing::HAIRLINE))
         .child(tools)
-        .child(star)
         .child(connect);
     div()
-        .relative()
         .flex()
         .items_center()
+        .justify_between()
+        .gap(metrics.scale(spacing::TIGHT))
         .w_full()
         .min_w_0()
-        .h(metrics.compact_control_height())
+        .pt(metrics.scale(spacing::TIGHT))
+        .border_t_1()
+        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.6))
         .child(facts)
         .child(actions)
 }
@@ -5398,7 +5393,7 @@ fn card_facts(
         .flex()
         .flex_1()
         .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
+        .gap(metrics.scale(spacing::NARROW))
         .min_w_0()
         .overflow_hidden()
         .when(open, |facts| {

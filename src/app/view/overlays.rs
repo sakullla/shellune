@@ -1504,6 +1504,7 @@ impl ShelluneView {
         div()
             .id(("palette.item", index))
             .debug_selector(move || format!("palette.item.{index}"))
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -1514,7 +1515,16 @@ impl ShelluneView {
             .cursor_pointer()
             .text_size(metrics.label_size())
             .when(selected, |row| {
-                row.bg(theme::swatch(colors::SURFACE_SELECTED))
+                row.bg(theme::swatch(colors::SURFACE_SELECTED)).child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(metrics.scale(spacing::TIGHT))
+                        .bottom(metrics.scale(spacing::TIGHT))
+                        .w(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(theme::swatch(colors::ACCENT)),
+                )
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if *hovered && !this.palette_pointer_locked && this.palette_selected != index {

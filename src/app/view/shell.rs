@@ -1554,6 +1554,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(title)
             .children(badge.map(|badge| div().flex().min_w_0().child(badge)));
+        let has_subtitle = subtitle.is_some();
         let bar = div()
             .flex()
             .flex_none()
@@ -1565,7 +1566,11 @@ impl ShelluneView {
             .pl(metrics.scale(spacing::LOOSE))
             .pr(metrics.scale(spacing::BASE))
             .pt(metrics.scale(spacing::BASE))
-            .pb(metrics.scale(spacing::TIGHT))
+            .pb(metrics.scale(if has_subtitle {
+                spacing::HAIRLINE
+            } else {
+                spacing::TIGHT
+            }))
             .children(lead)
             .child(column)
             .child(
@@ -1581,11 +1586,12 @@ impl ShelluneView {
             div()
                 // Whole words across the dialog. A single-line truncate cut the
                 // sentence through a glyph and drew no ellipsis (R4).
+                .flex_none()
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
                 .px(metrics.scale(spacing::LOOSE))
-                .pb(metrics.scale(spacing::TIGHT))
+                .pb(metrics.scale(spacing::SNUG))
                 .text_size(metrics.label_size())
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .debug_selector(|| "modal.subtitle".to_owned())
@@ -2223,6 +2229,13 @@ impl ShelluneView {
                             |this, cx| this.clear_finished_transfers(None, cx),
                         ))
                 });
+                // Transfers is a live status viewer with no unsaved form input, so
+                // clicking the dimmed scrim outside dismisses it cleanly.
+                let dismiss: components::ModalDismiss = Box::new(cx.listener(
+                    move |this, _event: &gpui::MouseDownEvent, _window, cx| {
+                        close(this, cx);
+                    },
+                ));
                 Some(self.modal_with(
                     window,
                     "transfers.dialog",
@@ -2235,6 +2248,7 @@ impl ShelluneView {
                     },
                     ModalBehaviour {
                         scroll: Some(self.transfer_inspection.center_scroll.clone()),
+                        dismiss: Some(dismiss),
                         ..ModalBehaviour::default()
                     },
                 ))

@@ -759,6 +759,9 @@ pub struct ShelluneView {
     sidebar_place_focus: [FocusHandle; 5],
     /// Keyboard stop for the folded Home sidebar's Groups button.
     sidebar_groups_focus: FocusHandle,
+    /// Whether the Home sidebar focus ring should be visible (keyboard navigation only,
+    /// not mouse clicks which already show the active pill fill).
+    sidebar_keyboard_focus: bool,
     /// The host or connection row whose right-click menu is open, and where the pointer opened it.
     host_menu: Option<(HostId, gpui::Point<gpui::Pixels>)>,
     /// The connection form on screen. Other attempts keep theirs on [`Attempt::panel`].
@@ -3169,6 +3172,7 @@ impl ShelluneView {
                 cx.focus_handle().tab_stop(true),
             ],
             sidebar_groups_focus: cx.focus_handle().tab_stop(true),
+            sidebar_keyboard_focus: false,
             host_menu: None,
             remote: None,
             chain: None,

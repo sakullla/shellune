@@ -1561,11 +1561,34 @@ async fn transfers_and_forwards_open_over_the_page_and_close_again(cx: &mut Test
         cx.debug_bounds("state.card").is_none(),
         "an empty transfer list is not drawn as a state card"
     );
+    let scroll_max = cx.update(|_window, app| {
+        view.read(app)
+            .transfers_center_scroll_for_test()
+            .max_offset()
+    });
+    assert!(
+        scroll_max.height <= px(2.5),
+        "empty transfers dialog should not overflow or draw a scrollbar: {scroll_max:?}"
+    );
     click(cx, "transfers.dialog.close");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
         None,
         "the close button closes the tool"
+    );
+
+    // Clicking outside the read-only Transfers dialog on its scrim dismisses it too.
+    go(cx, GoToTransfers);
+    assert!(cx.debug_bounds("transfers.dialog").is_some());
+    let dialog = bounds_of(cx, "transfers.dialog");
+    let outside = point(px(8.0), dialog.center().y);
+    cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None,
+        "clicking outside the Transfers dialog dismisses it"
     );
 
     go(cx, GoToForwards);
@@ -36860,6 +36883,43 @@ async fn a_short_last_line_of_cards_keeps_the_columns_above_it(cx: &mut TestAppC
         (last.size.width - above.size.width).abs() < px(0.5)
             && (last.left() - above.left()).abs() < px(0.5),
         "the last card stands in the first column at its width: {last:?} under {above:?}"
+    );
+}
+
+/// Host cards keep their metadata (group tag) and actions (edit, connect) side by side
+/// instead of covering facts with an opaque hover overlay, and keep favorite + more in
+/// the card header.
+#[gpui::test]
+async fn host_card_footer_keeps_metadata_and_actions_non_overlapping(cx: &mut TestAppContext) {
+    let dir = TempDir::new("hosts-card-non-overlap");
+    seed(
+        &dir.store(),
+        vec![stored_host(
+            "release-box",
+            "192.168.92.244",
+            22,
+            "root",
+            Some("Prod"),
+        )],
+    );
+    let (_view, cx) = hosts_view_with_trust(cx, &dir);
+    let card = bounds_of(cx, "hosts.row.0");
+    let tag = bounds_of(cx, "hosts.tag.0");
+    let edit = bounds_of(cx, "hosts.edit.0");
+    let connect = bounds_of(cx, "hosts.connect.0");
+    let star = bounds_of(cx, "hosts.favorite.0");
+    let more = bounds_of(cx, "hosts.more.0");
+    assert!(
+        tag.right() <= edit.left() + px(0.5) && edit.right() <= connect.left() + px(0.5),
+        "card facts {tag:?} must stay to the left of actions {edit:?} and {connect:?}"
+    );
+    assert!(
+        star.right() <= more.left() + px(0.5) && star.top() < tag.top(),
+        "favorite star {star:?} sits beside more {more:?} in the card head above footer {tag:?}"
+    );
+    assert!(
+        wholly_inside(tag, card) && wholly_inside(connect, card) && wholly_inside(more, card),
+        "all card parts fit inside card {card:?}"
     );
 }
 

@@ -32,13 +32,20 @@ pub const TRACK_WIDTH: f32 = 12.0;
 /// The thumb at rest at 100% scale.
 const THUMB_WIDTH: f32 = 4.0;
 /// The thumb while pointed at or dragged at 100% scale.
-const THUMB_ACTIVE_WIDTH: f32 = 8.0;
-/// The gap between the thumb and the container's right edge and its ends at 100% scale.
-const THUMB_INSET: f32 = 2.0;
+const THUMB_ACTIVE_WIDTH: f32 = 6.0;
+/// The gap between the thumb and the container's right edge at 100% scale.
+const THUMB_INSET: f32 = 3.0;
+/// The gap between the thumb and the track's top and bottom ends at 100% scale,
+/// keeping the thumb clear of rounded panel and dialog corners.
+const THUMB_END_INSET: f32 = 6.0;
 /// The shortest thumb at 100% scale, so a very long list still has something to grab.
 const THUMB_MIN_LENGTH: f32 = 28.0;
-/// A remainder smaller than this is rounding, not content.
-const SCROLL_EPSILON: f32 = 0.5;
+/// Layout rounding between a container and its children (such as CJK line heights or
+/// fractional zoom metrics) can leave 1-2px of phantom overflow when everything fits.
+/// Anything at or below this slack is rounding noise, not scrollable content.
+const SCROLL_EPSILON: f32 = 2.5;
+/// A thumb that fills virtually the entire track has nothing meaningful to drag.
+const MIN_TRAVEL: f32 = 2.0;
 
 /// The scaled hit-strip width for `metrics`.
 #[must_use]
@@ -59,7 +66,8 @@ struct BarState {
 #[derive(Clone, Copy)]
 struct Geometry {
     track: Bounds<Pixels>,
-    inset: Pixels,
+    edge_inset: Pixels,
+    end_inset: Pixels,
     thumb_top: Pixels,
     thumb_length: Pixels,
     travel: Pixels,
@@ -72,25 +80,45 @@ impl Geometry {
         track: Bounds<Pixels>,
         metrics: theme::Metrics,
     ) -> Option<Self> {
-        let max = handle.max_offset().height;
-        let viewport = handle.bounds().size.height;
-        if max <= px(SCROLL_EPSILON) || viewport <= Pixels::ZERO {
+        Self::measure_values(
+            handle.max_offset().height,
+            handle.bounds().size.height,
+            handle.offset().y,
+            track,
+            metrics,
+        )
+    }
+
+    fn measure_values(
+        max: Pixels,
+        viewport: Pixels,
+        offset_y: Pixels,
+        track: Bounds<Pixels>,
+        metrics: theme::Metrics,
+    ) -> Option<Self> {
+        let slack = metrics.scale(SCROLL_EPSILON).max(px(SCROLL_EPSILON));
+        if max <= slack || viewport <= Pixels::ZERO {
             return None;
         }
-        let inset = metrics.scale(THUMB_INSET);
+        let edge_inset = metrics.scale(THUMB_INSET);
+        let end_inset = metrics.scale(THUMB_END_INSET);
         let min_length = metrics.scale(THUMB_MIN_LENGTH);
-        let usable = track.size.height - inset * 2.0;
+        let usable = track.size.height - end_inset * 2.0;
         if usable <= min_length {
             return None;
         }
         let ratio = viewport / (viewport + max);
         let thumb_length = (usable * ratio).max(min_length).min(usable);
         let travel = usable - thumb_length;
-        let progress = (-handle.offset().y / max).clamp(0.0, 1.0);
+        if travel < metrics.scale(MIN_TRAVEL).max(px(MIN_TRAVEL)) {
+            return None;
+        }
+        let progress = (-offset_y / max).clamp(0.0, 1.0);
         Some(Self {
             track,
-            inset,
-            thumb_top: track.origin.y + inset + travel * progress,
+            edge_inset,
+            end_inset,
+            thumb_top: track.origin.y + end_inset + travel * progress,
             thumb_length,
             travel,
             max,
@@ -106,7 +134,7 @@ impl Geometry {
         if self.travel <= Pixels::ZERO {
             return Pixels::ZERO;
         }
-        let progress = ((top - self.track.origin.y - self.inset) / self.travel).clamp(0.0, 1.0);
+        let progress = ((top - self.track.origin.y - self.end_inset) / self.travel).clamp(0.0, 1.0);
         -(self.max * progress)
     }
 }
@@ -163,7 +191,7 @@ pub fn bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl IntoElement {
             };
             let thumb = Bounds::new(
                 point(
-                    geometry.track.right() - geometry.inset - width,
+                    geometry.track.right() - geometry.edge_inset - width,
                     geometry.thumb_top,
                 ),
                 size(width, geometry.thumb_length),
@@ -268,16 +296,17 @@ mod tests {
     #[test]
     fn the_thumb_offset_round_trips_from_top_to_bottom() {
         let geometry = Geometry {
-            track: track(404.0),
-            inset: px(THUMB_INSET),
-            thumb_top: px(102.0),
+            track: track(412.0),
+            edge_inset: px(THUMB_INSET),
+            end_inset: px(THUMB_END_INSET),
+            thumb_top: px(106.0),
             thumb_length: px(100.0),
             travel: px(300.0),
             max: px(600.0),
         };
-        assert_eq!(geometry.offset_for(px(102.0)), px(0.0));
-        assert_eq!(geometry.offset_for(px(402.0)), px(-600.0));
-        assert_eq!(geometry.offset_for(px(252.0)), px(-300.0));
+        assert_eq!(geometry.offset_for(px(106.0)), px(0.0));
+        assert_eq!(geometry.offset_for(px(406.0)), px(-600.0));
+        assert_eq!(geometry.offset_for(px(256.0)), px(-300.0));
         assert_eq!(
             geometry.offset_for(px(0.0)),
             px(0.0),
@@ -294,6 +323,24 @@ mod tests {
     fn nothing_to_scroll_draws_no_bar() {
         let handle = ScrollHandle::new();
         assert!(Geometry::measure(&handle, track(400.0), theme::Metrics::default()).is_none());
+    }
+
+    #[test]
+    fn layout_rounding_overflow_draws_no_bar() {
+        let metrics = theme::Metrics::default();
+        // 1px-2px rounding remainder (e.g. CJK line heights in an empty modal) is not content.
+        for phantom in [0.5, 1.0, 2.0, 2.5] {
+            assert!(
+                Geometry::measure_values(px(phantom), px(237.0), px(0.0), track(237.0), metrics)
+                    .is_none(),
+                "phantom {phantom}px overflow must not paint a scrollbar"
+            );
+        }
+        // Real overflow still paints a proportional thumb inset cleanly from the ends.
+        let geom = Geometry::measure_values(px(120.0), px(240.0), px(0.0), track(240.0), metrics)
+            .expect("genuine overflow draws a scrollbar");
+        assert!(geom.thumb_top >= px(100.0 + THUMB_END_INSET));
+        assert!(geom.travel >= px(MIN_TRAVEL));
     }
 
     #[test]
