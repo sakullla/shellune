@@ -19,22 +19,23 @@
 //!   method failing, and the user chooses another one, which is why nothing here
 //!   loops over methods behind the user's back.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use russh::client;
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
-use russh::{Channel, ChannelMsg, Disconnect};
+use russh::{Channel, ChannelMsg, Disconnect, MethodKind, MethodSet};
 use shellune_core::{
     AgentKind, AuthMethod, ConnectionPolicy, DEFAULT_CONNECT_TIMEOUT_SECS,
-    DEFAULT_KEEPALIVE_INTERVAL_SECS, X11Forwarding,
+    DEFAULT_KEEPALIVE_INTERVAL_SECS, HostId, SecretString, X11Forwarding,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::agent;
+use crate::agent::{self, AgentForwardGate, AgentForwardStatus};
 use crate::auth::load_private_key;
 use crate::error::ConnectError;
 use crate::forwarding::{self, ForwardLink};
@@ -49,6 +50,177 @@ use crate::x11::{self, X11Gate, X11Notice, X11Status};
 /// The same value the local PTY uses, so a program that looks right locally looks
 /// the same over SSH.
 pub const TERM_VALUE: &str = "xterm-256color";
+
+/// Default timeout for a single `keyboard-interactive` authentication prompt.
+pub const AUTH_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum number of consecutive `keyboard-interactive` InfoRequest rounds per attempt.
+const MAX_CHALLENGE_ROUNDS: usize = 32;
+
+/// One prompt inside an SSH `keyboard-interactive` authentication challenge (RFC 4256).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthChallengePrompt {
+    /// Server-supplied prompt text.
+    pub prompt: String,
+    /// Whether the user's input may be echoed (`true`) or must be masked (`false`).
+    pub echo: bool,
+}
+
+/// An SSH `keyboard-interactive` authentication challenge presented by the server (R1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthChallenge {
+    /// Optional title/name sent by the server.
+    pub name: String,
+    /// Optional instructions sent by the server.
+    pub instructions: String,
+    /// Prompts the user must answer, in order.
+    pub prompts: Vec<AuthChallengePrompt>,
+}
+
+/// Strips control sequences (keeping newlines and tabs) and bounds server-supplied prompt text.
+fn sanitize_challenge_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(max_chars)
+        .collect()
+}
+
+/// Thread-safe slot holding one pending `keyboard-interactive` answer oneshot.
+pub(crate) struct ChallengeSlot {
+    current: Mutex<Option<PendingChallenge>>,
+}
+
+struct PendingChallenge {
+    host_id: Option<HostId>,
+    reply: oneshot::Sender<Option<Vec<SecretString>>>,
+}
+
+impl ChallengeSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn install(
+        &self,
+        host_id: Option<HostId>,
+    ) -> oneshot::Receiver<Option<Vec<SecretString>>> {
+        let (sender, receiver) = oneshot::channel();
+        let mut slot = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = Some(PendingChallenge {
+            host_id,
+            reply: sender,
+        });
+        receiver
+    }
+
+    pub(crate) fn answer(
+        &self,
+        host_id: Option<HostId>,
+        responses: Option<Vec<SecretString>>,
+    ) -> bool {
+        let mut slot = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(pending) = slot.as_ref() else {
+            return false;
+        };
+        if pending.host_id != host_id {
+            return false;
+        }
+        let pending = slot.take().expect("pending challenge was just checked");
+        pending.reply.send(responses).is_ok()
+    }
+
+    pub(crate) fn clear_if(&self, host_id: Option<HostId>) {
+        let mut slot = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|pending| pending.host_id == host_id)
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let mut slot = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = None;
+    }
+}
+
+/// Wiring that lets [`authenticate`] ask the caller to answer a `keyboard-interactive` challenge.
+pub(crate) struct ChallengeContext {
+    pub slot: Arc<ChallengeSlot>,
+    pub host_id: Option<HostId>,
+    pub emit: Box<dyn Fn(AuthChallenge) -> bool + Send + Sync>,
+    pub cancel: crate::transport::Cancel,
+    pub timeout: Duration,
+}
+
+/// Ordered channel requests sent on the shell channel with `want_reply = true`.
+///
+/// The SSH protocol delivers `channel_success` and `channel_failure` in strict FIFO
+/// order per channel, so this queue routes each reply to either X11 or Agent forwarding
+/// without cross-talk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellRequest {
+    Pty,
+    X11,
+    AgentForward,
+    Shell,
+}
+
+struct ShellRequestQueueInner {
+    shell_channel: Option<u32>,
+    pending: VecDeque<ShellRequest>,
+}
+
+pub(crate) struct ShellRequestQueue {
+    inner: Mutex<ShellRequestQueueInner>,
+}
+
+impl ShellRequestQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ShellRequestQueueInner {
+                shell_channel: None,
+                pending: VecDeque::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn begin_shell(&self, channel: u32) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.shell_channel = Some(channel);
+            inner.pending.clear();
+        }
+    }
+
+    pub(crate) fn push(&self, request: ShellRequest) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.pending.push_back(request);
+        }
+    }
+
+    pub(crate) fn pop_for(&self, channel: u32) -> Option<ShellRequest> {
+        let mut inner = self.inner.lock().ok()?;
+        if inner.shell_channel != Some(channel) {
+            return None;
+        }
+        inner.pending.pop_front()
+    }
+}
 
 /// The longest a close waits for the connection worker to confirm its end (R7).
 ///
@@ -238,6 +410,13 @@ pub struct ConnectRequest {
     /// Off unless the caller says otherwise: an attempt that never asked for a
     /// display channel is what every session did before X11 forwarding existed.
     x11: X11Forwarding,
+    /// Whether this session explicitly requests SSH agent forwarding (R1).
+    ///
+    /// Off by default so a server never gains access to local agent keys unless
+    /// explicitly enabled on the target host.
+    forward_agent: bool,
+    /// Timeout for answering one `keyboard-interactive` authentication challenge.
+    auth_challenge_timeout: Duration,
     /// Whether the connection asks the server which system it runs, once the shell is
     /// up (see [`crate::platform`]).
     probe_platform: bool,
@@ -264,6 +443,8 @@ impl ConnectRequest {
             policy: ConnectionPolicy::default(),
             open_shell: true,
             x11: X11Forwarding::Off,
+            forward_agent: false,
+            auth_challenge_timeout: AUTH_CHALLENGE_TIMEOUT,
             probe_platform: false,
         }
     }
@@ -285,6 +466,20 @@ impl ConnectRequest {
     #[must_use]
     pub fn with_x11(mut self, mode: X11Forwarding) -> Self {
         self.x11 = mode;
+        self
+    }
+
+    /// The same request, opting into SSH agent forwarding for this session (R1).
+    #[must_use]
+    pub fn with_forward_agent(mut self, enabled: bool) -> Self {
+        self.forward_agent = enabled;
+        self
+    }
+
+    /// The same request with a custom timeout for `keyboard-interactive` prompts.
+    #[must_use]
+    pub fn with_auth_challenge_timeout(mut self, timeout: Duration) -> Self {
+        self.auth_challenge_timeout = timeout;
         self
     }
 
@@ -329,6 +524,8 @@ impl ConnectRequest {
 pub enum RemoteEvent {
     /// The server identity is unknown and the user has to decide.
     HostKeyPrompt(HostKeyPrompt),
+    /// The server asked for interactive authentication responses (`keyboard-interactive`).
+    AuthChallenge(AuthChallenge),
     /// Authentication succeeded and the remote shell is running.
     Connected,
     /// Bytes the remote shell produced.
@@ -343,6 +540,11 @@ pub enum RemoteEvent {
     /// A failure here is a status, not a session failure: the shell keeps working
     /// without a forwarded display.
     X11(X11Status),
+    /// What this session's SSH agent forwarding is doing (R1).
+    ///
+    /// A failure here is a status, not a session failure: the shell keeps working
+    /// without agent forwarding.
+    AgentForward(AgentForwardStatus),
     /// The operating system the server runs, as one of [`crate::platform::KNOWN`]'s
     /// identifiers, when the request asked for it and the server said (see
     /// [`ConnectRequest::with_platform_probe`]).
@@ -399,6 +601,8 @@ pub struct RemoteSession {
     commands: UnboundedSender<Command>,
     stop: crate::transport::Cancel,
     decisions: UnboundedSender<TrustAnswer>,
+    /// Delivers answers (or cancellation) to an open `keyboard-interactive` prompt.
+    challenge: Arc<ChallengeSlot>,
     /// Tells the attempt to stop waiting for an answer it will never get.
     cancelled: UnboundedSender<()>,
     events: crate::output::Receiver<RemoteEvent>,
@@ -430,6 +634,7 @@ impl RemoteSession {
         let (events, event_rx) = crate::output::channel();
         let (decisions, decision_rx) = unbounded_channel();
         let (cancelled, cancel_rx) = unbounded_channel();
+        let challenge = Arc::new(ChallengeSlot::new());
         // The file browser of this connection: requests go to the connection thread,
         // answers come back here. Both exist before the connection does, so a file
         // view opened at any point has somewhere to ask and somewhere to listen.
@@ -451,6 +656,8 @@ impl RemoteSession {
         // The X11 side exists before the connection does: the handler has to know it
         // before a server can open the first display channel.
         let (x11_gate, x11_events) = X11Gate::channel(request.x11);
+        let (agent_forward_gate, agent_forward_events) =
+            AgentForwardGate::channel(request.forward_agent, agent::default_kind());
         let size = request.size.clamped();
         // The file browser asks the loop for its channel through the same command
         // channel the terminal uses, so it needs a sender of its own.
@@ -459,6 +666,8 @@ impl RemoteSession {
         let failure_sender = events.clone();
         let stop = crate::transport::Cancel::new();
         let worker_stop = stop.clone();
+        let challenge_worker = Arc::clone(&challenge);
+        let challenge_cancel = stop.clone();
         let target = request.target();
         let worker = thread::Builder::new()
             .name("shellune-ssh".to_owned())
@@ -480,6 +689,8 @@ impl RemoteSession {
                         commands: command_rx,
                         events,
                         decisions: decision_rx,
+                        challenge: challenge_worker,
+                        challenge_cancel,
                         cancelled: cancel_rx,
                         files,
                         transfers,
@@ -487,6 +698,8 @@ impl RemoteSession {
                         gate: forward_gate,
                         x11: x11_gate,
                         x11_events,
+                        agent_forward: agent_forward_gate,
+                        agent_forward_events,
                         open: open_commands,
                     },
                 );
@@ -508,6 +721,7 @@ impl RemoteSession {
             commands,
             stop,
             decisions,
+            challenge,
             cancelled,
             events: event_rx,
             size,
@@ -564,6 +778,17 @@ impl RemoteSession {
             TrustAnswer::Reject
         };
         self.decisions.send(answer).is_ok()
+    }
+
+    /// Answers an open `keyboard-interactive` authentication challenge, or cancels it (`None`).
+    ///
+    /// Responses are kept in memory as [`SecretString`] values and zeroized after handoff.
+    /// Returns `false` when no challenge is waiting or the session is already closed.
+    pub fn answer_auth_challenge(&mut self, responses: Option<Vec<SecretString>>) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.challenge.answer(None, responses)
     }
 
     /// Sends bytes to the remote shell.
@@ -639,6 +864,7 @@ impl RemoteSession {
         }
         self.closed = true;
         self.stop.fire();
+        self.challenge.close();
         let _ = self.commands.send(Command::Close);
         // A form that closes while its identity question is on screen must also end
         // the question: otherwise the attempt keeps waiting for an answer nobody can
@@ -730,6 +956,8 @@ struct Channels {
     commands: UnboundedReceiver<Command>,
     events: crate::output::Sender<RemoteEvent>,
     decisions: UnboundedReceiver<TrustAnswer>,
+    challenge: Arc<ChallengeSlot>,
+    challenge_cancel: crate::transport::Cancel,
     cancelled: UnboundedReceiver<()>,
     files: sftp::Wiring,
     transfers: transfer::Wiring,
@@ -738,6 +966,9 @@ struct Channels {
     /// This session's X11 forwarding, shared with the handler.
     x11: Arc<X11Gate>,
     x11_events: tokio::sync::mpsc::UnboundedReceiver<X11Notice>,
+    /// This session's SSH agent forwarding gate, shared with the handler.
+    agent_forward: Arc<AgentForwardGate>,
+    agent_forward_events: tokio::sync::mpsc::UnboundedReceiver<AgentForwardStatus>,
     open: UnboundedSender<Command>,
 }
 
@@ -745,10 +976,12 @@ struct Channels {
 async fn run(request: ConnectRequest, channels: Channels) {
     let events = channels.events.clone();
     let gate = Arc::clone(&channels.x11);
+    let agent_gate = Arc::clone(&channels.agent_forward);
     let result = connect_and_shell(request, channels).await;
     // Whatever ended the session, no bridge may stay open: closing stops accepting
-    // new display channels before the open ones are dropped.
+    // new display or agent channels before the open ones are dropped.
     gate.close();
+    agent_gate.close();
     if let Err(error) = result {
         let _ = events.send(RemoteEvent::Failed(error));
     }
@@ -762,6 +995,8 @@ async fn connect_and_shell(
         mut commands,
         events,
         decisions,
+        challenge,
+        challenge_cancel,
         cancelled,
         files,
         transfers,
@@ -769,17 +1004,22 @@ async fn connect_and_shell(
         gate,
         x11: x11_gate,
         mut x11_events,
+        agent_forward: agent_forward_gate,
+        mut agent_forward_events,
         open: open_commands,
     } = channels;
     let target = request.target();
     let open_shell = request.open_shell;
     let request_probe = request.probe_platform;
     let x11_mode = request.x11;
+    let forward_agent = request.forward_agent;
+    let challenge_timeout = request.auth_challenge_timeout;
     let material = Material::resolve(request.auth).await?;
 
     let config = Arc::new(client_config(&request.policy));
     let recorded = Arc::new(Mutex::new(None::<ConnectError>));
     let progress = Arc::new(HandshakeProgress::default());
+    let shell_requests = ShellRequestQueue::new();
     let mut carrier_lost = gate.subscribe_lost();
     let handler = ClientHandler {
         host: request.host.clone(),
@@ -792,6 +1032,8 @@ async fn connect_and_shell(
         recorded: Arc::clone(&recorded),
         gate: Arc::clone(&gate),
         x11: Arc::clone(&x11_gate),
+        agent_forward: Arc::clone(&agent_forward_gate),
+        shell_requests: Arc::clone(&shell_requests),
     };
 
     let mut handle = match dial(
@@ -814,9 +1056,60 @@ async fn connect_and_shell(
         }
     };
 
-    authenticate(&mut handle, &request.user, material).await?;
+    let challenge_events = events.clone();
+    let challenge_ctx = ChallengeContext {
+        slot: challenge,
+        host_id: None,
+        emit: Box::new(move |asked| {
+            challenge_events
+                .send(RemoteEvent::AuthChallenge(asked))
+                .is_ok()
+        }),
+        cancel: challenge_cancel,
+        timeout: challenge_timeout,
+    };
+    authenticate(&mut handle, &request.user, material, &challenge_ctx).await?;
+    let handle = Arc::new(handle);
 
     let shell = if open_shell {
+        // Prepare local X11 and SSH agent prerequisites before opening the shell
+        // channel so any local error is reported cleanly without stopping the shell.
+        if !x11_mode.is_enabled() {
+            let _ = events.send(RemoteEvent::X11(X11Status::Off));
+        }
+        let prepared = if x11_mode.is_enabled() {
+            match x11::arm(x11_mode).await {
+                Ok(prepared) => Some(prepared),
+                Err(failure) => {
+                    let _ = events.send(RemoteEvent::X11(X11Status::Failed {
+                        reason: failure.to_string(),
+                        next_step: failure.next_step(),
+                    }));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut agent_ready_to_request = false;
+        if !forward_agent {
+            let _ = events.send(RemoteEvent::AgentForward(AgentForwardStatus::Off));
+        } else {
+            match agent::prepare_forward(agent_forward_gate.kind()).await {
+                Ok(()) => agent_ready_to_request = true,
+                Err(error) => {
+                    agent_forward_gate.fail(
+                        error.to_string(),
+                        format!(
+                            "{} The SSH session itself is not affected.",
+                            error.next_step()
+                        ),
+                    );
+                }
+            }
+        }
+
         let channel =
             handle
                 .channel_open_session()
@@ -824,7 +1117,12 @@ async fn connect_and_shell(
                 .map_err(|error| ConnectError::PtyRejected {
                     reason: error.to_string(),
                 })?;
+        let channel_num = channel.id().number();
+        shell_requests.begin_shell(channel_num);
+        x11_gate.shell_requests(channel_num, prepared.is_some());
+
         let size = request.size.clamped();
+        shell_requests.push(ShellRequest::Pty);
         channel
             .request_pty(
                 true,
@@ -839,33 +1137,9 @@ async fn connect_and_shell(
             .map_err(|error| ConnectError::PtyRejected {
                 reason: error.to_string(),
             })?;
-        // A display server that is not there is reported before the request is sent,
-        // and never as a reason to stop the connection: the shell below is opened
-        // exactly as it would have been.
-        if !x11_mode.is_enabled() {
-            // A session that forwards nothing says so, instead of leaving the reader to
-            // guess whether a display channel was requested.
-            let _ = events.send(RemoteEvent::X11(X11Status::Off));
-        }
-        let prepared = if x11_mode.is_enabled() {
-            // A display server that is not there, an authority file without a cookie and
-            // a display that cannot issue a restricted cookie are all reported before
-            // the request is sent, and never as a reason to stop the connection: the
-            // shell below is opened exactly as it would have been.
-            match x11::arm(x11_mode).await {
-                Ok(prepared) => Some(prepared),
-                Err(failure) => {
-                    let _ = events.send(RemoteEvent::X11(X11Status::Failed {
-                        reason: failure.to_string(),
-                        next_step: failure.next_step(),
-                    }));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let requested = if let Some(prepared) = prepared {
+
+        if let Some(prepared) = prepared {
+            shell_requests.push(ShellRequest::X11);
             let requested = channel
                 .request_x11(
                     true,
@@ -878,7 +1152,6 @@ async fn connect_and_shell(
             match requested {
                 Ok(()) => {
                     x11_gate.announce(&prepared);
-                    true
                 }
                 Err(error) => {
                     let failure = x11::X11Failure::Lost {
@@ -888,15 +1161,21 @@ async fn connect_and_shell(
                         reason: failure.to_string(),
                         next_step: failure.next_step(),
                     }));
-                    false
                 }
             }
-        } else {
-            false
-        };
-        // The answers to the pseudo-terminal, the X11 request and the shell request
-        // arrive in that order, which is how the X11 one is recognised.
-        x11_gate.shell_requests(channel.id().number(), requested);
+        }
+
+        if agent_ready_to_request && agent_forward_gate.arm() {
+            shell_requests.push(ShellRequest::AgentForward);
+            if let Err(error) = channel.agent_forward(true).await {
+                agent_forward_gate.fail(
+                    error.to_string(),
+                    "The SSH session itself is not affected.".to_owned(),
+                );
+            }
+        }
+
+        shell_requests.push(ShellRequest::Shell);
         channel
             .request_shell(true)
             .await
@@ -905,6 +1184,7 @@ async fn connect_and_shell(
             })?;
         Some(channel.split())
     } else {
+        let _ = events.send(RemoteEvent::AgentForward(AgentForwardStatus::Off));
         None
     };
 
@@ -933,6 +1213,7 @@ async fn connect_and_shell(
         let (input, mut input_task) = crate::input::writer(write_half.clone());
         let mut exit_code: Option<u32> = None;
         let mut x11_open = true;
+        let mut agent_open = true;
         loop {
             tokio::select! {
                 biased;
@@ -947,6 +1228,17 @@ async fn connect_and_shell(
                 result = &mut input_task => {
                     let reason = match result { Ok(Err(reason)) => reason, _ => "the SSH input worker stopped".to_owned() };
                     return Err(ConnectError::Disconnected { reason });
+                }
+                status = agent_forward_events.recv(), if agent_open => {
+                    match status {
+                        Some(status) => {
+                            if events.send(RemoteEvent::AgentForward(status)).is_err() {
+                                forwards.shutdown(&handle).await;
+                                return Ok(());
+                            }
+                        }
+                        None => agent_open = false,
+                    }
                 }
                 notice = x11_events.recv(), if x11_open => {
                     match notice {
@@ -1301,34 +1593,51 @@ fn managed_key_error(error: ManagedKeyError) -> ConnectError {
 /// Stands in the path field of a key error for a key that has no file.
 const MANAGED_KEY_LABEL: &str = "<application key>";
 
-/// Tries the one authentication method the attempt chose.
+/// Tries the authentication method(s) chosen for this attempt, including
+/// `keyboard-interactive` and `partial_success` multi-step flows (R1).
 pub(crate) async fn authenticate<H: client::Handler>(
     handle: &mut client::Handle<H>,
     user: &str,
     material: Material,
+    challenge: &ChallengeContext,
 ) -> Result<(), ConnectError> {
     match material {
         Material::Password(password) => {
-            let accepted = handle
+            let result = handle
                 .authenticate_password(user, password.expose())
                 .await
                 .map_err(ConnectError::from)?;
-            if accepted.success() {
-                Ok(())
-            } else {
-                Err(ConnectError::AuthRejected)
+            match result {
+                AuthResult::Success => Ok(()),
+                AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                } => {
+                    let kbd_offered = remaining_methods.contains(&MethodKind::KeyboardInteractive);
+                    let password_still_allowed = remaining_methods.contains(&MethodKind::Password);
+                    if kbd_offered && (partial_success || !password_still_allowed) {
+                        finish_keyboard_interactive(handle, user, challenge).await
+                    } else {
+                        Err(ConnectError::AuthRejected)
+                    }
+                }
             }
         }
         Material::Key(key) => {
             let hash_alg = rsa_hash_alg(handle, &key).await;
-            let accepted = handle
+            let result = handle
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash_alg))
                 .await
                 .map_err(ConnectError::from)?;
-            if accepted.success() {
-                Ok(())
-            } else {
-                Err(ConnectError::AuthRejected)
+            match result {
+                AuthResult::Success => Ok(()),
+                AuthResult::Failure {
+                    remaining_methods,
+                    partial_success: true,
+                } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
+                    finish_keyboard_interactive(handle, user, challenge).await
+                }
+                AuthResult::Failure { .. } => Err(ConnectError::AuthRejected),
             }
         }
         Material::Agent { kind, mut client } => {
@@ -1343,12 +1652,22 @@ pub(crate) async fn authenticate<H: client::Handler>(
             }
             for identity in identities {
                 let public = identity.public_key().into_owned();
+                let hash_alg = rsa_hash_alg_for_public(handle, &public).await;
                 match handle
-                    .authenticate_publickey_with(user, public, None, &mut client)
+                    .authenticate_publickey_with(user, public, hash_alg, &mut client)
                     .await
                 {
-                    Ok(result) if result.success() => return Ok(()),
-                    Ok(_) => {}
+                    Ok(AuthResult::Success) => return Ok(()),
+                    Ok(AuthResult::Failure {
+                        remaining_methods,
+                        partial_success: true,
+                    }) => {
+                        if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                            return finish_keyboard_interactive(handle, user, challenge).await;
+                        }
+                        return Err(ConnectError::AuthRejected);
+                    }
+                    Ok(AuthResult::Failure { .. }) => {}
                     Err(error) => {
                         return Err(ConnectError::AgentSignFailed {
                             agent: kind,
@@ -1364,48 +1683,226 @@ pub(crate) async fn authenticate<H: client::Handler>(
             keys,
             password,
         } => {
+            let mut partial_done = false;
+            let mut last_remaining: Option<MethodSet> = None;
             if let Some(mut client) = agent
                 && let Ok(identities) = client.request_identities().await
             {
                 for identity in identities {
                     let public = identity.public_key().into_owned();
+                    let hash_alg = rsa_hash_alg_for_public(handle, &public).await;
                     if let Ok(result) = handle
-                        .authenticate_publickey_with(user, public, None, &mut client)
+                        .authenticate_publickey_with(user, public, hash_alg, &mut client)
                         .await
-                        && result.success()
                     {
-                        return Ok(());
+                        match result {
+                            AuthResult::Success => return Ok(()),
+                            AuthResult::Failure {
+                                remaining_methods,
+                                partial_success: true,
+                            } => {
+                                partial_done = true;
+                                last_remaining = Some(remaining_methods);
+                                break;
+                            }
+                            AuthResult::Failure {
+                                remaining_methods,
+                                partial_success: false,
+                            } => {
+                                last_remaining = Some(remaining_methods);
+                            }
+                        }
                     }
                 }
             }
-            for key in keys {
-                let hash_alg = rsa_hash_alg(handle, &key).await;
-                let accepted = handle
-                    .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash_alg))
-                    .await
-                    .map_err(ConnectError::from)?;
-                if accepted.success() {
-                    return Ok(());
+            if !partial_done {
+                for key in keys {
+                    let hash_alg = rsa_hash_alg(handle, &key).await;
+                    let result = handle
+                        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash_alg))
+                        .await
+                        .map_err(ConnectError::from)?;
+                    match result {
+                        AuthResult::Success => return Ok(()),
+                        AuthResult::Failure {
+                            remaining_methods,
+                            partial_success: true,
+                        } => {
+                            partial_done = true;
+                            last_remaining = Some(remaining_methods);
+                            break;
+                        }
+                        AuthResult::Failure {
+                            remaining_methods,
+                            partial_success: false,
+                        } => {
+                            last_remaining = Some(remaining_methods);
+                        }
+                    }
                 }
             }
+            let had_password = password.is_some();
             if let Some(password) = password {
-                let accepted = handle
-                    .authenticate_password(user, password.expose())
+                let password_allowed = last_remaining
+                    .as_ref()
+                    .is_none_or(|methods| methods.contains(&MethodKind::Password));
+                if password_allowed {
+                    let result = handle
+                        .authenticate_password(user, password.expose())
+                        .await
+                        .map_err(ConnectError::from)?;
+                    match result {
+                        AuthResult::Success => return Ok(()),
+                        AuthResult::Failure {
+                            remaining_methods,
+                            partial_success,
+                        } => {
+                            if partial_success {
+                                partial_done = true;
+                            }
+                            last_remaining = Some(remaining_methods);
+                        }
+                    }
+                }
+            }
+            if last_remaining.is_none() {
+                let probed = handle
+                    .authenticate_none(user)
                     .await
                     .map_err(ConnectError::from)?;
-                if accepted.success() {
-                    return Ok(());
+                match probed {
+                    AuthResult::Success => return Ok(()),
+                    AuthResult::Failure {
+                        remaining_methods,
+                        partial_success,
+                    } => {
+                        if partial_success {
+                            partial_done = true;
+                        }
+                        last_remaining = Some(remaining_methods);
+                    }
                 }
+            }
+            if let Some(remaining) = last_remaining
+                && remaining.contains(&MethodKind::KeyboardInteractive)
+                && (partial_done || !had_password || !remaining.contains(&MethodKind::Password))
+            {
+                return finish_keyboard_interactive(handle, user, challenge).await;
             }
             Err(ConnectError::AuthRejected)
         }
     }
 }
 
-/// The RSA hash algorithm the server supports, which is None for other key types.
-async fn rsa_hash_alg<H: client::Handler>(
+/// Runs one or more `keyboard-interactive` exchanges (including consecutive `partial_success`
+/// keyboard-interactive steps) until the server accepts, rejects, or the user cancels/times out.
+async fn finish_keyboard_interactive<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    user: &str,
+    challenge: &ChallengeContext,
+) -> Result<(), ConnectError> {
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        if attempts > MAX_CHALLENGE_ROUNDS {
+            return Err(ConnectError::AuthRejected);
+        }
+        match run_keyboard_interactive(handle, user, challenge).await? {
+            AuthResult::Success => return Ok(()),
+            AuthResult::Failure {
+                remaining_methods,
+                partial_success: true,
+            } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => continue,
+            AuthResult::Failure { .. } => return Err(ConnectError::AuthRejected),
+        }
+    }
+}
+
+async fn run_keyboard_interactive<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    user: &str,
+    challenge: &ChallengeContext,
+) -> Result<AuthResult, ConnectError> {
+    let mut reply = handle
+        .authenticate_keyboard_interactive_start(user, None)
+        .await
+        .map_err(ConnectError::from)?;
+    for _ in 0..MAX_CHALLENGE_ROUNDS {
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                return Ok(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                });
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                // RFC 4256 section 3.3: an InfoRequest with zero prompts must still be
+                // answered with zero responses without blocking for user input.
+                if prompts.is_empty() {
+                    reply = handle
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await
+                        .map_err(ConnectError::from)?;
+                    continue;
+                }
+                let prompt_count = prompts.len();
+                let event = AuthChallenge {
+                    name: sanitize_challenge_text(&name, 256),
+                    instructions: sanitize_challenge_text(&instructions, 1024),
+                    prompts: prompts
+                        .into_iter()
+                        .map(|item| AuthChallengePrompt {
+                            prompt: sanitize_challenge_text(&item.prompt, 256),
+                            echo: item.echo,
+                        })
+                        .collect(),
+                };
+                let receiver = challenge.slot.install(challenge.host_id);
+                if !(challenge.emit)(event) {
+                    challenge.slot.clear_if(challenge.host_id);
+                    return Err(ConnectError::AuthChallengeCancelled);
+                }
+                let outcome = tokio::select! {
+                    answer = receiver => match answer {
+                        Ok(Some(responses)) => Ok(responses),
+                        Ok(None) | Err(_) => Err(ConnectError::AuthChallengeCancelled),
+                    },
+                    _ = challenge.cancel.cancelled() => Err(ConnectError::AuthChallengeCancelled),
+                    _ = tokio::time::sleep(challenge.timeout) => Err(ConnectError::AuthChallengeTimedOut),
+                };
+                challenge.slot.clear_if(challenge.host_id);
+                let responses = outcome?;
+                let mut wire_responses = Vec::with_capacity(prompt_count);
+                for index in 0..prompt_count {
+                    let value = responses
+                        .get(index)
+                        .map(|secret| secret.expose().to_owned())
+                        .unwrap_or_default();
+                    wire_responses.push(value);
+                }
+                drop(responses);
+                reply = handle
+                    .authenticate_keyboard_interactive_respond(wire_responses)
+                    .await
+                    .map_err(ConnectError::from)?;
+            }
+        }
+    }
+    Err(ConnectError::AuthRejected)
+}
+
+/// The RSA hash algorithm the server supports for a public key, or `None` for non-RSA keys.
+async fn rsa_hash_alg_for_public<H: client::Handler>(
     handle: &client::Handle<H>,
-    key: &russh::keys::PrivateKey,
+    key: &russh::keys::PublicKey,
 ) -> Option<HashAlg> {
     if !matches!(key.algorithm(), russh::keys::Algorithm::Rsa { .. }) {
         return None;
@@ -1414,6 +1911,14 @@ async fn rsa_hash_alg<H: client::Handler>(
         Ok(Some(Some(hash_alg))) => Some(hash_alg),
         _ => None,
     }
+}
+
+/// The RSA hash algorithm the server supports, which is None for other key types.
+async fn rsa_hash_alg<H: client::Handler>(
+    handle: &client::Handle<H>,
+    key: &russh::keys::PrivateKey,
+) -> Option<HashAlg> {
+    rsa_hash_alg_for_public(handle, key.public_key()).await
 }
 
 /// The client handler: the one place that decides whether a server identity is used.
@@ -1430,6 +1935,10 @@ struct ClientHandler {
     gate: Arc<forwarding::ForwardGate>,
     /// This session's X11 forwarding: inbound display channels are bridged here.
     x11: Arc<X11Gate>,
+    /// This session's SSH agent forwarding gate: disabled sessions reject inbound channels.
+    agent_forward: Arc<AgentForwardGate>,
+    /// Ordered shell channel request queue so X11 and agent replies never collide.
+    shell_requests: Arc<ShellRequestQueue>,
 }
 
 impl ClientHandler {
@@ -1556,24 +2065,47 @@ impl client::Handler for ClientHandler {
         Ok(())
     }
 
+    /// A server opened an `auth-agent@openssh.com` channel.
+    ///
+    /// Always explicitly handled here so russh's default `accept()` is never used:
+    /// sessions without explicit `forward_agent` reject with `AdministrativelyProhibited`.
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.agent_forward.open_inbound(channel, reply).await;
+        Ok(())
+    }
+
     /// The server accepted a channel request; the answers arrive in request order.
     async fn channel_success(
         &mut self,
         channel: russh::ChannelId,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        self.x11.on_channel_reply(channel.number(), true);
+        match self.shell_requests.pop_for(channel.number()) {
+            Some(ShellRequest::AgentForward) => self.agent_forward.on_channel_reply(true),
+            Some(ShellRequest::Pty | ShellRequest::X11 | ShellRequest::Shell) | None => {
+                self.x11.on_channel_reply(channel.number(), true);
+            }
+        }
         Ok(())
     }
 
-    /// The server refused a channel request, which for x11-req is a refusal to
-    /// forward at all.
+    /// The server refused a channel request, routed by FIFO request order.
     async fn channel_failure(
         &mut self,
         channel: russh::ChannelId,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        self.x11.on_channel_reply(channel.number(), false);
+        match self.shell_requests.pop_for(channel.number()) {
+            Some(ShellRequest::AgentForward) => self.agent_forward.on_channel_reply(false),
+            Some(ShellRequest::Pty | ShellRequest::X11 | ShellRequest::Shell) | None => {
+                self.x11.on_channel_reply(channel.number(), false);
+            }
+        }
         Ok(())
     }
 
@@ -1602,6 +2134,8 @@ pub struct ScriptedSession {
     session: Option<RemoteSession>,
     events: crate::output::Sender<RemoteEvent>,
     answers: Arc<Mutex<Vec<TrustAnswer>>>,
+    challenge: Arc<ChallengeSlot>,
+    challenge_answers: Arc<Mutex<Vec<Option<Vec<String>>>>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1614,6 +2148,8 @@ impl ScriptedSession {
         let (decisions, mut decision_rx) = unbounded_channel();
         let (cancelled, cancel_rx) = unbounded_channel();
         let answers = Arc::new(Mutex::new(Vec::new()));
+        let challenge = Arc::new(ChallengeSlot::new());
+        let challenge_answers = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&answers);
         thread::Builder::new()
             .name("shellune-ssh-scripted".to_owned())
@@ -1636,6 +2172,7 @@ impl ScriptedSession {
                 commands,
                 stop: crate::transport::Cancel::new(),
                 decisions,
+                challenge: Arc::clone(&challenge),
                 cancelled,
                 events: event_rx,
                 size: PtySize::default(),
@@ -1654,11 +2191,33 @@ impl ScriptedSession {
             }),
             events,
             answers,
+            challenge,
+            challenge_answers,
         }
     }
 
     /// Reports an event, exactly as the transport would report it.
     pub fn push(&self, event: RemoteEvent) {
+        if matches!(event, RemoteEvent::AuthChallenge(_)) {
+            let receiver = self.challenge.install(None);
+            let recorded = Arc::clone(&self.challenge_answers);
+            thread::Builder::new()
+                .name("shellune-ssh-scripted-challenge".to_owned())
+                .spawn(move || {
+                    if let Ok(answer) = receiver.blocking_recv() {
+                        let plain = answer.map(|secrets| {
+                            secrets
+                                .into_iter()
+                                .map(|secret| secret.expose().to_owned())
+                                .collect()
+                        });
+                        if let Ok(mut answers) = recorded.lock() {
+                            answers.push(plain);
+                        }
+                    }
+                })
+                .expect("scripted challenge recorder thread");
+        }
         let _ = self.events.send(event);
     }
 
@@ -1673,6 +2232,15 @@ impl ScriptedSession {
     #[must_use]
     pub fn answers(&self) -> Vec<TrustAnswer> {
         self.answers
+            .lock()
+            .map(|answers| answers.clone())
+            .unwrap_or_default()
+    }
+
+    /// The `keyboard-interactive` challenge responses the window has given so far.
+    #[must_use]
+    pub fn challenge_answers(&self) -> Vec<Option<Vec<String>>> {
+        self.challenge_answers
             .lock()
             .map(|answers| answers.clone())
             .unwrap_or_default()
@@ -2136,5 +2704,808 @@ mod tests {
 
         session.close();
         let _ = runtime.block_on(server_task);
+    }
+
+    #[test]
+    fn keyboard_interactive_multi_step_partial_success_and_outcomes() {
+        use russh::server;
+
+        struct MfaPeer {
+            stage: u8,
+            channels: Vec<russh::Channel<server::Msg>>,
+        }
+
+        impl server::Handler for MfaPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                password: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                if password == "first-factor" {
+                    let mut methods = MethodSet::empty();
+                    methods.push(MethodKind::KeyboardInteractive);
+                    Ok(server::Auth::Reject {
+                        proceed_with_methods: Some(methods),
+                        partial_success: true,
+                    })
+                } else {
+                    Ok(server::Auth::reject())
+                }
+            }
+
+            async fn auth_keyboard_interactive<'a>(
+                &'a mut self,
+                _user: &str,
+                _submethods: &str,
+                response: Option<server::Response<'a>>,
+            ) -> Result<server::Auth, Self::Error> {
+                match self.stage {
+                    0 => {
+                        // RFC 4256 empty prompt round: client must auto-reply without blocking UI.
+                        self.stage = 1;
+                        Ok(server::Auth::Partial {
+                            name: std::borrow::Cow::Borrowed("Banner"),
+                            instructions: std::borrow::Cow::Borrowed(""),
+                            prompts: std::borrow::Cow::Borrowed(&[]),
+                        })
+                    }
+                    1 => {
+                        assert!(
+                            response.is_some_and(|r| r.count() == 0),
+                            "empty InfoRequest must receive zero responses"
+                        );
+                        self.stage = 2;
+                        Ok(server::Auth::Partial {
+                            name: std::borrow::Cow::Borrowed("Two-Factor Verification"),
+                            instructions: std::borrow::Cow::Borrowed(
+                                "Enter your username tag and 6-digit code.",
+                            ),
+                            prompts: std::borrow::Cow::Owned(vec![
+                                (std::borrow::Cow::Borrowed("Tag: "), true),
+                                (std::borrow::Cow::Borrowed("OTP code: "), false),
+                            ]),
+                        })
+                    }
+                    _ => {
+                        let answers: Vec<String> = response
+                            .map(|r| {
+                                r.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if answers == ["ops", "654321"] {
+                            Ok(server::Auth::Accept)
+                        } else {
+                            Ok(server::Auth::reject())
+                        }
+                    }
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                self.channels.push(channel);
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[31; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            auth_rejection_time: Duration::from_millis(20),
+            auth_rejection_time_initial: Some(Duration::from_millis(20)),
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = runtime.spawn(async move {
+            for _ in 0..4 {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(
+                        config,
+                        socket,
+                        MfaPeer {
+                            stage: 0,
+                            channels: Vec::new(),
+                        },
+                    )
+                    .await
+                    {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+
+        let wait_event = |session: &mut RemoteSession| -> RemoteEvent {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                for event in session.drain() {
+                    match event {
+                        RemoteEvent::AuthChallenge(_)
+                        | RemoteEvent::Connected
+                        | RemoteEvent::Failed(_) => return event,
+                        _ => {}
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for auth event"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 1. Success path: password partial_success -> empty prompt -> 2 prompts -> Connected.
+        let mut ok_session = RemoteSession::connect(ConnectRequest::new(
+            "127.0.0.1",
+            port,
+            "alice",
+            AuthMethod::password("first-factor"),
+            PtySize::default(),
+            known.clone(),
+        ));
+        let RemoteEvent::AuthChallenge(challenge) = wait_event(&mut ok_session) else {
+            panic!("expected AuthChallenge after partial_success");
+        };
+        assert_eq!(challenge.name, "Two-Factor Verification");
+        assert_eq!(challenge.prompts.len(), 2);
+        assert!(challenge.prompts[0].echo);
+        assert!(!challenge.prompts[1].echo);
+        assert!(ok_session.answer_auth_challenge(Some(vec![
+            SecretString::new("ops"),
+            SecretString::new("654321"),
+        ])));
+        assert!(matches!(
+            wait_event(&mut ok_session),
+            RemoteEvent::Connected
+        ));
+        ok_session.close();
+
+        // 2. Wrong response path: server rejects cleanly without leaking the secret answer.
+        let mut bad_session = RemoteSession::connect(ConnectRequest::new(
+            "127.0.0.1",
+            port,
+            "alice",
+            AuthMethod::password("first-factor"),
+            PtySize::default(),
+            known.clone(),
+        ));
+        assert!(matches!(
+            wait_event(&mut bad_session),
+            RemoteEvent::AuthChallenge(_)
+        ));
+        assert!(bad_session.answer_auth_challenge(Some(vec![
+            SecretString::new("ops"),
+            SecretString::new("super-wrong-otp-999"),
+        ])));
+        match wait_event(&mut bad_session) {
+            RemoteEvent::Failed(error) => {
+                assert_eq!(error, ConnectError::AuthRejected);
+                assert!(!error.to_string().contains("super-wrong-otp-999"));
+            }
+            other => panic!("expected AuthRejected, got {other:?}"),
+        }
+        bad_session.close();
+
+        // 3. Cancel path: user cancels prompt -> AuthChallengeCancelled.
+        let mut cancel_session = RemoteSession::connect(ConnectRequest::new(
+            "127.0.0.1",
+            port,
+            "alice",
+            AuthMethod::password("first-factor"),
+            PtySize::default(),
+            known.clone(),
+        ));
+        assert!(matches!(
+            wait_event(&mut cancel_session),
+            RemoteEvent::AuthChallenge(_)
+        ));
+        assert!(cancel_session.answer_auth_challenge(None));
+        assert!(matches!(
+            wait_event(&mut cancel_session),
+            RemoteEvent::Failed(ConnectError::AuthChallengeCancelled)
+        ));
+        cancel_session.close();
+
+        // 4. Timeout path: unanswered prompt expires -> AuthChallengeTimedOut.
+        let mut timeout_session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                port,
+                "alice",
+                AuthMethod::password("first-factor"),
+                PtySize::default(),
+                known,
+            )
+            .with_auth_challenge_timeout(Duration::from_millis(120)),
+        );
+        assert!(matches!(
+            wait_event(&mut timeout_session),
+            RemoteEvent::AuthChallenge(_)
+        ));
+        assert!(matches!(
+            wait_event(&mut timeout_session),
+            RemoteEvent::Failed(ConnectError::AuthChallengeTimedOut)
+        ));
+        timeout_session.close();
+
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_forwarding_policy_rejection_bridging_and_error_handling() {
+        use russh::keys::agent::client::AgentClient;
+        use russh::server;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            ProbeUnsolicited,
+            RefuseAgentReq,
+            AcceptAndReadAgent,
+        }
+
+        struct AgentPeer {
+            mode: Mode,
+            saw_agent_req: Arc<std::sync::atomic::AtomicBool>,
+            probe_result: std::sync::mpsc::Sender<Result<Vec<String>, String>>,
+            channels: Vec<russh::Channel<server::Msg>>,
+        }
+
+        impl server::Handler for AgentPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                self.channels.push(channel);
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+
+            async fn agent_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<bool, Self::Error> {
+                self.saw_agent_req.store(true, Ordering::SeqCst);
+                match self.mode {
+                    Mode::AcceptAndReadAgent => {
+                        session.channel_success(channel)?;
+                        Ok(true)
+                    }
+                    Mode::RefuseAgentReq | Mode::ProbeUnsolicited => {
+                        session.channel_failure(channel)?;
+                        Ok(false)
+                    }
+                }
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                let handle = session.handle();
+                let tx = self.probe_result.clone();
+                let mode = self.mode;
+                tokio::spawn(async move {
+                    match mode {
+                        Mode::ProbeUnsolicited | Mode::AcceptAndReadAgent => {
+                            match handle.channel_open_agent().await {
+                                Ok(agent_channel) => {
+                                    let mut client =
+                                        AgentClient::connect(agent_channel.into_stream());
+                                    match client.request_identities().await {
+                                        Ok(ids) => {
+                                            let fps = ids
+                                                .into_iter()
+                                                .map(|id| {
+                                                    id.public_key()
+                                                        .fingerprint(ssh_key::HashAlg::Sha256)
+                                                        .to_string()
+                                                })
+                                                .collect();
+                                            let _ = tx.send(Ok(fps));
+                                        }
+                                        Err(error) => {
+                                            let _ = tx.send(Err(error.to_string()));
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = tx.send(Err(format!("{error:?}")));
+                                }
+                            }
+                        }
+                        Mode::RefuseAgentReq => {
+                            let _ = tx.send(Ok(Vec::new()));
+                        }
+                    }
+                });
+                Ok(())
+            }
+        }
+
+        let _env_lock = crate::agent::test_agent::env_lock();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let host_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[33; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: host_key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let agent_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[35; 32]));
+        let expected_fp = agent_key
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string();
+        let mock_agent =
+            crate::agent::test_agent::IdentityMockAgent::start(&runtime, agent_key.public_key());
+
+        let start_server = |mode: Mode| {
+            let config = Arc::new(server::Config {
+                keys: vec![host_key.clone()],
+                inactivity_timeout: Some(Duration::from_secs(10)),
+                ..Default::default()
+            });
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let saw_agent_req = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_clone = Arc::clone(&saw_agent_req);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let task = runtime.spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let running = server::run_stream(
+                    config,
+                    socket,
+                    AgentPeer {
+                        mode,
+                        saw_agent_req: saw_clone,
+                        probe_result: tx,
+                        channels: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+                let _ = running.await;
+            });
+            (port, saw_agent_req, rx, task)
+        };
+
+        // Case 1: Disabled (default) — server never sees agent_request AND unsolicited
+        // channel_open_agent is explicitly rejected with AdministrativelyProhibited.
+        {
+            let _sock = crate::agent::test_agent::EnvSockGuard::set(mock_agent.path());
+            let (port, saw_req, rx, task) = start_server(Mode::ProbeUnsolicited);
+            let mut session = RemoteSession::connect(ConnectRequest::new(
+                "127.0.0.1",
+                port,
+                "alice",
+                AuthMethod::password("secret"),
+                PtySize::default(),
+                known.clone(),
+            ));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !session
+                .drain()
+                .iter()
+                .any(|event| matches!(event, RemoteEvent::Connected))
+            {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let probe = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let err = probe.expect_err("disabled session must reject unsolicited agent channel");
+            assert!(
+                err.contains("AdministrativelyProhibited"),
+                "expected AdministrativelyProhibited, got {err}"
+            );
+            assert!(
+                !saw_req.load(Ordering::SeqCst),
+                "disabled session must not send auth-agent-req@openssh.com"
+            );
+            session.close();
+            task.abort();
+        }
+
+        // Case 2: Enabled — server receives agent_request, opens agent channel, and reads
+        // the exact identity from the local agent.
+        {
+            let _sock = crate::agent::test_agent::EnvSockGuard::set(mock_agent.path());
+            let (port, saw_req, rx, task) = start_server(Mode::AcceptAndReadAgent);
+            let mut session = RemoteSession::connect(
+                ConnectRequest::new(
+                    "127.0.0.1",
+                    port,
+                    "alice",
+                    AuthMethod::password("secret"),
+                    PtySize::default(),
+                    known.clone(),
+                )
+                .with_forward_agent(true),
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut saw_connected = false;
+            let mut saw_ready = false;
+            while !(saw_connected && saw_ready) {
+                for event in session.drain() {
+                    match event {
+                        RemoteEvent::Connected => saw_connected = true,
+                        RemoteEvent::AgentForward(AgentForwardStatus::Ready { .. }) => {
+                            saw_ready = true;
+                        }
+                        RemoteEvent::Failed(error) => panic!("unexpected failure: {error}"),
+                        _ => {}
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(saw_req.load(Ordering::SeqCst));
+            let ids = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("server must reach forwarded local agent");
+            assert_eq!(ids, vec![expected_fp.clone()]);
+            session.close();
+            task.abort();
+        }
+
+        // Case 3: Server refuses agent_request — reports AgentForwardStatus::Failed
+        // while keeping the SSH session connected.
+        {
+            let _sock = crate::agent::test_agent::EnvSockGuard::set(mock_agent.path());
+            let (port, saw_req, _rx, task) = start_server(Mode::RefuseAgentReq);
+            let mut session = RemoteSession::connect(
+                ConnectRequest::new(
+                    "127.0.0.1",
+                    port,
+                    "alice",
+                    AuthMethod::password("secret"),
+                    PtySize::default(),
+                    known.clone(),
+                )
+                .with_forward_agent(true),
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut saw_connected = false;
+            let mut saw_failed = false;
+            while !(saw_connected && saw_failed) {
+                for event in session.drain() {
+                    match event {
+                        RemoteEvent::Connected => saw_connected = true,
+                        RemoteEvent::AgentForward(AgentForwardStatus::Failed {
+                            reason, ..
+                        }) => {
+                            assert!(reason.contains("refused"), "{reason}");
+                            saw_failed = true;
+                        }
+                        RemoteEvent::Failed(error) => panic!("session must not crash: {error}"),
+                        _ => {}
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(saw_req.load(Ordering::SeqCst));
+            session.close();
+            task.abort();
+        }
+
+        // Case 4: Local agent unavailable — reports AgentForwardStatus::Failed, does not
+        // send agent_request, and keeps the SSH session connected.
+        {
+            let missing = std::env::temp_dir().join(format!(
+                "shellune-missing-agent-{}.sock",
+                uuid::Uuid::new_v4()
+            ));
+            let _sock = crate::agent::test_agent::EnvSockGuard::set(&missing);
+            let (port, saw_req, _rx, task) = start_server(Mode::RefuseAgentReq);
+            let mut session = RemoteSession::connect(
+                ConnectRequest::new(
+                    "127.0.0.1",
+                    port,
+                    "alice",
+                    AuthMethod::password("secret"),
+                    PtySize::default(),
+                    known,
+                )
+                .with_forward_agent(true),
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut saw_connected = false;
+            let mut saw_failed = false;
+            while !(saw_connected && saw_failed) {
+                for event in session.drain() {
+                    match event {
+                        RemoteEvent::Connected => saw_connected = true,
+                        RemoteEvent::AgentForward(AgentForwardStatus::Failed { .. }) => {
+                            saw_failed = true;
+                        }
+                        RemoteEvent::Failed(error) => panic!("session must not crash: {error}"),
+                        _ => {}
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!saw_req.load(Ordering::SeqCst));
+            session.close();
+            task.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_rsa_auth_negotiates_sha2_in_agent_and_auto_modes() {
+        use russh::server;
+
+        struct RsaSha2OnlyPeer {
+            allowed: ssh_key::PublicKey,
+            channels: Vec<russh::Channel<server::Msg>>,
+        }
+
+        impl server::Handler for RsaSha2OnlyPeer {
+            type Error = russh::Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _: &str,
+                public_key: &ssh_key::PublicKey,
+            ) -> Result<server::Auth, Self::Error> {
+                if public_key == &self.allowed {
+                    Ok(server::Auth::Accept)
+                } else {
+                    Ok(server::Auth::reject())
+                }
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                public_key: &ssh_key::PublicKey,
+            ) -> Result<server::Auth, Self::Error> {
+                if public_key == &self.allowed {
+                    Ok(server::Auth::Accept)
+                } else {
+                    Ok(server::Auth::reject())
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                self.channels.push(channel);
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+        }
+
+        let _env_lock = crate::agent::test_agent::env_lock();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let rsa_key =
+            crate::keys::generate(crate::keys::ManagedKeyKind::Rsa3072).expect("generate RSA key");
+        let Some(agent) = crate::agent::test_agent::InspectingSshAgent::start(&runtime, &rsa_key)
+        else {
+            eprintln!("SKIPPED agent_rsa_auth_negotiates_sha2: ssh-agent binary unavailable");
+            return;
+        };
+        let _sock = crate::agent::test_agent::EnvSockGuard::set(agent.path());
+
+        let host_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[41; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: host_key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let preferred = russh::Preferred {
+            key: std::borrow::Cow::Borrowed(&[
+                russh::keys::Algorithm::Ed25519,
+                russh::keys::Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha512),
+                },
+                russh::keys::Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha256),
+                },
+            ]),
+            ..Default::default()
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            preferred,
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let allowed = rsa_key.public_key().clone();
+        let server_task = runtime.spawn(async move {
+            for _ in 0..2 {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let config = Arc::clone(&config);
+                let allowed = allowed.clone();
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(
+                        config,
+                        socket,
+                        RsaSha2OnlyPeer {
+                            allowed,
+                            channels: Vec::new(),
+                        },
+                    )
+                    .await
+                    {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+
+        for auth in [
+            AuthMethod::agent(AgentKind::UnixSocket),
+            AuthMethod::Auto {
+                agent: Some(AgentKind::UnixSocket),
+                keys: Vec::new(),
+                password: None,
+            },
+        ] {
+            let mut session = RemoteSession::connect(ConnectRequest::new(
+                "127.0.0.1",
+                port,
+                "alice",
+                auth,
+                PtySize::default(),
+                known.clone(),
+            ));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut connected = false;
+                for event in session.drain() {
+                    match event {
+                        RemoteEvent::Connected => connected = true,
+                        RemoteEvent::Failed(error) => {
+                            panic!("RSA SHA-2 agent authentication failed: {error}");
+                        }
+                        _ => {}
+                    }
+                }
+                if connected {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session.close();
+        }
+
+        let flags = agent.sign_flags();
+        assert!(
+            flags.len() >= 2,
+            "expected sign requests for both Agent and Auto modes, got {flags:?}"
+        );
+        assert!(
+            flags.iter().all(|f| (*f & 0x06) != 0),
+            "every RSA agent sign request must negotiate SHA-2 (0x02 or 0x04), got {flags:?}"
+        );
+        server_task.abort();
     }
 }

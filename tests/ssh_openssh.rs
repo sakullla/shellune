@@ -83,14 +83,18 @@ fn wait_for_outcome(session: &mut RemoteSession) -> RemoteEvent {
     loop {
         for event in session.drain() {
             match event {
-                RemoteEvent::HostKeyPrompt(_) | RemoteEvent::Connected | RemoteEvent::Failed(_) => {
+                RemoteEvent::HostKeyPrompt(_)
+                | RemoteEvent::AuthChallenge(_)
+                | RemoteEvent::Connected
+                | RemoteEvent::Failed(_) => {
                     return event;
                 }
-                // A session without X11 forwarding reports no display status; one
-                // that used it has its own test file.
+                // A session without X11 or agent forwarding reports no bridge status;
+                // dedicated tests verify those events explicitly.
                 RemoteEvent::Data(_)
                 | RemoteEvent::Exited { .. }
                 | RemoteEvent::X11(_)
+                | RemoteEvent::AgentForward(_)
                 | RemoteEvent::Platform(_) => {}
             }
         }

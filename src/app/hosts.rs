@@ -780,6 +780,10 @@ pub struct HostDraft {
     /// Off unless chosen here. A single connection may still choose another mode; that
     /// choice belongs to the attempt and does not change this host.
     x11: X11Forwarding,
+    /// Whether new sessions to this host forward the local SSH agent (R1).
+    ///
+    /// Off by default so local keys are never exposed unless explicitly enabled.
+    forward_agent: bool,
     /// What this host says about its own keepalive and timeout (R20).
     ///
     /// The record the form opened with is kept beside the three-state choice, so the
@@ -813,6 +817,7 @@ impl HostDraft {
             proxy: String::new(),
             protocol: TransferProtocol::Sftp,
             x11: X11Forwarding::Off,
+            forward_agent: false,
             connection: HostConnectionDraft::of(None, ConnectionDefaults::default()),
             connection_record: None,
         }
@@ -855,6 +860,7 @@ impl HostDraft {
             proxy: host.proxy_command().unwrap_or_default().to_owned(),
             protocol: host.transfer_protocol(),
             x11: host.x11(),
+            forward_agent: host.forward_agent(),
             connection: HostConnectionDraft::of(host.connection(), ConnectionDefaults::default()),
             connection_record: host.connection(),
         }
@@ -883,6 +889,19 @@ impl HostDraft {
     pub fn set_x11(&mut self, mode: X11Forwarding) -> bool {
         let changed = self.x11 != mode;
         self.x11 = mode;
+        changed
+    }
+
+    /// Whether new sessions to this host forward the local SSH agent (R1).
+    #[must_use]
+    pub fn forward_agent(&self) -> bool {
+        self.forward_agent
+    }
+
+    /// Enables or disables SSH agent forwarding for this host, returning whether it changed.
+    pub fn set_forward_agent(&mut self, forward: bool) -> bool {
+        let changed = self.forward_agent != forward;
+        self.forward_agent = forward;
         changed
     }
 
@@ -1006,6 +1025,7 @@ impl HostDraft {
             || !self.startup.trim().is_empty()
             || self.protocol != TransferProtocol::Sftp
             || self.x11 != X11Forwarding::Off
+            || self.forward_agent
             || self.connection.choice() != ConnectionChoice::Inherit
     }
 
@@ -1325,6 +1345,7 @@ impl HostDraft {
         host.set_proxy_command(Some(self.proxy.clone()));
         host.set_transfer_protocol(self.protocol);
         host.set_x11(self.x11);
+        host.set_forward_agent(self.forward_agent);
     }
 
     /// Writes this host's own keepalive numbers, or clears them when it inherits.

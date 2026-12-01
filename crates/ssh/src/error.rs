@@ -57,6 +57,10 @@ pub enum ConnectError {
     },
     /// The server rejected the credentials that were offered.
     AuthRejected,
+    /// The user cancelled an interactive authentication prompt (`keyboard-interactive`).
+    AuthChallengeCancelled,
+    /// An interactive authentication prompt (`keyboard-interactive`) timed out.
+    AuthChallengeTimedOut,
     /// The private key file could not be read.
     KeyUnreadable {
         /// Path the user selected.
@@ -160,6 +164,12 @@ impl ConnectError {
                 "The server key cannot be compared; connect with a client that supports it."
             }
             Self::AuthRejected => "Check the credentials, or change the authentication method.",
+            Self::AuthChallengeCancelled => {
+                "Connect again and complete the interactive authentication prompt."
+            }
+            Self::AuthChallengeTimedOut => {
+                "Connect again and answer the verification prompt before it expires."
+            }
             Self::KeyUnreadable { .. } => "Choose a key file this account can read.",
             Self::KeyEncrypted { .. } => "Enter the key passphrase to continue.",
             Self::KeyDecryptFailed { .. } => "Enter the correct passphrase for this key.",
@@ -218,7 +228,9 @@ impl ConnectError {
             Self::HostKeyUnsupported { reason } => SessionFailure::ConnectionFailed {
                 reason: reason.clone(),
             },
-            Self::AuthRejected => SessionFailure::AuthenticationFailed,
+            Self::AuthRejected | Self::AuthChallengeCancelled | Self::AuthChallengeTimedOut => {
+                SessionFailure::AuthenticationFailed
+            }
             // The credentials could not be used at all, so the connection never
             // reached the server: saying "the server rejected them" would be wrong.
             Self::KeyUnreadable { reason, .. }
@@ -253,6 +265,8 @@ impl ConnectError {
         matches!(
             self,
             Self::AuthRejected
+                | Self::AuthChallengeCancelled
+                | Self::AuthChallengeTimedOut
                 | Self::KeyUnreadable { .. }
                 | Self::KeyEncrypted { .. }
                 | Self::KeyDecryptFailed { .. }
@@ -296,6 +310,8 @@ impl ConnectError {
             | Self::Unreachable { .. }
             | Self::HostKeyUndecided { .. }
             | Self::HostKeyUnsupported { .. }
+            | Self::AuthChallengeCancelled
+            | Self::AuthChallengeTimedOut
             | Self::PtyRejected { .. }
             | Self::Disconnected { .. } => None,
         }
@@ -333,6 +349,12 @@ impl fmt::Display for ConnectError {
             }
             Self::AuthRejected => {
                 formatter.write_str("the server rejected the offered credentials")
+            }
+            Self::AuthChallengeCancelled => {
+                formatter.write_str("interactive authentication was cancelled")
+            }
+            Self::AuthChallengeTimedOut => {
+                formatter.write_str("interactive authentication timed out")
             }
             Self::KeyUnreadable { path, reason } => {
                 write!(
@@ -672,6 +694,8 @@ mod tests {
     fn no_error_text_carries_a_secret() {
         let errors = [
             ConnectError::AuthRejected,
+            ConnectError::AuthChallengeCancelled,
+            ConnectError::AuthChallengeTimedOut,
             ConnectError::AgentHasNoIdentity {
                 agent: AgentKind::UnixSocket,
             },
@@ -687,5 +711,9 @@ mod tests {
             assert!(!rendered.is_empty());
             assert!(!rendered.contains("hunter2"));
         }
+        assert!(ConnectError::AuthChallengeCancelled.is_retryable());
+        assert!(ConnectError::AuthChallengeCancelled.is_sign_in());
+        assert!(ConnectError::AuthChallengeTimedOut.is_retryable());
+        assert!(ConnectError::AuthChallengeTimedOut.is_sign_in());
     }
 }

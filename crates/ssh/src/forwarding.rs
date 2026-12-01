@@ -30,6 +30,12 @@ use crate::session::Command;
 /// How long a start may wait for the server or the configured target.
 const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// How long a SOCKS client has to complete its handshake before the connection is dropped.
+const SOCKS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum byte length of a null-terminated SOCKS4 user id or SOCKS4a domain field.
+const MAX_SOCKS4_FIELD: usize = 256;
+
 /// What the window asks the connection to do with one rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForwardCommand {
@@ -407,6 +413,7 @@ impl ForwardGate {
 
     fn track(&self, id: ForwardId, handle: JoinHandle<()>) {
         if let Ok(mut inner) = self.inner.lock() {
+            inner.tasks.retain(|(_, existing)| !existing.is_finished());
             inner.tasks.push((id, handle));
         }
     }
@@ -425,6 +432,7 @@ pub(crate) struct ForwardLoop {
     gate: Arc<ForwardGate>,
     open: UnboundedSender<Command>,
     jobs: HashMap<ForwardId, Job>,
+    opens: Vec<JoinHandle<()>>,
 }
 
 struct Job {
@@ -458,15 +466,16 @@ impl ForwardLoop {
             gate,
             open,
             jobs: HashMap::new(),
+            opens: Vec::new(),
         }
     }
 
     /// Applies one command from the window or from a listener task.
     ///
     /// Returns the command when it belongs to the shell instead.
-    pub(crate) async fn accept_command<H: client::Handler>(
+    pub(crate) async fn accept_command<H: client::Handler + 'static>(
         &mut self,
-        handle: &client::Handle<H>,
+        handle: &Arc<client::Handle<H>>,
         command: Command,
     ) -> Option<Command> {
         match command {
@@ -481,16 +490,21 @@ impl ForwardLoop {
                 origin_port,
                 reply,
             } => {
-                let opened = tokio::time::timeout(
-                    OPEN_TIMEOUT,
-                    handle.channel_open_direct_tcpip(host, port, origin_host, origin_port),
-                )
-                .await;
-                let result = match opened {
-                    Ok(result) => result,
-                    Err(_) => Err(russh::Error::ConnectionTimeout),
-                };
-                let _ = reply.send(result);
+                let handle = Arc::clone(handle);
+                self.opens.retain(|task| !task.is_finished());
+                let task = tokio::spawn(async move {
+                    let opened = tokio::time::timeout(
+                        OPEN_TIMEOUT,
+                        handle.channel_open_direct_tcpip(host, port, origin_host, origin_port),
+                    )
+                    .await;
+                    let result = match opened {
+                        Ok(result) => result,
+                        Err(_) => Err(russh::Error::ConnectionTimeout),
+                    };
+                    let _ = reply.send(result);
+                });
+                self.opens.push(task);
                 None
             }
             other => Some(other),
@@ -746,6 +760,9 @@ impl ForwardLoop {
                 failure: ForwardFailure::CarrierLost,
             });
         }
+        for task in self.opens.drain(..) {
+            task.abort();
+        }
         for task in self.gate.take_tasks(None) {
             task.abort();
         }
@@ -962,66 +979,107 @@ async fn accept_loop(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((mut stream, peer)) = accepted else {
+                let Ok((stream, peer)) = accepted else {
                     break;
                 };
-                let (target, socks_version) = if dynamic {
-                    match socks_target(&mut stream).await {
-                        Ok(target) => target,
-                        Err(detail) => {
-                            let _ = events.send(ForwardEvent::AttemptFailed {
-                                id,
-                                generation,
-                                failure: ForwardFailure::Other { detail },
-                            });
-                            continue;
-                        }
-                    }
-                } else if let Some(target) = target.clone() {
-                    (target, 0)
-                } else {
-                    break;
-                };
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let origin = peer.ip().to_string();
-                if open
-                    .send(Command::DirectTcp {
-                        host: target.0.clone(),
-                        port: u32::from(target.1),
-                        origin_host: origin,
-                        origin_port: u32::from(peer.port()),
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
+                if open.is_closed() {
                     break;
                 }
-                let opened = match reply_rx.await {
-                    Ok(opened) => opened,
-                    Err(_) => break,
-                };
-                match opened {
-                    Ok(channel) => {
-                        if dynamic {
-                            let _ = socks_reply(&mut stream, socks_version, true).await;
-                        }
-                        let bridge = tokio::spawn(relay(stream, channel));
-                        if let Ok(mut bridges) = bridges.lock() {
-                            bridges.push(bridge);
-                        }
-                    }
-                    Err(error) => {
-                        if dynamic {
-                            let _ = socks_reply(&mut stream, socks_version, false).await;
-                        }
-                        let _ = events.send(ForwardEvent::AttemptFailed {
-                            id,
-                            generation,
-                            failure: classify_open(&target.0, target.1, &error),
-                        });
-                    }
+                if !dynamic && target.is_none() {
+                    break;
+                }
+                // Spawn each accepted connection immediately so a slow or silent SOCKS
+                // client cannot head-of-line block subsequent clients on the same port.
+                let task = tokio::spawn(handle_accepted_connection(
+                    stream,
+                    peer,
+                    open.clone(),
+                    events.clone(),
+                    id,
+                    generation,
+                    target.clone(),
+                    dynamic,
+                ));
+                if let Ok(mut bridges) = bridges.lock() {
+                    bridges.retain(|handle| !handle.is_finished());
+                    bridges.push(task);
                 }
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_accepted_connection(
+    mut stream: TcpStream,
+    peer: std::net::SocketAddr,
+    open: UnboundedSender<Command>,
+    events: UnboundedSender<ForwardEvent>,
+    id: ForwardId,
+    generation: u64,
+    target: Option<(String, u16)>,
+    dynamic: bool,
+) {
+    let (target, socks_version) = if dynamic {
+        match tokio::time::timeout(SOCKS_HANDSHAKE_TIMEOUT, socks_target(&mut stream)).await {
+            Ok(Ok(target)) => target,
+            Ok(Err(detail)) => {
+                let _ = events.send(ForwardEvent::AttemptFailed {
+                    id,
+                    generation,
+                    failure: ForwardFailure::Other { detail },
+                });
+                return;
+            }
+            Err(_) => {
+                let _ = events.send(ForwardEvent::AttemptFailed {
+                    id,
+                    generation,
+                    failure: ForwardFailure::Other {
+                        detail: "SOCKS handshake timed out".to_owned(),
+                    },
+                });
+                return;
+            }
+        }
+    } else if let Some(target) = target {
+        (target, 0)
+    } else {
+        return;
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let origin = peer.ip().to_string();
+    if open
+        .send(Command::DirectTcp {
+            host: target.0.clone(),
+            port: u32::from(target.1),
+            origin_host: origin,
+            origin_port: u32::from(peer.port()),
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let Ok(opened) = reply_rx.await else {
+        return;
+    };
+    match opened {
+        Ok(channel) => {
+            if dynamic {
+                let _ = socks_reply(&mut stream, socks_version, true).await;
+            }
+            relay(stream, channel).await;
+        }
+        Err(error) => {
+            if dynamic {
+                let _ = socks_reply(&mut stream, socks_version, false).await;
+            }
+            let _ = events.send(ForwardEvent::AttemptFailed {
+                id,
+                generation,
+                failure: classify_open(&target.0, target.1, &error),
+            });
         }
     }
 }
@@ -1135,7 +1193,8 @@ async fn socks4_target(stream: &mut TcpStream) -> Result<(String, u16), String> 
     }
     let port = u16::from_be_bytes([header[1], header[2]]);
     let ip = [header[3], header[4], header[5], header[6]];
-    // User id, discarded.
+    // User id, discarded with a strict length cap so an unclosed field cannot exhaust memory.
+    let mut user_len = 0usize;
     loop {
         let mut byte = [0u8; 1];
         stream
@@ -1144,6 +1203,10 @@ async fn socks4_target(stream: &mut TcpStream) -> Result<(String, u16), String> 
             .map_err(|error| error.to_string())?;
         if byte[0] == 0 {
             break;
+        }
+        user_len += 1;
+        if user_len > MAX_SOCKS4_FIELD {
+            return Err("the SOCKS4 user id is too long".to_owned());
         }
     }
     let host = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
@@ -1156,6 +1219,9 @@ async fn socks4_target(stream: &mut TcpStream) -> Result<(String, u16), String> 
                 .map_err(|error| error.to_string())?;
             if byte[0] == 0 {
                 break;
+            }
+            if name.len() >= MAX_SOCKS4_FIELD {
+                return Err("the SOCKS4a domain is too long".to_owned());
             }
             name.push(byte[0]);
         }
@@ -1270,5 +1336,119 @@ mod tests {
         let text = denied.to_string();
         assert!(text.contains("permission denied"), "{text}");
         assert!(!text.contains("listening"));
+    }
+
+    #[test]
+    fn a_silent_socks_client_does_not_block_a_second_client() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (open_tx, mut open_rx) = unbounded_channel();
+            let (event_tx, _event_rx) = unbounded_channel();
+            let bridges = Arc::new(Mutex::new(Vec::new()));
+            let task = tokio::spawn(accept_loop(
+                listener,
+                stop_rx,
+                open_tx,
+                event_tx,
+                Arc::clone(&bridges),
+                ForwardId::new(),
+                1,
+                None,
+                true,
+            ));
+
+            // First client opens TCP and sends nothing (stalled SOCKS5 handshake).
+            let _silent = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("silent client connects");
+
+            // Second client connects immediately afterwards and sends a valid SOCKS5 request.
+            let mut fast = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("fast client connects");
+            fast.write_all(&[5, 1, 0]).await.expect("greeting");
+            let mut choice = [0u8; 2];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                fast.read_exact(&mut choice),
+            )
+            .await
+            .expect("fast client must not be blocked by the silent client")
+            .expect("method reply");
+            assert_eq!(choice, [5, 0]);
+            fast.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0x00, 0x50])
+                .await
+                .expect("connect request");
+
+            let command = tokio::time::timeout(std::time::Duration::from_secs(2), open_rx.recv())
+                .await
+                .expect("DirectTcp command arrives without waiting on silent client")
+                .expect("command present");
+            match command {
+                Command::DirectTcp {
+                    host,
+                    port: target_port,
+                    reply,
+                    ..
+                } => {
+                    assert_eq!(host, "127.0.0.1");
+                    assert_eq!(target_port, 80);
+                    let _ = reply.send(Err(russh::Error::RequestDenied));
+                }
+                _ => panic!("expected DirectTcp command"),
+            }
+
+            let mut reply = [0u8; 10];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                fast.read_exact(&mut reply),
+            )
+            .await
+            .expect("socks5 reply")
+            .expect("reply bytes");
+            assert_eq!(reply[0], 5);
+            assert_eq!(reply[1], 5);
+
+            let _ = stop_tx.send(true);
+            task.abort();
+            if let Ok(mut guard) = bridges.lock() {
+                for handle in guard.drain(..) {
+                    handle.abort();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn socks4_rejects_unbounded_user_id_or_domain() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let client = tokio::spawn(async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect");
+                let mut payload = vec![4, 1, 0, 80, 127, 0, 0, 1];
+                payload.extend(std::iter::repeat_n(b'a', MAX_SOCKS4_FIELD + 8));
+                payload.push(0);
+                let _ = stream.write_all(&payload).await;
+            });
+            let (mut server, _) = listener.accept().await.expect("accept");
+            let err = socks_target(&mut server)
+                .await
+                .expect_err("oversized SOCKS4 user id must fail");
+            assert!(err.contains("too long"), "{err}");
+            let _ = client.await;
+        });
     }
 }

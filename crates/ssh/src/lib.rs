@@ -57,6 +57,7 @@ pub mod testserver;
 #[cfg(feature = "test-support")]
 pub use session::ScriptedSession;
 
+pub use agent::AgentForwardStatus;
 pub use chain::{ChainEvent, ChainRequest, ChainSession, HopAuth};
 pub use error::{ChainFailure, ConnectError, HopLocation};
 pub use forwarding::{ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec};
@@ -64,7 +65,8 @@ pub use hostkey::{HostKeyPrompt, KnownHostKey, PresentedKey};
 pub use keys::{ManagedKeyError, ManagedKeyKind, ManagedKeyPublic};
 pub use output::OutputReady;
 pub use session::{
-    CONNECT_TIMEOUT, ConnectRequest, PtySize, RemoteEvent, RemoteSession, TERM_VALUE, TrustAnswer,
+    AUTH_CHALLENGE_TIMEOUT, AuthChallenge, AuthChallengePrompt, CONNECT_TIMEOUT, ConnectRequest,
+    PtySize, RemoteEvent, RemoteSession, TERM_VALUE, TrustAnswer,
 };
 pub use sftp::FileLink;
 pub use transfer::{TransferCommand, TransferLink, TransferRequest};

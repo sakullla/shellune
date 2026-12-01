@@ -20,8 +20,9 @@ use shellune_core::{
     HostId, SecretString, X11Forwarding, connection_jump_fault,
 };
 use shellune_ssh::{
-    ChainEvent, ChainFailure, ChainRequest, ChainSession, ConnectError, FileLink, HopAuth,
-    HostKeyPrompt, KnownHostKey, PtySize, RemoteEvent, RemoteSession, TransferLink, X11Status,
+    AgentForwardStatus, AuthChallenge, ChainEvent, ChainFailure, ChainRequest, ChainSession,
+    ConnectError, FileLink, HopAuth, HostKeyPrompt, KnownHostKey, PtySize, RemoteEvent,
+    RemoteSession, TransferLink, X11Status,
 };
 use shellune_storage::{HostKey, HostTrust, TrustEntry, TrustError};
 
@@ -353,6 +354,15 @@ pub enum RemoteStatus {
         /// The mode that was chosen and needs the answer.
         mode: X11Forwarding,
     },
+    /// The server asked for interactive authentication responses (`keyboard-interactive`).
+    ChallengingAuth {
+        /// Which hop issued the challenge, when connecting through a jump chain.
+        host_id: Option<HostId>,
+        /// How that hop is named, when present.
+        label: Option<String>,
+        /// Server-supplied prompts and echo flags.
+        challenge: AuthChallenge,
+    },
     /// The remote shell is live.
     Live,
     /// The attempt ended, with the reason.
@@ -369,13 +379,30 @@ impl RemoteStatus {
         )
     }
 
-    /// Whether the user is being asked about the server identity or a ProxyCommand.
+    /// Whether the user is being asked about the server identity, a ProxyCommand,
+    /// trusted X11 forwarding, or an interactive authentication challenge.
     #[must_use]
     pub fn is_asking(&self) -> bool {
         matches!(
             self,
-            Self::VerifyingHost(_) | Self::ConfirmingProxy { .. } | Self::ConfirmingX11 { .. }
+            Self::VerifyingHost(_)
+                | Self::ConfirmingProxy { .. }
+                | Self::ConfirmingX11 { .. }
+                | Self::ChallengingAuth { .. }
         )
+    }
+
+    /// The open `keyboard-interactive` challenge, when the server is waiting for responses.
+    #[must_use]
+    pub fn auth_challenge(&self) -> Option<(Option<HostId>, Option<&str>, &AuthChallenge)> {
+        match self {
+            Self::ChallengingAuth {
+                host_id,
+                label,
+                challenge,
+            } => Some((*host_id, label.as_deref(), challenge)),
+            _ => None,
+        }
     }
 
     /// The X11 mode waiting for its risk confirmation, when one is.
@@ -1059,6 +1086,15 @@ pub enum LinkEvent {
         /// The expanded command.
         command: String,
     },
+    /// An interactive authentication challenge (`keyboard-interactive`) waiting for answers.
+    AuthChallenge {
+        /// The hop that issued the challenge, when the event names one.
+        host_id: Option<HostId>,
+        /// How that hop is named, when present.
+        label: Option<String>,
+        /// Prompts and echo flags from the server.
+        challenge: AuthChallenge,
+    },
     /// The hop accepted its credentials.
     HopReady(HostId),
     /// The target shell is running.
@@ -1080,6 +1116,15 @@ pub enum LinkEvent {
         host_id: Option<HostId>,
         /// Off, enabling, ready or failed.
         status: X11Status,
+    },
+    /// What SSH agent forwarding of this attempt is doing (R1).
+    ///
+    /// Not a connection outcome: a failed agent bridge leaves the shell working.
+    AgentForward {
+        /// The hop whose session it belongs to, when the event names one.
+        host_id: Option<HostId>,
+        /// Off, enabling, ready or failed.
+        status: AgentForwardStatus,
     },
     /// A chain failed. The display text names the hop.
     FailedChain(ChainFailure),
@@ -1122,8 +1167,17 @@ impl AttemptLink {
                         host_id: None,
                         prompt,
                     },
+                    RemoteEvent::AuthChallenge(challenge) => LinkEvent::AuthChallenge {
+                        host_id: None,
+                        label: None,
+                        challenge,
+                    },
                     RemoteEvent::Connected => LinkEvent::Connected,
                     RemoteEvent::X11(status) => LinkEvent::X11 {
+                        host_id: None,
+                        status,
+                    },
+                    RemoteEvent::AgentForward(status) => LinkEvent::AgentForward {
                         host_id: None,
                         status,
                     },
@@ -1147,9 +1201,20 @@ impl AttemptLink {
                         label: hop.to_string(),
                         command,
                     }),
+                    ChainEvent::AuthChallenge { hop, challenge } => {
+                        Some(LinkEvent::AuthChallenge {
+                            host_id: Some(hop.host_id),
+                            label: Some(hop.to_string()),
+                            challenge,
+                        })
+                    }
                     ChainEvent::HopReady(hop) => Some(LinkEvent::HopReady(hop.host_id)),
                     ChainEvent::Connected { .. } => Some(LinkEvent::Connected),
                     ChainEvent::X11 { hop, status } => Some(LinkEvent::X11 {
+                        host_id: Some(hop.host_id),
+                        status,
+                    }),
+                    ChainEvent::AgentForward { hop, status } => Some(LinkEvent::AgentForward {
                         host_id: Some(hop.host_id),
                         status,
                     }),
@@ -1182,6 +1247,21 @@ impl AttemptLink {
         match self {
             Self::Remote(_) => false,
             Self::Chain(session) => session.confirm_proxy(host_id, allow),
+        }
+    }
+
+    /// Answers or cancels (`None`) an open `keyboard-interactive` authentication challenge.
+    #[must_use]
+    pub fn answer_auth_challenge(
+        &mut self,
+        host_id: Option<HostId>,
+        responses: Option<Vec<SecretString>>,
+    ) -> bool {
+        match self {
+            Self::Remote(session) => session.answer_auth_challenge(responses),
+            Self::Chain(session) => {
+                host_id.is_some_and(|host_id| session.answer_auth_challenge(host_id, responses))
+            }
         }
     }
 

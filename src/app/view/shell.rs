@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use shellune_core::{SessionId, SessionState, SnippetId};
-use shellune_ssh::X11Status;
+use shellune_ssh::{AgentForwardStatus, X11Status};
 
 use super::{ShelluneView, SnippetNote, brand_mark, files_focus_ring, host_avatar, may_reconnect};
 use crate::app::components::{self, Variant};
@@ -542,6 +542,13 @@ impl ShelluneView {
                     .filter(|status| !matches!(status, X11Status::Off))
                     .cloned(),
                 |row, status| row.child(self.x11_chip(&status, metrics)),
+            )
+            .when_some(
+                self.agent_forward
+                    .get(&id)
+                    .filter(|status| !matches!(status, AgentForwardStatus::Off))
+                    .cloned(),
+                |row, status| row.child(self.agent_forward_chip(&status, metrics)),
             )
             .when(unsaved, |row| {
                 row.child(
@@ -1626,6 +1633,7 @@ impl ShelluneView {
             RemoteStatus::VerifyingHost(_) => (1, Some(strings.remote_wait_identity)),
             RemoteStatus::ConfirmingProxy { .. } => (0, Some(strings.remote_proxy_title)),
             RemoteStatus::ConfirmingX11 { .. } => (0, Some(strings.x11_trusted_title)),
+            RemoteStatus::ChallengingAuth { .. } => (2, Some(strings.remote_challenge_waiting)),
             _ => match session_state {
                 Some(SessionState::VerifyingHost) => (1, None),
                 Some(SessionState::Authenticating) => (2, None),

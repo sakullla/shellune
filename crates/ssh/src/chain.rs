@@ -24,17 +24,20 @@ use std::time::Duration;
 use russh::client::{self, Handler};
 use russh::{Channel, ChannelMsg, Disconnect};
 use shellune_core::{
-    AuthMethod, ConnectionPolicy, HostConfig, HostId, X11Forwarding, connection_jump_fault,
+    AuthMethod, ConnectionPolicy, HostConfig, HostId, SecretString, X11Forwarding,
+    connection_jump_fault,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
+use crate::agent::{self, AgentForwardGate, AgentForwardStatus};
 use crate::error::{ChainFailure, ConnectError, HopLocation};
 use crate::forwarding::{self, ForwardLink};
 use crate::hostkey::{HostKeyPrompt, KnownHostKey, PresentedKey};
 use crate::session::{
-    Command, DialFailure, HandshakeProgress, HandshakeStage, Material, PtySize, TERM_VALUE,
-    authenticate, client_config, disconnect_detail, finish_dial, open_exec_channel,
+    AUTH_CHALLENGE_TIMEOUT, AuthChallenge, ChallengeContext, ChallengeSlot, Command, DialFailure,
+    HandshakeProgress, HandshakeStage, Material, PtySize, ShellRequest, ShellRequestQueue,
+    TERM_VALUE, authenticate, client_config, disconnect_detail, finish_dial, open_exec_channel,
     open_sftp_channel,
 };
 use crate::sftp::{self, ChannelFailure, FileLink};
@@ -96,6 +99,13 @@ pub enum ChainEvent {
         /// The command with tokens expanded. This is what would be executed.
         command: String,
     },
+    /// This hop asked for interactive authentication responses (`keyboard-interactive`).
+    AuthChallenge {
+        /// The hop that issued the challenge.
+        hop: HopLocation,
+        /// The prompts to present to the user.
+        challenge: AuthChallenge,
+    },
     /// This hop accepted the credentials. It is not the target shell yet.
     HopReady(HopLocation),
     /// The target shell is running on this hop.
@@ -119,6 +129,16 @@ pub enum ChainEvent {
         hop: HopLocation,
         /// Off, enabling, ready or failed.
         status: X11Status,
+    },
+    /// What the target's SSH agent forwarding is doing (R1).
+    ///
+    /// A failure here is not a session failure: the terminal keeps working without
+    /// agent forwarding.
+    AgentForward {
+        /// The target hop whose session it belongs to.
+        hop: HopLocation,
+        /// Off, enabling, ready or failed.
+        status: AgentForwardStatus,
     },
     /// The operating system the target said it runs, when the request asked (see
     /// [`ChainRequest::with_platform_probe`]).
@@ -147,6 +167,12 @@ pub struct ChainRequest {
     open_shell: bool,
     /// How this attempt forwards X11, chosen for this connection (R11).
     x11: X11Forwarding,
+    /// Whether the target hop explicitly requests SSH agent forwarding (R1).
+    ///
+    /// Intermediate jump hops never forward the local SSH agent.
+    forward_agent: bool,
+    /// Timeout for answering one `keyboard-interactive` prompt on any hop.
+    auth_challenge_timeout: Duration,
     /// Whether the target is asked which system it runs once its shell is up.
     probe_platform: bool,
 }
@@ -163,6 +189,8 @@ impl ChainRequest {
             policy: ConnectionPolicy::default(),
             open_shell: true,
             x11: X11Forwarding::Off,
+            forward_agent: false,
+            auth_challenge_timeout: AUTH_CHALLENGE_TIMEOUT,
             probe_platform: false,
         }
     }
@@ -184,6 +212,20 @@ impl ChainRequest {
     #[must_use]
     pub fn with_x11(mut self, mode: X11Forwarding) -> Self {
         self.x11 = mode;
+        self
+    }
+
+    /// The same chain, opting into SSH agent forwarding on the target hop only (R1).
+    #[must_use]
+    pub fn with_forward_agent(mut self, enabled: bool) -> Self {
+        self.forward_agent = enabled;
+        self
+    }
+
+    /// The same chain with a custom timeout for `keyboard-interactive` prompts.
+    #[must_use]
+    pub fn with_auth_challenge_timeout(mut self, timeout: Duration) -> Self {
+        self.auth_challenge_timeout = timeout;
         self
     }
 
@@ -225,6 +267,7 @@ pub struct ChainSession {
     events: crate::output::Receiver<ChainEvent>,
     trust: Arc<AnswerSlot>,
     proxy: Arc<AnswerSlot>,
+    challenge: Arc<ChallengeSlot>,
     cancel: Cancel,
     size: PtySize,
     closed: bool,
@@ -254,6 +297,7 @@ impl ChainSession {
         let cancel = Cancel::new();
         let trust = Arc::new(AnswerSlot::new());
         let proxy = Arc::new(AnswerSlot::new());
+        let challenge = Arc::new(ChallengeSlot::new());
         let (file_requests, file_request_rx) = unbounded_channel();
         let (file_responses, file_response_rx) = unbounded_channel();
         let files = sftp::Wiring {
@@ -271,6 +315,9 @@ impl ChainSession {
         // to know it before the connection is made, because the server may open its
         // first `x11` channel the moment the request is accepted.
         let (x11_gate, x11_events) = X11Gate::channel(request.x11);
+        let (agent_forward_gate, agent_forward_events) =
+            AgentForwardGate::channel(request.forward_agent, agent::default_kind());
+        let shell_requests = ShellRequestQueue::new();
         let size = request.size.clamped();
         let open_commands = commands.clone();
         let failure_sender = events_tx.clone();
@@ -278,13 +325,17 @@ impl ChainSession {
             events: events_tx,
             trust: Arc::clone(&trust),
             proxy: Arc::clone(&proxy),
+            challenge: Arc::clone(&challenge),
             cancel: cancel.clone(),
             open_commands,
             size,
             policy: request.policy,
             open_shell: request.open_shell,
             probe_platform: request.probe_platform,
+            auth_challenge_timeout: request.auth_challenge_timeout,
             x11: x11_gate,
+            agent_forward: agent_forward_gate,
+            shell_requests,
         };
 
         let worker_cancel = cancel.clone();
@@ -318,6 +369,7 @@ impl ChainSession {
                     forward_events,
                     forward_gate,
                     x11_events,
+                    agent_forward_events,
                 );
                     tokio::pin!(running);
                     tokio::select! {
@@ -338,6 +390,7 @@ impl ChainSession {
             events: events_rx,
             trust,
             proxy,
+            challenge,
             cancel,
             size,
             closed: false,
@@ -388,6 +441,19 @@ impl ChainSession {
             return false;
         }
         self.proxy.answer(host_id, allow)
+    }
+
+    /// Answers or cancels (`None`) an open `keyboard-interactive` prompt for one hop.
+    #[must_use]
+    pub fn answer_auth_challenge(
+        &mut self,
+        host_id: HostId,
+        responses: Option<Vec<SecretString>>,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.challenge.answer(Some(host_id), responses)
     }
 
     /// Sends bytes to the target shell.
@@ -472,6 +538,7 @@ impl ChainSession {
         self.cancel.fire();
         self.trust.close();
         self.proxy.close();
+        self.challenge.close();
         let _ = self.commands.send(Command::Close);
         // The worker answers the close by ending: its own one-second grace for an
         // orderly disconnect bounds a healthy answer, so a worker that outlives
@@ -643,6 +710,11 @@ struct HopHandler {
     /// Where this hop's `x11` channels are bridged. A hop in front of the target gets
     /// a gate that refuses them.
     x11: Arc<X11Gate>,
+    /// Where this hop's `auth-agent@openssh.com` channels are bridged. Every intermediate
+    /// jump hop and every disabled target gets a rejecting gate.
+    agent_forward: Arc<AgentForwardGate>,
+    /// Ordered shell channel request queue so X11 and agent replies never collide.
+    shell_requests: Arc<ShellRequestQueue>,
 }
 
 impl HopHandler {
@@ -727,25 +799,49 @@ impl Handler for HopHandler {
         Ok(())
     }
 
+    /// A server opened an `auth-agent@openssh.com` channel.
+    ///
+    /// Explicitly overridden so russh's default `accept()` is never used. Every
+    /// intermediate jump hop and every target without explicit `forward_agent`
+    /// rejects the channel with `AdministrativelyProhibited`.
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.agent_forward.open_inbound(channel, reply).await;
+        Ok(())
+    }
+
     /// The server accepted a channel request. The order of the answers is the order of
-    /// the requests, which is how the answer to `x11-req` is recognised.
+    /// the requests, routed by [`ShellRequestQueue`].
     async fn channel_success(
         &mut self,
         channel: russh::ChannelId,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        self.x11.on_channel_reply(channel.number(), true);
+        match self.shell_requests.pop_for(channel.number()) {
+            Some(ShellRequest::AgentForward) => self.agent_forward.on_channel_reply(true),
+            Some(ShellRequest::Pty | ShellRequest::X11 | ShellRequest::Shell) | None => {
+                self.x11.on_channel_reply(channel.number(), true);
+            }
+        }
         Ok(())
     }
 
-    /// The server refused a channel request, which for `x11-req` is a refusal to
-    /// forward at all.
+    /// The server refused a channel request, routed by [`ShellRequestQueue`].
     async fn channel_failure(
         &mut self,
         channel: russh::ChannelId,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        self.x11.on_channel_reply(channel.number(), false);
+        match self.shell_requests.pop_for(channel.number()) {
+            Some(ShellRequest::AgentForward) => self.agent_forward.on_channel_reply(false),
+            Some(ShellRequest::Pty | ShellRequest::X11 | ShellRequest::Shell) | None => {
+                self.x11.on_channel_reply(channel.number(), false);
+            }
+        }
         Ok(())
     }
 
@@ -811,6 +907,7 @@ struct Attempt {
     events: crate::output::Sender<ChainEvent>,
     trust: Arc<AnswerSlot>,
     proxy: Arc<AnswerSlot>,
+    challenge: Arc<ChallengeSlot>,
     cancel: Cancel,
     open_commands: UnboundedSender<Command>,
     size: PtySize,
@@ -819,8 +916,14 @@ struct Attempt {
     open_shell: bool,
     /// Whether the target is asked which system it runs.
     probe_platform: bool,
+    /// Timeout for one `keyboard-interactive` prompt.
+    auth_challenge_timeout: Duration,
     /// The target's X11 forwarding, shared with its handler.
     x11: Arc<X11Gate>,
+    /// The target's SSH agent forwarding gate, shared with its handler.
+    agent_forward: Arc<AgentForwardGate>,
+    /// Ordered shell channel request queue for the target hop.
+    shell_requests: Arc<ShellRequestQueue>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -833,6 +936,7 @@ async fn run_chain(
     forwards: tokio::sync::mpsc::UnboundedSender<forwarding::ForwardEvent>,
     gate: Arc<forwarding::ForwardGate>,
     x11_events: UnboundedReceiver<X11Notice>,
+    agent_forward_events: UnboundedReceiver<AgentForwardStatus>,
 ) {
     let result = connect_chain(
         request,
@@ -843,11 +947,13 @@ async fn run_chain(
         forwards,
         gate,
         x11_events,
+        agent_forward_events,
     )
     .await;
     // Whatever ended the attempt, no bridge may stay open once it is over: closing
-    // stops accepting new `x11` channels before the open ones are dropped.
+    // stops accepting new `x11` or agent channels before the open ones are dropped.
     attempt.x11.close();
+    attempt.agent_forward.close();
     if let Err(error) = result {
         let _ = attempt.events.send(ChainEvent::Failed(error));
     }
@@ -863,6 +969,7 @@ async fn connect_chain(
     forwards: tokio::sync::mpsc::UnboundedSender<forwarding::ForwardEvent>,
     gate: Arc<forwarding::ForwardGate>,
     mut x11_events: UnboundedReceiver<X11Notice>,
+    mut agent_forward_events: UnboundedReceiver<AgentForwardStatus>,
 ) -> Result<(), ChainFailure> {
     let cancel = &attempt.cancel;
     let planned = plan_chain(&request.hosts, request.target, request.auth)?;
@@ -876,28 +983,51 @@ async fn connect_chain(
                 hop: Some(Box::new(current)),
             });
         }
-        let hop_gate = if index + 1 == count {
+        let is_target = index + 1 == count;
+        let hop_gate = if is_target {
             Arc::clone(&gate)
         } else {
             forwarding::ForwardGate::reject_all()
         };
-        let hop_x11 = if index + 1 == count {
+        let hop_x11 = if is_target {
             Arc::clone(&attempt.x11)
         } else {
             X11Gate::rejecting()
         };
-        let opened =
-            match open_hop(hop, index > 0, live.last_mut(), attempt, hop_gate, hop_x11).await {
-                Ok(opened) => opened,
-                Err(error) => {
-                    cleanup(&mut live).await;
-                    return Err(error);
-                }
-            };
-        live.push(opened);
-        if index + 1 == count {
+        // Security boundary (R1): intermediate jump hops ALWAYS receive a rejecting
+        // agent gate even when the final target has forward_agent enabled.
+        let hop_agent_forward = if is_target {
+            Arc::clone(&attempt.agent_forward)
+        } else {
+            AgentForwardGate::rejecting()
+        };
+        let hop_shell_requests = if is_target {
+            Arc::clone(&attempt.shell_requests)
+        } else {
+            ShellRequestQueue::new()
+        };
+        let opened = match open_hop(
+            hop,
+            index > 0,
+            live.last_mut(),
+            attempt,
+            hop_gate,
+            hop_x11,
+            hop_agent_forward,
+            hop_shell_requests,
+        )
+        .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                cleanup(&mut live).await;
+                return Err(error);
+            }
+        };
+        if is_target {
             let result = drive_shell(
                 &mut live,
+                opened,
                 commands,
                 attempt,
                 files,
@@ -905,11 +1035,13 @@ async fn connect_chain(
                 forwards,
                 gate,
                 &mut x11_events,
+                &mut agent_forward_events,
             )
             .await;
             cleanup(&mut live).await;
             return result;
         }
+        live.push(opened);
     }
     cleanup(&mut live).await;
     Err(ChainFailure::NotDialed {
@@ -1035,6 +1167,7 @@ fn locate(host: &HostConfig, index: usize) -> HopLocation {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_hop(
     hop: PlannedHop,
     has_previous: bool,
@@ -1042,6 +1175,8 @@ async fn open_hop(
     attempt: &Attempt,
     gate: Arc<forwarding::ForwardGate>,
     x11: Arc<X11Gate>,
+    agent_forward: Arc<AgentForwardGate>,
+    shell_requests: Arc<ShellRequestQueue>,
 ) -> Result<LiveHop, ChainFailure> {
     let events = &attempt.events;
     let trust = &attempt.trust;
@@ -1103,6 +1238,8 @@ async fn open_hop(
         recorded: Arc::clone(&recorded),
         gate,
         x11,
+        agent_forward,
+        shell_requests,
     };
     // The same mapping a direct session uses, so a hop and a direct connection cannot
     // probe differently (R20).
@@ -1152,7 +1289,23 @@ async fn open_hop(
             hop: Some(Box::new(location)),
         });
     }
-    if let Err(error) = authenticate(&mut handle, &location.user, material).await {
+    let challenge_events = events.clone();
+    let challenge_hop = location.clone();
+    let challenge_ctx = ChallengeContext {
+        slot: Arc::clone(&attempt.challenge),
+        host_id: Some(location.host_id),
+        emit: Box::new(move |challenge| {
+            challenge_events
+                .send(ChainEvent::AuthChallenge {
+                    hop: challenge_hop.clone(),
+                    challenge,
+                })
+                .is_ok()
+        }),
+        cancel: cancel.clone(),
+        timeout: attempt.auth_challenge_timeout,
+    };
+    if let Err(error) = authenticate(&mut handle, &location.user, material, &challenge_ctx).await {
         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
         drop_ingress(opened.proxy, opened.bridge).await;
         if cancel.is_cancelled() {
@@ -1364,7 +1517,8 @@ fn take_recorded(recorded: &Mutex<Option<ConnectError>>) -> Option<ConnectError>
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_shell(
-    live: &mut [LiveHop],
+    jumps: &mut [LiveHop],
+    target: LiveHop,
     commands: &mut UnboundedReceiver<Command>,
     attempt: &Attempt,
     files: sftp::Wiring,
@@ -1372,20 +1526,69 @@ async fn drive_shell(
     forward_events: tokio::sync::mpsc::UnboundedSender<forwarding::ForwardEvent>,
     gate: Arc<forwarding::ForwardGate>,
     x11_events: &mut UnboundedReceiver<X11Notice>,
+    agent_forward_events: &mut UnboundedReceiver<AgentForwardStatus>,
+) -> Result<(), ChainFailure> {
+    let LiveHop {
+        location,
+        handle,
+        proxy,
+        bridge,
+        lost,
+        ..
+    } = target;
+    let handle = Arc::new(handle);
+    let result = drive_shell_inner(
+        jumps,
+        location,
+        &handle,
+        lost,
+        commands,
+        attempt,
+        files,
+        transfers,
+        forward_events,
+        gate,
+        x11_events,
+        agent_forward_events,
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.disconnect(Disconnect::ByApplication, "", ""),
+    )
+    .await;
+    drop_ingress(proxy, bridge).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_shell_inner(
+    jumps: &mut [LiveHop],
+    location: HopLocation,
+    handle: &Arc<client::Handle<HopHandler>>,
+    mut carrier_lost: watch::Receiver<Option<String>>,
+    commands: &mut UnboundedReceiver<Command>,
+    attempt: &Attempt,
+    files: sftp::Wiring,
+    transfers: transfer::Wiring,
+    forward_events: tokio::sync::mpsc::UnboundedSender<forwarding::ForwardEvent>,
+    gate: Arc<forwarding::ForwardGate>,
+    x11_events: &mut UnboundedReceiver<X11Notice>,
+    agent_forward_events: &mut UnboundedReceiver<AgentForwardStatus>,
 ) -> Result<(), ChainFailure> {
     let events = &attempt.events;
     let cancel = &attempt.cancel;
     let size = attempt.size;
     let open_commands = attempt.open_commands.clone();
-    let last = live.len() - 1;
-    let (jumps, target_slot) = live.split_at_mut(last);
-    let target = &mut target_slot[0];
-    let location = target.location.clone();
-    let handle = &mut target.handle;
-    let mut carrier_lost = target.lost.clone();
     let mut forwards = forwarding::ForwardLoop::new(forward_events, gate, open_commands.clone());
     let report_x11 = |status: X11Status| {
         let _ = events.send(ChainEvent::X11 {
+            hop: location.clone(),
+            status,
+        });
+    };
+    let report_agent = |status: AgentForwardStatus| {
+        let _ = events.send(ChainEvent::AgentForward {
             hop: location.clone(),
             status,
         });
@@ -1417,6 +1620,23 @@ async fn drive_shell(
         } else {
             None
         };
+        let mut agent_ready_to_request = false;
+        if !attempt.agent_forward.enabled() {
+            report_agent(AgentForwardStatus::Off);
+        } else {
+            match agent::prepare_forward(attempt.agent_forward.kind()).await {
+                Ok(()) => agent_ready_to_request = true,
+                Err(error) => {
+                    attempt.agent_forward.fail(
+                        error.to_string(),
+                        format!(
+                            "{} The SSH session itself is not affected.",
+                            error.next_step()
+                        ),
+                    );
+                }
+            }
+        }
         let channel = handle
             .channel_open_session()
             .await
@@ -1426,7 +1646,11 @@ async fn drive_shell(
                     reason: error.to_string(),
                 }),
             })?;
+        let channel_num = channel.id().number();
+        attempt.shell_requests.begin_shell(channel_num);
+        attempt.x11.shell_requests(channel_num, prepared.is_some());
         let size = size.clamped();
+        attempt.shell_requests.push(ShellRequest::Pty);
         channel
             .request_pty(
                 true,
@@ -1447,7 +1671,8 @@ async fn drive_shell(
         // The request has to precede the shell: a server sets `DISPLAY` and writes the
         // authority file while it prepares the session's environment, which happens
         // before the shell starts.
-        let requested = if let Some(prepared) = prepared {
+        if let Some(prepared) = prepared {
+            attempt.shell_requests.push(ShellRequest::X11);
             let requested = channel
                 .request_x11(
                     true,
@@ -1460,7 +1685,6 @@ async fn drive_shell(
             match requested {
                 Ok(()) => {
                     attempt.x11.announce(&prepared);
-                    true
                 }
                 Err(error) => {
                     let failure = x11::X11Failure::Lost {
@@ -1470,15 +1694,19 @@ async fn drive_shell(
                         reason: failure.to_string(),
                         next_step: failure.next_step(),
                     });
-                    false
                 }
             }
-        } else {
-            false
-        };
-        // The channel's answers are counted from here: the pseudo-terminal's, the X11
-        // request's when one was sent, and then the shell's.
-        attempt.x11.shell_requests(channel.id().number(), requested);
+        }
+        if agent_ready_to_request && attempt.agent_forward.arm() {
+            attempt.shell_requests.push(ShellRequest::AgentForward);
+            if let Err(error) = channel.agent_forward(true).await {
+                attempt.agent_forward.fail(
+                    error.to_string(),
+                    "The SSH session itself is not affected.".to_owned(),
+                );
+            }
+        }
+        attempt.shell_requests.push(ShellRequest::Shell);
         channel
             .request_shell(true)
             .await
@@ -1490,6 +1718,7 @@ async fn drive_shell(
             })?;
         Some(channel.split())
     } else {
+        report_agent(AgentForwardStatus::Off);
         None
     };
     if events
@@ -1521,6 +1750,7 @@ async fn drive_shell(
         let (input, mut input_task) = crate::input::writer(write_half.clone());
         let mut exit_code: Option<u32> = None;
         let mut x11_open = true;
+        let mut agent_open = true;
         loop {
             tokio::select! {
                 biased;
@@ -1548,6 +1778,17 @@ async fn drive_shell(
                 result = &mut input_task => {
                     let reason = match result { Ok(Err(reason)) => reason, _ => "the SSH input worker stopped".to_owned() };
                     return Err(ChainFailure::Hop { hop: Box::new(location.clone()), error: Box::new(ConnectError::Disconnected { reason }) });
+                }
+                status = agent_forward_events.recv(), if agent_open => {
+                    match status {
+                        Some(status) => {
+                            let _ = events.send(ChainEvent::AgentForward {
+                                hop: location.clone(),
+                                status,
+                            });
+                        }
+                        None => agent_open = false,
+                    }
                 }
                 notice = x11_events.recv(), if x11_open => {
                     match notice {
@@ -2170,5 +2411,508 @@ mod tests {
 
         session.close();
         let _ = runtime.block_on(server_task);
+    }
+
+    #[test]
+    fn chain_keyboard_interactive_challenge_targets_only_asking_hop() {
+        use russh::server;
+
+        struct KbdOnlyPeer {
+            asked: bool,
+            channels: Vec<russh::Channel<server::Msg>>,
+        }
+
+        impl server::Handler for KbdOnlyPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                let mut methods = russh::MethodSet::empty();
+                methods.push(russh::MethodKind::KeyboardInteractive);
+                Ok(server::Auth::Reject {
+                    proceed_with_methods: Some(methods),
+                    partial_success: false,
+                })
+            }
+
+            async fn auth_keyboard_interactive<'a>(
+                &'a mut self,
+                _: &str,
+                _: &str,
+                response: Option<server::Response<'a>>,
+            ) -> Result<server::Auth, Self::Error> {
+                if !self.asked {
+                    self.asked = true;
+                    return Ok(server::Auth::Partial {
+                        name: std::borrow::Cow::Borrowed("Chain MFA"),
+                        instructions: std::borrow::Cow::Borrowed("Enter token."),
+                        prompts: std::borrow::Cow::Owned(vec![(
+                            std::borrow::Cow::Borrowed("Token: "),
+                            false,
+                        )]),
+                    });
+                }
+                let answers: Vec<String> = response
+                    .map(|r| {
+                        r.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if answers == ["998877"] {
+                    Ok(server::Auth::Accept)
+                } else {
+                    Ok(server::Auth::reject())
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                self.channels.push(channel);
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[47; 32]));
+        let known = KnownHostKey::Trusted {
+            fingerprint: key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            auth_rejection_time: Duration::from_millis(20),
+            auth_rejection_time_initial: Some(Duration::from_millis(20)),
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = runtime.spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let running = server::run_stream(
+                config,
+                socket,
+                KbdOnlyPeer {
+                    asked: false,
+                    channels: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = running.await;
+        });
+
+        let target = host("target", "127.0.0.1", port);
+        let request = ChainRequest::new(
+            vec![target.clone()],
+            target.id(),
+            vec![HopAuth::new(
+                target.id(),
+                AuthMethod::password("ignored-by-kbd-only-server"),
+                known,
+            )],
+            PtySize::default(),
+        );
+        let mut session = ChainSession::connect(request);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let asked_hop = loop {
+            let mut found = None;
+            for event in session.drain() {
+                match event {
+                    ChainEvent::AuthChallenge { hop, challenge } => {
+                        assert_eq!(challenge.prompts.len(), 1);
+                        assert!(!challenge.prompts[0].echo);
+                        found = Some(hop.host_id);
+                    }
+                    ChainEvent::Failed(failure) => panic!("unexpected chain failure: {failure}"),
+                    _ => {}
+                }
+            }
+            if let Some(hop_id) = found {
+                break hop_id;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(asked_hop, target.id());
+        // Answering with a different HostId must be rejected and leave the question open.
+        assert!(!session.answer_auth_challenge(HostId::new(), Some(vec![SecretString::new("0")])));
+        assert!(
+            session.answer_auth_challenge(target.id(), Some(vec![SecretString::new("998877")]))
+        );
+
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    ChainEvent::Connected { .. } => connected = true,
+                    ChainEvent::Failed(failure) => panic!("chain failed after answer: {failure}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        session.close();
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chain_agent_forwarding_bridges_target_only_and_rejects_intermediate_jump_hop() {
+        use russh::keys::agent::client::AgentClient;
+        use russh::server;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BastionPeer {
+            saw_agent_req: Arc<AtomicBool>,
+            unsolicited_result: std::sync::mpsc::Sender<Result<(), String>>,
+        }
+
+        impl server::Handler for BastionPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn agent_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<bool, Self::Error> {
+                self.saw_agent_req.store(true, Ordering::SeqCst);
+                session.channel_success(channel)?;
+                Ok(true)
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                host_to_connect: &str,
+                port_to_connect: u32,
+                _originator_address: &str,
+                _originator_port: u32,
+                reply: server::ChannelOpenHandle,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let Ok(mut upstream) =
+                    tokio::net::TcpStream::connect((host_to_connect, port_to_connect as u16)).await
+                else {
+                    reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                    return Ok(());
+                };
+                reply.accept().await;
+                let mut stream = channel.into_stream();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+
+                // Simulate a compromised intermediate bastion attempting an unsolicited
+                // agent-forward channel open while proxying to the target.
+                let handle = session.handle();
+                let tx = self.unsolicited_result.clone();
+                tokio::spawn(async move {
+                    match handle.channel_open_agent().await {
+                        Ok(_) => {
+                            let _ = tx.send(Ok(()));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(format!("{error:?}")));
+                        }
+                    }
+                });
+                Ok(())
+            }
+        }
+
+        struct TargetPeer {
+            saw_agent_req: Arc<AtomicBool>,
+            agent_identities: std::sync::mpsc::Sender<Result<Vec<String>, String>>,
+            channels: Vec<russh::Channel<server::Msg>>,
+        }
+
+        impl server::Handler for TargetPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                self.channels.push(channel);
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)
+            }
+
+            async fn agent_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<bool, Self::Error> {
+                self.saw_agent_req.store(true, Ordering::SeqCst);
+                session.channel_success(channel)?;
+                Ok(true)
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                let handle = session.handle();
+                let tx = self.agent_identities.clone();
+                tokio::spawn(async move {
+                    match handle.channel_open_agent().await {
+                        Ok(agent_channel) => {
+                            let mut client = AgentClient::connect(agent_channel.into_stream());
+                            match client.request_identities().await {
+                                Ok(ids) => {
+                                    let fps = ids
+                                        .into_iter()
+                                        .map(|id| {
+                                            id.public_key()
+                                                .fingerprint(ssh_key::HashAlg::Sha256)
+                                                .to_string()
+                                        })
+                                        .collect();
+                                    let _ = tx.send(Ok(fps));
+                                }
+                                Err(error) => {
+                                    let _ = tx.send(Err(error.to_string()));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(format!("{error:?}")));
+                        }
+                    }
+                });
+                Ok(())
+            }
+        }
+
+        let _env_lock = crate::agent::test_agent::env_lock();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let agent_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[51; 32]));
+        let expected_fp = agent_key
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string();
+        let mock_agent =
+            crate::agent::test_agent::IdentityMockAgent::start(&runtime, agent_key.public_key());
+        let _sock = crate::agent::test_agent::EnvSockGuard::set(mock_agent.path());
+
+        let bastion_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[53; 32]));
+        let bastion_known = KnownHostKey::Trusted {
+            fingerprint: bastion_key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let target_key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[55; 32]));
+        let target_known = KnownHostKey::Trusted {
+            fingerprint: target_key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+
+        let bastion_listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let bastion_port = bastion_listener.local_addr().unwrap().port();
+        let bastion_saw_req = Arc::new(AtomicBool::new(false));
+        let bastion_saw_req_clone = Arc::clone(&bastion_saw_req);
+        let (bastion_tx, bastion_rx) = std::sync::mpsc::channel();
+        let bastion_cfg = Arc::new(server::Config {
+            keys: vec![bastion_key],
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let bastion_task = runtime.spawn(async move {
+            let (socket, _) = bastion_listener.accept().await.unwrap();
+            let running = server::run_stream(
+                bastion_cfg,
+                socket,
+                BastionPeer {
+                    saw_agent_req: bastion_saw_req_clone,
+                    unsolicited_result: bastion_tx,
+                },
+            )
+            .await
+            .unwrap();
+            let _ = running.await;
+        });
+
+        let target_listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_saw_req = Arc::new(AtomicBool::new(false));
+        let target_saw_req_clone = Arc::clone(&target_saw_req);
+        let (target_tx, target_rx) = std::sync::mpsc::channel();
+        let target_cfg = Arc::new(server::Config {
+            keys: vec![target_key],
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let target_task = runtime.spawn(async move {
+            let (socket, _) = target_listener.accept().await.unwrap();
+            let running = server::run_stream(
+                target_cfg,
+                socket,
+                TargetPeer {
+                    saw_agent_req: target_saw_req_clone,
+                    agent_identities: target_tx,
+                    channels: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = running.await;
+        });
+
+        let bastion = host("bastion", "127.0.0.1", bastion_port);
+        let mut target = host("target", "127.0.0.1", target_port);
+        target.set_jumps([bastion.id()]);
+        target.set_forward_agent(true);
+
+        let request = ChainRequest::new(
+            vec![bastion.clone(), target.clone()],
+            target.id(),
+            vec![
+                HopAuth::new(bastion.id(), AuthMethod::password("p1"), bastion_known),
+                HopAuth::new(target.id(), AuthMethod::password("p2"), target_known),
+            ],
+            PtySize::default(),
+        )
+        .with_forward_agent(true);
+
+        let mut session = ChainSession::connect(request);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_connected = false;
+        let mut saw_ready = false;
+        while !(saw_connected && saw_ready) {
+            for event in session.drain() {
+                match event {
+                    ChainEvent::Connected { .. } => saw_connected = true,
+                    ChainEvent::AgentForward {
+                        hop,
+                        status: AgentForwardStatus::Ready { .. },
+                    } => {
+                        assert_eq!(hop.host_id, target.id());
+                        saw_ready = true;
+                    }
+                    ChainEvent::Failed(failure) => panic!("unexpected failure: {failure}"),
+                    _ => {}
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Bastion MUST NOT receive agent_request and its unsolicited open MUST be rejected!
+        assert!(
+            !bastion_saw_req.load(Ordering::SeqCst),
+            "intermediate jump hop must never receive auth-agent-req@openssh.com"
+        );
+        let bastion_err = bastion_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect_err("intermediate jump hop must be rejected when opening agent channel");
+        assert!(
+            bastion_err.contains("AdministrativelyProhibited"),
+            "expected AdministrativelyProhibited on bastion, got {bastion_err}"
+        );
+
+        // Target MUST receive agent_request and read the local agent identity!
+        assert!(target_saw_req.load(Ordering::SeqCst));
+        let ids = target_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("target hop must read forwarded local agent");
+        assert_eq!(ids, vec![expected_fp]);
+
+        session.close();
+        bastion_task.abort();
+        target_task.abort();
     }
 }

@@ -29,7 +29,7 @@ use shellune_core::{
 };
 #[cfg(test)]
 use shellune_ssh::RemoteEvent;
-use shellune_ssh::{PtySize, X11Status};
+use shellune_ssh::{AgentForwardStatus, PtySize, X11Status};
 use shellune_storage::{
     BookError, ForwardStore, GroupService, HostBook, HostKey, HostStore, HostTrust, ImportOutcome,
     ImportPreview, ImportedHost, PreferencesProblem, PreferencesStore, SecretStore, SnippetStore,
@@ -1285,6 +1285,15 @@ pub struct ShelluneView {
     /// Kept beside the session, not in its record: a display bridge ends with the
     /// connection, and a restarted connection asks again.
     x11: HashMap<SessionId, X11Status>,
+    /// What SSH agent forwarding each session last reported (R1).
+    agent_forward: HashMap<SessionId, AgentForwardStatus>,
+    /// Transient input fields for an open `keyboard-interactive` auth challenge (R1).
+    ///
+    /// Created per prompt with masking driven by each prompt's `echo` flag, and wiped
+    /// immediately on submit, cancel or form close so responses never linger in memory.
+    auth_challenge_fields: Vec<Entity<TextField>>,
+    /// Moves keyboard focus to the first prompt when a `keyboard-interactive` card appears.
+    focus_challenge_field: bool,
     /// The sessions whose raw diagnostic the user opened (R17).
     ///
     /// A disclosure is a view fact, not a session fact: which sentences are unfolded
@@ -3191,6 +3200,9 @@ impl ShelluneView {
             unsaved: Vec::new(),
             quick_save_notice: None,
             x11: HashMap::new(),
+            agent_forward: HashMap::new(),
+            auth_challenge_fields: Vec::new(),
+            focus_challenge_field: false,
             diagnostics: BTreeSet::new(),
             banner_closed: HashMap::new(),
             banner_focus: [
@@ -6965,6 +6977,7 @@ impl ShelluneView {
         // desktop or serial worker that kept running, would describe a session that is
         // over (R17, R18).
         self.x11.remove(&id);
+        self.agent_forward.remove(&id);
         if let Some(host) = self.workspace.session(id).and_then(|s| match s.kind() {
             SessionKind::Remote { host } => Some(*host),
             _ => None,
@@ -11869,6 +11882,11 @@ impl ShelluneView {
                 .map(RemotePanel::x11)
                 .unwrap_or(target_host.x11())
         };
+        let forward_agent = if forward_only {
+            false
+        } else {
+            target_host.forward_agent()
+        };
         // The bar states the mode this attempt was dialled with, including the
         // default: a session that forwards nothing says so instead of leaving the
         // question open.
@@ -11880,13 +11898,24 @@ impl ShelluneView {
                 X11Status::Off
             },
         );
+        self.agent_forward.insert(
+            id,
+            if forward_agent {
+                AgentForwardStatus::Enabling
+            } else {
+                AgentForwardStatus::Off
+            },
+        );
         if let Some(panel) = self.remote.as_mut() {
             panel.set_status(RemoteStatus::Connecting);
             // A confirmation covers the attempt it was given for; the next one asks
             // again.
             panel.forget_x11_acceptance();
         }
-        request = request.with_x11(x11).with_platform_probe(self.os_icons);
+        request = request
+            .with_x11(x11)
+            .with_forward_agent(forward_agent)
+            .with_platform_probe(self.os_icons);
         let ephemeral = self
             .pending_ephemeral
             .take()
@@ -12035,11 +12064,14 @@ impl ShelluneView {
         let mut pending: Vec<SourceEvent> = Vec::new();
         let mut prompt: Option<(Option<HostId>, shellune_ssh::HostKeyPrompt)> = None;
         let mut proxy: Option<(HostId, String, String)> = None;
+        let mut challenge: Option<(Option<HostId>, Option<String>, shellune_ssh::AuthChallenge)> =
+            None;
         let mut ready = Vec::new();
         let mut connected = false;
         let mut failed_remote = None;
         let mut failed_chain = None;
         let mut x11: Option<X11Status> = None;
+        let mut agent_forward: Option<AgentForwardStatus> = None;
         for event in events {
             match event {
                 LinkEvent::HostKey {
@@ -12061,6 +12093,15 @@ impl ShelluneView {
                         proxy = Some((host_id, label, command));
                     }
                 }
+                LinkEvent::AuthChallenge {
+                    host_id,
+                    label,
+                    challenge: asked,
+                } => {
+                    if !connected {
+                        challenge = Some((host_id, label, asked));
+                    }
+                }
                 LinkEvent::HopReady(hop) => ready.push(hop),
                 LinkEvent::X11 { host_id, status } => {
                     // Only the target's session has a display request; a status from any
@@ -12068,6 +12109,12 @@ impl ShelluneView {
                     let target = self.attempts[index].target.id();
                     if host_id.is_none_or(|hop| hop == target) {
                         x11 = Some(status);
+                    }
+                }
+                LinkEvent::AgentForward { host_id, status } => {
+                    let target = self.attempts[index].target.id();
+                    if host_id.is_none_or(|hop| hop == target) {
+                        agent_forward = Some(status);
                     }
                 }
                 LinkEvent::Connected => connected = true,
@@ -12115,6 +12162,10 @@ impl ShelluneView {
             self.x11.insert(id, status);
             cx.notify();
         }
+        if let Some(status) = agent_forward {
+            self.agent_forward.insert(id, status);
+            cx.notify();
+        }
         if let Some((host_id, prompt)) = prompt {
             if let Some(attempt) = self.attempts.iter_mut().find(|attempt| attempt.id == id) {
                 attempt.asking_hop = host_id;
@@ -12137,17 +12188,33 @@ impl ShelluneView {
             }
             cx.notify();
         }
+        if let Some((host_id, label, asked)) = challenge {
+            if let Some(attempt) = self.attempts.iter_mut().find(|attempt| attempt.id == id) {
+                attempt.asking_hop = host_id;
+            }
+            self.prepare_auth_challenge_fields(&asked, cx);
+            if let Some(panel) = self.panel_for_mut(id) {
+                panel.set_status(RemoteStatus::ChallengingAuth {
+                    host_id,
+                    label,
+                    challenge: asked,
+                });
+            }
+            cx.notify();
+        }
         for hop in ready {
             if !self.commit_ready_trust(id, hop, cx) {
                 return false;
             }
         }
         if let Some(error) = failed_remote {
+            self.clear_auth_challenge_fields(cx);
             self.close_attempt_transport(id);
             self.on_remote_failed(id, &error, cx);
             return false;
         }
         if let Some(failure) = failed_chain {
+            self.clear_auth_challenge_fields(cx);
             self.close_attempt_transport(id);
             self.on_chain_failed(id, &failure, cx);
             return false;
@@ -12411,6 +12478,7 @@ impl ShelluneView {
     ) {
         // An attempt that never connected has no bridge, so the bar must not claim one.
         self.x11.remove(&id);
+        self.agent_forward.remove(&id);
         if let Some(panel) = self.panel_for_mut(id) {
             let host = panel.host();
             let failure =
@@ -12429,6 +12497,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.x11.remove(&id);
+        self.agent_forward.remove(&id);
         if let Some(panel) = self.panel_for_mut(id) {
             panel.fail(RemoteFailure::from_chain(failure));
         }
@@ -12522,6 +12591,132 @@ impl ShelluneView {
             cx.notify();
             return;
         }
+        if let Some(panel) = self.remote.as_mut() {
+            panel.set_status(RemoteStatus::Connecting);
+        }
+        cx.notify();
+    }
+
+    /// Creates transient input fields for a `keyboard-interactive` challenge (R1).
+    ///
+    /// Each field honors its prompt's `echo` flag (`!echo` => masked), wires Tab
+    /// navigation across all prompts, and submits on Enter from the last prompt.
+    fn prepare_auth_challenge_fields(
+        &mut self,
+        challenge: &shellune_ssh::AuthChallenge,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_auth_challenge_fields(cx);
+        let count = challenge.prompts.len();
+        let mut fields = Vec::with_capacity(count);
+        for prompt in &challenge.prompts {
+            let masked = !prompt.echo;
+            let field = cx.new(|cx| {
+                let mut field = TextField::new("", cx);
+                field.set_masked(masked, cx);
+                field
+            });
+            fields.push(field);
+        }
+        let submit_view = cx.entity().downgrade();
+        for (index, field) in fields.iter().enumerate() {
+            let next = fields.get(index + 1).cloned();
+            let submit_view = submit_view.clone();
+            field.update(cx, |text_field, _cx| {
+                text_field.on_submit(move |_text, window, app| {
+                    if let Some(next_field) = next.as_ref() {
+                        let handle = next_field.read(app).focus_handle().clone();
+                        window.focus(&handle);
+                        return false;
+                    }
+                    let submit_view = submit_view.clone();
+                    window.defer(app, move |_window, app| {
+                        let _ = submit_view.update(app, |view, cx| {
+                            view.submit_auth_challenge(cx);
+                        });
+                    });
+                    false
+                });
+            });
+        }
+        if fields.len() > 1 {
+            TextField::wire_tab_ring(&fields, cx);
+        }
+        self.focus_challenge_field = !fields.is_empty();
+        self.auth_challenge_fields = fields;
+    }
+
+    /// Wipes every open `keyboard-interactive` field and drops the entities.
+    fn clear_auth_challenge_fields(&mut self, cx: &mut Context<Self>) {
+        self.focus_challenge_field = false;
+        for field in self.auth_challenge_fields.drain(..) {
+            field.update(cx, |text_field, cx| {
+                text_field.set_text("", cx);
+            });
+        }
+    }
+
+    /// Submits the user's responses to an open `keyboard-interactive` challenge (R1).
+    fn submit_auth_challenge(&mut self, cx: &mut Context<Self>) {
+        let Some((host_id, prompt_count)) = self
+            .remote
+            .as_ref()
+            .and_then(|panel| panel.status().auth_challenge())
+            .map(|(host_id, _, challenge)| (host_id, challenge.prompts.len()))
+        else {
+            return;
+        };
+        let Some(id) = self.form_session else {
+            return;
+        };
+        let mut responses = Vec::with_capacity(prompt_count);
+        for index in 0..prompt_count {
+            let text = self
+                .auth_challenge_fields
+                .get(index)
+                .map(|field| field.read(cx).text().to_owned())
+                .unwrap_or_default();
+            responses.push(shellune_core::SecretString::new(text));
+        }
+        self.clear_auth_challenge_fields(cx);
+        let strings = self.workspace.strings();
+        let delivered = self
+            .link_mut(id)
+            .is_some_and(|link| link.answer_auth_challenge(host_id, Some(responses)));
+        if !delivered {
+            if let Some(panel) = self.panel_for_mut(id) {
+                panel.fail(RemoteFailure::new(
+                    strings.trust_undelivered_note,
+                    strings.remote_close,
+                    true,
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(panel) = self.remote.as_mut() {
+            panel.set_status(RemoteStatus::Connecting);
+        }
+        cx.notify();
+    }
+
+    /// Cancels an open `keyboard-interactive` challenge and stops the attempt immediately (R1).
+    fn cancel_auth_challenge(&mut self, cx: &mut Context<Self>) {
+        let Some(host_id) = self
+            .remote
+            .as_ref()
+            .and_then(|panel| panel.status().auth_challenge())
+            .map(|(host_id, _, _)| host_id)
+        else {
+            return;
+        };
+        self.clear_auth_challenge_fields(cx);
+        let Some(id) = self.form_session else {
+            return;
+        };
+        let _ = self
+            .link_mut(id)
+            .is_some_and(|link| link.answer_auth_challenge(host_id, None));
         if let Some(panel) = self.remote.as_mut() {
             panel.set_status(RemoteStatus::Connecting);
         }
@@ -12881,6 +13076,18 @@ impl ShelluneView {
             .unwrap_or_default()
     }
 
+    /// The `keyboard-interactive` challenge responses the focused scripted attempt received.
+    #[cfg(test)]
+    pub(crate) fn scripted_challenge_answers(&self) -> Vec<Option<Vec<String>>> {
+        let focused = self.form_session;
+        self.scripted
+            .iter()
+            .rev()
+            .find(|(id, _)| focused.is_none_or(|focused| *id == focused))
+            .map(|(_, scripted)| scripted.challenge_answers())
+            .unwrap_or_default()
+    }
+
     /// Why the quick-connection form refused to dial, when it did.
     #[cfg(test)]
     pub(crate) fn quick_refusal(&self) -> Option<&str> {
@@ -13104,6 +13311,7 @@ impl ShelluneView {
     /// Other attempts keep running. A reconnect the user abandoned leaves its
     /// session as it was: disconnected, with the reason it ended.
     fn close_remote(&mut self, cx: &mut Context<Self>) {
+        self.clear_auth_challenge_fields(cx);
         self.ephemeral_ssh_secrets.clear();
         if let Some(id) = self.form_session {
             self.close_session(id, cx);
@@ -13371,6 +13579,10 @@ impl ShelluneView {
         // this window's to draw (R11).
         if let Some(status) = pane.update(cx, |pane, _cx| pane.take_x11_status()) {
             self.x11.insert(id, status);
+            cx.notify();
+        }
+        if let Some(status) = pane.update(cx, |pane, _cx| pane.take_agent_forward_status()) {
+            self.agent_forward.insert(id, status);
             cx.notify();
         }
         // A shell that stated its working directory tells the file view where to be
@@ -14116,6 +14328,105 @@ impl ShelluneView {
                             )),
                     ),
             );
+        }
+
+        if let Some((_host_id, hop_label, challenge)) = status.auth_challenge() {
+            let title = if challenge.name.trim().is_empty() {
+                strings.remote_challenge_title.to_owned()
+            } else {
+                challenge.name.clone()
+            };
+            let hop_label = hop_label.map(str::to_owned);
+            let instructions = challenge.instructions.clone();
+            let prompts = challenge.prompts.clone();
+            let mut card = components::banner(Tone::Warning, metrics)
+                .gap(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::SNUG))
+                .debug_selector(|| "remote.challenge".to_owned())
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
+                    if event.keystroke.key.as_str() == "escape" {
+                        view.cancel_auth_challenge(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .text_size(metrics.body_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .debug_selector(|| "remote.challenge.title".to_owned())
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.label_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(strings.remote_challenge_body),
+                );
+            if let Some(hop_label) = hop_label {
+                card = card.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "remote.challenge.hop".to_owned())
+                        .child(SharedString::from(hop_label)),
+                );
+            }
+            if !instructions.trim().is_empty() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .debug_selector(|| "remote.challenge.instructions".to_owned())
+                        .child(SharedString::from(instructions)),
+                );
+            }
+            for (index, item) in prompts.iter().enumerate() {
+                if let Some(field) = self.auth_challenge_fields.get(index) {
+                    let prompt_label = item.prompt.clone();
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .debug_selector(move || format!("remote.challenge.prompt.{index}"))
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(prompt_label)),
+                            )
+                            .child(field.clone()),
+                    );
+                }
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .justify_end()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(self.text_button(
+                        SharedString::from("remote.challenge.cancel"),
+                        strings.remote_challenge_cancel,
+                        Variant::Danger,
+                        cx,
+                        |view, cx| view.cancel_auth_challenge(cx),
+                    ))
+                    .child(self.text_button(
+                        SharedString::from("remote.challenge.submit"),
+                        strings.remote_challenge_submit,
+                        Variant::Primary,
+                        cx,
+                        |view, cx| view.submit_auth_challenge(cx),
+                    )),
+            );
+            column = column.child(card);
         }
 
         if let Some(_mode) = status.x11_question() {
@@ -22775,6 +23086,57 @@ impl ShelluneView {
         self.x11.get(&id)
     }
 
+    /// What SSH agent forwarding of one session last reported, for a test (R1).
+    #[cfg(test)]
+    pub fn agent_forward_status_for_test(&self, id: SessionId) -> Option<&AgentForwardStatus> {
+        self.agent_forward.get(&id)
+    }
+
+    /// Number of open `keyboard-interactive` prompt input fields, for a test (R1).
+    #[cfg(test)]
+    pub fn auth_challenge_field_count_for_test(&self) -> usize {
+        self.auth_challenge_fields.len()
+    }
+
+    /// Whether the `index`-th `keyboard-interactive` input field is masked, for a test (R1).
+    #[cfg(test)]
+    pub fn auth_challenge_field_masked_for_test(
+        &self,
+        index: usize,
+        cx: &gpui::App,
+    ) -> Option<bool> {
+        self.auth_challenge_fields
+            .get(index)
+            .map(|field| field.read(cx).is_masked())
+    }
+
+    /// Sets the `index`-th `keyboard-interactive` input field text, for a test (R1).
+    #[cfg(test)]
+    pub fn set_auth_challenge_field_for_test(
+        &mut self,
+        index: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self.auth_challenge_fields.get(index).cloned() {
+            field.update(cx, |text_field, cx| {
+                text_field.set_text(text, cx);
+            });
+        }
+    }
+
+    /// Submits the open `keyboard-interactive` challenge, for a test (R1).
+    #[cfg(test)]
+    pub fn submit_auth_challenge_for_test(&mut self, cx: &mut Context<Self>) {
+        self.submit_auth_challenge(cx);
+    }
+
+    /// Cancels the open `keyboard-interactive` challenge, for a test (R1).
+    #[cfg(test)]
+    pub fn cancel_auth_challenge_for_test(&mut self, cx: &mut Context<Self>) {
+        self.cancel_auth_challenge(cx);
+    }
+
     /// The session whose close is being asked about, for a test.
     #[cfg(test)]
     pub fn closing_for_test(&self) -> Option<SessionId> {
@@ -24021,6 +24383,18 @@ impl ShelluneView {
                     .into_any_element(),
             );
         }
+        let agent_failure = match self.agent_forward.get(&id) {
+            Some(AgentForwardStatus::Failed { reason, next_step }) if !self.files.is_open(id) => {
+                Some((reason.clone(), next_step.clone()))
+            }
+            _ => None,
+        };
+        if let Some((reason, next_step)) = agent_failure {
+            notices.push(
+                self.agent_forward_failure_banner(&reason, &next_step, metrics)
+                    .into_any_element(),
+            );
+        }
         notices.extend(
             self.quick_save_notice
                 .clone()
@@ -24103,6 +24477,78 @@ impl ShelluneView {
             ),
             X11Status::Failed { reason, next_step } => (
                 strings.x11_bar_failed,
+                Tone::Danger,
+                format!("{reason}\n{}: {next_step}", strings.next_step),
+            ),
+        };
+        components::chip(label, tone, metrics)
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .tooltip(components::tooltip(detail))
+    }
+
+    /// Why SSH agent forwarding is unavailable, shown as a non-fatal banner under the session bar (R1).
+    fn agent_forward_failure_banner(&self, reason: &str, next_step: &str, metrics: Metrics) -> Div {
+        let strings = self.strings();
+        components::banner(Tone::Warning, metrics)
+            .debug_selector(|| "session.agent_forward.notice".to_owned())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .line_height(gpui::relative(1.25))
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "session.agent_forward.next".to_owned())
+                    .child(SharedString::from(format!(
+                        "{}: {next_step}",
+                        strings.next_step
+                    ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .line_height(gpui::relative(1.25))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .debug_selector(|| "session.agent_forward.reason".to_owned())
+                    .child(SharedString::from(reason.to_owned())),
+            )
+    }
+
+    /// What SSH agent forwarding of this session is doing, on its session bar (R1).
+    pub(super) fn agent_forward_chip(
+        &self,
+        status: &AgentForwardStatus,
+        metrics: Metrics,
+    ) -> gpui::Stateful<Div> {
+        let strings = self.strings();
+        let selector = match status {
+            AgentForwardStatus::Off => "session.agent_forward.off",
+            AgentForwardStatus::Enabling => "session.agent_forward.enabling",
+            AgentForwardStatus::Ready { .. } => "session.agent_forward.ready",
+            AgentForwardStatus::Failed { .. } => "session.agent_forward.failed",
+        };
+        let (label, tone, detail) = match status {
+            AgentForwardStatus::Off => (
+                strings.agent_forward_bar_off,
+                Tone::Neutral,
+                strings.agent_forward_note.to_owned(),
+            ),
+            AgentForwardStatus::Enabling => (
+                strings.agent_forward_bar_enabling,
+                Tone::Warning,
+                strings.agent_forward_note.to_owned(),
+            ),
+            AgentForwardStatus::Ready { agent } => (
+                strings.agent_forward_bar_ready,
+                Tone::Positive,
+                format!("{}: {}", strings.agent_forward_label, agent.label()),
+            ),
+            AgentForwardStatus::Failed { reason, next_step } => (
+                strings.agent_forward_bar_failed,
                 Tone::Danger,
                 format!("{reason}\n{}: {next_step}", strings.next_step),
             ),
@@ -24538,6 +24984,12 @@ impl Render for ShelluneView {
             || self.backup.is_some();
         if !any_form_modal_open {
             self.modal_focus_captured = false;
+        }
+        if std::mem::take(&mut self.focus_challenge_field)
+            && let Some(first) = self.auth_challenge_fields.first()
+        {
+            let handle = first.read(cx).focus_handle().clone();
+            window.focus(&handle);
         }
         if std::mem::take(&mut self.focus_host_dialog) {
             // The first field of whichever form is open gets the keyboard: address for SSH,
@@ -26185,6 +26637,7 @@ fn remote_status_label(status: &RemoteStatus, strings: &Strings) -> (&'static st
         RemoteStatus::VerifyingHost(_) => (strings.remote_verifying, Tone::Warning),
         RemoteStatus::ConfirmingProxy { .. } => (strings.remote_proxy_title, Tone::Warning),
         RemoteStatus::ConfirmingX11 { .. } => (strings.x11_trusted_title, Tone::Warning),
+        RemoteStatus::ChallengingAuth { .. } => (strings.remote_challenge_title, Tone::Warning),
         RemoteStatus::Live => (strings.remote_live, Tone::Positive),
         RemoteStatus::Failed(_) => (strings.remote_failed, Tone::Danger),
     }

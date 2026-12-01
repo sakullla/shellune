@@ -996,6 +996,34 @@ pub struct Strings {
     pub x11_bar_ready: &'static str,
     /// Session bar: forwarding could not be used.
     pub x11_bar_failed: &'static str,
+    /// Host dialog: SSH agent forwarding heading (R1).
+    pub agent_forward_label: &'static str,
+    /// Host dialog: SSH agent forwarding disabled option.
+    pub agent_forward_off_label: &'static str,
+    /// Host dialog: SSH agent forwarding enabled option.
+    pub agent_forward_on_label: &'static str,
+    /// Host dialog: what SSH agent forwarding does and why off is default.
+    pub agent_forward_note: &'static str,
+    /// Host dialog: explicit security risk warning shown when agent forwarding is enabled.
+    pub agent_forward_warning: &'static str,
+    /// Session bar: SSH agent forwarding is off.
+    pub agent_forward_bar_off: &'static str,
+    /// Session bar: SSH agent forwarding request is in flight.
+    pub agent_forward_bar_enabling: &'static str,
+    /// Session bar: SSH agent forwarding is active.
+    pub agent_forward_bar_ready: &'static str,
+    /// Session bar: SSH agent forwarding failed or was refused.
+    pub agent_forward_bar_failed: &'static str,
+    /// Connection form: heading for an SSH keyboard-interactive challenge (R1).
+    pub remote_challenge_title: &'static str,
+    /// Connection form: explanation for an SSH keyboard-interactive challenge.
+    pub remote_challenge_body: &'static str,
+    /// Connection form: submit answers to an SSH keyboard-interactive challenge.
+    pub remote_challenge_submit: &'static str,
+    /// Connection form: cancel an SSH keyboard-interactive challenge.
+    pub remote_challenge_cancel: &'static str,
+    /// Connection progress: waiting for user input on an interactive auth prompt.
+    pub remote_challenge_waiting: &'static str,
     /// Host dialog: save and open a connection at once.
     pub host_save_connect: &'static str,
     /// Connection form: a remembered secret could not be read; the reason follows.
@@ -1801,6 +1829,20 @@ pub static ENGLISH: Strings = Strings {
     x11_bar_enabling: "X11 starting",
     x11_bar_ready: "X11",
     x11_bar_failed: "X11 failed",
+    agent_forward_label: "SSH agent forwarding",
+    agent_forward_off_label: "Off",
+    agent_forward_on_label: "Enabled",
+    agent_forward_note: "Off by default. Lets remote commands on this host authenticate with keys in your local SSH agent; never forwarded to intermediate jump hosts.",
+    agent_forward_warning: "Security risk: administrators or processes with access to your forwarded socket on this server can authenticate to other hosts using your local SSH agent while connected. Enable only for trusted hosts.",
+    agent_forward_bar_off: "Agent off",
+    agent_forward_bar_enabling: "Agent starting",
+    agent_forward_bar_ready: "Agent",
+    agent_forward_bar_failed: "Agent failed",
+    remote_challenge_title: "Interactive authentication",
+    remote_challenge_body: "Answer the server's verification prompts to continue signing in. Responses stay in memory and are never saved.",
+    remote_challenge_submit: "Submit",
+    remote_challenge_cancel: "Cancel",
+    remote_challenge_waiting: "Waiting for verification response",
     host_save_connect: "Save and connect",
     remote_saved_secret_failed: "The saved password could not be read",
     theme_system: "System",
@@ -2427,6 +2469,20 @@ pub static CHINESE: Strings = Strings {
     x11_bar_enabling: "X11 启用中",
     x11_bar_ready: "X11",
     x11_bar_failed: "X11 失败",
+    agent_forward_label: "SSH Agent 转发",
+    agent_forward_off_label: "关闭",
+    agent_forward_on_label: "启用",
+    agent_forward_note: "默认关闭。允许此目标主机上的远程命令使用本机 SSH Agent 中的密钥完成认证；不会向中间跳板机转发。",
+    agent_forward_warning: "安全风险：连接期间，此服务器上的管理员或有权访问转发套接字的进程可借用你的本机 SSH Agent 登录其他主机。请仅对受信任的主机启用。",
+    agent_forward_bar_off: "Agent 关",
+    agent_forward_bar_enabling: "Agent 启用中",
+    agent_forward_bar_ready: "Agent 转发",
+    agent_forward_bar_failed: "Agent 失败",
+    remote_challenge_title: "交互式认证",
+    remote_challenge_body: "请回答服务器的验证提示以继续登录。输入内容仅保留在内存中，不会写入磁盘或日志。",
+    remote_challenge_submit: "提交",
+    remote_challenge_cancel: "取消",
+    remote_challenge_waiting: "等待输入验证响应",
     host_save_connect: "保存并连接",
     remote_saved_secret_failed: "无法读取已保存的密码",
     theme_system: "跟随系统",

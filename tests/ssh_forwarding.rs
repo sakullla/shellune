@@ -533,3 +533,41 @@ fn a_jump_carries_the_forward_to_the_target_and_dies_with_the_jump() {
     );
     refuse(port);
 }
+
+#[test]
+fn a_stalled_socks5_client_does_not_block_a_second_client() {
+    if skip("dynamic socks5 non-blocking") {
+        return;
+    }
+    let _gate = ssh_gate();
+    let server = fixture::server_or_panic("fwd-socks-hol");
+    let echo = start_wsl_echo(&server);
+    let (mut session, mut link) = dial(&server, false);
+    let rule = spec(ForwardKind::Dynamic, Harness::free_port(), None, None);
+    let id = rule.id;
+    assert!(link.send(ForwardCommand::Start(rule)));
+    let socks_port = expect_listening(&mut link, id);
+
+    // Client 1 completes TCP handshake to the SOCKS5 listener and intentionally sends
+    // zero bytes, simulating a slow/hung client that used to head-of-line block accept_loop.
+    let _stalled = TcpStream::connect(("127.0.0.1", socks_port))
+        .expect("stalled client connects to SOCKS5 listener");
+
+    // Client 2 immediately follows and must complete SOCKS5 handshake and echo data
+    // without waiting for Client 1 to send or time out.
+    let started = Instant::now();
+    let echoed = socks5(socks_port, "127.0.0.1", echo, b"unblocked-socks5\n");
+    assert_eq!(echoed, b"unblocked-socks5\n");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "normal SOCKS5 client took {:?} — stalled client blocked it",
+        started.elapsed()
+    );
+
+    assert!(link.send(ForwardCommand::Stop { id }));
+    assert!(matches!(
+        wait_settled(&mut link),
+        ForwardEvent::Stopped { id: stopped, .. } if stopped == id
+    ));
+    session.close();
+}

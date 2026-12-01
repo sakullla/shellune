@@ -59455,3 +59455,281 @@ async fn t4_serial_non_blocking_break_and_async_break_failure_notice(cx: &mut Te
         "async break failure is surfaced in serial status bar: {note:?}"
     );
 }
+
+#[gpui::test]
+async fn host_dialog_agent_forward_defaults_off_shows_warning_and_persists(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, dir) = dialog_view(cx, Vec::new());
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+
+    click(cx, "hosts.new");
+    type_into(cx, "hosts.field.address", "10.0.0.42");
+    type_into(cx, "hosts.field.user", "deploy");
+    click(cx, "hosts.advanced");
+    scroll_into_view(cx, "hosts.editor.body", "hosts.editor.agent_forward.on");
+    assert!(
+        cx.debug_bounds("hosts.editor.agent_forward").is_some(),
+        "advanced settings expose the SSH agent forwarding switch"
+    );
+    assert!(
+        cx.debug_bounds("hosts.editor.agent_forward.warning")
+            .is_none(),
+        "default-off agent forwarding shows no risk warning"
+    );
+
+    click(cx, "hosts.editor.agent_forward.on");
+    scroll_into_view(
+        cx,
+        "hosts.editor.body",
+        "hosts.editor.agent_forward.warning",
+    );
+    assert!(
+        cx.debug_bounds("hosts.editor.agent_forward.warning")
+            .is_some(),
+        "enabling agent forwarding displays the explicit security risk warning"
+    );
+    click(cx, "hosts.save");
+
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("host saved");
+    assert!(
+        host.forward_agent(),
+        "forward_agent=true persists on the saved host"
+    );
+    let file =
+        std::fs::read_to_string(dir.path().join(shellune_storage::FILE_NAME)).expect("hosts.json");
+    assert!(file.contains("\"forward_agent\": true"), "{file}");
+
+    // Turning it off again removes the field from disk for backward compatibility.
+    click(cx, "hosts.edit.0");
+    scroll_into_view(
+        cx,
+        "hosts.editor.body",
+        "hosts.editor.agent_forward.warning",
+    );
+    assert!(
+        cx.debug_bounds("hosts.editor.agent_forward.warning")
+            .is_some(),
+        "editing a host with agent forwarding enabled opens advanced section and shows warning"
+    );
+    click(cx, "hosts.editor.agent_forward.off");
+    click(cx, "hosts.save");
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("host saved");
+    assert!(!host.forward_agent());
+    let file =
+        std::fs::read_to_string(dir.path().join(shellune_storage::FILE_NAME)).expect("hosts.json");
+    assert!(
+        !file.contains("\"forward_agent\""),
+        "default false is omitted from hosts.json: {file}"
+    );
+}
+
+#[gpui::test]
+async fn remote_auth_challenge_honors_echo_flags_submits_cancels_and_wipes_fields(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _dir) =
+        dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
+
+    // 1. Submit path: 2 prompts (echo=true unmasked, echo=false masked).
+    click(cx, "hosts.connect.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::AuthChallenge(
+                    shellune_ssh::AuthChallenge {
+                        name: "MFA Check".to_owned(),
+                        instructions: "Provide tag and TOTP code.".to_owned(),
+                        prompts: vec![
+                            shellune_ssh::AuthChallengePrompt {
+                                prompt: "Tag:".to_owned(),
+                                echo: true,
+                            },
+                            shellune_ssh::AuthChallengePrompt {
+                                prompt: "Code:".to_owned(),
+                                echo: false,
+                            },
+                        ],
+                    },
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("remote.challenge").is_some(),
+        "inline interactive challenge card is shown"
+    );
+    let (count, echo_masked, secret_masked) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.auth_challenge_field_count_for_test(),
+            v.auth_challenge_field_masked_for_test(0, app),
+            v.auth_challenge_field_masked_for_test(1, app),
+        )
+    });
+    assert_eq!(count, 2);
+    assert_eq!(
+        echo_masked,
+        Some(false),
+        "echo=true prompt must be clear text"
+    );
+    assert_eq!(
+        secret_masked,
+        Some(true),
+        "echo=false prompt must be masked"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auth_challenge_field_for_test(0, "ops", cx);
+            view.set_auth_challenge_field_for_test(1, "123456", cx);
+            view.submit_auth_challenge_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let submitted = loop {
+        let answers = cx.update(|_window, app| view.read(app).scripted_challenge_answers());
+        if !answers.is_empty() {
+            break answers;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(
+        submitted,
+        vec![Some(vec!["ops".to_owned(), "123456".to_owned()])]
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
+        0,
+        "challenge fields are wiped and dropped immediately after submit"
+    );
+
+    // 2. Cancel path: delivers None and clears fields.
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::AuthChallenge(
+                    shellune_ssh::AuthChallenge {
+                        name: "MFA".to_owned(),
+                        instructions: String::new(),
+                        prompts: vec![shellune_ssh::AuthChallengePrompt {
+                            prompt: "Code:".to_owned(),
+                            echo: false,
+                        }],
+                    },
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auth_challenge_field_for_test(0, "never-sent", cx);
+            view.cancel_auth_challenge_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let cancelled = loop {
+        let answers = cx.update(|_window, app| view.read(app).scripted_challenge_answers());
+        if !answers.is_empty() {
+            break answers;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(cancelled, vec![None]);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
+        0
+    );
+}
+
+#[gpui::test]
+async fn session_bar_reports_agent_forward_ready_and_failed_without_closing_session(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _dir) =
+        dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
+
+    click(cx, "hosts.connect.0");
+    type_into(cx, "remote.password", "hunter2");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::AgentForward(
+                        shellune_ssh::AgentForwardStatus::Ready {
+                            agent: shellune_core::AgentKind::UnixSocket,
+                        },
+                    ),
+                    shellune_ssh::RemoteEvent::Connected,
+                ],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("session.agent_forward.ready").is_some(),
+        "session bar displays active agent forwarding chip"
+    );
+    let active_id = cx.update(|_window, app| view.read(app).active_session().expect("active"));
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .agent_forward_status_for_test(active_id)
+            .is_some_and(shellune_ssh::AgentForwardStatus::is_ready)
+    }));
+
+    click(cx, "nav.hosts");
+    click(cx, "hosts.connect.0");
+    type_into(cx, "remote.password", "hunter2");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![
+                    shellune_ssh::RemoteEvent::AgentForward(
+                        shellune_ssh::AgentForwardStatus::Failed {
+                            reason: "the server refused SSH agent forwarding".to_owned(),
+                            next_step: "Enable AllowAgentForwarding on the server.".to_owned(),
+                        },
+                    ),
+                    shellune_ssh::RemoteEvent::Connected,
+                ],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("session.agent_forward.failed").is_some(),
+        "session bar displays failed agent forwarding chip"
+    );
+    assert!(
+        cx.debug_bounds("session.agent_forward.notice").is_some(),
+        "non-fatal agent forwarding failure banner is displayed while session stays live"
+    );
+}

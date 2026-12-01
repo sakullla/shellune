@@ -29,7 +29,9 @@ use gpui::{
 use std::ops::Range;
 
 use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode};
-use shellune_ssh::{ChainEvent, ChainSession, RemoteEvent, RemoteSession, X11Status};
+use shellune_ssh::{
+    AgentForwardStatus, ChainEvent, ChainSession, RemoteEvent, RemoteSession, X11Status,
+};
 use shellune_terminal::blocks::CommandBlockMeta;
 use shellune_terminal::core::{HistoryPosition, LineAnchor, SearchOptions};
 use shellune_terminal::highlight::{LinkRefusal, is_openable_http_url, osc8_target_allowed};
@@ -738,6 +740,8 @@ pub enum SourceEvent {
     /// Not output: it says whether a remote program can reach this machine's
     /// display, and is reported to the window the pane belongs to.
     X11(X11Status),
+    /// What SSH agent forwarding of this session is doing (R1).
+    AgentForward(AgentForwardStatus),
     /// Which operating system the server said it runs; the window keeps it for the
     /// host's tile.
     Platform(String),
@@ -779,8 +783,11 @@ impl SourceEvent {
             // A prompt or a connection notice belongs to the window, which owns the
             // attempt until the terminal exists; reaching a pane with one would mean
             // two owners, so it is ignored rather than drawn as output.
-            RemoteEvent::HostKeyPrompt(_) | RemoteEvent::Connected => None,
+            RemoteEvent::HostKeyPrompt(_)
+            | RemoteEvent::AuthChallenge(_)
+            | RemoteEvent::Connected => None,
             RemoteEvent::X11(status) => Some(Self::X11(status)),
+            RemoteEvent::AgentForward(status) => Some(Self::AgentForward(status)),
             RemoteEvent::Platform(platform) => Some(Self::Platform(platform)),
             RemoteEvent::Failed(error) => Some(Self::Lost(error.to_string())),
         }
@@ -862,10 +869,14 @@ impl PaneSource {
                     // session_failure would turn a disconnect into "the server".
                     ChainEvent::Failed(failure) => Some(SourceEvent::Lost(failure.to_string())),
                     ChainEvent::X11 { status, .. } => Some(SourceEvent::X11(status)),
+                    ChainEvent::AgentForward { status, .. } => {
+                        Some(SourceEvent::AgentForward(status))
+                    }
                     ChainEvent::Platform(platform) => Some(SourceEvent::Platform(platform)),
                     ChainEvent::HopStarted(_)
                     | ChainEvent::HostKeyPrompt { .. }
                     | ChainEvent::ProxyConfirmation { .. }
+                    | ChainEvent::AuthChallenge { .. }
                     | ChainEvent::HopReady(_)
                     | ChainEvent::Connected { .. } => None,
                 })
@@ -1346,6 +1357,8 @@ pub struct TerminalPane {
     /// Taken by the window like the background notices are: the pane only holds
     /// what arrived since the last look.
     x11: Option<X11Status>,
+    /// What SSH agent forwarding of this session reported last (R1).
+    agent_forward: Option<AgentForwardStatus>,
     /// The working directory the shell last stated with OSC 7 (R15).
     ///
     /// Taken by the window like the notices are: the pane reports that the shell
@@ -1805,6 +1818,7 @@ impl TerminalPane {
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
             x11: None,
+            agent_forward: None,
             directory: None,
             environment_notes,
             serial: None,
@@ -1938,6 +1952,7 @@ impl TerminalPane {
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
             x11: None,
+            agent_forward: None,
             directory: None,
             environment_notes: Vec::new(),
             serial: None,
@@ -2070,6 +2085,7 @@ impl TerminalPane {
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
             x11: None,
+            agent_forward: None,
             directory: None,
             environment_notes: Vec::new(),
             serial: None,
@@ -2291,6 +2307,7 @@ impl TerminalPane {
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
             x11: None,
+            agent_forward: None,
             directory: None,
             environment_notes: Vec::new(),
             serial: Some(SerialPane::with_format(
@@ -2798,6 +2815,7 @@ impl TerminalPane {
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
             x11: None,
+            agent_forward: None,
             directory: None,
             environment_notes: Vec::new(),
             serial: None,
@@ -3531,6 +3549,12 @@ impl TerminalPane {
                 self.x11 = Some(status);
                 self.state.accepts_input()
             }
+            SourceEvent::AgentForward(status) => {
+                // A refused or unavailable agent bridge does not end the session:
+                // the shell keeps working and the status is shown on the session bar (R1).
+                self.agent_forward = Some(status);
+                self.state.accepts_input()
+            }
             SourceEvent::Platform(platform) => {
                 cx.emit(PaneRequest::Platform(platform));
                 self.state.accepts_input()
@@ -3681,6 +3705,11 @@ impl TerminalPane {
     /// not touch the grid or the session state.
     pub fn take_x11_status(&mut self) -> Option<X11Status> {
         self.x11.take()
+    }
+
+    /// Takes what SSH agent forwarding reported since the last call (R1).
+    pub fn take_agent_forward_status(&mut self) -> Option<AgentForwardStatus> {
+        self.agent_forward.take()
     }
 
     /// Takes the working directory the shell last reported with OSC 7 (R15).

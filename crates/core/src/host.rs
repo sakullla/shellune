@@ -231,6 +231,13 @@ pub struct HostConfig {
     /// belongs to the attempt and does not change this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x11: Option<X11Forwarding>,
+    /// Whether a session to this host forwards the local SSH agent (R1).
+    ///
+    /// Off by default so a server never gains access to local agent keys unless
+    /// explicitly enabled for that host. Omitted when false so older records stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forward_agent: bool,
     /// What this host chose for its own connection behaviour (R20).
     ///
     /// Absent means every field inherits the global default, which is also what a
@@ -288,6 +295,9 @@ struct HostConfigWire {
     /// Absent in files written before an X11 mode was stored.
     #[serde(default)]
     x11: Option<X11Forwarding>,
+    /// Absent in files written before SSH agent forwarding was stored.
+    #[serde(default)]
+    forward_agent: bool,
     /// Absent in files written before connection overrides were stored.
     #[serde(default)]
     connection: Option<HostConnection>,
@@ -337,6 +347,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
             // The off default is stored as no choice at all, so a record that never
             // asked for X11 keeps the shape an older build wrote.
             x11: wire.x11.filter(|mode| *mode != X11Forwarding::Off),
+            forward_agent: wire.forward_agent,
             // A record that states nothing is inheritance, and inheritance is stored
             // as no field at all, so an untouched host keeps the shape it had.
             connection: wire.connection.filter(|connection| !connection.is_empty()),
@@ -402,6 +413,7 @@ impl HostConfig {
             proxy_command: None,
             transfer_protocol: None,
             x11: None,
+            forward_agent: false,
             connection: None,
         })
     }
@@ -570,6 +582,15 @@ impl HostConfig {
     #[must_use]
     pub fn x11(&self) -> X11Forwarding {
         self.x11.unwrap_or_default()
+    }
+
+    /// Whether new sessions to this host forward the local SSH agent (R1).
+    ///
+    /// Off unless the user explicitly enabled it on this host, so older host
+    /// records never forward the local SSH agent implicitly.
+    #[must_use]
+    pub fn forward_agent(&self) -> bool {
+        self.forward_agent
     }
 
     /// What this host chose for its own keepalive and connect timeout (R20).
@@ -757,6 +778,14 @@ impl HostConfig {
     /// connection it was dialled with.
     pub fn set_x11(&mut self, mode: X11Forwarding) {
         self.x11 = (mode != X11Forwarding::Off).then_some(mode);
+    }
+
+    /// Enables or disables SSH agent forwarding for new sessions to this host (R1).
+    ///
+    /// Turning it off again omits the field on disk so records stay compact and
+    /// match older files.
+    pub fn set_forward_agent(&mut self, forward: bool) {
+        self.forward_agent = forward;
     }
 
     /// Records or clears this host's own connection values (R20).
@@ -3116,6 +3145,38 @@ mod sign_in_tests {
         let rendered: Vec<String> = X11Forwarding::ALL.iter().map(ToString::to_string).collect();
         assert_eq!(rendered, ["off", "restricted", "trusted"]);
         assert_eq!(X11Forwarding::ALL.len(), 3);
+    }
+
+    #[test]
+    fn agent_forwarding_defaults_off_and_is_backward_compatible() {
+        let mut host = host();
+        assert!(
+            !host.forward_agent(),
+            "agent forwarding must default to off for safety"
+        );
+        let legacy_json = serde_json::to_string(&host).expect("serializes");
+        assert!(
+            !legacy_json.contains("\"forward_agent\""),
+            "false default must be omitted so older records stay byte-identical: {legacy_json}"
+        );
+        let from_legacy: HostConfig = serde_json::from_str(&legacy_json).expect("deserializes");
+        assert!(!from_legacy.forward_agent());
+
+        host.set_forward_agent(true);
+        let enabled_json = serde_json::to_string(&host).expect("serializes");
+        assert!(
+            enabled_json.contains("\"forward_agent\":true"),
+            "{enabled_json}"
+        );
+        let from_enabled: HostConfig = serde_json::from_str(&enabled_json).expect("deserializes");
+        assert!(from_enabled.forward_agent());
+
+        host.set_forward_agent(false);
+        let off_again = serde_json::to_string(&host).expect("serializes");
+        assert!(
+            !off_again.contains("\"forward_agent\""),
+            "turning off must omit the field again: {off_again}"
+        );
     }
 
     #[test]

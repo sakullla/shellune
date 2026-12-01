@@ -1474,6 +1474,66 @@ impl ShelluneView {
             })
     }
 
+    /// Explicit per-host SSH agent forwarding toggle with an inline risk warning (R1).
+    fn agent_forward_section(
+        &self,
+        draft: &HostDraft,
+        metrics: Metrics,
+        strings: &'static crate::app::copy::Strings,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let enabled = draft.forward_agent();
+        let mut row = components::segmented(metrics)
+            .debug_selector(|| "hosts.editor.agent_forward".to_owned());
+        for (value, label, selector) in [
+            (
+                false,
+                strings.agent_forward_off_label,
+                "hosts.editor.agent_forward.off",
+            ),
+            (
+                true,
+                strings.agent_forward_on_label,
+                "hosts.editor.agent_forward.on",
+            ),
+        ] {
+            row = row.child(
+                components::segment(label, value == enabled, metrics)
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        if let Some(draft) = view.hosts.draft_mut()
+                            && draft.forward_agent() != value
+                        {
+                            draft.set_forward_agent(value);
+                            view.mark_host_draft_dirty();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::NARROW))
+            .child(row)
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(strings.agent_forward_note),
+            )
+            .when(enabled, |section| {
+                section.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(Tone::Warning.text())
+                        .debug_selector(|| "hosts.editor.agent_forward.warning".to_owned())
+                        .child(strings.agent_forward_warning),
+                )
+            })
+    }
+
     /// The host's own keepalive choice: inherit the global default, switch the probe off,
     /// or state its own numbers (R20).
     ///
@@ -2136,6 +2196,11 @@ impl ShelluneView {
                         group(Icon::Monitor, strings.x11_label)
                             .debug_selector(|| "hosts.group.x11".to_owned())
                             .child(self.x11_section(&draft, metrics, strings, cx)),
+                    )
+                    .child(
+                        group(Icon::Key, strings.agent_forward_label)
+                            .debug_selector(|| "hosts.group.agent_forward".to_owned())
+                            .child(self.agent_forward_section(&draft, metrics, strings, cx)),
                     )
                     .child(
                         group(Icon::Clock, ux.host_connection_title)

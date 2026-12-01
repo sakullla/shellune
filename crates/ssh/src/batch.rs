@@ -1272,11 +1272,19 @@ impl SshHostTransport {
                                     );
                                 }
                             }
+                            RemoteEvent::AuthChallenge(_) => {
+                                let _ = session.answer_auth_challenge(None);
+                                return Err(
+                                    "interactive authentication is not supported in batch runs"
+                                        .to_owned(),
+                                );
+                            }
                             RemoteEvent::Connected => return Ok(()),
                             RemoteEvent::Failed(error) => return Err(error.to_string()),
                             RemoteEvent::Data(_)
                             | RemoteEvent::Exited { .. }
                             | RemoteEvent::X11(_)
+                            | RemoteEvent::AgentForward(_)
                             | RemoteEvent::Platform(_) => {}
                         }
                     }
@@ -1323,6 +1331,13 @@ impl SshHostTransport {
                                     );
                                 }
                             }
+                            ChainEvent::AuthChallenge { hop, .. } => {
+                                let _ = session.answer_auth_challenge(hop.host_id, None);
+                                return Err(format!(
+                                    "interactive authentication for hop {} is not supported in batch runs",
+                                    hop.number()
+                                ));
+                            }
                             ChainEvent::Connected { .. } => return Ok(()),
                             ChainEvent::Failed(failure) => {
                                 return Err(chain_failure_text(&failure));
@@ -1332,6 +1347,7 @@ impl SshHostTransport {
                             | ChainEvent::Data(_)
                             | ChainEvent::Exited { .. }
                             | ChainEvent::X11 { .. }
+                            | ChainEvent::AgentForward { .. }
                             | ChainEvent::Platform(_) => {}
                         }
                     }
