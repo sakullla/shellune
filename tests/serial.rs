@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use shellune_serial::testing::{FakeSpec, fake, session_over, session_over_with, session_pair};
 use shellune_serial::{
-    CloseOutcome, DataBits, FlowControl, Parity, RawCodeKind, RawError, SerialCause, SerialConfig,
-    SerialError, SerialEvent, SerialSession, SessionLimits, SessionState, StopBits, list_ports,
+    CloseOutcome, DataBits, FlowControl, ModemStatus, Parity, RawCodeKind, RawError, SerialCause,
+    SerialConfig, SerialError, SerialEvent, SerialSession, SessionLimits, SessionState, StopBits,
+    list_ports,
 };
 
 /// Polls a session until it has delivered `want` bytes, or the timeout runs out.
@@ -357,4 +358,97 @@ fn an_unplugged_device_is_reported_as_a_disconnect_and_the_port_is_released() {
         session.send(b"x").unwrap_err().cause(),
         SerialCause::Disconnected
     );
+}
+
+#[test]
+fn send_break_is_non_blocking_completes_full_pulse_and_interrupts_on_close() {
+    let port = fake(
+        "fake-break",
+        FakeSpec::new().with_break_delay(Duration::from_millis(120)),
+    );
+    let mut session = session_over(port.clone(), SerialConfig::default());
+
+    let started = Instant::now();
+    session.send_break().expect("queue break non-blocking");
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "send_break must return promptly instead of blocking caller for break duration"
+    );
+    assert!(
+        session.drain(Duration::from_secs(2)),
+        "writer thread finishes queued break pulse"
+    );
+    assert_eq!(port.breaks(), 1, "full break pulse completed");
+    assert!(matches!(session.close(), CloseOutcome::Closed { .. }));
+
+    // Closing while a long break pulse is active interrupts promptly instead of hanging.
+    let slow_port = fake(
+        "fake-slow-break",
+        FakeSpec::new().with_break_delay(Duration::from_secs(2)),
+    );
+    let mut slow_session = session_over(slow_port.clone(), SerialConfig::default());
+    slow_session.send_break().expect("queue long break");
+    std::thread::sleep(Duration::from_millis(15));
+    let close_started = Instant::now();
+    assert!(matches!(slow_session.close(), CloseOutcome::Closed { .. }));
+    assert!(
+        close_started.elapsed() < Duration::from_millis(500),
+        "close must interrupt an in-flight break promptly"
+    );
+    assert_eq!(slow_port.breaks(), 0);
+}
+
+#[test]
+fn dtr_rts_toggle_modem_status_read_and_hardware_flow_conflict_keep_session_live() {
+    let initial = ModemStatus {
+        cts: true,
+        dsr: false,
+        dcd: true,
+        ri: false,
+    };
+    let port = fake("fake-modem", FakeSpec::new().with_modem_status(initial));
+    let mut session = session_over(port.clone(), SerialConfig::default());
+
+    session.set_dtr(false).expect("deassert DTR");
+    assert!(!port.dtr());
+    assert!(port.rts(), "toggling DTR leaves RTS untouched");
+    session.set_rts(false).expect("deassert RTS");
+    assert!(!port.rts());
+    assert!(!port.dtr(), "toggling RTS leaves DTR untouched");
+    session.set_dtr(true).expect("assert DTR");
+    session.set_rts(true).expect("assert RTS");
+    assert!(port.dtr() && port.rts());
+
+    assert_eq!(session.modem_status().expect("initial modem"), initial);
+    let flipped = ModemStatus {
+        cts: false,
+        dsr: true,
+        dcd: false,
+        ri: true,
+    };
+    port.set_modem_status(flipped);
+    assert_eq!(session.modem_status().expect("updated modem"), flipped);
+    assert!(matches!(session.close(), CloseOutcome::Closed { .. }));
+
+    // Hardware flow control refuses manual RTS with UnsupportedConfig without ending session.
+    let hw_cfg = SerialConfig::new(
+        115_200,
+        DataBits::Eight,
+        Parity::None,
+        StopBits::One,
+        FlowControl::Hardware,
+    );
+    let hw_port = fake("fake-hw", FakeSpec::new());
+    let mut hw_session = session_over(hw_port.clone(), hw_cfg);
+    let err = hw_session
+        .set_rts(false)
+        .expect_err("RTS/CTS hardware flow control owns RTS");
+    assert_eq!(err.cause(), SerialCause::UnsupportedConfig);
+    assert!(hw_port.rts());
+    assert_eq!(hw_session.state(), SessionState::Open);
+    hw_session
+        .set_dtr(false)
+        .expect("DTR stays controllable under hardware flow control");
+    assert!(!hw_port.dtr());
+    assert!(matches!(hw_session.close(), CloseOutcome::Closed { .. }));
 }

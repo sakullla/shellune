@@ -38,9 +38,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::SerialConfig;
+use crate::config::{FlowControl, SerialConfig};
 use crate::error::{SerialCause, SerialError};
-use crate::io::{PortFault, PortIo};
+use crate::io::{ModemStatus, PortFault, PortIo};
 use crate::port::open_port;
 
 /// How many unsent frames the queue holds by default.
@@ -170,6 +170,11 @@ pub enum SerialEvent {
     ReceiveOverflow {
         /// What the driver said, with its own code.
         notice: crate::io::PortNotice,
+    },
+    /// A queued RS-232 break signal was rejected by the driver without ending the session.
+    BreakFailed {
+        /// Why the driver refused or failed the break signal.
+        error: SerialError,
     },
 }
 
@@ -321,23 +326,81 @@ impl SerialSession {
         self.shared.enqueue(bytes, Some(timeout))
     }
 
-    /// Sends an RS-232 break signal on the open serial line.
+    /// Queues an RS-232 break signal on the writer thread without blocking the caller.
+    ///
+    /// The break runs in order behind any frames already queued on the writer thread,
+    /// avoiding blocking the calling/UI thread for the break pulse duration and avoiding
+    /// concurrent driver access with writes. If the driver rejects the break on the
+    /// writer thread, [`SerialEvent::BreakFailed`] (or [`SerialEvent::Disconnected`] when
+    /// the device went away) is reported on [`SerialSession::poll`].
     ///
     /// # Errors
     ///
     /// Returns [`crate::SerialCause::Closed`] or [`crate::SerialCause::Disconnected`]
-    /// when the session is no longer open, or the port's own failure if the driver
-    /// rejected the break.
+    /// when the session is no longer open, or [`crate::SerialCause::QueueFull`] when the
+    /// writer queue is already at its frame limit.
     pub fn send_break(&self) -> Result<(), SerialError> {
+        self.check_open()?;
+        self.shared
+            .enqueue_break()
+            .map_err(|error| error.at(self.name.clone()))
+    }
+
+    /// Asserts or deasserts the DTR (Data Terminal Ready) control line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SerialCause::Closed`] or [`crate::SerialCause::Disconnected`]
+    /// when the session is no longer open, [`crate::SerialCause::UnsupportedConfig`] when
+    /// the platform or driver does not support DTR control, or an I/O error on failure.
+    pub fn set_dtr(&self, level: bool) -> Result<(), SerialError> {
         self.check_open()?;
         let Some(port) = &self.port else {
             return Err(SerialError::closed().at(self.name.clone()));
         };
-        match port.send_break() {
-            Ok(()) => Ok(()),
-            Err(PortFault::Interrupted) => Err(SerialError::closed().at(self.name.clone())),
-            Err(PortFault::Failed(error)) => Err(error),
+        port.set_dtr(level)
+    }
+
+    /// Asserts or deasserts the RTS (Request To Send) control line.
+    ///
+    /// When the session is configured with [`FlowControl::Hardware`] (RTS/CTS), manual
+    /// RTS toggling is refused with [`crate::SerialCause::UnsupportedConfig`] and the
+    /// session remains open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SerialCause::Closed`] or [`crate::SerialCause::Disconnected`]
+    /// when the session is no longer open, [`crate::SerialCause::UnsupportedConfig`] when
+    /// hardware flow control manages RTS or the driver refuses manual control, or an I/O
+    /// error on failure.
+    pub fn set_rts(&self, level: bool) -> Result<(), SerialError> {
+        self.check_open()?;
+        if self.config.flow() == FlowControl::Hardware {
+            return Err(SerialError::new(SerialCause::UnsupportedConfig)
+                .at(self.name.clone())
+                .with_detail(
+                    "RTS is managed by RTS/CTS hardware flow control and cannot be toggled manually",
+                ));
         }
+        let Some(port) = &self.port else {
+            return Err(SerialError::closed().at(self.name.clone()));
+        };
+        port.set_rts(level)
+    }
+
+    /// Reads the current modem input status lines (CTS, DSR, DCD, RI).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SerialCause::Closed`] or [`crate::SerialCause::Disconnected`]
+    /// when the session is no longer open, [`crate::SerialCause::UnsupportedConfig`] when
+    /// the platform or driver cannot report modem lines, or an I/O error on failure.
+    pub fn modem_status(&self) -> Result<ModemStatus, SerialError> {
+        self.check_open()?;
+        let Some(port) = &self.port else {
+            return Err(SerialError::closed().at(self.name.clone()));
+        };
+        port.modem_status()
     }
 
     /// Returns everything that happened since the last poll, in order.
@@ -354,7 +417,11 @@ impl SerialSession {
     #[must_use]
     pub fn pending_frames(&self) -> usize {
         let state = lock(&self.shared.send);
-        state.frames.len()
+        state
+            .commands
+            .iter()
+            .filter(|command| matches!(command, WriterCommand::Bytes(_)))
+            .count()
     }
 
     /// How many bytes are queued or being written right now.
@@ -364,7 +431,7 @@ impl SerialSession {
         state.bytes
     }
 
-    /// Waits until the queue is empty and the last frame has been written.
+    /// Waits until the queue is empty and the last frame or break has finished.
     ///
     /// Returns whether that happened inside `timeout`; a caller that closes after a
     /// `false` is choosing to drop what is left, and the close reports the count.
@@ -372,7 +439,7 @@ impl SerialSession {
         let deadline = Instant::now() + timeout;
         let mut state = lock(&self.shared.send);
         loop {
-            if state.frames.is_empty() && state.in_flight == 0 {
+            if state.commands.is_empty() && !state.in_flight {
                 return true;
             }
             let now = Instant::now();
@@ -484,7 +551,17 @@ impl SerialSession {
 
     fn check_open(&self) -> Result<(), SerialError> {
         match self.state {
-            SessionState::Open => Ok(()),
+            SessionState::Open => {
+                if self.shared.failed.load(Ordering::SeqCst) {
+                    return Err(SerialError::new(SerialCause::Disconnected)
+                        .at(self.name.clone())
+                        .with_detail("the device is gone"));
+                }
+                if self.shared.closing.load(Ordering::SeqCst) {
+                    return Err(SerialError::closed().at(self.name.clone()));
+                }
+                Ok(())
+            }
             SessionState::Closing | SessionState::Closed => {
                 Err(SerialError::closed().at(self.name.clone()))
             }
@@ -532,11 +609,16 @@ struct EventLog {
 }
 
 struct SendState {
-    frames: VecDeque<Frame>,
+    commands: VecDeque<WriterCommand>,
     /// Queued bytes plus the frame being written, so the limit covers both.
     bytes: usize,
-    in_flight: usize,
+    in_flight: bool,
     next_id: u64,
+}
+
+enum WriterCommand {
+    Bytes(Frame),
+    Break,
 }
 
 struct Frame {
@@ -554,9 +636,9 @@ impl Shared {
             }),
             rx_room: Condvar::new(),
             send: Mutex::new(SendState {
-                frames: VecDeque::new(),
+                commands: VecDeque::new(),
                 bytes: 0,
-                in_flight: 0,
+                in_flight: false,
                 next_id: 0,
             }),
             send_room: Condvar::new(),
@@ -642,16 +724,16 @@ impl Shared {
             if self.closing.load(Ordering::SeqCst) {
                 return Err(SerialError::closed());
             }
-            let room = state.frames.len() < self.limits.queued_frames
+            let room = state.commands.len() < self.limits.queued_frames
                 && state.bytes + bytes.len() <= self.limits.queued_bytes;
             if room {
                 let id = state.next_id;
                 state.next_id += 1;
                 state.bytes += bytes.len();
-                state.frames.push_back(Frame {
+                state.commands.push_back(WriterCommand::Bytes(Frame {
                     id,
                     bytes: bytes.to_vec(),
-                });
+                }));
                 drop(state);
                 self.send_room.notify_all();
                 return Ok(id);
@@ -677,16 +759,38 @@ impl Shared {
         }
     }
 
-    /// Takes the next frame, or `None` when the session is closing.
-    fn take_frame(&self) -> Option<Frame> {
+    fn enqueue_break(&self) -> Result<(), SerialError> {
+        let mut state = lock(&self.send);
+        if self.failed.load(Ordering::SeqCst) {
+            return Err(
+                SerialError::new(SerialCause::Disconnected).with_detail("the device is gone")
+            );
+        }
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(SerialError::closed());
+        }
+        if state.commands.len() >= self.limits.queued_frames {
+            return Err(SerialError::queue_full(
+                self.limits.queued_frames,
+                self.limits.queued_bytes,
+            ));
+        }
+        state.commands.push_back(WriterCommand::Break);
+        drop(state);
+        self.send_room.notify_all();
+        Ok(())
+    }
+
+    /// Takes the next writer command, or `None` when the session is closing.
+    fn take_command(&self) -> Option<WriterCommand> {
         let mut state = lock(&self.send);
         loop {
             if self.closing.load(Ordering::SeqCst) {
                 return None;
             }
-            if let Some(frame) = state.frames.pop_front() {
-                state.in_flight = frame.bytes.len();
-                return Some(frame);
+            if let Some(command) = state.commands.pop_front() {
+                state.in_flight = true;
+                return Some(command);
             }
             state = self
                 .send_room
@@ -695,11 +799,11 @@ impl Shared {
         }
     }
 
-    /// Notes that a frame is finished, so the queue has room again.
-    fn release_frame(&self, len: usize) {
+    /// Notes that a command is finished, so the queue has room again.
+    fn release_command(&self, len: usize) {
         let mut state = lock(&self.send);
         state.bytes = state.bytes.saturating_sub(len);
-        state.in_flight = 0;
+        state.in_flight = false;
         drop(state);
         self.send_room.notify_all();
     }
@@ -707,11 +811,17 @@ impl Shared {
     /// Counts and clears what will never be written.
     fn take_discarded(&self) -> (usize, usize) {
         let mut state = lock(&self.send);
-        let frames = state.frames.len();
-        let bytes: usize = state.frames.iter().map(|frame| frame.bytes.len()).sum();
-        state.frames.clear();
+        let mut frames = 0usize;
+        let mut bytes = 0usize;
+        for command in &state.commands {
+            if let WriterCommand::Bytes(frame) = command {
+                frames += 1;
+                bytes += frame.bytes.len();
+            }
+        }
+        state.commands.clear();
         state.bytes = 0;
-        state.in_flight = 0;
+        state.in_flight = false;
         (frames, bytes)
     }
 }
@@ -758,44 +868,70 @@ fn report_overrun(port: &Arc<dyn PortIo>, shared: &Arc<Shared>) {
 }
 
 fn write_loop(port: &Arc<dyn PortIo>, shared: &Arc<Shared>) {
-    while let Some(frame) = shared.take_frame() {
-        let requested = frame.bytes.len();
-        let mut sent = 0usize;
-        while sent < requested {
-            if shared.closing.load(Ordering::SeqCst) {
-                break;
-            }
-            match port.write(&frame.bytes[sent..]) {
-                // The driver accepted nothing this time; it will take more shortly.
-                Ok(0) => thread::sleep(Duration::from_millis(1)),
-                Ok(written) => {
-                    sent += written;
-                    shared.push_event(SerialEvent::Sent {
-                        frame: frame.id,
-                        bytes: written,
-                    });
-                }
-                Err(PortFault::Interrupted) => {
+    while let Some(command) = shared.take_command() {
+        match command {
+            WriterCommand::Bytes(frame) => {
+                let requested = frame.bytes.len();
+                let mut sent = 0usize;
+                while sent < requested {
                     if shared.closing.load(Ordering::SeqCst) {
                         break;
                     }
+                    match port.write(&frame.bytes[sent..]) {
+                        // The driver accepted nothing this time; it will take more shortly.
+                        Ok(0) => thread::sleep(Duration::from_millis(1)),
+                        Ok(written) => {
+                            sent += written;
+                            shared.push_event(SerialEvent::Sent {
+                                frame: frame.id,
+                                bytes: written,
+                            });
+                        }
+                        Err(PortFault::Interrupted) => {
+                            if shared.closing.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                        Err(PortFault::Failed(error)) => {
+                            shared.note_failure(error);
+                            shared.release_command(requested);
+                            return;
+                        }
+                    }
                 }
-                Err(PortFault::Failed(error)) => {
-                    shared.note_failure(error);
-                    shared.release_frame(requested);
-                    return;
+                if sent < requested {
+                    // The rest of this frame is not written later and not written twice.
+                    shared.push_event(SerialEvent::SendIncomplete {
+                        frame: frame.id,
+                        sent,
+                        requested,
+                    });
                 }
+                shared.release_command(requested);
+            }
+            WriterCommand::Break => {
+                if !shared.closing.load(Ordering::SeqCst) {
+                    match port.send_break() {
+                        Ok(()) => {}
+                        Err(PortFault::Interrupted) => {
+                            if shared.closing.load(Ordering::SeqCst) {
+                                shared.release_command(0);
+                                return;
+                            }
+                        }
+                        Err(PortFault::Failed(error)) => {
+                            if error.cause() == SerialCause::Disconnected {
+                                shared.note_failure(error);
+                                shared.release_command(0);
+                                return;
+                            }
+                            shared.push_event(SerialEvent::BreakFailed { error });
+                        }
+                    }
+                }
+                shared.release_command(0);
             }
         }
-        if sent < requested {
-            // The rest of this frame is not written later and not written twice.
-            shared.push_event(SerialEvent::SendIncomplete {
-                frame: frame.id,
-                sent,
-                requested,
-            });
-        }
-        shared.release_frame(requested);
     }
 }
 
@@ -953,14 +1089,28 @@ mod tests {
     }
 
     #[test]
-    fn send_break_forwards_to_port_and_refuses_closed_or_failing_port() {
-        use crate::{SerialCause, SerialError};
+    fn send_break_dispatches_non_blocking_on_writer_thread_and_handles_failures() {
+        use crate::{SerialCause, SerialError, SessionState};
         use std::sync::Arc;
 
-        let port = fake("COM9", FakeSpec::new());
+        // 1. A slow break (250ms) returns immediately from send_break() without blocking
+        // the caller, and still completes its full pulse on the writer thread.
+        let port = fake(
+            "COM9",
+            FakeSpec::new().with_break_delay(Duration::from_millis(120)),
+        );
         let mut session = session_over(Arc::clone(&port), config());
         assert_eq!(port.breaks(), 0);
-        session.send_break().expect("open session sends break");
+        let started = Instant::now();
+        session.send_break().expect("open session queues break");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "send_break must return promptly instead of blocking for the break pulse"
+        );
+        assert!(
+            session.drain(Duration::from_secs(2)),
+            "drain waits until the queued break finishes"
+        );
         assert_eq!(port.breaks(), 1);
         let _ = session.close();
         let closed = session
@@ -968,16 +1118,128 @@ mod tests {
             .expect_err("closed session refuses break");
         assert_eq!(closed.cause(), SerialCause::Closed);
 
+        // 2. Closing while a long break is in flight interrupts the break promptly.
+        let slow_port = fake(
+            "COM9B",
+            FakeSpec::new().with_break_delay(Duration::from_secs(2)),
+        );
+        let mut slow_session = session_over(Arc::clone(&slow_port), config());
+        slow_session.send_break().expect("queues slow break");
+        std::thread::sleep(Duration::from_millis(15));
+        let close_started = Instant::now();
+        assert!(matches!(slow_session.close(), CloseOutcome::Closed { .. }));
+        assert!(
+            close_started.elapsed() < Duration::from_millis(500),
+            "close interrupts an in-flight break promptly"
+        );
+        assert_eq!(
+            slow_port.breaks(),
+            0,
+            "an interrupted break does not count as completed"
+        );
+
+        // 3. A port-level break failure is reported as SerialEvent::BreakFailed while
+        // keeping the session open.
         let failing_port = fake(
             "COM10",
             FakeSpec::new()
                 .failing_breaks(SerialError::new(SerialCause::Io).with_detail("break failed")),
         );
         let mut failing_session = session_over(failing_port, config());
-        let error = failing_session
+        failing_session
             .send_break()
-            .expect_err("port break failure propagates");
-        assert_eq!(error.cause(), SerialCause::Io);
+            .expect("open session queues break even if driver later fails");
+        assert!(failing_session.drain(Duration::from_secs(2)));
+        let events = failing_session.poll();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SerialEvent::BreakFailed { error } if error.cause() == SerialCause::Io
+            )),
+            "port break failure propagates via BreakFailed event: {events:?}"
+        );
+        assert_eq!(
+            failing_session.state(),
+            SessionState::Open,
+            "a non-disconnect break failure keeps the session open"
+        );
         let _ = failing_session.close();
+    }
+
+    #[test]
+    fn dtr_rts_and_modem_status_control_and_hardware_flow_guard() {
+        use crate::{
+            DataBits, FlowControl, ModemStatus, Parity, SerialCause, SessionState, StopBits,
+        };
+        use std::sync::Arc;
+
+        let initial_status = ModemStatus {
+            cts: true,
+            dsr: false,
+            dcd: true,
+            ri: false,
+        };
+        let port = fake("COM11", FakeSpec::new().with_modem_status(initial_status));
+        let mut session = session_over(Arc::clone(&port), config());
+
+        assert!(port.dtr());
+        assert!(port.rts());
+        session.set_dtr(false).expect("toggle DTR low");
+        assert!(!port.dtr());
+        session.set_dtr(true).expect("toggle DTR high");
+        assert!(port.dtr());
+
+        session.set_rts(false).expect("toggle RTS low");
+        assert!(!port.rts());
+        session.set_rts(true).expect("toggle RTS high");
+        assert!(port.rts());
+
+        assert_eq!(
+            session.modem_status().expect("read modem status"),
+            initial_status
+        );
+        let updated = ModemStatus {
+            cts: false,
+            dsr: true,
+            dcd: false,
+            ri: true,
+        };
+        port.set_modem_status(updated);
+        assert_eq!(
+            session.modem_status().expect("read updated modem status"),
+            updated
+        );
+        let _ = session.close();
+        assert_eq!(
+            session.set_dtr(false).expect_err("closed").cause(),
+            SerialCause::Closed
+        );
+
+        // Under RTS/CTS hardware flow control, manual RTS toggling returns UnsupportedConfig
+        // and leaves the session open, while DTR remains controllable.
+        let hw_config = SerialConfig::new(
+            115_200,
+            DataBits::Eight,
+            Parity::None,
+            StopBits::One,
+            FlowControl::Hardware,
+        );
+        let hw_port = fake("COM12", FakeSpec::new());
+        let mut hw_session = session_over(Arc::clone(&hw_port), hw_config);
+        let err = hw_session
+            .set_rts(false)
+            .expect_err("manual RTS refused under RTS/CTS");
+        assert_eq!(err.cause(), SerialCause::UnsupportedConfig);
+        assert!(hw_port.rts(), "rejected toggle does not mutate RTS");
+        assert_eq!(
+            hw_session.state(),
+            SessionState::Open,
+            "RTS conflict does not close the session"
+        );
+        hw_session
+            .set_dtr(false)
+            .expect("DTR remains controllable under RTS/CTS");
+        assert!(!hw_port.dtr());
+        let _ = hw_session.close();
     }
 }

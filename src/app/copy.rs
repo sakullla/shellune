@@ -541,6 +541,28 @@ pub struct Strings {
     pub serial_send_break: &'static str,
     /// Notice shown after sending a serial BREAK signal.
     pub serial_break_sent: &'static str,
+    /// Notice shown when an asynchronous serial BREAK fails (`{reason}`).
+    pub serial_break_failed: &'static str,
+    /// State word for an asserted serial control/status line.
+    pub serial_signal_high: &'static str,
+    /// State word for a deasserted serial control/status line.
+    pub serial_signal_low: &'static str,
+    /// Tooltip for the DTR toggle button (`{state}`).
+    pub serial_dtr_tooltip: &'static str,
+    /// Tooltip for the RTS toggle button (`{state}`).
+    pub serial_rts_tooltip: &'static str,
+    /// Tooltip for the RTS button when RTS/CTS hardware flow control owns RTS.
+    pub serial_rts_hw_flow_tooltip: &'static str,
+    /// Notice when toggling RTS is refused due to active RTS/CTS hardware flow control.
+    pub serial_rts_hw_flow_conflict: &'static str,
+    /// Notice when toggling a control signal is unsupported by the port or driver (`{signal}`).
+    pub serial_signal_unsupported: &'static str,
+    /// Notice when toggling a control signal fails (`{signal}`, `{reason}`).
+    pub serial_signal_failed: &'static str,
+    /// Tooltip for the modem status line group (`{cts}`, `{dsr}`, `{dcd}`, `{ri}`).
+    pub serial_modem_status_tooltip: &'static str,
+    /// Notice and tooltip when modem status lines cannot be read on this port or driver.
+    pub serial_modem_status_unavailable: &'static str,
     /// Button that dismisses the serial status bar notice.
     pub serial_note_dismiss: &'static str,
     /// Notice when a serial write was only partially accepted (`{sent}`, `{requested}`).
@@ -1553,6 +1575,17 @@ pub static ENGLISH: Strings = Strings {
     serial_reconnect: "Reconnect",
     serial_send_break: "Send Break",
     serial_break_sent: "Break signal sent",
+    serial_break_failed: "Could not send Break: {reason}",
+    serial_signal_high: "High",
+    serial_signal_low: "Low",
+    serial_dtr_tooltip: "Toggle DTR (Data Terminal Ready): {state}",
+    serial_rts_tooltip: "Toggle RTS (Request To Send): {state}",
+    serial_rts_hw_flow_tooltip: "RTS is managed by RTS/CTS hardware flow control",
+    serial_rts_hw_flow_conflict: "RTS cannot be toggled manually while RTS/CTS hardware flow control is enabled",
+    serial_signal_unsupported: "{signal} control is not supported by this port or driver",
+    serial_signal_failed: "Could not update {signal}: {reason}",
+    serial_modem_status_tooltip: "Modem input lines — CTS: {cts}, DSR: {dsr}, DCD: {dcd}, RI: {ri} (click to refresh)",
+    serial_modem_status_unavailable: "Modem status lines (CTS/DSR/DCD/RI) are not supported by this port or driver",
     serial_note_dismiss: "Dismiss",
     serial_send_incomplete: "Device accepted {sent} of {requested} bytes; remainder was not re-sent",
     serial_receive_overflow_count: "Device lost {lost} bytes: {text}",
@@ -2168,6 +2201,17 @@ pub static CHINESE: Strings = Strings {
     serial_reconnect: "重连端口",
     serial_send_break: "发送 Break",
     serial_break_sent: "已发送 Break 信号",
+    serial_break_failed: "无法发送 Break：{reason}",
+    serial_signal_high: "高",
+    serial_signal_low: "低",
+    serial_dtr_tooltip: "切换 DTR（数据终端就绪）：{state}",
+    serial_rts_tooltip: "切换 RTS（请求发送）：{state}",
+    serial_rts_hw_flow_tooltip: "RTS 由 RTS/CTS 硬件流控自动管理",
+    serial_rts_hw_flow_conflict: "启用 RTS/CTS 硬件流控时无法手动切换 RTS",
+    serial_signal_unsupported: "当前端口或驱动不支持控制 {signal} 信号",
+    serial_signal_failed: "无法切换 {signal}：{reason}",
+    serial_modem_status_tooltip: "调制解调器状态线 — CTS: {cts}、DSR: {dsr}、DCD: {dcd}、RI: {ri}（点击刷新）",
+    serial_modem_status_unavailable: "当前端口或驱动不支持读取调制解调器状态线（CTS/DSR/DCD/RI）",
     serial_note_dismiss: "关闭",
     serial_send_incomplete: "设备仅接收 {sent}/{requested} 字节，剩余数据未重发",
     serial_receive_overflow_count: "设备丢失 {lost} 字节：{text}",

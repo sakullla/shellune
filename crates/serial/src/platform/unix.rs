@@ -22,12 +22,12 @@
 
 use std::ffi::CString;
 use std::os::fd::RawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cause::{Stage, SysCode, classify};
 use crate::config::{FlowControl, SerialConfig};
 use crate::error::{RawCodeKind, RawError, SerialCause, SerialError};
-use crate::io::{PortFault, PortIo};
+use crate::io::{ModemStatus, PortFault, PortIo};
 use crate::port::PortInfo;
 
 /// An opened serial device.
@@ -36,6 +36,8 @@ pub(crate) struct UnixPort {
     wake_read: RawFd,
     wake_write: RawFd,
     name: String,
+    flow: FlowControl,
+    modem_lock: Mutex<()>,
 }
 
 // SAFETY: the three descriptors are owned by this value alone, and the implementations
@@ -182,6 +184,25 @@ impl PortIo for UnixPort {
         Err(PortFault::Failed(self.failure(Stage::Io, errno)))
     }
 
+    fn set_dtr(&self, level: bool) -> Result<(), SerialError> {
+        set_modem_bit(self, modem::TIOCM_DTR, level, "DTR control")
+    }
+
+    fn set_rts(&self, level: bool) -> Result<(), SerialError> {
+        if self.flow == FlowControl::Hardware {
+            return Err(SerialError::new(SerialCause::UnsupportedConfig)
+                .at(self.name.clone())
+                .with_detail(
+                    "RTS is managed by RTS/CTS hardware flow control and cannot be toggled manually",
+                ));
+        }
+        set_modem_bit(self, modem::TIOCM_RTS, level, "RTS control")
+    }
+
+    fn modem_status(&self) -> Result<ModemStatus, SerialError> {
+        read_modem_status(self)
+    }
+
     /// No notice: termios and `poll` keep no receive-overrun counter.
     ///
     /// A Unix serial device reports a framing or parity error as the byte that did
@@ -250,6 +271,8 @@ pub(crate) fn open(port: &str, config: &SerialConfig) -> Result<Arc<dyn PortIo>,
         wake_read,
         wake_write,
         name: port.to_string(),
+        flow: config.flow(),
+        modem_lock: Mutex::new(()),
     };
     std::mem::forget(device);
     configure(&port, config)?;
@@ -287,15 +310,6 @@ fn configure(port: &UnixPort, config: &SerialConfig) -> Result<(), SerialError> 
         }
         return Err(error);
     }
-
-    let speed = speed_constant(config.baud()).ok_or_else(|| {
-        SerialError::new(SerialCause::UnsupportedConfig)
-            .at(port.name())
-            .with_detail(format!(
-                "termios has no constant for {} baud on this platform",
-                config.baud()
-            ))
-    })?;
 
     settings.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB);
     settings.c_cflag |= libc::CLOCAL | libc::CREAD;
@@ -344,15 +358,25 @@ fn configure(port: &UnixPort, config: &SerialConfig) -> Result<(), SerialError> 
     settings.c_cc[libc::VMIN] = 0;
     settings.c_cc[libc::VTIME] = 0;
 
-    // SAFETY: settings is a fully initialised termios for the descriptor this owns.
-    if unsafe { libc::cfsetispeed(&mut settings, speed) } < 0
-        || unsafe { libc::cfsetospeed(&mut settings, speed) } < 0
-    {
-        return Err(port.failure(Stage::Configure, errno()));
-    }
-    // SAFETY: same descriptor, same initialised termios, applied immediately.
-    if unsafe { libc::tcsetattr(port.fd, libc::TCSANOW, &settings) } < 0 {
-        return Err(port.failure(Stage::Configure, errno()));
+    if let Some(speed) = speed_constant(config.baud()) {
+        // SAFETY: settings is a fully initialised termios for the descriptor this owns.
+        if unsafe { libc::cfsetispeed(&mut settings, speed) } < 0
+            || unsafe { libc::cfsetospeed(&mut settings, speed) } < 0
+        {
+            return Err(port.failure(Stage::Configure, errno()));
+        }
+        // SAFETY: same descriptor, same initialised termios, applied immediately.
+        if unsafe { libc::tcsetattr(port.fd, libc::TCSANOW, &settings) } < 0 {
+            return Err(port.failure(Stage::Configure, errno()));
+        }
+    } else {
+        // Apply framing and raw mode first, then configure the non-standard baud rate via
+        // the platform's arbitrary-speed ioctl (Linux termios2/BOTHER, macOS IOSSIOSPEED).
+        // SAFETY: same descriptor, same initialised termios, applied immediately.
+        if unsafe { libc::tcsetattr(port.fd, libc::TCSANOW, &settings) } < 0 {
+            return Err(port.failure(Stage::Configure, errno()));
+        }
+        apply_custom_baud(port, config.baud())?;
     }
     // Bytes that arrived before the settings were applied are not this session's:
     // discarding them keeps a reopen from showing output the user already saw.
@@ -361,6 +385,246 @@ fn configure(port: &UnixPort, config: &SerialConfig) -> Result<(), SerialError> 
         libc::tcflush(port.fd, libc::TCIOFLUSH);
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_custom_baud(port: &UnixPort, baud: u32) -> Result<(), SerialError> {
+    // SAFETY: termios2 is plain data populated by TCGETS2 on the owned descriptor.
+    let mut tio2: libc::termios2 = unsafe { std::mem::zeroed() };
+    // SAFETY: port.fd is an open terminal descriptor and tio2 is a valid destination.
+    if unsafe { libc::ioctl(port.fd, libc::TCGETS2, &mut tio2) } < 0 {
+        return Err(custom_baud_failure(port, baud, errno()));
+    }
+    tio2.c_cflag &= !(libc::CBAUD as libc::tcflag_t);
+    tio2.c_cflag &= !(libc::CIBAUD as libc::tcflag_t);
+    tio2.c_cflag |= libc::BOTHER as libc::tcflag_t;
+    tio2.c_ispeed = baud as libc::speed_t;
+    tio2.c_ospeed = baud as libc::speed_t;
+    // SAFETY: port.fd is an open terminal descriptor and tio2 was initialized by TCGETS2.
+    if unsafe { libc::ioctl(port.fd, libc::TCSETS2, &tio2) } < 0 {
+        return Err(custom_baud_failure(port, baud, errno()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_custom_baud(port: &UnixPort, baud: u32) -> Result<(), SerialError> {
+    // Darwin <IOKit/serial/ioss.h>: #define IOSSIOSPEED _IOW('T', 2, speed_t)
+    // Computes 0x8008_5402 on 64-bit macOS (sizeof(speed_t) == 8) and 0x8004_5402 on 32-bit.
+    const IOSSIOSPEED: libc::c_ulong = 0x8000_0000
+        | ((std::mem::size_of::<libc::speed_t>() as libc::c_ulong) << 16)
+        | ((b'T' as libc::c_ulong) << 8)
+        | 2;
+    let speed: libc::speed_t = baud as libc::speed_t;
+    // SAFETY: port.fd is an open terminal descriptor and IOSSIOSPEED reads one speed_t.
+    if unsafe { libc::ioctl(port.fd, IOSSIOSPEED, &speed) } < 0 {
+        return Err(custom_baud_failure(port, baud, errno()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn apply_custom_baud(port: &UnixPort, baud: u32) -> Result<(), SerialError> {
+    Err(SerialError::new(SerialCause::UnsupportedConfig)
+        .at(port.name())
+        .with_detail(format!(
+            "termios has no constant for {baud} baud on this platform"
+        )))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn custom_baud_failure(port: &UnixPort, baud: u32, err: i32) -> SerialError {
+    if matches!(
+        err,
+        libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS | libc::ERANGE
+    ) {
+        return SerialError::new(SerialCause::UnsupportedConfig)
+            .at(port.name())
+            .with_detail(format!("the driver rejected custom baud rate {baud}"))
+            .with_raw(RawError::new(RawCodeKind::Errno, err));
+    }
+    port.failure(Stage::Configure, err)
+        .with_detail(format!("custom baud rate {baud} could not be applied"))
+}
+
+mod modem {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    pub(super) use libc::{
+        TIOCM_CAR, TIOCM_CTS, TIOCM_DSR, TIOCM_DTR, TIOCM_RNG, TIOCM_RTS, TIOCMGET, TIOCMSET,
+    };
+
+    // Darwin <sys/ttycom.h> constants (libc does not re-export TIOCM* for Apple targets).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCMGET: libc::c_ulong = 0x4004_746a;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCMSET: libc::c_ulong = 0x8004_746d;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCM_DTR: libc::c_int = 0x0002;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCM_RTS: libc::c_int = 0x0004;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCM_CTS: libc::c_int = 0x0020;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCM_CAR: libc::c_int = 0x0040;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCM_RNG: libc::c_int = 0x0080;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) const TIOCM_DSR: libc::c_int = 0x0100;
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    pub(super) const TIOCM_DTR: libc::c_int = 0x0002;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    pub(super) const TIOCM_RTS: libc::c_int = 0x0004;
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn set_modem_bit(
+    port: &UnixPort,
+    bit: libc::c_int,
+    level: bool,
+    what: &str,
+) -> Result<(), SerialError> {
+    let _guard = port
+        .modem_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut bits: libc::c_int = 0;
+    // SAFETY: port.fd is an open terminal descriptor owned by port; TIOCMGET writes one c_int.
+    if unsafe { libc::ioctl(port.fd, modem::TIOCMGET as _, &mut bits) } < 0 {
+        return Err(modem_ioctl_failure(port, what, errno()));
+    }
+    if level {
+        bits |= bit;
+    } else {
+        bits &= !bit;
+    }
+    // SAFETY: port.fd is an open terminal descriptor owned by port; TIOCMSET reads one c_int.
+    if unsafe { libc::ioctl(port.fd, modem::TIOCMSET as _, &bits) } < 0 {
+        return Err(modem_ioctl_failure(port, what, errno()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn set_modem_bit(
+    port: &UnixPort,
+    _bit: libc::c_int,
+    _level: bool,
+    what: &str,
+) -> Result<(), SerialError> {
+    Err(SerialError::new(SerialCause::UnsupportedConfig)
+        .at(port.name())
+        .with_detail(format!("this platform does not support {what}")))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn read_modem_status(port: &UnixPort) -> Result<ModemStatus, SerialError> {
+    let mut bits: libc::c_int = 0;
+    // SAFETY: port.fd is an open terminal descriptor owned by port; TIOCMGET writes one c_int.
+    if unsafe { libc::ioctl(port.fd, modem::TIOCMGET as _, &mut bits) } < 0 {
+        return Err(modem_ioctl_failure(
+            port,
+            "reading modem status lines",
+            errno(),
+        ));
+    }
+    Ok(ModemStatus {
+        cts: bits & modem::TIOCM_CTS != 0,
+        dsr: bits & modem::TIOCM_DSR != 0,
+        dcd: bits & modem::TIOCM_CAR != 0,
+        ri: bits & modem::TIOCM_RNG != 0,
+    })
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn read_modem_status(port: &UnixPort) -> Result<ModemStatus, SerialError> {
+    Err(SerialError::new(SerialCause::UnsupportedConfig)
+        .at(port.name())
+        .with_detail("this platform does not support reading modem status lines"))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn modem_ioctl_failure(port: &UnixPort, what: &str, err: i32) -> SerialError {
+    if matches!(
+        err,
+        libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS
+    ) {
+        return SerialError::new(SerialCause::UnsupportedConfig)
+            .at(port.name())
+            .with_detail(format!("this port does not support {what}"))
+            .with_raw(RawError::new(RawCodeKind::Errno, err));
+    }
+    port.failure(Stage::Io, err)
 }
 
 fn apply_flow(
@@ -595,8 +859,7 @@ fn drain(fd: RawFd) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unix_port_sends_break_on_real_pty() {
+    fn open_test_pty(flow: FlowControl) -> (UnixPort, RawFd) {
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
         // SAFETY: openpty writes two valid descriptors into master/slave; null args
@@ -617,7 +880,15 @@ mod tests {
             wake_read,
             wake_write,
             name: "pty-test".to_owned(),
+            flow,
+            modem_lock: Mutex::new(()),
         };
+        (port, master)
+    }
+
+    #[test]
+    fn unix_port_sends_break_on_real_pty() {
+        let (port, master) = open_test_pty(FlowControl::None);
         let result = port.send_break();
         drop(port);
         // SAFETY: master is owned by this test and closed once.
@@ -625,5 +896,93 @@ mod tests {
             libc::close(master);
         }
         result.expect("tcsendbreak on PTY slave succeeds");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_termios2_configures_custom_and_high_baud_rates_on_real_pty() {
+        let (port, master) = open_test_pty(FlowControl::None);
+        // Exercises both non-POSIX standard rates (14400) and custom rates (74880, 250000)
+        // via TCGETS2/TCSETS2 + BOTHER, as well as high speeds (460800, 921600).
+        for baud in [14_400u32, 74_880, 250_000, 460_800, 921_600] {
+            let cfg = SerialConfig::default().with_baud(baud);
+            configure(&port, &cfg)
+                .unwrap_or_else(|error| panic!("configuring {baud} baud failed: {error}"));
+            // Read back through TCGETS2 to prove the kernel applied the requested speed.
+            // SAFETY: termios2 is plain data and port.fd is a valid PTY descriptor.
+            let mut tio2: libc::termios2 = unsafe { std::mem::zeroed() };
+            // SAFETY: TCGETS2 populates tio2 on the open descriptor.
+            assert_eq!(
+                unsafe { libc::ioctl(port.fd, libc::TCGETS2, &mut tio2) },
+                0,
+                "TCGETS2 readback must succeed for {baud}"
+            );
+            assert_eq!(tio2.c_ispeed as u32, baud, "input baud mismatch for {baud}");
+            assert_eq!(
+                tio2.c_ospeed as u32, baud,
+                "output baud mismatch for {baud}"
+            );
+        }
+        drop(port);
+        // SAFETY: master is owned by this test and closed once.
+        unsafe {
+            libc::close(master);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unsupported_custom_baud_errno_maps_to_unsupported_config() {
+        let (port, master) = open_test_pty(FlowControl::None);
+        for err in [libc::EINVAL, libc::ENOTTY, libc::EOPNOTSUPP] {
+            let mapped = custom_baud_failure(&port, 3_999_999, err);
+            assert_eq!(
+                mapped.cause(),
+                SerialCause::UnsupportedConfig,
+                "errno {err} must map to UnsupportedConfig: {mapped}"
+            );
+        }
+        drop(port);
+        // SAFETY: master is owned by this test and closed once.
+        unsafe {
+            libc::close(master);
+        }
+    }
+
+    #[test]
+    fn unix_port_refuses_manual_rts_under_hardware_flow_and_handles_pty_modem_ioctls() {
+        let (hw_port, hw_master) = open_test_pty(FlowControl::Hardware);
+        let rts_err = hw_port
+            .set_rts(false)
+            .expect_err("hardware flow port refuses manual RTS");
+        assert_eq!(rts_err.cause(), SerialCause::UnsupportedConfig);
+        drop(hw_port);
+        // SAFETY: hw_master is owned by this test and closed once.
+        unsafe {
+            libc::close(hw_master);
+        }
+
+        // On a PTY without physical modem lines, TIOCMGET/TIOCMSET either returns
+        // UnsupportedConfig cleanly (Linux PTY returns EINVAL/ENOTTY) or succeeds.
+        let (port, master) = open_test_pty(FlowControl::None);
+        if let Err(err) = port.modem_status() {
+            assert_eq!(
+                err.cause(),
+                SerialCause::UnsupportedConfig,
+                "unsupported PTY modem status must be UnsupportedConfig: {err}"
+            );
+        }
+        if let Err(err) = port.set_dtr(true) {
+            assert_eq!(
+                err.cause(),
+                SerialCause::UnsupportedConfig,
+                "unsupported PTY DTR must be UnsupportedConfig: {err}"
+            );
+        }
+        drop(port);
+        // SAFETY: master is owned by this test and closed once.
+        unsafe {
+            libc::close(master);
+        }
     }
 }

@@ -71,6 +71,9 @@ pub const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(12);
 /// the deadline between batches so keyboard and window events still get a turn.
 const SSH_DRAIN_BUDGET: Duration = Duration::from_millis(8);
 
+/// How often a live serial pane refreshes CTS/DSR/DCD/RI modem input status lines.
+const SERIAL_MODEM_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 /// The least time between two recounts of the find bar's matches caused by output.
 ///
 /// A continuous log stream must not rescan all scrollback on every chunk; edits to the
@@ -840,7 +843,8 @@ impl PaneSource {
                     shellune_serial::SerialEvent::Closed
                     | shellune_serial::SerialEvent::Sent { .. }
                     | shellune_serial::SerialEvent::SendIncomplete { .. }
-                    | shellune_serial::SerialEvent::ReceiveOverflow { .. } => None,
+                    | shellune_serial::SerialEvent::ReceiveOverflow { .. }
+                    | shellune_serial::SerialEvent::BreakFailed { .. } => None,
                 })
                 .collect(),
             Self::Chain(session) => session
@@ -876,7 +880,7 @@ impl PaneSource {
     /// thread that outlived its timeout. The remote transports keep theirs for
     /// the goodbye they could not confirm. The serial line reports its remainder
     /// through `CloseReport` instead.
-    fn close(&mut self) -> Vec<String> {
+    fn close(&mut self, locale: Locale) -> Vec<String> {
         match self {
             Self::Local(session) => {
                 session.close();
@@ -890,11 +894,11 @@ impl PaneSource {
                 session.close();
                 session.close_notes().to_vec()
             }
-            // A serial port is released through `SerialLink::close`, which reports what
-            // the close achieved: the pane states a port it could not release instead of
-            // pretending the device is free.
+            // A serial port is released through `SerialLink::close_for`, which reports
+            // what the close achieved: the pane states a port it could not release
+            // instead of pretending the device is free.
             Self::Serial(link) => {
-                let _ = link.close();
+                let _ = link.close_for(locale);
                 Vec::new()
             }
         }
@@ -2108,13 +2112,14 @@ impl TerminalPane {
             Ok(link) => {
                 pane.source = Some(PaneSource::Serial(link));
                 pane.state = PaneState::Live;
+                pane.init_serial_signals();
             }
             Err(reason) => {
                 // The list is asked at the moment of failure, so the card can say what
                 // *is* attached while the record names what is not. It is asked once and
                 // kept until the refresh control is used.
                 if let Some(serial) = pane.serial.as_mut() {
-                    serial.refresh_ports();
+                    serial.refresh_ports_for(locale);
                     serial.set_note_with_tone(Some(reason.clone()), Tone::Danger);
                 }
                 pane.state = PaneState::Failed(SessionFailure::ConnectionFailed { reason });
@@ -2158,6 +2163,7 @@ impl TerminalPane {
         );
         pane.source = Some(PaneSource::Serial(link));
         pane.state = PaneState::Live;
+        pane.init_serial_signals();
         pane.start_polling(cx);
         pane
     }
@@ -2372,10 +2378,10 @@ impl TerminalPane {
         let mut notes = Vec::new();
         match self.source.as_mut() {
             Some(PaneSource::Serial(link)) => {
-                let report = link.close();
+                let report = link.close_for(self.locale);
                 closed = self.keep_close_note(&report);
             }
-            Some(source) => notes = source.close(),
+            Some(source) => notes = source.close(self.locale),
             None => {}
         }
         self.source = None;
@@ -2421,6 +2427,10 @@ impl TerminalPane {
         let report = link.close_for(self.locale);
         self.source = None;
         self.stop_polling(cx);
+        if let Some(serial) = self.serial.as_mut() {
+            serial.set_modem_status(None);
+            serial.clear_modem_poll_timer();
+        }
         let closed = self.keep_close_note(&report);
         cx.notify();
         closed
@@ -2433,7 +2443,7 @@ impl TerminalPane {
         }
         let _ = self.release_serial(cx);
         if let Some(serial) = self.serial.as_mut() {
-            serial.refresh_ports();
+            serial.refresh_ports_for(self.locale);
         }
         self.state = PaneState::Exited {
             report: ExitReport::Clean,
@@ -2465,17 +2475,63 @@ impl TerminalPane {
                 if let Some(serial) = self.serial.as_mut() {
                     serial.clear_note();
                 }
+                self.init_serial_signals();
                 self.start_polling(cx);
             }
             Err(reason) => {
                 if let Some(serial) = self.serial.as_mut() {
-                    serial.refresh_ports();
+                    serial.refresh_ports_for(self.locale);
                     serial.set_note_with_tone(Some(reason.clone()), Tone::Danger);
                 }
                 self.state = PaneState::Failed(SessionFailure::ConnectionFailed { reason });
             }
         }
         cx.notify();
+    }
+
+    /// Initializes DTR/RTS/flow metadata and performs an initial quiet modem-status read.
+    fn init_serial_signals(&mut self) {
+        let Some(PaneSource::Serial(link)) = self.source.as_ref() else {
+            return;
+        };
+        let hardware_flow = link.flow() == shellune_serial::FlowControl::Hardware;
+        if let Some(serial) = self.serial.as_mut() {
+            serial.set_hardware_flow(hardware_flow);
+            serial.set_dtr(true);
+            serial.set_rts(true);
+            serial.set_modem_status(None);
+            serial.set_modem_status_supported(true);
+            serial.clear_modem_poll_timer();
+        }
+        let _ = self.poll_serial_modem_status();
+    }
+
+    /// Quietly polls CTS/DSR/DCD/RI from the active serial link and returns whether the
+    /// cached state changed.
+    fn poll_serial_modem_status(&mut self) -> bool {
+        let Some(PaneSource::Serial(link)) = self.source.as_ref() else {
+            return false;
+        };
+        let result = link.modem_status(self.locale);
+        let Some(serial) = self.serial.as_mut() else {
+            return false;
+        };
+        serial.note_modem_polled();
+        match result {
+            Ok(status) => {
+                let changed =
+                    serial.modem_status() != Some(status) || !serial.modem_status_supported();
+                serial.set_modem_status(Some(status));
+                serial.set_modem_status_supported(true);
+                changed
+            }
+            Err(_) => {
+                let changed = serial.modem_status().is_some() || serial.modem_status_supported();
+                serial.set_modem_status(None);
+                serial.set_modem_status_supported(false);
+                changed
+            }
+        }
     }
 
     /// Sends a serial BREAK signal on the active port.
@@ -2490,6 +2546,93 @@ impl TerminalPane {
                     serial.say_with_tone(self.locale.strings().serial_break_sent, Tone::Positive)
                 }
                 Err(reason) => serial.say_with_tone(reason, Tone::Danger),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asserts or deasserts DTR on the active serial port without interrupting the session
+    /// when the driver refuses.
+    pub fn set_serial_dtr(&mut self, level: bool, cx: &mut Context<Self>) {
+        let result = match self.source.as_ref() {
+            Some(PaneSource::Serial(link)) => link.set_dtr(level, self.locale),
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                if let Some(serial) = self.serial.as_mut() {
+                    serial.set_dtr(level);
+                }
+                let _ = self.poll_serial_modem_status();
+            }
+            Err(reason) => {
+                if let Some(serial) = self.serial.as_mut() {
+                    serial.say_with_tone(reason, Tone::Warning);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles DTR on the active serial port.
+    pub fn toggle_serial_dtr(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.serial.as_ref().map(SerialPane::dtr) else {
+            return;
+        };
+        self.set_serial_dtr(!current, cx);
+    }
+
+    /// Asserts or deasserts RTS on the active serial port; refuses with a localized notice
+    /// while keeping the session open when RTS/CTS hardware flow control owns RTS or the
+    /// driver does not support RTS control.
+    pub fn set_serial_rts(&mut self, level: bool, cx: &mut Context<Self>) {
+        let result = match self.source.as_ref() {
+            Some(PaneSource::Serial(link)) => link.set_rts(level, self.locale),
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                if let Some(serial) = self.serial.as_mut() {
+                    serial.set_rts(level);
+                }
+                let _ = self.poll_serial_modem_status();
+            }
+            Err(reason) => {
+                if let Some(serial) = self.serial.as_mut() {
+                    serial.say_with_tone(reason, Tone::Warning);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles RTS on the active serial port.
+    pub fn toggle_serial_rts(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.serial.as_ref().map(SerialPane::rts) else {
+            return;
+        };
+        self.set_serial_rts(!current, cx);
+    }
+
+    /// Explicitly reads modem input status lines (CTS/DSR/DCD/RI) and surfaces a localized
+    /// warning note if unsupported or failing, while keeping the session open.
+    pub fn refresh_serial_modem_status(&mut self, cx: &mut Context<Self>) {
+        let result = match self.source.as_ref() {
+            Some(PaneSource::Serial(link)) => link.modem_status(self.locale),
+            _ => return,
+        };
+        if let Some(serial) = self.serial.as_mut() {
+            serial.note_modem_polled();
+            match result {
+                Ok(status) => {
+                    serial.set_modem_status(Some(status));
+                    serial.set_modem_status_supported(true);
+                }
+                Err(reason) => {
+                    serial.set_modem_status(None);
+                    serial.set_modem_status_supported(false);
+                    serial.say_with_tone(reason, Tone::Warning);
+                }
             }
         }
         cx.notify();
@@ -2941,6 +3084,9 @@ impl TerminalPane {
     /// a test drives the same call directly.
     #[cfg(test)]
     pub fn pump_once(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(serial) = self.serial.as_mut() {
+            serial.clear_modem_poll_timer();
+        }
         self.drain_events(cx)
     }
 
@@ -3006,7 +3152,7 @@ impl TerminalPane {
     /// device service that came back starts being readable again.
     pub fn refresh_serial_ports(&mut self, cx: &mut Context<Self>) {
         if let Some(serial) = self.serial.as_mut() {
-            serial.refresh_ports();
+            serial.refresh_ports_for(self.locale);
             cx.notify();
         }
     }
@@ -3211,27 +3357,39 @@ impl TerminalPane {
         let deadline = std::time::Instant::now() + SSH_DRAIN_BUDGET;
         let mut events = source.drain(locale);
         // What the line itself reported - a refused send, a frame the driver cut short,
-        // bytes it dropped - is taken even when no state event came with it: it is news
-        // about the device, and the pane is where a person reads it.
+        // bytes it dropped, or an async break failure - is taken even when no state event
+        // came with it: it is news about the device, and the pane is where a person reads it.
         let line = match self.source.as_mut() {
             Some(PaneSource::Serial(link)) => {
                 let mut said = None;
-                for note in [
-                    link.take_send_problem(),
-                    link.take_incomplete(),
-                    link.take_loss(),
+                for (note, tone) in [
+                    link.take_send_problem().map(|note| (note, Tone::Warning)),
+                    link.take_incomplete().map(|note| (note, Tone::Warning)),
+                    link.take_loss().map(|note| (note, Tone::Warning)),
+                    link.take_break_problem().map(|note| (note, Tone::Danger)),
                 ]
                 .into_iter()
                 .flatten()
                 {
-                    said = Some(note);
+                    said = Some((note, tone));
                 }
                 said
             }
             _ => None,
         };
-        if let (Some(note), Some(serial)) = (line, self.serial.as_mut()) {
-            serial.say(note);
+        if let (Some((note, tone)), Some(serial)) = (line, self.serial.as_mut()) {
+            serial.say_with_tone(note, tone);
+            cx.notify();
+        }
+        if self.state.accepts_input()
+            && self.serial.as_ref().is_some_and(|serial| {
+                serial.modem_status_supported()
+                    && serial
+                        .modem_polled_at()
+                        .is_none_or(|at| at.elapsed() >= SERIAL_MODEM_POLL_INTERVAL)
+            })
+            && self.poll_serial_modem_status()
+        {
             cx.notify();
         }
         let was_alternate = self.alternate_screen();
@@ -7156,40 +7314,171 @@ impl TerminalPane {
                 })),
             )
             .when(live, |row| {
-                row.child(
-                    components::compact_button(
-                        strings.serial_send_break,
-                        components::Variant::Ghost,
-                        metrics,
-                    )
-                    .h(metrics.hit_target())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .id("serial.break")
-                    .debug_selector(|| "serial.break".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(
-                        strings.serial_send_break,
-                    )))
+                let dtr_on = serial.dtr();
+                let rts_on = serial.rts();
+                let hw_flow = serial.hardware_flow();
+                let dtr_state = if dtr_on {
+                    strings.serial_signal_high
+                } else {
+                    strings.serial_signal_low
+                };
+                let rts_state = if rts_on {
+                    strings.serial_signal_high
+                } else {
+                    strings.serial_signal_low
+                };
+                let dtr_tooltip =
+                    crate::app::copy::fill(strings.serial_dtr_tooltip, &[("state", dtr_state)]);
+                let rts_tooltip = if hw_flow {
+                    strings.serial_rts_hw_flow_tooltip.to_owned()
+                } else {
+                    crate::app::copy::fill(strings.serial_rts_tooltip, &[("state", rts_state)])
+                };
+                let modem_status = serial.modem_status();
+                let state_word = |on: bool| {
+                    if on {
+                        strings.serial_signal_high
+                    } else {
+                        strings.serial_signal_low
+                    }
+                };
+                let modem_tooltip = match modem_status {
+                    Some(status) => crate::app::copy::fill(
+                        strings.serial_modem_status_tooltip,
+                        &[
+                            ("cts", state_word(status.cts)),
+                            ("dsr", state_word(status.dsr)),
+                            ("dcd", state_word(status.dcd)),
+                            ("ri", state_word(status.ri)),
+                        ],
+                    ),
+                    None => strings.serial_modem_status_unavailable.to_owned(),
+                };
+                let mut modem_group = div()
+                    .id("serial.modem")
+                    .debug_selector(|| "serial.modem".to_owned())
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .cursor_pointer()
+                    .tooltip(components::tooltip(SharedString::from(modem_tooltip)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.send_serial_break(cx);
-                    })),
-                )
-                .child(
-                    components::compact_button(
-                        strings.serial_disconnect,
-                        components::Variant::Ghost,
-                        metrics,
+                        this.refresh_serial_modem_status(cx);
+                    }));
+                for (label, selector, active) in [
+                    ("CTS", "serial.modem.cts", modem_status.map(|s| s.cts)),
+                    ("DSR", "serial.modem.dsr", modem_status.map(|s| s.dsr)),
+                    ("DCD", "serial.modem.dcd", modem_status.map(|s| s.dcd)),
+                    ("RI", "serial.modem.ri", modem_status.map(|s| s.ri)),
+                ] {
+                    let badge = div()
+                        .px(metrics.scale(spacing::HAIRLINE))
+                        .py(px(spacing::HALF))
+                        .rounded(px(radius::SMALL))
+                        .border_1()
+                        .font_family(monospace_family())
+                        .debug_selector(move || selector.to_owned())
+                        .child(SharedString::from(label));
+                    let badge = match active {
+                        Some(true) => badge
+                            .bg(theme::swatch(Tone::Positive.tint()))
+                            .border_color(theme::faded(Tone::Positive.text(), 0.35))
+                            .text_color(Tone::Positive.text()),
+                        Some(false) => badge
+                            .bg(theme::swatch(shell_palette::SURFACE))
+                            .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.7))
+                            .text_color(muted),
+                        None => badge
+                            .bg(theme::swatch(shell_palette::SURFACE))
+                            .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.4))
+                            .text_color(theme::faded(muted, 0.55)),
+                    };
+                    modem_group = modem_group.child(badge);
+                }
+
+                row.child(components::divider_vertical(metrics))
+                    .child(
+                        components::compact_button(
+                            "DTR",
+                            if dtr_on {
+                                components::Variant::Secondary
+                            } else {
+                                components::Variant::Ghost
+                            },
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id("serial.dtr")
+                        .debug_selector(|| "serial.dtr".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(dtr_tooltip)))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.toggle_serial_dtr(cx);
+                            },
+                        )),
                     )
-                    .h(metrics.hit_target())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .id("serial.disconnect")
-                    .debug_selector(|| "serial.disconnect".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(
-                        strings.serial_disconnect,
-                    )))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.disconnect_serial(cx);
-                    })),
-                )
+                    .child(
+                        components::compact_button(
+                            "RTS",
+                            if !hw_flow && rts_on {
+                                components::Variant::Secondary
+                            } else {
+                                components::Variant::Ghost
+                            },
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id("serial.rts")
+                        .debug_selector(|| "serial.rts".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(rts_tooltip)))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.toggle_serial_rts(cx);
+                            },
+                        )),
+                    )
+                    .child(modem_group)
+                    .child(components::divider_vertical(metrics))
+                    .child(
+                        components::compact_button(
+                            strings.serial_send_break,
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id("serial.break")
+                        .debug_selector(|| "serial.break".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(
+                            strings.serial_send_break,
+                        )))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.send_serial_break(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        components::compact_button(
+                            strings.serial_disconnect,
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id("serial.disconnect")
+                        .debug_selector(|| "serial.disconnect".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(
+                            strings.serial_disconnect,
+                        )))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.disconnect_serial(cx);
+                            },
+                        )),
+                    )
             })
             .when(!live, |row| {
                 row.child(

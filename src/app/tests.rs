@@ -56704,12 +56704,11 @@ async fn t6_serial_disconnect_reconnect_send_break_and_newline_persistence(
         "cycling serial newline format persists it onto the saved SerialConfig"
     );
 
-    // Send Break invokes PortIo::send_break and shows a dismissible status note.
+    // Send Break invokes PortIo::send_break on the writer thread and shows a dismissible status note.
     click(cx, "serial.break");
     cx.run_until_parked();
-    assert_eq!(
-        device.breaks(),
-        1,
+    assert!(
+        wait_for(|| device.breaks() == 1),
         "clicking serial.break sends a BREAK signal on the port"
     );
     assert!(
@@ -59183,5 +59182,276 @@ async fn enter_in_a_terminal_that_is_over_asks_to_reconnect_once(cx: &mut TestAp
         sent_bytes(&pane, cx),
         before,
         "nothing is written to the ended session"
+    );
+}
+
+#[gpui::test]
+async fn t4_serial_dtr_rts_modem_status_and_hardware_flow_conflict(cx: &mut TestAppContext) {
+    use shellune_serial::{
+        DataBits, FlowControl, ModemStatus, Parity, SerialCause, SerialConfig, SerialError,
+        StopBits,
+    };
+
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // 1. Live serial session with software/no flow control: DTR/RTS toggle independently and
+    //    CTS/DSR/DCD/RI status indicators reflect live hardware state.
+    let initial_modem = ModemStatus {
+        cts: true,
+        dsr: false,
+        dcd: true,
+        ri: false,
+    };
+    let (link, device) = scripted_serial_port(
+        "COM4",
+        shellune_serial::testing::FakeSpec::new().with_modem_status(initial_modem),
+        std::time::Duration::from_secs(2),
+    );
+    let id = mount_scripted_serial(&view, cx, "bench", "COM4", false, link);
+
+    for selector in [
+        "serial.dtr",
+        "serial.rts",
+        "serial.modem",
+        "serial.modem.cts",
+        "serial.modem.dsr",
+        "serial.modem.dcd",
+        "serial.modem.ri",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "live serial strip must render {selector}"
+        );
+    }
+
+    let seen_modem = cx.update(|_window, app| {
+        view.read(app)
+            .pane_of(id)
+            .and_then(|pane| pane.read(app).serial())
+            .and_then(crate::app::serial::SerialPane::modem_status)
+    });
+    assert_eq!(
+        seen_modem,
+        Some(initial_modem),
+        "initial CTS/DSR/DCD/RI status is read on attach"
+    );
+
+    click(cx, "serial.dtr");
+    cx.run_until_parked();
+    assert!(!device.dtr(), "clicking serial.dtr deasserts DTR");
+    assert!(device.rts(), "toggling DTR leaves RTS unchanged");
+    click(cx, "serial.rts");
+    cx.run_until_parked();
+    assert!(!device.rts(), "clicking serial.rts deasserts RTS");
+    click(cx, "serial.dtr");
+    click(cx, "serial.rts");
+    cx.run_until_parked();
+    assert!(
+        device.dtr() && device.rts(),
+        "DTR and RTS re-assert cleanly"
+    );
+
+    let updated_modem = ModemStatus {
+        cts: false,
+        dsr: true,
+        dcd: false,
+        ri: true,
+    };
+    device.set_modem_status(updated_modem);
+    click(cx, "serial.modem");
+    cx.run_until_parked();
+    let refreshed_modem = cx.update(|_window, app| {
+        view.read(app)
+            .pane_of(id)
+            .and_then(|pane| pane.read(app).serial())
+            .and_then(crate::app::serial::SerialPane::modem_status)
+    });
+    assert_eq!(
+        refreshed_modem,
+        Some(updated_modem),
+        "clicking serial.modem refreshes CTS/DSR/DCD/RI indicators"
+    );
+
+    // 2. Under RTS/CTS hardware flow control, toggling RTS shows a localized notice in both
+    //    English and Chinese while keeping the session open and DTR controllable.
+    let hw_port = shellune_serial::testing::fake("COM5", shellune_serial::testing::FakeSpec::new());
+    let hw_session = shellune_serial::testing::session_over(
+        Arc::clone(&hw_port),
+        SerialConfig::new(
+            115_200,
+            DataBits::Eight,
+            Parity::None,
+            StopBits::One,
+            FlowControl::Hardware,
+        ),
+    );
+    let hw_id = mount_scripted_serial(
+        &view,
+        cx,
+        "hw-flow",
+        "COM5",
+        false,
+        SerialLink::holding(hw_session),
+    );
+
+    click(cx, "serial.rts");
+    cx.run_until_parked();
+    assert!(hw_port.rts(), "refused RTS toggle does not mutate RTS");
+    let (hw_live, hw_note_en) = cx.update(|_window, app| {
+        let pane = view.read(app).pane_of(hw_id).expect("hw pane");
+        let pane = pane.read(app);
+        (
+            pane.state().accepts_input(),
+            pane.serial_note().map(str::to_owned),
+        )
+    });
+    assert!(hw_live, "RTS hardware flow conflict keeps session running");
+    assert_eq!(
+        hw_note_en.as_deref(),
+        Some(Locale::English.strings().serial_rts_hw_flow_conflict),
+        "English hardware flow conflict notice is shown"
+    );
+
+    // Switch to Chinese locale and confirm localized notice as well.
+    cx.dispatch_action(ToggleLanguage);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().locale()),
+        Locale::Chinese
+    );
+    click(cx, "serial.rts");
+    cx.run_until_parked();
+    let hw_note_zh = cx.update(|_window, app| {
+        view.read(app)
+            .pane_of(hw_id)
+            .and_then(|pane| pane.read(app).serial_note().map(str::to_owned))
+    });
+    assert_eq!(
+        hw_note_zh.as_deref(),
+        Some(Locale::Chinese.strings().serial_rts_hw_flow_conflict),
+        "Chinese hardware flow conflict notice is shown"
+    );
+    click(cx, "serial.dtr");
+    cx.run_until_parked();
+    assert!(
+        !hw_port.dtr(),
+        "DTR remains independently controllable under RTS/CTS hardware flow control"
+    );
+
+    // 3. Unsupported DTR / modem status on the backend surfaces localized warnings without
+    //    ending the live session.
+    let unsup_port = shellune_serial::testing::fake(
+        "COM6",
+        shellune_serial::testing::FakeSpec::new()
+            .failing_dtr(SerialError::new(SerialCause::UnsupportedConfig).at("COM6"))
+            .failing_modem_status(SerialError::new(SerialCause::UnsupportedConfig).at("COM6")),
+    );
+    let unsup_session =
+        shellune_serial::testing::session_over(Arc::clone(&unsup_port), SerialConfig::default());
+    let unsup_id = mount_scripted_serial(
+        &view,
+        cx,
+        "unsup",
+        "COM6",
+        false,
+        SerialLink::holding(unsup_session),
+    );
+    click(cx, "serial.dtr");
+    cx.run_until_parked();
+    let (unsup_live, dtr_note) = cx.update(|_window, app| {
+        let pane = view.read(app).pane_of(unsup_id).expect("unsup pane");
+        let pane = pane.read(app);
+        (
+            pane.state().accepts_input(),
+            pane.serial_note().map(str::to_owned),
+        )
+    });
+    assert!(unsup_live, "unsupported DTR keeps session live");
+    assert!(
+        dtr_note.as_deref().is_some_and(|note| note.contains("DTR")),
+        "unsupported DTR notice mentions DTR: {dtr_note:?}"
+    );
+
+    click(cx, "serial.modem");
+    cx.run_until_parked();
+    let (unsup_live_after, modem_note) = cx.update(|_window, app| {
+        let pane = view.read(app).pane_of(unsup_id).expect("unsup pane");
+        let pane = pane.read(app);
+        (
+            pane.state().accepts_input(),
+            pane.serial_note().map(str::to_owned),
+        )
+    });
+    assert!(
+        unsup_live_after,
+        "unsupported modem status keeps session live"
+    );
+    assert_eq!(
+        modem_note.as_deref(),
+        Some(Locale::Chinese.strings().serial_modem_status_unavailable),
+        "unsupported modem status displays localized notice"
+    );
+}
+
+#[gpui::test]
+async fn t4_serial_non_blocking_break_and_async_break_failure_notice(cx: &mut TestAppContext) {
+    use shellune_serial::{SerialCause, SerialError};
+
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // 1. Slow break does not block the UI click handler and still completes on writer thread.
+    let (slow_link, slow_port) = scripted_serial_port(
+        "COM7",
+        shellune_serial::testing::FakeSpec::new()
+            .with_break_delay(std::time::Duration::from_millis(120)),
+        std::time::Duration::from_secs(2),
+    );
+    let _slow_id = mount_scripted_serial(&view, cx, "slow-break", "COM7", false, slow_link);
+    let started = std::time::Instant::now();
+    click(cx, "serial.break");
+    cx.run_until_parked();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(90),
+        "clicking serial.break must not block the UI thread for the break pulse"
+    );
+    assert!(
+        wait_for(|| slow_port.breaks() == 1),
+        "writer thread finishes the queued break signal"
+    );
+
+    // 2. Async driver break failure surfaces a localized error note while session stays open.
+    let (fail_link, _fail_port) = scripted_serial_port(
+        "COM8",
+        shellune_serial::testing::FakeSpec::new().failing_breaks(
+            SerialError::new(SerialCause::Io)
+                .at("COM8")
+                .with_detail("break rejected"),
+        ),
+        std::time::Duration::from_secs(2),
+    );
+    let fail_id = mount_scripted_serial(&view, cx, "fail-break", "COM8", false, fail_link);
+    click(cx, "serial.break");
+    cx.run_until_parked();
+    pump_serial_until(&view, cx, fail_id, |pane| {
+        pane.serial_note()
+            .is_some_and(|note| note.contains("break rejected"))
+    });
+    let (live, note) = cx.update(|_window, app| {
+        let pane = view.read(app).pane_of(fail_id).expect("fail pane");
+        let pane = pane.read(app);
+        (
+            pane.state().accepts_input(),
+            pane.serial_note().map(str::to_owned),
+        )
+    });
+    assert!(live, "async break failure keeps the serial session open");
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("break rejected")),
+        "async break failure is surfaced in serial status bar: {note:?}"
     );
 }

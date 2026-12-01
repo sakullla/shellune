@@ -23,8 +23,8 @@
 
 use shellune_core::{ConnectionRecord, SerialFlow, SerialNewline, SerialParity, SerialStopBits};
 use shellune_serial::{
-    CloseOutcome, DataBits, FlowControl, Parity, PortInfo, SerialCause, SerialConfig, SerialError,
-    SerialEvent, SerialSession, StopBits, list_ports,
+    CloseOutcome, DataBits, FlowControl, ModemStatus, Parity, PortInfo, SerialCause, SerialConfig,
+    SerialError, SerialEvent, SerialSession, StopBits, list_ports,
 };
 
 use crate::app::copy::{self, Locale};
@@ -279,6 +279,8 @@ pub struct SerialLink {
     incomplete: Option<String>,
     /// The receive loss the driver reported, kept until the pane shows it.
     loss: Option<String>,
+    /// Why a queued RS-232 break failed on the writer thread, kept until the pane shows it.
+    break_problem: Option<String>,
 }
 
 impl SerialLink {
@@ -305,7 +307,14 @@ impl SerialLink {
             send_problem: None,
             incomplete: None,
             loss: None,
+            break_problem: None,
         }
+    }
+
+    /// The flow-control mode this open session was configured with.
+    #[must_use]
+    pub fn flow(&self) -> FlowControl {
+        self.session.config().flow()
     }
 
     /// Sends a serial BREAK signal on the open line.
@@ -317,6 +326,50 @@ impl SerialLink {
         self.session
             .send_break()
             .map_err(|error| describe_for(&error, locale))
+    }
+
+    /// Asserts or deasserts the DTR (Data Terminal Ready) control line.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized description when the backend/driver does not support DTR
+    /// control or the call fails; the open session is not closed on refusal.
+    pub fn set_dtr(&self, level: bool, locale: Locale) -> Result<(), String> {
+        self.session
+            .set_dtr(level)
+            .map_err(|error| describe_signal_error("DTR", &error, locale))
+    }
+
+    /// Asserts or deasserts the RTS (Request To Send) control line.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized notice when RTS/CTS hardware flow control owns RTS, when the
+    /// backend/driver does not support RTS control, or when the call fails; the open
+    /// session is not closed on refusal.
+    pub fn set_rts(&self, level: bool, locale: Locale) -> Result<(), String> {
+        if self.session.config().flow() == FlowControl::Hardware {
+            return Err(locale.strings().serial_rts_hw_flow_conflict.to_owned());
+        }
+        self.session
+            .set_rts(level)
+            .map_err(|error| describe_signal_error("RTS", &error, locale))
+    }
+
+    /// Reads the current modem input status lines (CTS, DSR, DCD, RI).
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized description when the backend/driver does not expose modem
+    /// status lines or the read fails; the open session is not closed on refusal.
+    pub fn modem_status(&self, locale: Locale) -> Result<ModemStatus, String> {
+        self.session.modem_status().map_err(|error| {
+            if error.is(SerialCause::UnsupportedConfig) {
+                locale.strings().serial_modem_status_unavailable.to_owned()
+            } else {
+                describe_for(&error, locale)
+            }
+        })
     }
 
     /// Queues bytes for the device, formatting any error in `locale`.
@@ -371,6 +424,12 @@ impl SerialLink {
                         }
                     });
                 }
+                SerialEvent::BreakFailed { error } => {
+                    self.break_problem = Some(copy::fill(
+                        strings.serial_break_failed,
+                        &[("reason", &describe_for(error, locale))],
+                    ));
+                }
                 SerialEvent::Received(_)
                 | SerialEvent::Sent { .. }
                 | SerialEvent::Disconnected { .. }
@@ -395,17 +454,17 @@ impl SerialLink {
         self.loss.take()
     }
 
-    /// Stops the session and releases the port, reporting what could not be sent.
+    /// Takes the asynchronous break failure reported by the writer thread, if any.
+    pub fn take_break_problem(&mut self) -> Option<String> {
+        self.break_problem.take()
+    }
+
+    /// Stops the session and releases the port, reporting what could not be sent in `locale`.
     ///
     /// The order is the backend one: in-flight I/O is cancelled, both threads are
     /// joined, and only then is the handle dropped. A close the driver never answers
     /// keeps the port in Closing and says so instead of reporting a release that did
     /// not happen, and the pane states that as the reason it is not finished.
-    pub fn close(&mut self) -> CloseReport {
-        self.close_for(Locale::English)
-    }
-
-    /// Stops the session and releases the port, formatting any close note in `locale`.
     pub fn close_for(&mut self, locale: Locale) -> CloseReport {
         let strings = locale.strings();
         match self.session.close() {
@@ -447,19 +506,13 @@ pub struct CloseReport {
     /// What a person has to know about what remained, when anything did.
     pub note: Option<String>,
 }
-/// The reason a device could not be opened or kept open, phrased for a person.
+/// The reason a device could not be opened or kept open, phrased for a person in `locale`.
 ///
 /// The cause the platform allowed comes first, the causes it could not separate
 /// follow, then the system own detail, and the next step that cause points at closes
 /// the sentence - because "port is in use" without "close the other program" leaves
 /// the reader where they were. Every cause the backend names has a next step, so this
 /// never returns a diagnostic without one.
-#[must_use]
-pub fn describe(error: &SerialError) -> String {
-    describe_for(error, Locale::English)
-}
-
-/// Describes a serial error in `locale`.
 #[must_use]
 pub fn describe_for(error: &SerialError, locale: Locale) -> String {
     let mut text = String::new();
@@ -491,6 +544,18 @@ pub fn describe_for(error: &SerialError, locale: Locale) -> String {
     text
 }
 
+/// Describes a DTR/RTS control failure in `locale`.
+fn describe_signal_error(signal: &str, error: &SerialError, locale: Locale) -> String {
+    let strings = locale.strings();
+    if error.is(SerialCause::UnsupportedConfig) {
+        return copy::fill(strings.serial_signal_unsupported, &[("signal", signal)]);
+    }
+    copy::fill(
+        strings.serial_signal_failed,
+        &[("signal", signal), ("reason", &describe_for(error, locale))],
+    )
+}
+
 /// What a port list showed the last time it was asked (R21).
 ///
 /// R21 asks that a list which could not be read and a machine with no ports be told
@@ -508,12 +573,12 @@ pub enum PortScan {
 }
 
 impl PortScan {
-    /// Asks the system which ports exist right now.
+    /// Asks the system which ports exist right now, formatting any failure in `locale`.
     #[must_use]
-    pub fn scan() -> Self {
+    pub fn scan_for(locale: Locale) -> Self {
         match list_ports() {
             Ok(ports) => Self::Ready(ports),
-            Err(error) => Self::Failed(describe(&error)),
+            Err(error) => Self::Failed(describe_for(&error, locale)),
         }
     }
 
@@ -600,6 +665,12 @@ pub struct SerialPane {
     settings: String,
     format: NewlineFormat,
     echo: bool,
+    hardware_flow: bool,
+    dtr: bool,
+    rts: bool,
+    modem_status: Option<ModemStatus>,
+    modem_status_supported: bool,
+    modem_polled_at: Option<std::time::Instant>,
     ports: PortScan,
     note: Option<String>,
     note_tone: Tone,
@@ -619,6 +690,12 @@ impl SerialPane {
             settings: settings.into(),
             format,
             echo: local_echo,
+            hardware_flow: false,
+            dtr: true,
+            rts: true,
+            modem_status: None,
+            modem_status_supported: true,
+            modem_polled_at: None,
             ports: PortScan::NotAsked,
             note: None,
             note_tone: Tone::Warning,
@@ -664,18 +741,89 @@ impl SerialPane {
         self.echo = echo;
     }
 
+    /// Whether the active serial configuration uses RTS/CTS hardware flow control.
+    #[must_use]
+    pub fn hardware_flow(&self) -> bool {
+        self.hardware_flow
+    }
+
+    /// Records whether the active serial configuration uses RTS/CTS hardware flow control.
+    pub fn set_hardware_flow(&mut self, hardware_flow: bool) {
+        self.hardware_flow = hardware_flow;
+    }
+
+    /// Whether DTR is currently asserted on this pane.
+    #[must_use]
+    pub fn dtr(&self) -> bool {
+        self.dtr
+    }
+
+    /// Updates the displayed DTR level.
+    pub fn set_dtr(&mut self, dtr: bool) {
+        self.dtr = dtr;
+    }
+
+    /// Whether RTS is currently asserted on this pane.
+    #[must_use]
+    pub fn rts(&self) -> bool {
+        self.rts
+    }
+
+    /// Updates the displayed RTS level.
+    pub fn set_rts(&mut self, rts: bool) {
+        self.rts = rts;
+    }
+
+    /// Latest modem input status lines read from the active session, if available.
+    #[must_use]
+    pub fn modem_status(&self) -> Option<ModemStatus> {
+        self.modem_status
+    }
+
+    /// Updates the cached modem input status lines.
+    pub fn set_modem_status(&mut self, status: Option<ModemStatus>) {
+        self.modem_status = status;
+    }
+
+    /// Whether periodic modem status polling is supported on the current port.
+    #[must_use]
+    pub fn modem_status_supported(&self) -> bool {
+        self.modem_status_supported
+    }
+
+    /// Records whether the current port supports reading modem status lines.
+    pub fn set_modem_status_supported(&mut self, supported: bool) {
+        self.modem_status_supported = supported;
+    }
+
+    /// When the modem input lines were last polled, if ever.
+    #[must_use]
+    pub fn modem_polled_at(&self) -> Option<std::time::Instant> {
+        self.modem_polled_at
+    }
+
+    /// Records the current instant as the last modem status poll time.
+    pub fn note_modem_polled(&mut self) {
+        self.modem_polled_at = Some(std::time::Instant::now());
+    }
+
+    /// Resets the modem poll timestamp so the next drain probes immediately.
+    pub fn clear_modem_poll_timer(&mut self) {
+        self.modem_polled_at = None;
+    }
+
     /// The port list as it was last answered.
     #[must_use]
     pub fn ports(&self) -> &PortScan {
         &self.ports
     }
 
-    /// Asks the system again, which is what the refresh control does.
+    /// Asks the system again, formatting any error in `locale`.
     ///
     /// It replaces the answer whether the list was read or not, so a service that came
     /// back is reflected without reopening the pane.
-    pub fn refresh_ports(&mut self) {
-        self.ports = PortScan::scan();
+    pub fn refresh_ports_for(&mut self, locale: Locale) {
+        self.ports = PortScan::scan_for(locale);
     }
 
     /// Puts a port list the pane was handed, without asking the system.
@@ -711,15 +859,10 @@ impl SerialPane {
         self.note = None;
     }
 
-    /// Keeps the newest of two things worth saying about the line.
+    /// Keeps the newest of two things worth saying about the line with an explicit tone.
     ///
     /// Only one line is drawn, so the newest fact replaces the older one: a refused
     /// send that was followed by a lost byte should not hide the loss behind it.
-    pub fn say(&mut self, note: impl Into<String>) {
-        self.say_with_tone(note, Tone::Warning);
-    }
-
-    /// Keeps the newest status note with an explicit severity tone.
     pub fn say_with_tone(&mut self, note: impl Into<String>, tone: Tone) {
         self.note = Some(note.into());
         self.note_tone = tone;

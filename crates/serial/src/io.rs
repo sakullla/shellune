@@ -16,6 +16,19 @@
 
 use crate::error::SerialError;
 
+/// The state of the four RS-232 modem input status lines (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModemStatus {
+    /// Clear To Send (CTS).
+    pub cts: bool,
+    /// Data Set Ready (DSR).
+    pub dsr: bool,
+    /// Data Carrier Detect (DCD / CD / RLSD).
+    pub dcd: bool,
+    /// Ring Indicator (RI / RNG).
+    pub ri: bool,
+}
+
 /// Something the driver reported about bytes that never reached the session (R21).
 ///
 /// A receive overrun is the one loss a serial port can suffer without any call
@@ -126,6 +139,51 @@ pub trait PortIo: Send + Sync + 'static {
                 .at(self.name())
                 .with_detail("this port backend does not support sending a break signal"),
         ))
+    }
+
+    /// Asserts or deasserts the DTR (Data Terminal Ready) control line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerialCause::UnsupportedConfig`](crate::SerialCause::UnsupportedConfig)
+    /// when the backend or driver does not support controlling DTR, or an I/O error on
+    /// failure.
+    fn set_dtr(&self, _level: bool) -> Result<(), SerialError> {
+        Err(
+            SerialError::new(crate::error::SerialCause::UnsupportedConfig)
+                .at(self.name())
+                .with_detail("this port backend does not support controlling DTR"),
+        )
+    }
+
+    /// Asserts or deasserts the RTS (Request To Send) control line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerialCause::UnsupportedConfig`](crate::SerialCause::UnsupportedConfig)
+    /// when RTS is managed by hardware flow control or the backend does not support
+    /// controlling RTS, or an I/O error on failure.
+    fn set_rts(&self, _level: bool) -> Result<(), SerialError> {
+        Err(
+            SerialError::new(crate::error::SerialCause::UnsupportedConfig)
+                .at(self.name())
+                .with_detail("this port backend does not support controlling RTS"),
+        )
+    }
+
+    /// Reads the current RS-232 modem input status lines (CTS, DSR, DCD, RI).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerialCause::UnsupportedConfig`](crate::SerialCause::UnsupportedConfig)
+    /// when the backend or driver does not support reading modem status lines, or an I/O
+    /// error on failure.
+    fn modem_status(&self) -> Result<ModemStatus, SerialError> {
+        Err(
+            SerialError::new(crate::error::SerialCause::UnsupportedConfig)
+                .at(self.name())
+                .with_detail("this port backend does not support reading modem status lines"),
+        )
     }
 
     /// Notes that the session has finished with this port and will not call it again.

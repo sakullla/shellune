@@ -14,10 +14,10 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::SerialConfig;
-use crate::io::{PortFault, PortIo};
+use crate::io::{ModemStatus, PortFault, PortIo};
 use crate::session::{SerialSession, SessionLimits};
 
 /// How a [`FakePort`] behaves.
@@ -41,6 +41,17 @@ pub struct FakeSpec {
     pub notice: Option<crate::io::PortNotice>,
     /// A break failure the fake reports when [`PortIo::send_break`] is called.
     pub break_failure: Option<crate::SerialError>,
+    /// Optional duration that [`PortIo::send_break`] holds the break signal while remaining
+    /// interruptible via [`PortIo::interrupt`].
+    pub break_delay: Option<Duration>,
+    /// Initial modem input lines returned by [`PortIo::modem_status`].
+    pub initial_modem_status: ModemStatus,
+    /// A failure the fake reports when [`PortIo::set_dtr`] is called.
+    pub dtr_failure: Option<crate::SerialError>,
+    /// A failure the fake reports when [`PortIo::set_rts`] is called.
+    pub rts_failure: Option<crate::SerialError>,
+    /// A failure the fake reports when [`PortIo::modem_status`] is called.
+    pub modem_status_failure: Option<crate::SerialError>,
 }
 
 impl FakeSpec {
@@ -105,6 +116,41 @@ impl FakeSpec {
         self.break_failure = Some(error);
         self
     }
+
+    /// Makes [`PortIo::send_break`] wait for `delay` (interruptible by [`PortIo::interrupt`]).
+    #[must_use]
+    pub fn with_break_delay(mut self, delay: Duration) -> Self {
+        self.break_delay = Some(delay);
+        self
+    }
+
+    /// Sets the initial modem input status lines reported by [`PortIo::modem_status`].
+    #[must_use]
+    pub fn with_modem_status(mut self, status: ModemStatus) -> Self {
+        self.initial_modem_status = status;
+        self
+    }
+
+    /// Makes [`PortIo::set_dtr`] fail with this error.
+    #[must_use]
+    pub fn failing_dtr(mut self, error: crate::SerialError) -> Self {
+        self.dtr_failure = Some(error);
+        self
+    }
+
+    /// Makes [`PortIo::set_rts`] fail with this error.
+    #[must_use]
+    pub fn failing_rts(mut self, error: crate::SerialError) -> Self {
+        self.rts_failure = Some(error);
+        self
+    }
+
+    /// Makes [`PortIo::modem_status`] fail with this error.
+    #[must_use]
+    pub fn failing_modem_status(mut self, error: crate::SerialError) -> Self {
+        self.modem_status_failure = Some(error);
+        self
+    }
 }
 
 /// One end of an in-memory serial pair.
@@ -118,6 +164,9 @@ pub struct FakePort {
     interrupts: AtomicUsize,
     breaks: AtomicUsize,
     writes: AtomicUsize,
+    dtr: AtomicBool,
+    rts: AtomicBool,
+    modem_status: Mutex<ModemStatus>,
     notice: Mutex<Option<crate::io::PortNotice>>,
     released: AtomicBool,
     forced: AtomicBool,
@@ -127,6 +176,7 @@ pub struct FakePort {
 
 impl FakePort {
     fn new(name: String, spec: FakeSpec) -> Arc<Self> {
+        let initial_modem = spec.initial_modem_status;
         Arc::new(Self {
             name,
             spec: spec.clone(),
@@ -137,6 +187,9 @@ impl FakePort {
             interrupts: AtomicUsize::new(0),
             breaks: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
+            dtr: AtomicBool::new(true),
+            rts: AtomicBool::new(true),
+            modem_status: Mutex::new(initial_modem),
             notice: Mutex::new(spec.notice.clone()),
             released: AtomicBool::new(false),
             forced: AtomicBool::new(false),
@@ -169,6 +222,23 @@ impl FakePort {
     #[must_use]
     pub fn breaks(&self) -> usize {
         self.breaks.load(Ordering::SeqCst)
+    }
+
+    /// Current asserted level of the DTR line on this fake port.
+    #[must_use]
+    pub fn dtr(&self) -> bool {
+        self.dtr.load(Ordering::SeqCst)
+    }
+
+    /// Current asserted level of the RTS line on this fake port.
+    #[must_use]
+    pub fn rts(&self) -> bool {
+        self.rts.load(Ordering::SeqCst)
+    }
+
+    /// Updates the modem input status lines that [`PortIo::modem_status`] returns.
+    pub fn set_modem_status(&self, status: ModemStatus) {
+        *lock(&self.modem_status) = status;
     }
 
     /// Whether the session has released this port.
@@ -279,8 +349,49 @@ impl PortIo for FakePort {
         if self.interrupts.load(Ordering::SeqCst) > 0 {
             return Err(PortFault::Interrupted);
         }
+        if let Some(delay) = self.spec.break_delay {
+            let deadline = Instant::now() + delay;
+            let mut guard = lock(&self.hold);
+            while Instant::now() < deadline {
+                if self.interrupts.load(Ordering::SeqCst) > 0 {
+                    return Err(PortFault::Interrupted);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, _) = self
+                    .hold_wake
+                    .wait_timeout(guard, remaining.min(Duration::from_millis(5)))
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+            }
+            if self.interrupts.load(Ordering::SeqCst) > 0 {
+                return Err(PortFault::Interrupted);
+            }
+        }
         self.breaks.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn set_dtr(&self, level: bool) -> Result<(), crate::SerialError> {
+        if let Some(error) = &self.spec.dtr_failure {
+            return Err(error.clone());
+        }
+        self.dtr.store(level, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn set_rts(&self, level: bool) -> Result<(), crate::SerialError> {
+        if let Some(error) = &self.spec.rts_failure {
+            return Err(error.clone());
+        }
+        self.rts.store(level, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn modem_status(&self) -> Result<ModemStatus, crate::SerialError> {
+        if let Some(error) = &self.spec.modem_status_failure {
+            return Err(error.clone());
+        }
+        Ok(*lock(&self.modem_status))
     }
 
     fn release(&self) {

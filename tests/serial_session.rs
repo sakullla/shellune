@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use shellune_serial::testing::{FakeSpec, fake, fake_pair, session_over, session_over_with};
 use shellune_serial::{
-    DataBits, FlowControl, Parity, SerialCause, SerialConfig, SerialEvent, SerialSession,
-    SessionLimits, StopBits, list_ports,
+    DataBits, FlowControl, ModemStatus, Parity, SerialCause, SerialConfig, SerialEvent,
+    SerialSession, SessionLimits, SessionState, StopBits, list_ports,
 };
 use shellune_terminal::SelectionType;
 use shellune_terminal::Side;
@@ -291,6 +291,34 @@ fn a_frame_the_driver_cut_short_is_reported_and_never_replayed() {
         "and none of it is written later: {:?}",
         port.written()
     );
+}
+
+#[test]
+fn hardware_signals_and_non_blocking_break_work_alongside_terminal_stream() {
+    let mut rig = Rig::open(non_default_frame());
+    let expected = ModemStatus {
+        cts: true,
+        dsr: true,
+        dcd: false,
+        ri: true,
+    };
+    rig.port.set_modem_status(expected);
+    assert_eq!(rig.session.modem_status().expect("modem status"), expected);
+
+    rig.session.set_dtr(false).expect("toggle DTR low");
+    rig.session.set_rts(false).expect("toggle RTS low");
+    assert!(!rig.port.dtr());
+    assert!(!rig.port.rts());
+
+    rig.session.send_break().expect("queue break");
+    assert!(rig.session.drain(PATIENCE));
+    assert_eq!(rig.port.breaks(), 1);
+    assert_eq!(rig.session.state(), SessionState::Open);
+
+    rig.port.push_from_device(b"after-break\r\n");
+    assert!(rig.pump_until(|rig| rig.received.ends_with(b"after-break\r\n")));
+    assert!(rig.text().iter().any(|row| row.contains("after-break")));
+    let _ = rig.session.close();
 }
 
 /// The real-device matrix, and the honest report of what could not be run (R21).

@@ -25,16 +25,19 @@ use std::ptr;
 use std::sync::Arc;
 
 use windows_sys::Win32::Devices::Communication::{
-    CE_OVERRUN, CE_RXOVER, COMMTIMEOUTS, COMSTAT, ClearCommBreak, ClearCommError, DCB, EVENPARITY,
-    GetCommState, MARKPARITY, NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_RXCLEAR, PURGE_TXCLEAR,
-    PurgeComm, SPACEPARITY, SetCommBreak, SetCommState, SetCommTimeouts, SetupComm, TWOSTOPBITS,
+    CE_OVERRUN, CE_RXOVER, CLRDTR, CLRRTS, COMMTIMEOUTS, COMSTAT, ClearCommBreak, ClearCommError,
+    DCB, EVENPARITY, EscapeCommFunction, GetCommModemStatus, GetCommState, MARKPARITY, MS_CTS_ON,
+    MS_DSR_ON, MS_RING_ON, MS_RLSD_ON, NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_RXCLEAR,
+    PURGE_TXCLEAR, PurgeComm, SETDTR, SETRTS, SPACEPARITY, SetCommBreak, SetCommState,
+    SetCommTimeouts, SetupComm, TWOSTOPBITS,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED,
-    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME,
-    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, ERROR_OPERATION_ABORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_FUNCTION, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS,
+    ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
@@ -44,13 +47,13 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::cause::{Stage, SysCode, classify};
 use crate::config::{DataBits, FlowControl, Parity, SerialConfig, StopBits};
 use crate::error::{RawCodeKind, RawError, SerialCause, SerialError};
-use crate::io::{PortFault, PortIo};
+use crate::io::{ModemStatus, PortFault, PortIo};
 use crate::port::PortInfo;
 
 /// The bits inside `DCB::_bitfield` that this crate sets.
@@ -104,6 +107,7 @@ pub(crate) struct WindowsPort {
     write_event: Handle,
     cancel_event: Handle,
     name: String,
+    flow: FlowControl,
     /// The receive loss the driver reported and the session has not been told yet.
     ///
     /// A serial driver drops bytes silently when its buffer overruns; the only place
@@ -217,16 +221,79 @@ impl PortIo for WindowsPort {
     }
 
     fn send_break(&self) -> Result<(), PortFault> {
+        const BREAK_PULSE_MS: u32 = 250;
+        // Skip asserting a break pulse if the session has already begun closing.
+        // SAFETY: cancel_event is a valid manual-reset event handle owned by this value.
+        if unsafe { WaitForSingleObject(self.cancel_event.0, 0) } == WAIT_OBJECT_0 {
+            return Err(PortFault::Interrupted);
+        }
         // SAFETY: the handle is owned by this value and remains open for the call.
         if unsafe { SetCommBreak(self.handle.0) } == 0 {
             return Err(self.fault(last_error()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        // Hold the break pulse for 250 ms, waking immediately if interrupt() signals close.
+        // SAFETY: cancel_event is a valid manual-reset event handle owned by this value.
+        let waited = unsafe { WaitForSingleObject(self.cancel_event.0, BREAK_PULSE_MS) };
+        let wait_err = if waited != WAIT_TIMEOUT && waited != WAIT_OBJECT_0 {
+            last_error()
+        } else {
+            0
+        };
+        // Always release the break state before returning so the TX line never stays stuck.
         // SAFETY: the handle is owned by this value; ClearCommBreak ends the break state.
-        if unsafe { ClearCommBreak(self.handle.0) } == 0 {
+        let cleared = unsafe { ClearCommBreak(self.handle.0) };
+        if waited == WAIT_OBJECT_0 {
+            return Err(PortFault::Interrupted);
+        }
+        if cleared == 0 {
             return Err(self.fault(last_error()));
         }
+        if waited != WAIT_TIMEOUT {
+            return Err(PortFault::Failed(
+                self.failure(Stage::Io, wait_err)
+                    .with_detail("waiting for the break pulse did not succeed"),
+            ));
+        }
         Ok(())
+    }
+
+    fn set_dtr(&self, level: bool) -> Result<(), SerialError> {
+        let func = if level { SETDTR } else { CLRDTR };
+        // SAFETY: the handle is owned by this value and remains open while the session runs.
+        if unsafe { EscapeCommFunction(self.handle.0, func) } == 0 {
+            return Err(self.modem_failure("DTR control", last_error()));
+        }
+        Ok(())
+    }
+
+    fn set_rts(&self, level: bool) -> Result<(), SerialError> {
+        if self.flow == FlowControl::Hardware {
+            return Err(SerialError::new(SerialCause::UnsupportedConfig)
+                .at(self.name.clone())
+                .with_detail(
+                    "RTS is managed by RTS/CTS hardware flow control and cannot be toggled manually",
+                ));
+        }
+        let func = if level { SETRTS } else { CLRRTS };
+        // SAFETY: the handle is owned by this value and remains open while the session runs.
+        if unsafe { EscapeCommFunction(self.handle.0, func) } == 0 {
+            return Err(self.modem_failure("RTS control", last_error()));
+        }
+        Ok(())
+    }
+
+    fn modem_status(&self) -> Result<ModemStatus, SerialError> {
+        let mut bits = 0u32;
+        // SAFETY: the handle is owned by this value and bits is a valid out-parameter.
+        if unsafe { GetCommModemStatus(self.handle.0, &mut bits) } == 0 {
+            return Err(self.modem_failure("reading modem status lines", last_error()));
+        }
+        Ok(ModemStatus {
+            cts: bits & MS_CTS_ON != 0,
+            dsr: bits & MS_DSR_ON != 0,
+            dcd: bits & MS_RLSD_ON != 0,
+            ri: bits & MS_RING_ON != 0,
+        })
     }
 
     /// The receive loss the driver reported, for the session to state.
@@ -325,6 +392,20 @@ impl WindowsPort {
         }
         PortFault::Failed(self.failure(Stage::Io, code))
     }
+
+    /// Classifies a Win32 error returned from modem control / status calls.
+    fn modem_failure(&self, what: &str, code: u32) -> SerialError {
+        if matches!(
+            code,
+            ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER
+        ) {
+            return SerialError::new(SerialCause::UnsupportedConfig)
+                .at(self.name.clone())
+                .with_detail(format!("the driver does not support {what}"))
+                .with_raw(RawError::new(RawCodeKind::Win32, code as i32));
+        }
+        self.failure(Stage::Io, code)
+    }
 }
 
 /// Opens a port with the given settings.
@@ -362,9 +443,11 @@ pub(crate) fn open(port: &str, config: &SerialConfig) -> Result<Arc<dyn PortIo>,
     apply_config(&handle, port, config)?;
     set_timeouts(&handle, port)?;
 
-    let read_event = Handle(create_event(port)?);
-    let write_event = Handle(create_event(port)?);
-    let cancel_event = Handle(create_event(port)?);
+    let read_event = Handle(create_event(port, false)?);
+    let write_event = Handle(create_event(port, false)?);
+    // Manual-reset cancel event stays signalled once interrupt() is called so both the
+    // reader wait and an in-flight writer break pulse wake up immediately.
+    let cancel_event = Handle(create_event(port, true)?);
 
     Ok(Arc::new(WindowsPort {
         handle,
@@ -372,6 +455,7 @@ pub(crate) fn open(port: &str, config: &SerialConfig) -> Result<Arc<dyn PortIo>,
         write_event,
         cancel_event,
         name: port.to_string(),
+        flow: config.flow(),
         overrun: std::sync::Mutex::new(None),
     }))
 }
@@ -456,10 +540,9 @@ fn set_timeouts(handle: &Handle, port: &str) -> Result<(), SerialError> {
     Ok(())
 }
 
-fn create_event(port: &str) -> Result<HANDLE, SerialError> {
-    // SAFETY: no attributes, manual reset off (a completion event is consumed by the
-    // wait that observes it), initially unsignalled, unnamed.
-    let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+fn create_event(port: &str, manual_reset: bool) -> Result<HANDLE, SerialError> {
+    // SAFETY: no attributes, initially unsignalled, unnamed.
+    let event = unsafe { CreateEventW(ptr::null(), i32::from(manual_reset), 0, ptr::null()) };
     if event.is_null() {
         return Err(failure_for(port, Stage::Open, last_error())
             .with_detail("a completion event could not be created"));
