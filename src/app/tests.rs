@@ -59733,3 +59733,289 @@ async fn session_bar_reports_agent_forward_ready_and_failed_without_closing_sess
         "non-fatal agent forwarding failure banner is displayed while session stays live"
     );
 }
+
+#[gpui::test]
+async fn auth_challenge_fields_stay_isolated_across_background_events_and_tab_switches(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _dir) = dialog_view(
+        cx,
+        vec![
+            stored_host("web-a", "127.0.0.1", 1, "deploy", None),
+            stored_host("web-b", "127.0.0.2", 1, "deploy", None),
+            stored_host("web-c", "127.0.0.3", 1, "deploy", None),
+        ],
+    );
+
+    // 1. Start Host A with a 1-prompt masked challenge and type a secret into it.
+    click(cx, "hosts.connect.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::AuthChallenge(
+                    shellune_ssh::AuthChallenge {
+                        name: "Host A MFA".to_owned(),
+                        instructions: String::new(),
+                        prompts: vec![shellune_ssh::AuthChallengePrompt {
+                            prompt: "Code A:".to_owned(),
+                            echo: false,
+                        }],
+                    },
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let session_a = cx.update(|_window, app| view.read(app).active_session().expect("session A"));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auth_challenge_field_for_test(0, "secret-for-a", cx);
+        });
+    });
+
+    // 2. Hide/park Host A and open Host B. Host A's typed secret must be wiped and never leak into B.
+    click(cx, "remote.hide");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
+        0,
+        "parking Host A must wipe and clear its challenge fields"
+    );
+    click(cx, "hosts.connect.1");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::AuthChallenge(
+                    shellune_ssh::AuthChallenge {
+                        name: "Host B MFA".to_owned(),
+                        instructions: String::new(),
+                        prompts: vec![
+                            shellune_ssh::AuthChallengePrompt {
+                                prompt: "Tag B:".to_owned(),
+                                echo: true,
+                            },
+                            shellune_ssh::AuthChallengePrompt {
+                                prompt: "Code B:".to_owned(),
+                                echo: false,
+                            },
+                        ],
+                    },
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let session_b = cx.update(|_window, app| view.read(app).active_session().expect("session B"));
+    assert_ne!(session_a, session_b);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auth_challenge_field_for_test(0, "tag-b", cx);
+            view.set_auth_challenge_field_for_test(1, "otp-b", cx);
+        });
+    });
+
+    // 3. Background Host A receives another AuthChallenge and then fails.
+    // Focused Host B's challenge fields and in-progress input must remain completely intact.
+    cx.update(|_window, app| {
+        let v = view.read(app);
+        assert!(v.push_scripted_for_test(
+            session_a,
+            shellune_ssh::RemoteEvent::AuthChallenge(shellune_ssh::AuthChallenge {
+                name: "Host A Round 2".to_owned(),
+                instructions: String::new(),
+                prompts: vec![shellune_ssh::AuthChallengePrompt {
+                    prompt: "Bg:".to_owned(),
+                    echo: false,
+                }],
+            }),
+        ));
+    });
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let (count, t0, t1, m0, m1) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.auth_challenge_field_count_for_test(),
+            v.auth_challenge_field_text_for_test(0, app),
+            v.auth_challenge_field_text_for_test(1, app),
+            v.auth_challenge_field_masked_for_test(0, app),
+            v.auth_challenge_field_masked_for_test(1, app),
+        )
+    });
+    assert_eq!(
+        count, 2,
+        "background challenge must not overwrite focused fields"
+    );
+    assert_eq!(t0.as_deref(), Some("tag-b"));
+    assert_eq!(t1.as_deref(), Some("otp-b"));
+    assert_eq!(m0, Some(false));
+    assert_eq!(m1, Some(true));
+
+    cx.update(|_window, app| {
+        assert!(view.read(app).push_scripted_for_test(
+            session_a,
+            shellune_ssh::RemoteEvent::Failed(shellune_ssh::ConnectError::AuthRejected),
+        ));
+    });
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let (count, t0, t1) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.auth_challenge_field_count_for_test(),
+            v.auth_challenge_field_text_for_test(0, app),
+            v.auth_challenge_field_text_for_test(1, app),
+        )
+    });
+    assert_eq!(count, 2, "background failure must not wipe focused fields");
+    assert_eq!(t0.as_deref(), Some("tag-b"));
+    assert_eq!(t1.as_deref(), Some("otp-b"));
+
+    // 4. Open Host C waiting on a 1-prompt masked challenge, then switch tabs between C and B.
+    click(cx, "remote.hide");
+    click(cx, "hosts.connect.2");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::AuthChallenge(
+                    shellune_ssh::AuthChallenge {
+                        name: "Host C MFA".to_owned(),
+                        instructions: String::new(),
+                        prompts: vec![shellune_ssh::AuthChallengePrompt {
+                            prompt: "Code C:".to_owned(),
+                            echo: false,
+                        }],
+                    },
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+    let session_c = cx.update(|_window, app| view.read(app).active_session().expect("session C"));
+    assert_ne!(session_c, session_b);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auth_challenge_field_for_test(0, "secret-for-c", cx);
+        });
+    });
+
+    // Directly switch from focused Host C to parked Host B via the in-modal attempt switcher:
+    // must wipe Host C's secret and rebuild Host B's 2 fresh empty fields with (false, true) masking.
+    click(cx, "attempt.row.1");
+    cx.run_until_parked();
+    let (count, t0, t1, m0, m1) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.auth_challenge_field_count_for_test(),
+            v.auth_challenge_field_text_for_test(0, app),
+            v.auth_challenge_field_text_for_test(1, app),
+            v.auth_challenge_field_masked_for_test(0, app),
+            v.auth_challenge_field_masked_for_test(1, app),
+        )
+    });
+    assert_eq!(
+        count, 2,
+        "focusing parked Host B must rebuild its 2 challenge fields"
+    );
+    assert_eq!(
+        t0.as_deref(),
+        Some(""),
+        "Host C secret must not leak into Host B"
+    );
+    assert_eq!(t1.as_deref(), Some(""));
+    assert_eq!(m0, Some(false));
+    assert_eq!(m1, Some(true));
+    assert!(cx.debug_bounds("remote.challenge.prompt.0").is_some());
+    assert!(cx.debug_bounds("remote.challenge.prompt.1").is_some());
+
+    // Hide Host B and switch to Host C via the tab strip: must rebuild 1 fresh empty masked field.
+    click(cx, "remote.hide");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
+        0,
+        "hiding Host B must clear its challenge fields"
+    );
+    click(cx, "session.tab.2");
+    cx.run_until_parked();
+    let (count, t0, m0) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.auth_challenge_field_count_for_test(),
+            v.auth_challenge_field_text_for_test(0, app),
+            v.auth_challenge_field_masked_for_test(0, app),
+        )
+    });
+    assert_eq!(
+        count, 1,
+        "focusing parked Host C must rebuild its 1 challenge field"
+    );
+    assert_eq!(t0.as_deref(), Some(""));
+    assert_eq!(m0, Some(true));
+
+    // Closing focused Host C clears its challenge fields immediately.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.close_session(session_c, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
+        0,
+        "closing a focused session in ChallengingAuth must clear challenge fields"
+    );
+}
+
+#[gpui::test]
+async fn cancelling_auth_challenge_after_transport_ended_fails_instead_of_connecting(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _dir) =
+        dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
+
+    click(cx, "hosts.connect.0");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.script_remote_attempt(
+                vec![shellune_ssh::RemoteEvent::AuthChallenge(
+                    shellune_ssh::AuthChallenge {
+                        name: "MFA".to_owned(),
+                        instructions: String::new(),
+                        prompts: vec![shellune_ssh::AuthChallengePrompt {
+                            prompt: "Code:".to_owned(),
+                            echo: false,
+                        }],
+                    },
+                )],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+    cx.run_until_parked();
+
+    // Simulate the transport stopping before the user clicks Cancel.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.end_scripted_attempt(cx);
+            view.cancel_auth_challenge_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("remote.failure.reason").is_some(),
+        "undelivered cancel must transition immediately to a failure state rather than Connecting"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auth_challenge_field_count_for_test()),
+        0
+    );
+}

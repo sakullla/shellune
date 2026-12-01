@@ -1290,8 +1290,10 @@ pub struct ShelluneView {
     /// Transient input fields for an open `keyboard-interactive` auth challenge (R1).
     ///
     /// Created per prompt with masking driven by each prompt's `echo` flag, and wiped
-    /// immediately on submit, cancel or form close so responses never linger in memory.
+    /// immediately on submit, cancel, park or form close so responses never linger in memory.
     auth_challenge_fields: Vec<Entity<TextField>>,
+    /// The session whose `RemoteStatus::ChallengingAuth` currently owns `auth_challenge_fields`.
+    auth_challenge_session: Option<SessionId>,
     /// Moves keyboard focus to the first prompt when a `keyboard-interactive` card appears.
     focus_challenge_field: bool,
     /// The sessions whose raw diagnostic the user opened (R17).
@@ -3202,6 +3204,7 @@ impl ShelluneView {
             x11: HashMap::new(),
             agent_forward: HashMap::new(),
             auth_challenge_fields: Vec::new(),
+            auth_challenge_session: None,
             focus_challenge_field: false,
             diagnostics: BTreeSet::new(),
             banner_closed: HashMap::new(),
@@ -6993,6 +6996,7 @@ impl ShelluneView {
         self.discard_attempt(id);
         self.attempts.retain(|attempt| attempt.id != id);
         if self.form_session == Some(id) {
+            self.clear_auth_challenge_fields(cx);
             self.form_session = None;
             if let Some(panel) = self.remote.as_mut() {
                 panel.clear_secrets();
@@ -10620,14 +10624,19 @@ impl ShelluneView {
         visible
     }
 
-    /// Copies the form's values into the fields, for a form that just opened.
+    /// Copies the form's values into the fields, for a form that just opened or focused.
     fn sync_remote_fields(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = self.remote.as_ref() else {
+            self.clear_auth_challenge_fields(cx);
             return;
         };
         let password = panel.password().to_owned();
         let key_path = panel.key_path().to_owned();
         let passphrase = panel.passphrase().to_owned();
+        let challenge = panel
+            .status()
+            .auth_challenge()
+            .map(|(_, _, asked)| asked.clone());
         let password_field = self.remote_fields.password.clone();
         let key_field = self.remote_fields.key_path.clone();
         let passphrase_field = self.remote_fields.passphrase.clone();
@@ -10636,6 +10645,16 @@ impl ShelluneView {
         password_field.update(cx, |field, cx| field.set_text(password, cx));
         key_field.update(cx, |field, cx| field.set_text(key_path, cx));
         passphrase_field.update(cx, |field, cx| field.set_text(passphrase, cx));
+        match challenge {
+            Some(asked) => {
+                if self.auth_challenge_session != self.form_session
+                    || self.auth_challenge_fields.len() != asked.prompts.len()
+                {
+                    self.prepare_auth_challenge_fields(&asked, cx);
+                }
+            }
+            None => self.clear_auth_challenge_fields(cx),
+        }
     }
 
     /// Index of one attempt.
@@ -10821,6 +10840,9 @@ impl ShelluneView {
         // form must not bind that form's session into the waiting pane.
         self.workspace.clear_armed();
         self.ephemeral_ssh_secrets.clear();
+        // Drop any in-progress interactive auth prompt inputs so secrets from a
+        // parked session never linger or bleed into another session's challenge card.
+        self.drop_auth_challenge_fields();
         if let Some(id) = self.form_session {
             if self.attempt_index(id).is_some() {
                 self.stash_focused_panel();
@@ -12192,7 +12214,9 @@ impl ShelluneView {
             if let Some(attempt) = self.attempts.iter_mut().find(|attempt| attempt.id == id) {
                 attempt.asking_hop = host_id;
             }
-            self.prepare_auth_challenge_fields(&asked, cx);
+            if self.form_session == Some(id) {
+                self.prepare_auth_challenge_fields(&asked, cx);
+            }
             if let Some(panel) = self.panel_for_mut(id) {
                 panel.set_status(RemoteStatus::ChallengingAuth {
                     host_id,
@@ -12208,19 +12232,26 @@ impl ShelluneView {
             }
         }
         if let Some(error) = failed_remote {
-            self.clear_auth_challenge_fields(cx);
+            if self.form_session == Some(id) {
+                self.clear_auth_challenge_fields(cx);
+            }
             self.close_attempt_transport(id);
             self.on_remote_failed(id, &error, cx);
             return false;
         }
         if let Some(failure) = failed_chain {
-            self.clear_auth_challenge_fields(cx);
+            if self.form_session == Some(id) {
+                self.clear_auth_challenge_fields(cx);
+            }
             self.close_attempt_transport(id);
             self.on_chain_failed(id, &failure, cx);
             return false;
         }
         if !connected {
             return true;
+        }
+        if self.form_session == Some(id) {
+            self.clear_auth_challenge_fields(cx);
         }
         let host = self
             .attempts
@@ -12620,11 +12651,11 @@ impl ShelluneView {
         }
         let submit_view = cx.entity().downgrade();
         for (index, field) in fields.iter().enumerate() {
-            let next = fields.get(index + 1).cloned();
+            let next = fields.get(index + 1).map(Entity::downgrade);
             let submit_view = submit_view.clone();
             field.update(cx, |text_field, _cx| {
                 text_field.on_submit(move |_text, window, app| {
-                    if let Some(next_field) = next.as_ref() {
+                    if let Some(next_field) = next.as_ref().and_then(gpui::WeakEntity::upgrade) {
                         let handle = next_field.read(app).focus_handle().clone();
                         window.focus(&handle);
                         return false;
@@ -12643,12 +12674,24 @@ impl ShelluneView {
             TextField::wire_tab_ring(&fields, cx);
         }
         self.focus_challenge_field = !fields.is_empty();
+        self.auth_challenge_session = self.form_session;
         self.auth_challenge_fields = fields;
+    }
+
+    /// Drops open `keyboard-interactive` field entities without requiring a GPUI context.
+    ///
+    /// Because `auth_challenge_fields` is the sole strong owner (tab ring and submit
+    /// handlers hold weak entity handles), clearing the vector releases the text fields.
+    fn drop_auth_challenge_fields(&mut self) {
+        self.focus_challenge_field = false;
+        self.auth_challenge_session = None;
+        self.auth_challenge_fields.clear();
     }
 
     /// Wipes every open `keyboard-interactive` field and drops the entities.
     fn clear_auth_challenge_fields(&mut self, cx: &mut Context<Self>) {
         self.focus_challenge_field = false;
+        self.auth_challenge_session = None;
         for field in self.auth_challenge_fields.drain(..) {
             field.update(cx, |text_field, cx| {
                 text_field.set_text("", cx);
@@ -12714,9 +12757,18 @@ impl ShelluneView {
         let Some(id) = self.form_session else {
             return;
         };
-        let _ = self
+        let delivered = self
             .link_mut(id)
             .is_some_and(|link| link.answer_auth_challenge(host_id, None));
+        if !delivered {
+            let error = shellune_ssh::ConnectError::AuthChallengeCancelled;
+            if let Some(panel) = self.panel_for_mut(id) {
+                panel.fail(RemoteFailure::from_error(&error));
+            }
+            self.workspace.session_failed(id, error.session_failure());
+            cx.notify();
+            return;
+        }
         if let Some(panel) = self.remote.as_mut() {
             panel.set_status(RemoteStatus::Connecting);
         }
@@ -23108,6 +23160,18 @@ impl ShelluneView {
         self.auth_challenge_fields
             .get(index)
             .map(|field| field.read(cx).is_masked())
+    }
+
+    /// The current text in the `index`-th `keyboard-interactive` input field, for a test (R1).
+    #[cfg(test)]
+    pub fn auth_challenge_field_text_for_test(
+        &self,
+        index: usize,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        self.auth_challenge_fields
+            .get(index)
+            .map(|field| field.read(cx).text().to_owned())
     }
 
     /// Sets the `index`-th `keyboard-interactive` input field text, for a test (R1).
