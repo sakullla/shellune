@@ -158,6 +158,12 @@ impl Ended {
     }
 }
 
+/// Slow-path `TS_INPUT_EVENT` message types (MS-RDPBCGR 2.2.8.1.1.3.1).
+const INPUT_EVENT_SCANCODE: u16 = 4;
+const INPUT_EVENT_UNICODE: u16 = 5;
+/// Key release flag shared by slow-path scancode and Unicode keyboard events.
+const KBD_FLAGS_RELEASE: u16 = 0x8000;
+
 /// The slow-path keyboard flags of one key event (MS-RDPBCGR 2.2.8.1.2.2.1,
 /// TS_KEYBOARD_EVENT).
 ///
@@ -166,8 +172,6 @@ impl Ended {
 /// server, so every character typed arrived twice - once on the way down and once on
 /// the way up - until this was fixed.
 fn keyboard_flags(down: bool, extended: bool) -> u16 {
-    /// The key is going up; without it the server reads a press.
-    const KBD_FLAGS_RELEASE: u16 = 0x8000;
     /// The key is one of the extended set (arrows, navigation, right-hand modifiers).
     const KBD_FLAGS_EXTENDED: u16 = 0x0100;
     let mut flags = 0;
@@ -178,6 +182,41 @@ fn keyboard_flags(down: bool, extended: bool) -> u16 {
         flags |= KBD_FLAGS_EXTENDED;
     }
     flags
+}
+
+/// Encodes `text` as slow-path `TS_UNICODE_KEYBOARD_EVENT` press/release pairs,
+/// one pair per UTF-16 code unit (including surrogate pairs).
+fn push_unicode_events(events: &mut Vec<[u16; 4]>, text: &str) {
+    for unit in text.encode_utf16() {
+        events.push([INPUT_EVENT_UNICODE, 0, unit, 0]);
+        events.push([INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, unit, 0]);
+    }
+}
+
+/// Test hook: negotiates `INPUT_FLAG_UNICODE` from `server_input_flags` and encodes
+/// `text` onto the wire via the session's slow-path Unicode keyboard encoder.
+///
+/// Returns `(client_input_flags, wire_pdu_bytes)`. When the server did not advertise
+/// `INPUT_FLAG_UNICODE`, no Unicode events are emitted (`wire_pdu_bytes` is empty).
+pub(crate) fn probe_unicode_input(server_input_flags: u16, text: &str) -> (u16, Vec<u8>) {
+    let Ok((share, client_flags)) = share::probe_negotiate_input(server_input_flags) else {
+        return (0, Vec::new());
+    };
+    if !share.unicode_input {
+        return (client_flags, Vec::new());
+    }
+    let mut events = Vec::new();
+    push_unicode_events(&mut events, text);
+    let channels = Channels {
+        dynamic: None,
+        user: 1004,
+        global: 1003,
+        clipboard: None,
+        drive: None,
+    };
+    let mut out = Vec::new();
+    let _ = share.inputs(&channels, &mut out, &events);
+    (client_flags, out)
 }
 
 enum Transport {
@@ -704,7 +743,17 @@ impl Active {
                     scancode,
                     down,
                     extended,
-                } => events.push([4, keyboard_flags(down, extended), u16::from(scancode), 0]),
+                } => events.push([
+                    INPUT_EVENT_SCANCODE,
+                    keyboard_flags(down, extended),
+                    u16::from(scancode),
+                    0,
+                ]),
+                Command::UnicodeText(text) => {
+                    if self.share.unicode_input {
+                        push_unicode_events(&mut events, &text);
+                    }
+                }
                 Command::Pointer { buttons, x, y } => {
                     let flags = super::pointer_flags(self.buttons, buttons);
                     self.buttons = buttons;
@@ -1368,5 +1417,30 @@ mod tests {
                 failure
             );
         }
+    }
+
+    #[test]
+    #[ignore = "opt-in RDP/VNC test"]
+    fn unicode_text_encodes_utf16_down_up_pairs_and_degrades_when_unsupported() {
+        let mut events = Vec::new();
+        push_unicode_events(&mut events, "中€😀");
+        let expected_units: Vec<u16> = "中€😀".encode_utf16().collect();
+        assert_eq!(expected_units.len(), 4, "surrogate pair yields two units");
+        assert_eq!(events.len(), expected_units.len() * 2);
+        for (pair, unit) in events.as_chunks::<2>().0.iter().zip(expected_units) {
+            assert_eq!(pair[0], [INPUT_EVENT_UNICODE, 0, unit, 0]);
+            assert_eq!(pair[1], [INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, unit, 0]);
+        }
+
+        let (flags, wire) = probe_unicode_input(1 | share::INPUT_FLAG_UNICODE, "你好");
+        assert_eq!(flags & share::INPUT_FLAG_UNICODE, share::INPUT_FLAG_UNICODE);
+        assert!(!wire.is_empty());
+
+        let (flags_off, wire_off) = probe_unicode_input(1, "你好");
+        assert_eq!(flags_off & share::INPUT_FLAG_UNICODE, 0);
+        assert!(
+            wire_off.is_empty(),
+            "must not emit TS_UNICODE_KEYBOARD_EVENT when server lacks INPUT_FLAG_UNICODE"
+        );
     }
 }

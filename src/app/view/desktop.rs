@@ -8,14 +8,15 @@
 //! layout, focus, key and pointer events, the status card and the certificate
 //! question.
 
-use std::{rc::Rc, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, ImageFormat, KeyDownEvent,
-    KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString,
-    Subscription, Window, div, img, px,
+    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
+    FocusHandle, ImageFormat, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, RenderImage,
+    ScrollDelta, ScrollWheelEvent, SharedString, Subscription, UTF16Selection, Window, canvas, div,
+    img, px,
 };
 use shellune_core::SessionFailure;
 use shellune_desktop::PointerShape;
@@ -352,6 +353,77 @@ fn shortcut_modifier_held(modifiers: &Modifiers) -> bool {
     modifiers.control || (cfg!(target_os = "macos") && modifiers.platform)
 }
 
+/// The ASCII character a US keyboard key produces with `shift` held or released.
+fn us_layout_char(key: char, shift: bool) -> Option<char> {
+    if key.is_ascii_alphabetic() {
+        return Some(if shift {
+            key.to_ascii_uppercase()
+        } else {
+            key.to_ascii_lowercase()
+        });
+    }
+    const PAIRS: [(char, char); 21] = [
+        ('1', '!'),
+        ('2', '@'),
+        ('3', '#'),
+        ('4', '$'),
+        ('5', '%'),
+        ('6', '^'),
+        ('7', '&'),
+        ('8', '*'),
+        ('9', '('),
+        ('0', ')'),
+        ('-', '_'),
+        ('=', '+'),
+        ('[', '{'),
+        (']', '}'),
+        (';', ':'),
+        ('\'', '"'),
+        ('`', '~'),
+        ('\\', '|'),
+        (',', '<'),
+        ('.', '>'),
+        ('/', '?'),
+    ];
+    for (plain, shifted) in PAIRS {
+        if key == plain {
+            return Some(if shift { shifted } else { plain });
+        }
+        if key == shifted {
+            return Some(shifted);
+        }
+    }
+    None
+}
+
+/// Returns the Unicode text to route through `TS_UNICODE_KEYBOARD_EVENT` for a
+/// plain keystroke that cannot be faithfully represented by a US scancode.
+///
+/// Shortcuts (with Control, Alt or Command held) and function/navigation keys
+/// return `None` so they stay on the scancode path.
+fn unicode_text_for_keystroke(keystroke: &gpui::Keystroke) -> Option<&str> {
+    if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+        return None;
+    }
+    let text = keystroke.key_char.as_deref()?;
+    if text.is_empty() || text.chars().all(char::is_control) {
+        return None;
+    }
+    if !text.is_ascii() || key_codes(&keystroke.key).is_none() {
+        return Some(text);
+    }
+    if keystroke.key.len() == 1
+        && text.len() == 1
+        && let (Some(key_ch), Some(out_ch)) = (keystroke.key.chars().next(), text.chars().next())
+        && !key_ch.eq_ignore_ascii_case(&out_ch)
+        && let Some(expected) = us_layout_char(key_ch, keystroke.modifiers.shift)
+        && expected != out_ch
+    {
+        return Some(text);
+    }
+    None
+}
+
 /// One remote desktop on screen.
 pub struct DesktopPane {
     target: DesktopTarget,
@@ -367,6 +439,8 @@ pub struct DesktopPane {
     #[cfg(test)]
     presented_cursor: CursorStyle,
     input: InputQueue,
+    /// Pending IME pre-edit text while an input method is composing.
+    marked: Option<String>,
     phase: DesktopPhase,
     /// The step of the connection the status card names (R19).
     stage: DesktopStage,
@@ -524,6 +598,7 @@ impl DesktopPane {
             #[cfg(test)]
             presented_cursor: CursorStyle::Arrow,
             input: InputQueue::new(),
+            marked: None,
             phase: DesktopPhase::NotStarted,
             stage: DesktopStage::NotStarted,
             connection_wait: None,
@@ -1237,6 +1312,7 @@ impl DesktopPane {
         // the last picture stays visible until the new session delivers its first
         // frame and atomically replaces it (R5).
         self.input = InputQueue::new();
+        self.marked = None;
         self.last_sent = None;
         self.wheel_remainder = [0.0; 2];
         self.send_problem = None;
@@ -1280,6 +1356,7 @@ impl DesktopPane {
             was_live,
         ));
         self.input = InputQueue::new();
+        self.marked = None;
         self.last_sent = None;
         self.wheel_remainder = [0.0; 2];
         self.connection_wait = None;
@@ -2071,6 +2148,7 @@ impl DesktopPane {
         if self.input.release_all() > 0 {
             self.flush_input();
         }
+        self.marked = None;
         self.last_sent = None;
         self.wheel_remainder = [0.0; 2];
     }
@@ -2391,8 +2469,28 @@ impl DesktopPane {
             // cannot carry the offer says so instead of dropping it silently.
             self.share_clipboard(cx);
         }
+        // While an IME composition is active, let plain composition keys reach the
+        // platform input method rather than forwarding premature raw scancodes.
+        if self.marked.is_some()
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+        {
+            return;
+        }
+        // Non-US characters and keys outside the US scancode table travel over the
+        // Unicode input channel when no command modifier (Ctrl/Alt/Cmd) is held;
+        // shortcuts, function keys and standard US keys keep the scancode path.
+        if let Some(text) = unicode_text_for_keystroke(keystroke) {
+            self.input.push_unicode_text(text.to_owned());
+            self.flush_input();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(codes) = key_codes(&keystroke.key) else {
-            // A key this build does not translate is not sent as something else.
+            // A key this build does not translate is not sent as something else;
+            // leaving propagation open lets the OS input handler commit if needed.
             return;
         };
         // The modifiers the user holds are held on the remote side around the key,
@@ -3856,6 +3954,20 @@ impl Render for DesktopPane {
             // The first child supplies the viewport used to dial at the negotiated size.
             body = body.child(div().flex_1());
         }
+        // Register the GPUI text-input handler after the first child so
+        // `on_children_prepainted` still measures the viewport from `bounds.first()`.
+        let input_focus = self.focus.clone();
+        let input_entity = cx.entity().clone();
+        body = body.child(div().absolute().inset_0().child(canvas(
+            move |bounds, _window, _cx| bounds,
+            move |bounds, _prepaint, window, cx| {
+                window.handle_input(
+                    &input_focus,
+                    ElementInputHandler::new(bounds, input_entity.clone()),
+                    cx,
+                );
+            },
+        )));
         // The floating controls belong to the pane, not the remote session (R2, R18).
         // When collapsed, a minimal top-center restore handle stays reachable so users
         // can expand the bar by pointer without memorizing shortcuts.
@@ -3971,6 +4083,108 @@ impl DesktopPane {
         if self.pending_dial.is_some() {
             self.dial_pending(cx);
         }
+    }
+}
+
+impl EntityInputHandler for DesktopPane {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked
+            .as_ref()
+            .map(|marked| 0..marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        if self.sign_in.is_some()
+            || self.certificate.is_some()
+            || self.toolbar_cursor.is_some()
+            || !self.can_send_input()
+            || text.is_empty()
+        {
+            cx.notify();
+            return;
+        }
+        self.input.push_unicode_text(text.to_owned());
+        self.flush_input();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_owned())
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        const IME_ANCHOR_WIDTH: f32 = 1.0;
+        const IME_ANCHOR_HEIGHT: f32 = 20.0;
+        Some(Bounds::new(
+            element_bounds.origin,
+            gpui::size(px(IME_ANCHOR_WIDTH), px(IME_ANCHOR_HEIGHT)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -4400,5 +4614,116 @@ mod tile_tests {
                 assert!(rejection.contains("passwd=<hidden>"), "{rejection}");
             });
         });
+    }
+
+    #[gpui::test]
+    async fn ime_commits_and_non_us_chars_route_to_unicode_while_shortcuts_stay_scancodes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::desktop::DesktopInput;
+
+        let (link, log) = crate::app::desktop::scripted::ScriptedLink::new(live_frame_events(
+            [10, 20, 30, 255],
+            (800, 600),
+        ));
+        let (pane, cx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                test_target(),
+                Box::new(link),
+                Locale::default(),
+                test_trust_store(),
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        cx.update(|window, app| {
+            window.focus(pane.read(app).focus_handle());
+            pane.update(app, |pane, cx| {
+                // Before Live, IME commits are ignored.
+                pane.replace_text_in_range(None, "未连接", window, cx);
+                assert!(pane.pump_once(cx));
+            });
+        });
+        cx.run_until_parked();
+        assert!(log.lock().unwrap().inputs.is_empty());
+
+        // IME pre-edit composition marks text without sending premature keys,
+        // and final commit delivers UnicodeText.
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                pane.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+                assert_eq!(pane.marked_text_range(window, cx), Some(0..5));
+                pane.replace_text_in_range(None, "你好，世界！", window, cx);
+                assert_eq!(pane.marked_text_range(window, cx), None);
+            });
+        });
+        assert_eq!(
+            log.lock().unwrap().inputs,
+            vec![DesktopInput::UnicodeText("你好，世界！".to_owned())]
+        );
+
+        // Non-US characters via KeyDownEvent route to UnicodeText.
+        let before_non_us = log.lock().unwrap().inputs.len();
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                let euro = KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: "€".to_owned(),
+                        key_char: Some("€".to_owned()),
+                    },
+                    is_held: false,
+                };
+                pane.on_key_down(&euro, window, cx);
+
+                // Non-US layout producing '"' on Shift+2 (US produces '@').
+                let german_quote = KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: Modifiers {
+                            shift: true,
+                            ..Modifiers::default()
+                        },
+                        key: "2".to_owned(),
+                        key_char: Some("\"".to_owned()),
+                    },
+                    is_held: false,
+                };
+                pane.on_key_down(&german_quote, window, cx);
+            });
+        });
+        assert_eq!(
+            log.lock().unwrap().inputs[before_non_us..],
+            [
+                DesktopInput::UnicodeText("€".to_owned()),
+                DesktopInput::UnicodeText("\"".to_owned()),
+            ]
+        );
+
+        // Shortcuts (Ctrl+C, Alt+Tab) still route through the scancode path.
+        let before_shortcuts = log.lock().unwrap().inputs.len();
+        cx.simulate_keystrokes("ctrl-c");
+        cx.simulate_keystrokes("alt-tab");
+        cx.run_until_parked();
+        let c = key_codes("c").expect("c");
+        let tab = key_codes("tab").expect("tab");
+        assert!(
+            log.lock().unwrap().inputs[before_shortcuts..]
+                .iter()
+                .all(|input| matches!(input, DesktopInput::Key { .. })),
+            "shortcuts must stay on scancode path: {:?}",
+            &log.lock().unwrap().inputs[before_shortcuts..]
+        );
+        assert!(
+            log.lock().unwrap().inputs[before_shortcuts..].contains(&DesktopInput::Key {
+                codes: c,
+                down: true
+            })
+        );
+        assert!(
+            log.lock().unwrap().inputs[before_shortcuts..].contains(&DesktopInput::Key {
+                codes: tab,
+                down: true,
+            })
+        );
     }
 }

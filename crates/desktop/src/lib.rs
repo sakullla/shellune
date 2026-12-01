@@ -444,7 +444,7 @@ pub fn backend_info(protocol: Protocol) -> Result<String, Error> {
         Protocol::Rdp => "shellune RDP client (native, no external library)".to_owned(),
         Protocol::Vnc => "shellune VNC client (native, no external library) \
              security=none,vncauth,vencrypt-x509 anonymous-tls=refused \
-             encodings=raw,copyrect,hextile clipboard=text"
+             encodings=zrle,hextile,raw,copyrect clipboard=text"
             .to_owned(),
     })
 }
@@ -821,6 +821,35 @@ impl DesktopClient {
         }
     }
 
+    /// Submits Unicode text (such as an IME commit or a non-US keyboard character).
+    ///
+    /// RDP sends slow-path `TS_UNICODE_KEYBOARD_EVENT` press/release pairs per UTF-16
+    /// code unit when the server negotiated `INPUT_FLAG_UNICODE` (degrading safely
+    /// otherwise). VNC translates each scalar to its X11 keysym press/release pair.
+    pub fn unicode_text(&self, text: &str) -> Result<(), Error> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if let Some(client) = self.rdp() {
+            return client.unicode_text(text);
+        }
+        if let Some(client) = self.vnc() {
+            for ch in text.chars() {
+                let keysym = match ch {
+                    '\r' | '\n' => 0xff0d,
+                    '\t' => 0xff09,
+                    c if (c as u32) < 0x20 => continue,
+                    c if (c as u32) <= 0xff => c as u32,
+                    c => 0x0100_0000 | (c as u32),
+                };
+                client.key(keysym, true)?;
+                client.key(keysym, false)?;
+            }
+            return Ok(());
+        }
+        Err(Error::State)
+    }
+
     pub fn pointer(&self, x: u16, y: u16, buttons: PointerButtons) -> Result<(), Error> {
         if let Some(client) = self.rdp() {
             return client.pointer(x, y, buttons.0);
@@ -1059,6 +1088,13 @@ pub mod probe {
     /// without the RDP backend.
     pub fn rdp_drive_folder(path: &str) -> Option<Option<super::DriveProblem>> {
         Some(super::folder_problem(path))
+    }
+
+    /// Negotiates `INPUT_FLAG_UNICODE` from `server_input_flags` and encodes `text`
+    /// through the RDP slow-path Unicode keyboard encoder. Returns
+    /// `(client_input_flags, wire_pdu_bytes)`.
+    pub fn rdp_unicode_input(server_input_flags: u16, text: &str) -> (u16, Vec<u8>) {
+        super::rdp::probe_unicode_input(server_input_flags, text)
     }
 }
 

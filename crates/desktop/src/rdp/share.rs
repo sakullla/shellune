@@ -8,9 +8,13 @@ use zeroize::Zeroizing;
 pub(super) const MULTIFRAGMENT_LIMIT: u32 = 65536;
 const FASTPATH_OUTPUT_SUPPORTED: u16 = 0x0001;
 const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
+pub(super) const INPUT_FLAG_UNICODE: u16 = 0x0010;
 const INPUT_FLAG_MOUSE_HWHEEL: u16 = 0x0100;
 const NEGOTIATE_ORDER_SUPPORT: u16 = 0x0002;
 const ZERO_BOUNDS_DELTAS_SUPPORT: u16 = 0x0008;
+/// Upper bound of slow-path input events per `TS_INPUT_PDU_DATA`, keeping each PDU
+/// comfortably below `u16::MAX` even for long IME commits.
+const MAX_INPUT_EVENTS_PER_PDU: usize = 256;
 
 fn words(values: &[u16]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -83,6 +87,7 @@ pub(super) struct Share {
     bpp: u16,
     server: u16,
     pub(super) horizontal_wheel: bool,
+    pub(super) unicode_input: bool,
     pub(super) refresh_rects: bool,
     pub(super) large_pointers: bool,
 }
@@ -120,6 +125,7 @@ impl Share {
             bpp: 32,
             server: 0,
             horizontal_wheel: false,
+            unicode_input: false,
             refresh_rects: false,
             large_pointers: false,
         }
@@ -140,6 +146,7 @@ impl Share {
         caps.take(2)?;
         let mut desktop = None;
         let mut horizontal_wheel = false;
+        let mut unicode_input = false;
         let mut refresh_rects = false;
         let mut multifragment = false;
         let mut large_pointers = false;
@@ -169,7 +176,9 @@ impl Share {
                 }
                 desktop = Some((width, height, bpp));
             } else if kind == 13 {
-                horizontal_wheel = cap.le16()? & INPUT_FLAG_MOUSE_HWHEEL != 0;
+                let flags = cap.le16()?;
+                horizontal_wheel = flags & INPUT_FLAG_MOUSE_HWHEEL != 0;
+                unicode_input = flags & INPUT_FLAG_UNICODE != 0;
             } else if kind == 26 {
                 multifragment = cap.le32()? >= 38055;
             } else if kind == 27 {
@@ -186,6 +195,7 @@ impl Share {
             bpp,
             server: control.source,
             horizontal_wheel,
+            unicode_input,
             refresh_rects,
             large_pointers: multifragment && large_pointers,
         })
@@ -224,12 +234,14 @@ impl Share {
         }
         caps.add(9, &words(&[0, 0])); // share
         caps.add(12, &words(&[0, 0])); // no sound beeps
-        let wheel = if self.horizontal_wheel {
-            INPUT_FLAG_MOUSE_HWHEEL
-        } else {
-            0
-        };
-        let mut input = words(&[1 | wheel, 0]); // scan code and negotiated wheel input
+        let mut input_flags = 1u16; // INPUT_FLAG_SCANCODES
+        if self.horizontal_wheel {
+            input_flags |= INPUT_FLAG_MOUSE_HWHEEL;
+        }
+        if self.unicode_input {
+            input_flags |= INPUT_FLAG_UNICODE;
+        }
+        let mut input = words(&[input_flags, 0]); // scan code and negotiated wheel/unicode input
         for v in [0x409u32, 4, 0, 12] {
             input.extend_from_slice(&v.to_le_bytes());
         }
@@ -317,16 +329,19 @@ impl Share {
         if events.is_empty() {
             return Ok(());
         }
-        let mut body = Vec::with_capacity(4 + events.len() * 12);
-        body.extend_from_slice(&(events.len() as u16).to_le_bytes());
-        body.extend_from_slice(&[0; 2]);
-        for event in events {
-            body.extend_from_slice(&[0; 4]); // eventTime is ignored by the server
-            for field in event {
-                body.extend_from_slice(&field.to_le_bytes());
+        for chunk in events.chunks(MAX_INPUT_EVENTS_PER_PDU) {
+            let mut body = Vec::with_capacity(4 + chunk.len() * 12);
+            body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            body.extend_from_slice(&[0; 2]);
+            for event in chunk {
+                body.extend_from_slice(&[0; 4]); // eventTime is ignored by the server
+                for field in event {
+                    body.extend_from_slice(&field.to_le_bytes());
+                }
             }
+            self.send_data(ch, out, 28, &body)?;
         }
-        self.send_data(ch, out, 28, &body)
+        Ok(())
     }
 
     pub(super) fn data<'a>(&self, bytes: &'a [u8]) -> io::Result<(u8, &'a [u8])> {
@@ -343,6 +358,69 @@ impl Share {
         }
         Ok((kind, p.0))
     }
+}
+
+/// Test hook: parses a server Demand Active PDU with `server_input_flags`, runs
+/// `Share::activate`, and returns the negotiated `Share` plus the client's Confirm
+/// Active input capability flags.
+pub(super) fn probe_negotiate_input(server_input_flags: u16) -> io::Result<(Share, u16)> {
+    let mut caps = Capabilities {
+        count: 0,
+        bytes: Vec::new(),
+    };
+    caps.add(2, &words(&[32, 1, 1, 1, 800, 600, 0, 1, 1, 0, 1, 0]));
+    let mut input = words(&[server_input_flags, 0]);
+    for v in [0x409u32, 4, 0, 12] {
+        input.extend_from_slice(&v.to_le_bytes());
+    }
+    input.extend_from_slice(&[0; 64]);
+    caps.add(13, &input);
+
+    let mut demand = 0x0001_0001u32.to_le_bytes().to_vec(); // shareId
+    demand.extend_from_slice(&words(&[4, (caps.bytes.len() + 4) as u16]));
+    demand.extend_from_slice(b"SRV\0");
+    demand.extend_from_slice(&words(&[caps.count, 0]));
+    demand.extend_from_slice(&caps.bytes);
+
+    let share = Share::from_demand(&Control {
+        kind: 1,
+        source: 1002,
+        body: &demand,
+    })?;
+
+    let channels = Channels {
+        dynamic: None,
+        user: 1004,
+        global: 1003,
+        clipboard: None,
+        drive: None,
+    };
+    let mut sent = Vec::new();
+    share.activate(&channels, &mut sent)?;
+    let data = super::wire::read_data(&mut sent.as_slice())?;
+    let mut first = Packet(&data);
+    first.expect(&[0x64])?;
+    first.take(5)?;
+    let length = first.per_length()?;
+    let header = control(&mut Packet(first.take(length)?))?;
+    let mut confirm = Packet(header.body);
+    confirm.take(6)?;
+    let descriptor_len = confirm.le16()?;
+    let caps_len = confirm.le16()?;
+    confirm.take(usize::from(descriptor_len))?;
+    let mut out_caps = Packet(confirm.take(usize::from(caps_len))?);
+    let count = out_caps.le16()?;
+    out_caps.take(2)?;
+    let mut client_input_flags = 0u16;
+    for _ in 0..count {
+        let kind = out_caps.le16()?;
+        let len = out_caps.le16()?;
+        let mut cap = Packet(out_caps.take(usize::from(len) - 4)?);
+        if kind == 13 {
+            client_input_flags = cap.le16()?;
+        }
+    }
+    Ok((share, client_input_flags))
 }
 
 #[cfg(test)]
@@ -450,6 +528,27 @@ mod tests {
         assert_eq!(
             disabled,
             [(4, 40), (12, 8), (15, 8), (16, 52), (17, 12)].into()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opt-in RDP/VNC test"]
+    fn unicode_input_capability_is_negotiated_only_when_server_advertises_it() -> io::Result<()> {
+        let (supported_share, supported_flags) = probe_negotiate_input(1 | INPUT_FLAG_UNICODE)?;
+        assert!(supported_share.unicode_input);
+        assert_eq!(
+            supported_flags & INPUT_FLAG_UNICODE,
+            INPUT_FLAG_UNICODE,
+            "Confirm Active must advertise INPUT_FLAG_UNICODE when the server supports it"
+        );
+
+        let (unsupported_share, unsupported_flags) = probe_negotiate_input(1)?;
+        assert!(!unsupported_share.unicode_input);
+        assert_eq!(
+            unsupported_flags & INPUT_FLAG_UNICODE,
+            0,
+            "Confirm Active must not advertise INPUT_FLAG_UNICODE when the server omits it"
         );
         Ok(())
     }

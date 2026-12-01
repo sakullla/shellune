@@ -18,6 +18,7 @@ pub(crate) use clipboard::{
     cf_unicode_text, probe_offer, probe_offer_events, probe_receive, text_from_cf_unicode,
 };
 pub(crate) use drive::{ProbeRequest, probe_drive_reply, probe_replies, probe_requests};
+pub(crate) use session::probe_unicode_input;
 
 use crate::input::{self, Sender};
 use crate::{
@@ -71,6 +72,7 @@ pub(super) enum Command {
         down: bool,
         extended: bool,
     },
+    UnicodeText(String),
     Pointer {
         buttons: u32,
         x: u16,
@@ -244,6 +246,13 @@ impl Client {
             down,
             extended,
         })
+    }
+
+    pub(super) fn unicode_text(&self, text: &str) -> Result<(), crate::Error> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.command(Command::UnicodeText(text.to_owned()))
     }
 
     pub(super) fn pointer(&self, x: u16, y: u16, buttons: u32) -> Result<(), crate::Error> {

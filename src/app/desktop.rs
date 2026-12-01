@@ -754,6 +754,8 @@ pub enum DesktopInput {
         /// Whether it is a press.
         down: bool,
     },
+    /// Unicode text committed by an input method or non-US keyboard layout.
+    UnicodeText(String),
     /// The pointer moved, or a button changed.
     Pointer {
         /// Position on the remote desktop.
@@ -937,6 +939,15 @@ impl InputQueue {
         self.queued.push_back(DesktopInput::Clipboard(entries));
     }
 
+    /// Queues Unicode text committed via IME or a non-US keyboard layout.
+    pub fn push_unicode_text(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.motion_tail = false;
+        self.queued.push_back(DesktopInput::UnicodeText(text));
+    }
+
     /// Queues a special key combination (e.g. Ctrl+Alt+Del): presses each key in
     /// order, then releases them in reverse order.
     pub fn push_combo(&mut self, keys: &[KeyCodes]) {
@@ -990,6 +1001,7 @@ impl InputQueue {
         while let Some(input) = pending.pop_front() {
             let result = match &input {
                 DesktopInput::Key { codes, down } => link.key(*codes, *down),
+                DesktopInput::UnicodeText(text) => link.unicode_text(text),
                 DesktopInput::Pointer { x, y, buttons } => link.pointer(*x, *y, *buttons),
                 DesktopInput::Clipboard(entries) => link.clipboard(entries),
             };
@@ -1461,6 +1473,8 @@ pub trait DesktopLink: Send + 'static {
     fn drain(&mut self) -> Vec<LinkEvent>;
     /// Sends one key press or release.
     fn key(&self, codes: KeyCodes, down: bool) -> Result<(), LinkError>;
+    /// Sends Unicode text (from IME commits or non-US keyboard layouts).
+    fn unicode_text(&self, text: &str) -> Result<(), LinkError>;
     /// Sends one pointer state.
     fn pointer(&self, x: u16, y: u16, buttons: Buttons) -> Result<(), LinkError>;
     /// Offers this computer's clipboard to the peer; the newest offer wins.
@@ -1560,6 +1574,10 @@ impl DesktopLink for NativeLink {
         self.client
             .key(codes.scancode, codes.keysym, down, codes.extended)
             .map_err(native_error)
+    }
+
+    fn unicode_text(&self, text: &str) -> Result<(), LinkError> {
+        self.client.unicode_text(text).map_err(native_error)
     }
 
     fn pointer(&self, x: u16, y: u16, buttons: Buttons) -> Result<(), LinkError> {
@@ -1866,6 +1884,10 @@ pub mod scripted {
 
         fn key(&self, codes: KeyCodes, down: bool) -> Result<(), LinkError> {
             self.record(DesktopInput::Key { codes, down })
+        }
+
+        fn unicode_text(&self, text: &str) -> Result<(), LinkError> {
+            self.record(DesktopInput::UnicodeText(text.to_owned()))
         }
 
         fn pointer(&self, x: u16, y: u16, buttons: Buttons) -> Result<(), LinkError> {
@@ -2619,6 +2641,9 @@ mod tests {
                 self.0.lock().expect("lock").push((codes, down));
                 Ok(())
             }
+            fn unicode_text(&self, _text: &str) -> Result<(), LinkError> {
+                Ok(())
+            }
             fn pointer(&self, _x: u16, _y: u16, _buttons: Buttons) -> Result<(), LinkError> {
                 Ok(())
             }
@@ -2653,5 +2678,34 @@ mod tests {
             ]
         );
         assert!(queue.held_keys().is_empty());
+    }
+
+    #[test]
+    fn push_unicode_text_preserves_order_and_skips_empty() {
+        let mut queue = InputQueue::new();
+        let enter = key_codes("enter").expect("enter");
+        queue.push_unicode_text(String::new());
+        assert!(queue.is_empty());
+        queue.push_unicode_text("你好，世界！".to_owned());
+        queue.push_key(enter, true);
+        queue.push_key(enter, false);
+
+        let (link, log) = scripted::ScriptedLink::new(Vec::new());
+        let sent = queue.flush(&link).expect("unicode text flushes");
+        assert_eq!(sent, 3);
+        assert_eq!(
+            log.lock().expect("lock").inputs,
+            vec![
+                DesktopInput::UnicodeText("你好，世界！".to_owned()),
+                DesktopInput::Key {
+                    codes: enter,
+                    down: true,
+                },
+                DesktopInput::Key {
+                    codes: enter,
+                    down: false,
+                },
+            ]
+        );
     }
 }

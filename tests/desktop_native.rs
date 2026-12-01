@@ -883,7 +883,8 @@ fn the_vnc_engine_reports_itself_and_links_no_protocol_library() {
     // Anonymous TLS is not a capability this build has, and the report says so
     // rather than claiming a type the handshake would refuse.
     assert!(info.contains("anonymous-tls=refused"), "{info}");
-    // Hextile is what a real server is asked for first; the report says so.
+    // ZRLE and Hextile are negotiated first; the report says so accurately.
+    assert!(info.contains("zrle"), "{info}");
     assert!(info.contains("hextile"), "{info}");
 }
 
@@ -1101,13 +1102,32 @@ fn clipboard_pushes_answer_by_switch_then_state_and_check_the_group() {
 // -------------------------------------------- RDP drive (rdpdr channel)
 
 const IRP_MJ_CREATE: u32 = 0x00;
+const IRP_MJ_CLOSE: u32 = 0x02;
+const IRP_MJ_READ: u32 = 0x03;
+const IRP_MJ_WRITE: u32 = 0x04;
+const IRP_MJ_QUERY_INFORMATION: u32 = 0x05;
 const IRP_MJ_SET_INFORMATION: u32 = 0x06;
+const IRP_MJ_QUERY_VOLUME_INFORMATION: u32 = 0x0A;
 const IRP_MJ_DIRECTORY_CONTROL: u32 = 0x0C;
 const IRP_MN_QUERY_DIRECTORY: u32 = 0x01;
+const FILE_BASIC_INFORMATION: u32 = 4;
+const FILE_STANDARD_INFORMATION: u32 = 5;
 const FILE_RENAME_INFORMATION: u32 = 10;
+const FILE_DISPOSITION_INFORMATION: u32 = 13;
+const FILE_ALLOCATION_INFORMATION: u32 = 19;
+const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
+const FILE_FS_VOLUME_INFORMATION: u32 = 1;
+const FILE_FS_SIZE_INFORMATION: u32 = 3;
+const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+const FILE_FS_FULL_SIZE_INFORMATION: u32 = 7;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_OPEN_IF: u32 = 3;
+const FILE_OVERWRITE: u32 = 4;
+const FILE_OPENED: u8 = 1;
+const FILE_CREATED: u8 = 2;
+const FILE_OVERWRITTEN: u8 = 3;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const STATUS_SUCCESS: u32 = 0;
@@ -2679,4 +2699,491 @@ fn a_peer_that_hangs_up_after_its_banner_ends_the_session() {
     });
     never_connected(&events);
     thread.join().expect("peer thread");
+}
+
+/// Decodes slow-path `TS_INPUT_EVENT` tuples `(message_type, flags, code, pad)` from
+/// an RDP TPKT/X.224/MCS/Share Data wire PDU produced by `probe::rdp_unicode_input`.
+fn parse_slow_path_input_events(wire: &[u8]) -> Vec<(u16, u16, u16, u16)> {
+    assert!(wire.len() >= 11 && wire[0] == 3, "expected TPKT frame");
+    let tpkt_len = usize::from(u16::from_be_bytes([wire[2], wire[3]]));
+    assert_eq!(tpkt_len, wire.len());
+    let mcs = &wire[7..tpkt_len];
+    assert_eq!(mcs[0], 0x64, "MCS SendDataRequest");
+    let mut at = 6usize;
+    let body_len = if mcs[at] & 0x80 == 0 {
+        let len = usize::from(mcs[at]);
+        at += 1;
+        len
+    } else {
+        let len = ((usize::from(mcs[at]) & 0x7f) << 8) | usize::from(mcs[at + 1]);
+        at += 2;
+        len
+    };
+    let control = &mcs[at..at + body_len];
+    let pdu_type = u16::from_le_bytes([control[2], control[3]]) & 0x0f;
+    assert_eq!(pdu_type, 7, "PDUTYPE_DATAPDU");
+    let data = &control[6..];
+    assert_eq!(data[8], 28, "PDUTYPE2_INPUT");
+    let body = &data[12..];
+    let count = usize::from(u16::from_le_bytes([body[0], body[1]]));
+    let mut events = Vec::with_capacity(count);
+    let mut cursor = 4usize;
+    for _ in 0..count {
+        let msg = u16::from_le_bytes([body[cursor + 4], body[cursor + 5]]);
+        let flags = u16::from_le_bytes([body[cursor + 6], body[cursor + 7]]);
+        let code = u16::from_le_bytes([body[cursor + 8], body[cursor + 9]]);
+        let pad = u16::from_le_bytes([body[cursor + 10], body[cursor + 11]]);
+        events.push((msg, flags, code, pad));
+        cursor += 12;
+    }
+    assert_eq!(cursor, body.len());
+    events
+}
+
+#[test]
+#[ignore = "opt-in RDP/VNC test"]
+fn rdp_unicode_input_negotiates_flag_encodes_utf16_pairs_and_degrades_safely() {
+    const INPUT_FLAG_SCANCODES: u16 = 0x0001;
+    const INPUT_FLAG_UNICODE: u16 = 0x0010;
+    const INPUT_EVENT_UNICODE: u16 = 5;
+    const KBD_FLAGS_RELEASE: u16 = 0x8000;
+
+    let sample = "你好，€😀";
+    let (client_flags, wire) =
+        probe::rdp_unicode_input(INPUT_FLAG_SCANCODES | INPUT_FLAG_UNICODE, sample);
+    assert_eq!(client_flags & INPUT_FLAG_UNICODE, INPUT_FLAG_UNICODE);
+    let events = parse_slow_path_input_events(&wire);
+    let expected_units: Vec<u16> = sample.encode_utf16().collect();
+    assert_eq!(events.len(), expected_units.len() * 2);
+    for (pair, unit) in events.as_chunks::<2>().0.iter().zip(expected_units) {
+        assert_eq!(pair[0], (INPUT_EVENT_UNICODE, 0, unit, 0));
+        assert_eq!(pair[1], (INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, unit, 0));
+    }
+
+    // When the server omits INPUT_FLAG_UNICODE, the client must neither advertise
+    // the flag nor emit illegal TS_UNICODE_KEYBOARD_EVENT packets.
+    let (fallback_flags, fallback_wire) = probe::rdp_unicode_input(INPUT_FLAG_SCANCODES, sample);
+    assert_eq!(fallback_flags & INPUT_FLAG_UNICODE, 0);
+    assert!(fallback_wire.is_empty());
+}
+
+fn create_request_with_access(
+    path: &str,
+    desired_access: u32,
+    disposition: u32,
+    options: u32,
+) -> Vec<u8> {
+    let name = wide_path(path);
+    let mut body = Vec::new();
+    body.extend_from_slice(&desired_access.to_le_bytes());
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&7u32.to_le_bytes());
+    body.extend_from_slice(&disposition.to_le_bytes());
+    body.extend_from_slice(&options.to_le_bytes());
+    body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    body.extend_from_slice(&name);
+    body
+}
+
+fn read_request(length: u32, offset: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&length.to_le_bytes());
+    body.extend_from_slice(&offset.to_le_bytes());
+    body.extend_from_slice(&[0u8; 20]);
+    body
+}
+
+fn write_request(offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    body.extend_from_slice(&offset.to_le_bytes());
+    body.extend_from_slice(&[0u8; 20]);
+    body.extend_from_slice(data);
+    body
+}
+
+fn query_info_request(class: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&class.to_le_bytes());
+    body.extend_from_slice(&[0u8; 24]);
+    body
+}
+
+fn set_info_request(class: u32, buffer: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&class.to_le_bytes());
+    body.extend_from_slice(&(buffer.len() as u32).to_le_bytes());
+    body.extend_from_slice(&[0u8; 24]);
+    body.extend_from_slice(buffer);
+    body
+}
+
+#[test]
+#[ignore = "opt-in RDP/VNC test"]
+fn rdp_drive_supports_write_open_information_volume_timestamps_truncate_delete_and_rename_path() {
+    let root = std::env::temp_dir().join(format!("shellune-rdpdr-irps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("folder");
+    std::fs::write(root.join("existing.txt"), b"hello world!").expect("seed file");
+    let base = root.to_str().expect("utf-8").to_owned();
+
+    // 1. FILE_OPEN with write access opens existing file writable, reports FILE_OPENED,
+    //    accepts IRP_MJ_WRITE and reads back updated content via IRP_MJ_READ.
+    let open_rw = create_request("\\existing.txt", FILE_OPEN, 0);
+    let write_patch = write_request(6, b"RDPDR");
+    let read_all = read_request(32, 0);
+    let q_basic = query_info_request(FILE_BASIC_INFORMATION);
+    let q_std = query_info_request(FILE_STANDARD_INFORMATION);
+    let q_tag = query_info_request(FILE_ATTRIBUTE_TAG_INFORMATION);
+    let q_vol = query_info_request(FILE_FS_VOLUME_INFORMATION);
+    let q_size = query_info_request(FILE_FS_SIZE_INFORMATION);
+    let q_attr = query_info_request(FILE_FS_ATTRIBUTE_INFORMATION);
+    let q_full = query_info_request(FILE_FS_FULL_SIZE_INFORMATION);
+    let replies = drive_replies(
+        &base,
+        &[
+            create(&open_rw),
+            DriveRequest {
+                major: IRP_MJ_WRITE,
+                minor: 0,
+                on_file: true,
+                body: &write_patch,
+            },
+            DriveRequest {
+                major: IRP_MJ_READ,
+                minor: 0,
+                on_file: true,
+                body: &read_all,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_basic,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_std,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_tag,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_VOLUME_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_vol,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_VOLUME_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_size,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_VOLUME_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_attr,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_VOLUME_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_full,
+            },
+            DriveRequest {
+                major: IRP_MJ_CLOSE,
+                minor: 0,
+                on_file: true,
+                body: &[],
+            },
+        ],
+    );
+    assert_eq!(replies[0].0, STATUS_SUCCESS);
+    assert_eq!(replies[0].1.get(4), Some(&FILE_OPENED));
+    assert_eq!(replies[1].0, STATUS_SUCCESS);
+    assert_eq!(replies[2].0, STATUS_SUCCESS);
+    let read_len = u32::from_le_bytes(replies[2].1[0..4].try_into().unwrap()) as usize;
+    assert_eq!(&replies[2].1[4..4 + read_len], b"hello RDPDR!");
+    assert_eq!(
+        std::fs::read(root.join("existing.txt")).expect("written"),
+        b"hello RDPDR!"
+    );
+
+    // Query information responses carry a 4-byte length prefix and valid payloads.
+    assert_eq!(replies[3].0, STATUS_SUCCESS);
+    assert_eq!(
+        u32::from_le_bytes(replies[3].1[0..4].try_into().unwrap()),
+        36
+    );
+    assert_eq!(replies[4].0, STATUS_SUCCESS);
+    assert_eq!(
+        u32::from_le_bytes(replies[4].1[0..4].try_into().unwrap()),
+        24
+    );
+    let eof = u64::from_le_bytes(replies[4].1[12..20].try_into().unwrap());
+    assert_eq!(eof, 12);
+    assert_eq!(replies[5].0, STATUS_SUCCESS);
+    assert_eq!(
+        u32::from_le_bytes(replies[5].1[0..4].try_into().unwrap()),
+        8
+    );
+
+    // Volume queries succeed and report non-zero space & Drive name.
+    for reply in &replies[6..=9] {
+        assert_eq!(reply.0, STATUS_SUCCESS);
+        let len = u32::from_le_bytes(reply.1[0..4].try_into().unwrap()) as usize;
+        assert_eq!(reply.1.len(), 4 + len);
+    }
+    let vol_total = u64::from_le_bytes(replies[7].1[4..12].try_into().unwrap());
+    let vol_avail = u64::from_le_bytes(replies[7].1[12..20].try_into().unwrap());
+    assert!(vol_total > 0 && vol_avail > 0);
+
+    // 2. FILE_CREATE reports FILE_CREATED, FILE_OVERWRITE reports FILE_OVERWRITTEN
+    //    and allows reading back what was written.
+    let make_new = create_request("\\created.txt", FILE_CREATE, 0);
+    let overwrite_existing = create_request("\\existing.txt", FILE_OVERWRITE, 0);
+    let write_over = write_request(0, b"fresh");
+    let create_replies = drive_replies(
+        &base,
+        &[
+            create(&make_new),
+            create(&overwrite_existing),
+            DriveRequest {
+                major: IRP_MJ_WRITE,
+                minor: 0,
+                on_file: true,
+                body: &write_over,
+            },
+            DriveRequest {
+                major: IRP_MJ_READ,
+                minor: 0,
+                on_file: true,
+                body: &read_all,
+            },
+        ],
+    );
+    assert_eq!(create_replies[0].0, STATUS_SUCCESS);
+    assert_eq!(create_replies[0].1.get(4), Some(&FILE_CREATED));
+    assert_eq!(create_replies[1].0, STATUS_SUCCESS);
+    assert_eq!(create_replies[1].1.get(4), Some(&FILE_OVERWRITTEN));
+    assert_eq!(create_replies[2].0, STATUS_SUCCESS);
+    assert_eq!(create_replies[3].0, STATUS_SUCCESS);
+    let over_len = u32::from_le_bytes(create_replies[3].1[0..4].try_into().unwrap()) as usize;
+    assert_eq!(&create_replies[3].1[4..4 + over_len], b"fresh");
+
+    // 3. SET_INFORMATION: timestamps, EndOfFile truncate, Allocation truncate,
+    //    rename updates open.path so subsequent FileDispositionInformation deletes the renamed file.
+    let target_unix_secs: u64 = 1_700_000_000;
+    let target_ft: u64 = (target_unix_secs + 11_644_473_600) * 10_000_000;
+    let mut basic_buf = Vec::with_capacity(36);
+    basic_buf.extend_from_slice(&0u64.to_le_bytes()); // creation unchanged
+    basic_buf.extend_from_slice(&target_ft.to_le_bytes()); // last access
+    basic_buf.extend_from_slice(&target_ft.to_le_bytes()); // last write
+    basic_buf.extend_from_slice(&0u64.to_le_bytes()); // change unchanged
+    basic_buf.extend_from_slice(&0x80u32.to_le_bytes()); // attrs
+    let set_times = set_info_request(FILE_BASIC_INFORMATION, &basic_buf);
+    let set_eof = set_info_request(FILE_END_OF_FILE_INFORMATION, &3i64.to_le_bytes());
+    let set_alloc_larger = set_info_request(FILE_ALLOCATION_INFORMATION, &4096i64.to_le_bytes());
+    let set_alloc_shrink = set_info_request(FILE_ALLOCATION_INFORMATION, &2i64.to_le_bytes());
+    let rename_to = rename_request("\\renamed.txt");
+    let set_delete = set_info_request(FILE_DISPOSITION_INFORMATION, &[1u8]);
+
+    let set_statuses = drive(
+        &base,
+        &[
+            create(&open_rw),
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &set_eof,
+            },
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &set_alloc_larger,
+            },
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &set_alloc_shrink,
+            },
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &set_times,
+            },
+        ],
+    );
+    assert_eq!(set_statuses, [STATUS_SUCCESS; 5]);
+    let meta = std::fs::metadata(root.join("existing.txt")).expect("meta");
+    assert_eq!(meta.len(), 2, "Allocation shrink truncated file to 2 bytes");
+    let modified_secs = meta
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after epoch")
+        .as_secs();
+    assert_eq!(modified_secs, target_unix_secs);
+
+    // Rename + FileDispositionInformation on the same handle deletes renamed.txt,
+    // proving open.path was updated on rename.
+    let rename_delete_statuses = drive(
+        &base,
+        &[
+            create(&open_rw),
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &rename_to,
+            },
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &set_delete,
+            },
+            DriveRequest {
+                major: IRP_MJ_CLOSE,
+                minor: 0,
+                on_file: true,
+                body: &[],
+            },
+        ],
+    );
+    assert_eq!(rename_delete_statuses, [STATUS_SUCCESS; 4]);
+    assert!(!root.join("existing.txt").exists());
+    assert!(!root.join("renamed.txt").exists());
+
+    // Read-only open returns NTSTATUS error on write without breaking the channel.
+    let open_ro = create_request_with_access("\\created.txt", 0x0000_0001, FILE_OPEN, 0);
+    let ro_statuses = drive(
+        &base,
+        &[
+            create(&open_ro),
+            DriveRequest {
+                major: IRP_MJ_WRITE,
+                minor: 0,
+                on_file: true,
+                body: &write_over,
+            },
+            DriveRequest {
+                major: IRP_MJ_QUERY_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &q_std,
+            },
+        ],
+    );
+    assert_eq!(ro_statuses[0], STATUS_SUCCESS);
+    assert_eq!(ro_statuses[1], STATUS_ACCESS_DENIED);
+    assert_eq!(
+        ro_statuses[2], STATUS_SUCCESS,
+        "subsequent IRP succeeds after a refused write"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "opt-in RDP/VNC test"]
+fn rdp_drive_blocks_root_deletion_and_filters_escaping_symlinks_from_listings() {
+    let root = std::env::temp_dir().join(format!("shellune-rdpdr-sandbox-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let base = root.join("mapped");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&base).expect("mapped");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(base.join("safe.txt"), b"ok").expect("safe");
+    std::fs::write(outside.join("secret.txt"), b"secret").expect("secret");
+    link_folder(&outside, &base.join("escape_dir"));
+    let _ = link_file(&outside.join("secret.txt"), &base.join("escape_file.txt"));
+    let _ = link_file(&outside.join("nonexistent.txt"), &base.join("dangling.txt"));
+
+    let base_text = base.to_str().expect("utf-8").to_owned();
+
+    // 1. Opening mapped root with FILE_DELETE_ON_CLOSE or marking it via
+    //    FileDispositionInformation must be refused and leave the root intact.
+    assert_eq!(
+        open_status(
+            &base_text,
+            "\\",
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE
+        ),
+        STATUS_ACCESS_DENIED
+    );
+    let open_root = create_request("\\", FILE_OPEN, FILE_DIRECTORY_FILE);
+    let mark_delete = set_info_request(FILE_DISPOSITION_INFORMATION, &[1u8]);
+    let mark_delete_empty = set_info_request(FILE_DISPOSITION_INFORMATION, &[]);
+    let root_delete = drive(
+        &base_text,
+        &[
+            create(&open_root),
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &mark_delete,
+            },
+            DriveRequest {
+                major: IRP_MJ_SET_INFORMATION,
+                minor: 0,
+                on_file: true,
+                body: &mark_delete_empty,
+            },
+            DriveRequest {
+                major: IRP_MJ_CLOSE,
+                minor: 0,
+                on_file: true,
+                body: &[],
+            },
+        ],
+    );
+    assert_eq!(
+        root_delete,
+        [
+            STATUS_SUCCESS,
+            STATUS_ACCESS_DENIED,
+            STATUS_ACCESS_DENIED,
+            STATUS_SUCCESS
+        ]
+    );
+    assert!(base.exists() && base.join("safe.txt").exists());
+
+    // 2. Directory listing filters out escaping symlinks/junctions and dangling symlinks.
+    let list_req = query_directory_page("\\*", true);
+    let replies = drive_replies(&base_text, &[create(&open_root), query(&list_req)]);
+    assert_eq!(replies[0].0, STATUS_SUCCESS);
+    assert_eq!(replies[1].0, STATUS_SUCCESS);
+    let names = entry_names(&replies[1].1);
+    assert!(names.contains(&"safe.txt".to_owned()), "{names:?}");
+    assert!(!names.contains(&"escape_dir".to_owned()), "{names:?}");
+    assert!(!names.contains(&"escape_file.txt".to_owned()), "{names:?}");
+    assert!(!names.contains(&"dangling.txt".to_owned()), "{names:?}");
+
+    // 3. Creating through a dangling symlink pointing outside the root is refused.
+    if base.join("dangling.txt").symlink_metadata().is_ok() {
+        assert_eq!(
+            open_status(&base_text, "\\dangling.txt", FILE_OPEN_IF, 0),
+            STATUS_ACCESS_DENIED
+        );
+        assert!(!outside.join("nonexistent.txt").exists());
+    }
+
+    unlink_folder(&base.join("escape_dir"));
+    assert!(outside.join("secret.txt").exists());
+    let _ = std::fs::remove_dir_all(&root);
 }
