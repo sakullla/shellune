@@ -669,44 +669,25 @@ impl VaultContent {
     ) -> Result<(), VaultStoreError> {
         let invalid = |reason: String| VaultStoreError::Invalid { reason };
         let catalog = self.catalog()?;
-        let hosts: Vec<HostConfig> = records
-            .iter()
-            .filter_map(|record| match record {
-                ConnectionRecord::Ssh(host) => Some(host.clone()),
-                _ => None,
-            })
-            .collect();
         catalog
-            .validate_references(&hosts)
+            .validate_record_references(records)
             .map_err(|error| invalid(error.to_string()))?;
         for record in records {
-            match record {
-                ConnectionRecord::Ssh(host) => {
-                    if host.managed_key_id().is_some()
-                        && host.auth() != Some(AuthMethodKind::ManagedKey)
-                    {
-                        return Err(invalid(format!(
-                            "the host {} keeps a managed key reference without the sign-in method that reads it",
-                            host.id()
-                        )));
-                    }
-                    if host.credential_id().is_some()
-                        && host.auth() != Some(AuthMethodKind::Password)
-                    {
-                        return Err(invalid(format!(
-                            "the host {} keeps a shared credential reference without the sign-in method that reads it",
-                            host.id()
-                        )));
-                    }
+            if let ConnectionRecord::Ssh(host) = record {
+                if host.managed_key_id().is_some()
+                    && host.auth() != Some(AuthMethodKind::ManagedKey)
+                {
+                    return Err(invalid(format!(
+                        "the host {} keeps a managed key reference without the sign-in method that reads it",
+                        host.id()
+                    )));
                 }
-                ConnectionRecord::Rdp(config) => {
-                    self.credential_is_held(config.credential_id(), config.id())?;
+                if host.credential_id().is_some() && host.auth() != Some(AuthMethodKind::Password) {
+                    return Err(invalid(format!(
+                        "the host {} keeps a shared credential reference without the sign-in method that reads it",
+                        host.id()
+                    )));
                 }
-                ConnectionRecord::Vnc(config) => {
-                    self.credential_is_held(config.credential_id(), config.id())?;
-                }
-                // A serial port signs in with nothing, so it can name nothing.
-                ConnectionRecord::Serial(_) => {}
             }
         }
         let expected = HostReference::snapshot_records(records);
@@ -718,35 +699,6 @@ impl VaultContent {
         }
         self.trust.validate().map_err(invalid)?;
         Ok(())
-    }
-
-    /// Whether a desktop connection's credential reference resolves to a live
-    /// record of this content.
-    ///
-    /// The core catalog speaks the host record's shape, so the desktop half of
-    /// the same rule is checked here, against the records the content itself
-    /// holds — which is what the catalog would say over them.
-    fn credential_is_held(
-        &self,
-        credential: Option<CredentialId>,
-        connection: HostId,
-    ) -> Result<(), VaultStoreError> {
-        let Some(credential) = credential else {
-            return Ok(());
-        };
-        match self.credentials.get(&credential) {
-            None => Err(VaultStoreError::Invalid {
-                reason: format!(
-                    "the connection {connection} names shared credential {credential} the vault does not hold"
-                ),
-            }),
-            Some(record) if !record.meta().is_live() => Err(VaultStoreError::Invalid {
-                reason: format!(
-                    "the connection {connection} names shared credential {credential} that was deleted"
-                ),
-            }),
-            Some(_) => Ok(()),
-        }
     }
 }
 

@@ -159,16 +159,32 @@ impl Endpoint {
         self.port
     }
 
-    /// Whether this address is one of the loopback spellings this build treats as local.
+    /// Whether this address is a loopback address (`localhost`, `127.0.0.0/8`, or IPv6 loopback).
     ///
     /// Other spellings are treated as exposed, so a later start has to ask before binding
     /// them. This method does not bind anything.
     #[must_use]
     pub fn is_loopback(&self) -> bool {
-        matches!(
-            self.host.to_ascii_lowercase().as_str(),
-            "localhost" | "127.0.0.1" | "::1" | "[::1]"
-        )
+        let host = self.host.trim();
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Some(inner) = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            return inner.parse::<std::net::Ipv6Addr>().is_ok_and(|address| {
+                address.is_loopback() || address.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            });
+        }
+        host.parse::<std::net::IpAddr>().is_ok_and(|address| {
+            address.is_loopback()
+                || matches!(
+                    address,
+                    std::net::IpAddr::V6(v6)
+                        if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                )
+        })
     }
 
     /// How widely a local bind of this address would be reachable.
@@ -352,25 +368,33 @@ impl ForwardRule {
         )
     }
 
-    /// An edit of a saved rule. The id stays so the file still names the same rule.
+    /// An edit of a saved rule. The id and custom label stay so the file still names the same rule.
     ///
     /// # Errors
     ///
     /// A local or remote rule without a target, or a dynamic rule with one, is rejected.
     /// Nothing is bound.
     pub fn rebuild(
-        id: ForwardId,
+        &self,
         host: HostId,
         kind: ForwardKind,
         listen: Endpoint,
         target: Option<Endpoint>,
     ) -> Result<Self, ForwardBuildError> {
+        let id = self.id;
         match kind {
             ForwardKind::Dynamic => {
                 if target.is_some() {
                     return Err(ForwardBuildError::UnexpectedTarget { id });
                 }
-                Ok(Self::from_parts(id, host, kind, listen, None, None))
+                Ok(Self::from_parts(
+                    id,
+                    host,
+                    kind,
+                    listen,
+                    None,
+                    self.label.clone(),
+                ))
             }
             ForwardKind::Local | ForwardKind::Remote => {
                 let Some(target) = target else {
@@ -379,7 +403,14 @@ impl ForwardRule {
                         kind: kind.label(),
                     });
                 };
-                Ok(Self::from_parts(id, host, kind, listen, Some(target), None))
+                Ok(Self::from_parts(
+                    id,
+                    host,
+                    kind,
+                    listen,
+                    Some(target),
+                    self.label.clone(),
+                ))
             }
         }
     }
@@ -761,10 +792,94 @@ mod tests {
         assert_eq!(back.label(), Some("Prod DB"));
         assert_eq!(labeled.copied().label(), Some("Prod DB"));
 
+        let rebuilt_local = labeled
+            .rebuild(
+                host,
+                ForwardKind::Local,
+                listen(15432),
+                Some(Endpoint::new("db2.internal", 5432).expect("target")),
+            )
+            .expect("rebuild local preserves label");
+        assert_eq!(rebuilt_local.id(), labeled.id());
+        assert_eq!(rebuilt_local.label(), Some("Prod DB"));
+
+        let rebuilt_dynamic = labeled
+            .rebuild(host, ForwardKind::Dynamic, listen(1081), None)
+            .expect("rebuild dynamic preserves label");
+        assert_eq!(rebuilt_dynamic.id(), labeled.id());
+        assert_eq!(rebuilt_dynamic.label(), Some("Prod DB"));
+
+        assert_eq!(
+            labeled.rebuild(host, ForwardKind::Remote, listen(8080), None),
+            Err(ForwardBuildError::MissingTarget {
+                id: labeled.id(),
+                kind: "remote",
+            })
+        );
+        assert_eq!(
+            labeled.rebuild(
+                host,
+                ForwardKind::Dynamic,
+                listen(1081),
+                Some(Endpoint::new("db.internal", 5432).expect("target")),
+            ),
+            Err(ForwardBuildError::UnexpectedTarget { id: labeled.id() })
+        );
+
         let mut cleared = labeled;
         cleared.set_label(Some("   "));
         assert_eq!(cleared.label(), None);
         let cleared_json = serde_json::to_string(&cleared).expect("serializes cleared");
         assert!(!cleared_json.contains("label"), "{cleared_json}");
+    }
+
+    #[test]
+    fn is_loopback_covers_full_ipv4_loopback_block_and_ipv6_spellings() {
+        for loopback in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.1.2.3",
+            "127.255.255.254",
+            "::1",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+            "[0:0:0:0:0:0:0:1]",
+            "0000:0000:0000:0000:0000:0000:0000:0001",
+            "[0000::0001]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.2]",
+        ] {
+            let endpoint = Endpoint::new(loopback, 8080).expect("valid endpoint");
+            assert!(
+                endpoint.is_loopback(),
+                "{loopback} must be recognized as loopback"
+            );
+            assert_eq!(endpoint.bind_exposure(), BindExposure::Loopback);
+            let rule = ForwardRule::dynamic(HostId::new(), endpoint);
+            assert!(
+                !rule.needs_exposure_confirmation(),
+                "{loopback} must not require exposure confirmation"
+            );
+        }
+
+        for non_loopback in [
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "128.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "example.com",
+            "[127.0.0.1]",
+            "::ffff:10.0.0.1",
+        ] {
+            let endpoint = Endpoint::new(non_loopback, 8080).expect("valid endpoint");
+            assert!(
+                !endpoint.is_loopback(),
+                "{non_loopback} must not be treated as loopback"
+            );
+        }
     }
 }

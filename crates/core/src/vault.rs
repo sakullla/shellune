@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::HostConfig;
+use crate::host::{ConnectionRecord, HostConfig};
 use crate::ids::{CredentialId, HostId, KeyId};
 
 /// The version of one vault record: how many times it changed and which device
@@ -575,6 +575,22 @@ impl VaultCatalog {
         Ok(())
     }
 
+    fn check_key_reference(&self, key_id: KeyId) -> Result<(), VaultError> {
+        match self.key(key_id) {
+            None => Err(VaultError::MissingKey(key_id)),
+            Some(key) if !key.is_live() => Err(VaultError::DeletedKey(key_id)),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn check_credential_reference(&self, credential_id: CredentialId) -> Result<(), VaultError> {
+        match self.credential(credential_id) {
+            None => Err(VaultError::MissingCredential(credential_id)),
+            Some(record) if !record.is_live() => Err(VaultError::DeletedCredential(credential_id)),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Checks that every vault reference of these hosts resolves to a live record.
     ///
     /// # Errors
@@ -584,22 +600,49 @@ impl VaultCatalog {
     pub fn validate_references(&self, hosts: &[HostConfig]) -> Result<(), VaultError> {
         for host in hosts {
             if let Some(key_id) = host.managed_key_id() {
-                match self.key(key_id) {
-                    None => return Err(VaultError::MissingKey(key_id)),
-                    Some(key) if !key.is_live() => {
-                        return Err(VaultError::DeletedKey(key_id));
-                    }
-                    Some(_) => {}
-                }
+                self.check_key_reference(key_id)?;
             }
             if let Some(credential_id) = host.credential_id() {
-                match self.credential(credential_id) {
-                    None => return Err(VaultError::MissingCredential(credential_id)),
-                    Some(record) if !record.is_live() => {
-                        return Err(VaultError::DeletedCredential(credential_id));
+                self.check_credential_reference(credential_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that every vault reference across all connection records resolves to a live record.
+    ///
+    /// Covers SSH managed keys and shared credentials as well as RDP and VNC shared
+    /// credentials. Serial connections carry no vault references.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first missing or deleted reference as a [`VaultError`], so a
+    /// write is refused before any connection can end up pointing at nothing.
+    pub fn validate_record_references(
+        &self,
+        records: &[ConnectionRecord],
+    ) -> Result<(), VaultError> {
+        for record in records {
+            match record {
+                ConnectionRecord::Ssh(host) => {
+                    if let Some(key_id) = host.managed_key_id() {
+                        self.check_key_reference(key_id)?;
                     }
-                    Some(_) => {}
+                    if let Some(credential_id) = host.credential_id() {
+                        self.check_credential_reference(credential_id)?;
+                    }
                 }
+                ConnectionRecord::Rdp(config) => {
+                    if let Some(credential_id) = config.credential_id() {
+                        self.check_credential_reference(credential_id)?;
+                    }
+                }
+                ConnectionRecord::Vnc(config) => {
+                    if let Some(credential_id) = config.credential_id() {
+                        self.check_credential_reference(credential_id)?;
+                    }
+                }
+                ConnectionRecord::Serial(_) => {}
             }
         }
         Ok(())
@@ -986,6 +1029,70 @@ mod tests {
         assert_eq!(
             catalog.validate_references(&[host]),
             Err(VaultError::MissingCredential(missing_credential))
+        );
+    }
+
+    #[test]
+    fn record_reference_validation_covers_rdp_and_vnc_shared_credentials() {
+        use crate::host::{RdpConfig, SerialConfig, VncConfig};
+
+        let mut catalog = VaultCatalog::new();
+        let live_cred_id = CredentialId::new();
+        catalog
+            .insert_credential(credential(live_cred_id))
+            .expect("live credential inserts");
+
+        let mut deleted_cred = credential(CredentialId::new());
+        deleted_cred.deleted = Some(VaultTombstone::new(
+            SystemTime::now(),
+            VaultRecordVersion::new(3, "device-a"),
+        ));
+        let deleted_cred_id = deleted_cred.id();
+        catalog
+            .insert_credential(deleted_cred)
+            .expect("deleted credential inserts");
+
+        let mut rdp = RdpConfig::new("office", "10.0.0.9", Some("alice")).expect("valid rdp");
+        rdp.set_credential_id(Some(live_cred_id));
+        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid vnc");
+        vnc.set_credential_id(Some(live_cred_id));
+        let serial = SerialConfig::new("console", "COM3").expect("valid serial");
+
+        catalog
+            .validate_record_references(&[
+                ConnectionRecord::Rdp(rdp.clone()),
+                ConnectionRecord::Vnc(vnc.clone()),
+                ConnectionRecord::Serial(serial),
+            ])
+            .expect("live shared credentials on RDP/VNC pass");
+
+        let missing_cred_id = CredentialId::new();
+        let mut missing_rdp = rdp.clone();
+        missing_rdp.set_credential_id(Some(missing_cred_id));
+        assert_eq!(
+            catalog.validate_record_references(&[ConnectionRecord::Rdp(missing_rdp)]),
+            Err(VaultError::MissingCredential(missing_cred_id))
+        );
+
+        let mut deleted_rdp = rdp;
+        deleted_rdp.set_credential_id(Some(deleted_cred_id));
+        assert_eq!(
+            catalog.validate_record_references(&[ConnectionRecord::Rdp(deleted_rdp)]),
+            Err(VaultError::DeletedCredential(deleted_cred_id))
+        );
+
+        let mut missing_vnc = vnc.clone();
+        missing_vnc.set_credential_id(Some(missing_cred_id));
+        assert_eq!(
+            catalog.validate_record_references(&[ConnectionRecord::Vnc(missing_vnc)]),
+            Err(VaultError::MissingCredential(missing_cred_id))
+        );
+
+        let mut deleted_vnc = vnc;
+        deleted_vnc.set_credential_id(Some(deleted_cred_id));
+        assert_eq!(
+            catalog.validate_record_references(&[ConnectionRecord::Vnc(deleted_vnc)]),
+            Err(VaultError::DeletedCredential(deleted_cred_id))
         );
     }
 

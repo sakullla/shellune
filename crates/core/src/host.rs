@@ -932,7 +932,7 @@ pub const DEFAULT_VNC_PORT: u16 = 5900;
 pub const DEFAULT_SERIAL_BAUD: u32 = 115_200;
 
 /// Slowest line speed this build accepts.
-pub const MIN_SERIAL_BAUD: u32 = 50;
+pub const MIN_SERIAL_BAUD: u32 = 1;
 
 /// Fastest line speed this build accepts.
 pub const MAX_SERIAL_BAUD: u32 = 4_000_000;
@@ -1090,6 +1090,9 @@ pub enum ConnectionValidationError {
         /// The rejected value, kept as an integer so the message is exact.
         value: u32,
     },
+    /// The user name is empty or only whitespace.
+    #[error("user name cannot be empty")]
+    EmptyUser,
     /// The user name is present but contains whitespace.
     #[error("user name cannot contain whitespace")]
     UserContainsWhitespace,
@@ -1114,6 +1117,9 @@ pub enum ConnectionValidationError {
         /// The rejected value, kept as a number so the message is exact.
         value: u8,
     },
+    /// Five data bits cannot be combined with two stop bits.
+    #[error("five data bits cannot be paired with two stop bits")]
+    InvalidSerialFraming,
 }
 
 /// How much a VNC connection insists on encryption (R18, R20 in the wider sense).
@@ -1522,11 +1528,12 @@ impl RdpConfig {
         }
     }
 
-    /// Places the connection in a group hierarchy.
+    /// Moves this connection into a group path, or out of every group.
+    ///
+    /// Always clears any legacy grouping label as well so passing `None` does not
+    /// leave the previous label behind.
     pub fn set_group_path(&mut self, path: Option<GroupPath>) {
-        if path.is_some() {
-            self.group = None;
-        }
+        self.group = None;
         self.group_path = path;
     }
 
@@ -1794,11 +1801,12 @@ impl VncConfig {
         }
     }
 
-    /// Places the connection in a group hierarchy.
+    /// Moves this connection into a group path, or out of every group.
+    ///
+    /// Always clears any legacy grouping label as well so passing `None` does not
+    /// leave the previous label behind.
     pub fn set_group_path(&mut self, path: Option<GroupPath>) {
-        if path.is_some() {
-            self.group = None;
-        }
+        self.group = None;
         self.group_path = path;
     }
 
@@ -1908,6 +1916,8 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
 
     fn try_from(wire: SerialConfigWire) -> Result<Self, Self::Error> {
         let (group, group_path) = split_group(wire.group, wire.group_path);
+        let data_bits = connection_data_bits(wire.data_bits)?;
+        validate_serial_framing(data_bits, wire.stop_bits)?;
         Ok(Self {
             id: wire.id,
             name: connection_name(wire.name)?,
@@ -1915,7 +1925,7 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
             group_path,
             device: connection_device(wire.device)?,
             baud: connection_baud(wire.baud)?,
-            data_bits: connection_data_bits(wire.data_bits)?,
+            data_bits,
             parity: wire.parity,
             stop_bits: wire.stop_bits,
             flow: wire.flow,
@@ -2088,9 +2098,12 @@ impl SerialConfig {
     ///
     /// # Errors
     ///
-    /// Returns `ConnectionValidationError::DataBitsOutOfRange` outside `5..=8`.
+    /// Returns `ConnectionValidationError::DataBitsOutOfRange` outside `5..=8` or
+    /// `ConnectionValidationError::InvalidSerialFraming` for 5 data bits with 2 stop bits.
     pub fn set_data_bits(&mut self, data_bits: u8) -> Result<(), ConnectionValidationError> {
-        self.data_bits = connection_data_bits(data_bits)?;
+        let data_bits = connection_data_bits(data_bits)?;
+        validate_serial_framing(data_bits, self.stop_bits)?;
+        self.data_bits = data_bits;
         Ok(())
     }
 
@@ -2100,8 +2113,18 @@ impl SerialConfig {
     }
 
     /// Sets the number of stop bits.
-    pub fn set_stop_bits(&mut self, stop_bits: SerialStopBits) {
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConnectionValidationError::InvalidSerialFraming` for 5 data bits
+    /// paired with 2 stop bits.
+    pub fn set_stop_bits(
+        &mut self,
+        stop_bits: SerialStopBits,
+    ) -> Result<(), ConnectionValidationError> {
+        validate_serial_framing(self.data_bits, stop_bits)?;
         self.stop_bits = stop_bits;
+        Ok(())
     }
 
     /// Sets the flow control.
@@ -2130,11 +2153,12 @@ impl SerialConfig {
         }
     }
 
-    /// Places the connection in a group hierarchy.
+    /// Moves this connection into a group path, or out of every group.
+    ///
+    /// Always clears any legacy grouping label as well so passing `None` does not
+    /// leave the previous label behind.
     pub fn set_group_path(&mut self, path: Option<GroupPath>) {
-        if path.is_some() {
-            self.group = None;
-        }
+        self.group = None;
         self.group_path = path;
     }
 }
@@ -2440,7 +2464,7 @@ fn host_error(error: HostValidationError) -> ConnectionValidationError {
         HostValidationError::AddressContainsWhitespace => {
             ConnectionValidationError::AddressContainsWhitespace
         }
-        HostValidationError::EmptyUser => ConnectionValidationError::EmptyName,
+        HostValidationError::EmptyUser => ConnectionValidationError::EmptyUser,
         HostValidationError::PortOutOfRange { value } => {
             ConnectionValidationError::PortOutOfRange { value }
         }
@@ -2522,6 +2546,16 @@ fn connection_data_bits(data_bits: u8) -> Result<u8, ConnectionValidationError> 
         return Err(ConnectionValidationError::DataBitsOutOfRange { value: data_bits });
     }
     Ok(data_bits)
+}
+
+fn validate_serial_framing(
+    data_bits: u8,
+    stop_bits: SerialStopBits,
+) -> Result<(), ConnectionValidationError> {
+    if data_bits == MIN_SERIAL_DATA_BITS && stop_bits == SerialStopBits::Two {
+        return Err(ConnectionValidationError::InvalidSerialFraming);
+    }
+    Ok(())
 }
 
 /// Why a jump chain cannot be used, limited to the hop that is wrong.
@@ -3727,10 +3761,14 @@ mod connection_tests {
         assert_eq!(config.target(), "COM3@115200 8N1");
         assert_eq!(config.flow(), SerialFlow::None);
 
+        config.set_baud(1).expect("minimum supported baud rate");
+        assert_eq!(config.baud(), 1);
         config.set_baud(9_600).expect("a common speed");
         config.set_data_bits(7).expect("a usable width");
         config.set_parity(SerialParity::Even);
-        config.set_stop_bits(SerialStopBits::Two);
+        config
+            .set_stop_bits(SerialStopBits::Two)
+            .expect("7 data bits with 2 stop bits is valid");
         config.set_flow(SerialFlow::Hardware);
         assert_eq!(config.frame(), "7E2");
 
@@ -3747,12 +3785,48 @@ mod connection_tests {
             Err(ConnectionValidationError::DeviceContainsControlCharacter)
         );
         assert_eq!(
-            config.set_baud(10),
-            Err(ConnectionValidationError::BaudOutOfRange { value: 10 })
+            config.set_baud(0),
+            Err(ConnectionValidationError::BaudOutOfRange { value: 0 })
+        );
+        assert_eq!(
+            config.set_baud(MAX_SERIAL_BAUD + 1),
+            Err(ConnectionValidationError::BaudOutOfRange {
+                value: MAX_SERIAL_BAUD + 1
+            })
         );
         assert_eq!(
             config.set_data_bits(9),
             Err(ConnectionValidationError::DataBitsOutOfRange { value: 9 })
+        );
+        // 5 data bits paired with 2 stop bits is refused in both directions and
+        // leaves the previous valid framing intact.
+        assert_eq!(
+            config.set_data_bits(5),
+            Err(ConnectionValidationError::InvalidSerialFraming)
+        );
+        assert_eq!(config.data_bits(), 7);
+        config
+            .set_stop_bits(SerialStopBits::One)
+            .expect("1 stop bit");
+        config.set_data_bits(5).expect("5N1 is valid");
+        assert_eq!(
+            config.set_stop_bits(SerialStopBits::Two),
+            Err(ConnectionValidationError::InvalidSerialFraming)
+        );
+        assert_eq!(config.stop_bits(), SerialStopBits::One);
+
+        let invalid_json = json!({
+            "id": HostId::new(),
+            "name": "console",
+            "device": "COM3",
+            "data_bits": 5,
+            "stop_bits": "two"
+        });
+        let error = serde_json::from_value::<SerialConfig>(invalid_json)
+            .expect_err("5 data bits + 2 stop bits must not deserialize");
+        assert!(
+            error.to_string().contains("five data bits"),
+            "refusal should explain the framing error: {error}"
         );
         assert!(!ConnectionRecord::Serial(config).remembers_secret());
     }
@@ -3908,5 +3982,71 @@ mod connection_tests {
         assert!(written.get("group").is_none());
         let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
         assert_eq!(read.group_path(), Some(path));
+    }
+
+    #[test]
+    fn clearing_group_path_on_non_ssh_records_clears_legacy_group_without_resurrection() {
+        let mut rdp = RdpConfig::new("office", "10.0.0.9", Some("alice")).expect("valid rdp");
+        rdp.set_group(Some("Legacy"));
+        assert_eq!(rdp.group(), Some("Legacy"));
+        rdp.set_group_path(None);
+        assert_eq!(rdp.group(), None);
+        assert_eq!(rdp.group_path(), None);
+        let rdp_json = serde_json::to_value(ConnectionRecord::Rdp(rdp)).expect("serializes rdp");
+        assert!(rdp_json.get("group").is_none(), "{rdp_json}");
+        assert!(rdp_json.get("group_path").is_none(), "{rdp_json}");
+        let rdp_back: ConnectionRecord = serde_json::from_value(rdp_json).expect("reloads rdp");
+        assert_eq!(rdp_back.group(), None);
+        assert_eq!(rdp_back.group_path(), None);
+
+        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid vnc");
+        vnc.set_group(Some("Legacy"));
+        vnc.set_group_path(None);
+        assert_eq!(vnc.group(), None);
+        assert_eq!(vnc.group_path(), None);
+        let vnc_json = serde_json::to_value(ConnectionRecord::Vnc(vnc)).expect("serializes vnc");
+        assert!(vnc_json.get("group").is_none(), "{vnc_json}");
+        assert!(vnc_json.get("group_path").is_none(), "{vnc_json}");
+        let vnc_back: ConnectionRecord = serde_json::from_value(vnc_json).expect("reloads vnc");
+        assert_eq!(vnc_back.group(), None);
+        assert_eq!(vnc_back.group_path(), None);
+
+        let mut serial = SerialConfig::new("console", "COM3").expect("valid serial");
+        serial.set_group(Some("Legacy"));
+        serial.set_group_path(None);
+        assert_eq!(serial.group(), None);
+        assert_eq!(serial.group_path(), None);
+        let serial_json =
+            serde_json::to_value(ConnectionRecord::Serial(serial)).expect("serializes serial");
+        assert!(serial_json.get("group").is_none(), "{serial_json}");
+        assert!(serial_json.get("group_path").is_none(), "{serial_json}");
+        let serial_back: ConnectionRecord =
+            serde_json::from_value(serial_json).expect("reloads serial");
+        assert_eq!(serial_back.group(), None);
+        assert_eq!(serial_back.group_path(), None);
+    }
+
+    #[test]
+    fn host_error_maps_empty_user_to_empty_user() {
+        assert_eq!(
+            host_error(HostValidationError::EmptyUser),
+            ConnectionValidationError::EmptyUser
+        );
+        assert_eq!(
+            host_error(HostValidationError::EmptyName),
+            ConnectionValidationError::EmptyName
+        );
+        assert_eq!(
+            host_error(HostValidationError::EmptyAddress),
+            ConnectionValidationError::EmptyAddress
+        );
+        assert_eq!(
+            host_error(HostValidationError::AddressContainsWhitespace),
+            ConnectionValidationError::AddressContainsWhitespace
+        );
+        assert_eq!(
+            host_error(HostValidationError::PortOutOfRange { value: 0 }),
+            ConnectionValidationError::PortOutOfRange { value: 0 }
+        );
     }
 }

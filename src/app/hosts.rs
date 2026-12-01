@@ -4386,7 +4386,7 @@ impl ProtocolDraft {
                     .set_data_bits(parse_data_bits(&self.data_bits)?)
                     .map_err(problem_of)?;
                 config.set_parity(self.parity);
-                config.set_stop_bits(self.stop_bits);
+                config.set_stop_bits(self.stop_bits).map_err(problem_of)?;
                 config.set_flow(self.flow);
                 config.set_local_echo(self.local_echo);
                 (ConnectionRecord::Serial(config), group)
@@ -4496,6 +4496,10 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
             ConnectionFormField::Port,
             crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())]),
         ),
+        Refusal::EmptyUser => (
+            ConnectionFormField::User,
+            ux.validation_user_empty.to_owned(),
+        ),
         Refusal::UserContainsWhitespace => (
             ConnectionFormField::User,
             ux.validation_user_whitespace.to_owned(),
@@ -4522,6 +4526,10 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
                 ux.validation_data_bits_range,
                 &[("value", &value.to_string())],
             ),
+        ),
+        Refusal::InvalidSerialFraming => (
+            ConnectionFormField::DataBits,
+            ux.validation_serial_framing.to_owned(),
         ),
     };
     ConnectionProblem::new(field, reason)
@@ -4936,18 +4944,35 @@ mod tests {
         let mut draft = ProtocolDraft::create(ProtocolKind::Serial);
         assert_eq!(draft.text(ConnectionFormField::Baud), "115200");
         draft.set_text(ConnectionFormField::Device, "COM3");
-        draft.set_text(ConnectionFormField::Baud, "10");
-        let reason = draft.build().expect_err("ten baud is not a line speed");
+        draft.set_text(ConnectionFormField::Baud, "0");
+        let reason = draft.build().expect_err("zero baud is not a line speed");
         assert_eq!(reason.field(), ConnectionFormField::Baud);
-        assert!(reason.reason().contains("10"), "{reason}");
+        assert!(reason.reason().contains('0'), "{reason}");
+
+        draft.set_text(ConnectionFormField::Baud, "1");
+        assert!(
+            draft.build().is_ok(),
+            "minimum baud rate 1 aligns with core and serial crates"
+        );
 
         draft.set_text(ConnectionFormField::Baud, "9600");
         draft.set_text(ConnectionFormField::DataBits, "9");
         assert!(draft.build().is_err(), "nine data bits do not exist");
 
+        // 5 data bits paired with 2 stop bits is refused before building a record.
+        draft.set_text(ConnectionFormField::DataBits, "5");
+        assert!(draft.set_stop_bits(SerialStopBits::Two));
+        let framing = draft
+            .build()
+            .expect_err("5 data bits + 2 stop bits is invalid");
+        assert_eq!(framing.field(), ConnectionFormField::DataBits);
+        assert_eq!(
+            framing.reason(),
+            crate::app::copy::ux().validation_serial_framing
+        );
+
         draft.set_text(ConnectionFormField::DataBits, "7");
         assert!(draft.set_parity(SerialParity::Even));
-        assert!(draft.set_stop_bits(SerialStopBits::Two));
         assert!(draft.set_flow(SerialFlow::Hardware));
         assert!(draft.set_local_echo(true));
         let edit = draft.build().expect("a usable frame");
@@ -6422,6 +6447,25 @@ mod tests {
             err.reason() == en_port || err.reason() == zh_port,
             "validation uses localized template, got: {}",
             err.reason()
+        );
+
+        let empty_user = problem_of(shellune_core::ConnectionValidationError::EmptyUser);
+        assert_eq!(empty_user.field(), ConnectionFormField::User);
+        assert!(
+            empty_user.reason() == en.validation_user_empty
+                || empty_user.reason() == zh.validation_user_empty,
+            "unexpected empty-user message: {}",
+            empty_user.reason()
+        );
+
+        let invalid_framing =
+            problem_of(shellune_core::ConnectionValidationError::InvalidSerialFraming);
+        assert_eq!(invalid_framing.field(), ConnectionFormField::DataBits);
+        assert!(
+            invalid_framing.reason() == en.validation_serial_framing
+                || invalid_framing.reason() == zh.validation_serial_framing,
+            "unexpected serial framing message: {}",
+            invalid_framing.reason()
         );
     }
 

@@ -547,9 +547,13 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`SessionTransitionError`] unless the session is connecting.
+    /// Returns [`SessionTransitionError`] unless the session is a remote session
+    /// that is connecting.
     pub fn begin_host_verification(&mut self) -> Result<(), SessionTransitionError> {
-        if let SessionKind::Local { .. } = self.kind {
+        if matches!(self.state, SessionState::Closed) {
+            return Err(SessionTransitionError::AlreadyClosed);
+        }
+        if !self.kind.is_remote() {
             return Err(SessionTransitionError::Illegal {
                 from: self.state.label(),
                 to: SessionState::VerifyingHost.label(),
@@ -1033,6 +1037,44 @@ mod tests {
             .connected()
             .expect("local session connects directly");
         assert!(session.state().accepts_input());
+    }
+
+    #[test]
+    fn a_serial_session_refuses_host_verification_and_connects_directly() {
+        let mut session = Session::new(
+            SessionKind::Serial {
+                host: HostId::new(),
+            },
+            "console",
+        );
+        assert_eq!(
+            session.begin_host_verification(),
+            Err(SessionTransitionError::Illegal {
+                from: "Not started",
+                to: "Verifying host",
+            })
+        );
+
+        session.begin_connecting().expect("starts connecting");
+        assert_eq!(
+            session.begin_host_verification(),
+            Err(SessionTransitionError::Illegal {
+                from: "Connecting",
+                to: "Verifying host",
+            })
+        );
+        assert_eq!(session.state(), &SessionState::Connecting);
+
+        session
+            .connected()
+            .expect("serial session connects directly");
+        assert!(session.state().accepts_input());
+
+        session.close().expect("closes");
+        assert_eq!(
+            session.begin_host_verification(),
+            Err(SessionTransitionError::AlreadyClosed)
+        );
     }
 
     #[test]

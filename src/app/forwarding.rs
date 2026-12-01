@@ -380,7 +380,15 @@ impl ForwardCenter {
             Some(endpoint(target_host, target_port, false)?)
         };
         let rule = match editor.id {
-            Some(id) => rule_with_id(id, host, editor.kind, listen, target)?,
+            Some(id) => {
+                let existing = self
+                    .book
+                    .rule(id)
+                    .ok_or_else(|| format!("no saved forwarding rule with id {id} exists"))?;
+                existing
+                    .rebuild(host, editor.kind, listen, target)
+                    .map_err(|error| error.to_string())?
+            }
             None => new_rule(host, editor.kind, listen, target)?,
         }
         .with_label(Some(label));
@@ -880,16 +888,6 @@ fn rule_shape_changed(previous: &ForwardRule, next: &ForwardRule) -> bool {
         || previous.target() != next.target()
 }
 
-fn rule_with_id(
-    id: ForwardId,
-    host: HostId,
-    kind: ForwardKind,
-    listen: Endpoint,
-    target: Option<Endpoint>,
-) -> Result<ForwardRule, String> {
-    ForwardRule::rebuild(id, host, kind, listen, target).map_err(|error| error.to_string())
-}
-
 fn spec_of(rule: &ForwardRule, generation: u64) -> ForwardSpec {
     ForwardSpec {
         id: rule.id(),
@@ -1073,14 +1071,14 @@ mod tests {
             "an unchanged save sends nothing"
         );
 
-        let narrowed = ForwardRule::rebuild(
-            rule.id(),
-            id_host,
-            ForwardKind::Local,
-            Endpoint::loopback(4500).expect("loopback"),
-            Some(Endpoint::loopback(80).expect("target")),
-        )
-        .expect("rebuild");
+        let narrowed = rule
+            .rebuild(
+                id_host,
+                ForwardKind::Local,
+                Endpoint::loopback(4500).expect("loopback"),
+                Some(Endpoint::loopback(80).expect("target")),
+            )
+            .expect("rebuild");
         let mut narrowed_book = ForwardBook::new();
         narrowed_book.insert(narrowed).expect("insert");
         center.adopt(narrowed_book);
@@ -1106,14 +1104,14 @@ mod tests {
             "a late listening event does not restore the generation that was stopped"
         );
 
-        let exposed = ForwardRule::rebuild(
-            rule.id(),
-            id_host,
-            ForwardKind::Local,
-            Endpoint::new("0.0.0.0", 4500).expect("listen"),
-            Some(Endpoint::new("10.0.0.8", 81).expect("target")),
-        )
-        .expect("rebuild");
+        let exposed = rule
+            .rebuild(
+                id_host,
+                ForwardKind::Local,
+                Endpoint::new("0.0.0.0", 4500).expect("listen"),
+                Some(Endpoint::new("10.0.0.8", 81).expect("target")),
+            )
+            .expect("rebuild");
         let mut exposed_book = ForwardBook::new();
         exposed_book.insert(exposed).expect("insert");
         center.confirm_exposure(rule.id());
@@ -1151,14 +1149,14 @@ mod tests {
             "a later start can listen again after the old one was stopped"
         );
 
-        let retargeted = ForwardRule::rebuild(
-            rule.id(),
-            id_host,
-            ForwardKind::Local,
-            Endpoint::new("0.0.0.0", 4500).expect("listen"),
-            Some(Endpoint::new("10.0.0.8", 82).expect("target")),
-        )
-        .expect("rebuild");
+        let retargeted = rule
+            .rebuild(
+                id_host,
+                ForwardKind::Local,
+                Endpoint::new("0.0.0.0", 4500).expect("listen"),
+                Some(Endpoint::new("10.0.0.8", 82).expect("target")),
+            )
+            .expect("rebuild");
         let mut retargeted_book = ForwardBook::new();
         retargeted_book.insert(retargeted).expect("insert");
         center.adopt(retargeted_book);
@@ -1169,14 +1167,14 @@ mod tests {
 
         let other_host = host();
         center.note_listening_for_test(rule.id(), session, "0.0.0.0", 4500);
-        let moved = ForwardRule::rebuild(
-            rule.id(),
-            other_host,
-            ForwardKind::Local,
-            Endpoint::new("0.0.0.0", 4500).expect("listen"),
-            Some(Endpoint::new("10.0.0.8", 82).expect("target")),
-        )
-        .expect("rebuild");
+        let moved = rule
+            .rebuild(
+                other_host,
+                ForwardKind::Local,
+                Endpoint::new("0.0.0.0", 4500).expect("listen"),
+                Some(Endpoint::new("10.0.0.8", 82).expect("target")),
+            )
+            .expect("rebuild");
         let mut moved_book = ForwardBook::new();
         moved_book.insert(moved).expect("insert");
         center.adopt(moved_book);
@@ -1186,14 +1184,14 @@ mod tests {
         );
 
         center.note_listening_for_test(rule.id(), session, "0.0.0.0", 4500);
-        let dynamic = ForwardRule::rebuild(
-            rule.id(),
-            other_host,
-            ForwardKind::Dynamic,
-            Endpoint::loopback(4500).expect("listen"),
-            None,
-        )
-        .expect("rebuild");
+        let dynamic = rule
+            .rebuild(
+                other_host,
+                ForwardKind::Dynamic,
+                Endpoint::loopback(4500).expect("listen"),
+                None,
+            )
+            .expect("rebuild");
         let mut dynamic_book = ForwardBook::new();
         dynamic_book.insert(dynamic).expect("insert");
         center.adopt(dynamic_book);
