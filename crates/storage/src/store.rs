@@ -566,6 +566,39 @@ pub fn write_atomic_file(root: &Path, name: &str, bytes: &[u8]) -> Result<(), St
     outcome
 }
 
+/// Writes `bytes` to `name` inside a user-chosen export directory `parent`,
+/// atomically and with `0o600` file permissions on Unix, WITHOUT altering
+/// `parent`'s directory permissions or placing a storage lock file inside it.
+///
+/// Used by [`crate::ShelluneData::write_to`] so exporting a backup into a
+/// shared/user directory such as `~/Documents` or `~/Desktop` never mutates
+/// that directory's mode while still restricting the exported file itself.
+///
+/// # Errors
+///
+/// Returns the directory, write or replace failure, keeping any previous file.
+pub(crate) fn write_atomic_export_file(
+    parent: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), StorageError> {
+    std::fs::create_dir_all(parent).map_err(|error| StorageError::CreateDirectory {
+        path: parent.to_owned(),
+        reason: error.to_string(),
+    })?;
+    let path = parent.join(name);
+    let temp = parent.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        next_temp_sequence()
+    ));
+    let outcome = write_then_rename(&temp, &path, bytes);
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    outcome
+}
+
 /// Writes the bytes to `temp` with private permissions, flushes them, and then
 /// moves the file over `path`.
 fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> Result<(), StorageError> {

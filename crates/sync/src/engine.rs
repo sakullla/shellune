@@ -2438,7 +2438,15 @@ impl SyncService {
         let written = self.data.load().ok().and_then(|local| {
             ShelluneData::export_from_vault(&local, &ExportOptions::new(self.platform), None, None)
                 .ok()
-                .and_then(|export| export.document.write_to(&path).ok())
+                .and_then(|export| export.document.to_json().ok())
+                .and_then(|bytes| {
+                    crate::config::write_atomic(
+                        self.data.root(),
+                        crate::config::BASE_FILE_NAME,
+                        &bytes,
+                    )
+                    .ok()
+                })
         });
         if written.is_none() {
             let _ = std::fs::remove_file(&path);

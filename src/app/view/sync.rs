@@ -1516,7 +1516,13 @@ impl ShelluneView {
     /// the first sync starts at once.
     pub(super) fn save_sync_settings(&mut self, cx: &mut Context<Self>) {
         let strings = self.sync_strings();
-        let draft = self.sync_draft(cx);
+        let mut draft = self.sync_draft(cx);
+        // Switching back to https:// or a loopback address clears any prior
+        // non-loopback HTTP confirmation so a later non-loopback http:// URL
+        // cannot silently inherit a stale acknowledgement.
+        if shellune_sync::requires_insecure_http_confirmation(&draft.url).is_none() {
+            draft.allow_insecure_http = false;
+        }
         let password = self.sync.password.read(cx).text().to_owned();
         let passphrase = self.sync.passphrase.read(cx).text().to_owned();
         // The vault travels under the WebDAV password when there is one and
@@ -1590,6 +1596,7 @@ impl ShelluneView {
                 if !passphrase.trim().is_empty() {
                     self.sync.passphrase_saved = true;
                 }
+                self.sync.draft_allow_insecure_http = draft.allow_insecure_http;
                 self.sync.config = Some(draft);
                 self.sync.state = self.sync.service.state();
                 // A secret is not kept on screen once it is in the store.

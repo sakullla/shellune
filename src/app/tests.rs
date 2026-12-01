@@ -60200,7 +60200,9 @@ fn sync_settings_enforces_separate_passphrase_and_non_loopback_http_confirmation
         "missing separate passphrase shows inline error"
     );
 
-    // 4. Providing a sync passphrase lets separate passphrase mode save cleanly.
+    // 4. Providing a sync passphrase lets separate passphrase mode save cleanly,
+    //    and switching to loopback http:// automatically clears stale
+    //    allow_insecure_http without needing to toggle it off manually.
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.set_sync_form_for_test(
@@ -60213,18 +60215,22 @@ fn sync_settings_enforces_separate_passphrase_and_non_loopback_http_confirmation
         });
     });
     cx.run_until_parked();
-    click(cx, "settings.sync.allow-insecure-http");
-    cx.run_until_parked();
     click(cx, "settings.sync.save");
     cx.run_until_parked();
     let updated = cx
         .update(|_window, app| view.read(app).sync_config_for_test())
         .expect("saved with separate passphrase");
     assert!(updated.separate_vault_passphrase);
-    assert!(!updated.allow_insecure_http);
+    assert!(
+        !updated.allow_insecure_http,
+        "switching to loopback http:// clears stale allow_insecure_http automatically"
+    );
 
-    // 5. Reopening the window on the same data directory confirms persistence
-    //    and verifies loopback http:// renders without the non-loopback warning banner.
+    // 5. Reopening the window on the same data directory confirms persistence,
+    //    verifies loopback http:// renders without the non-loopback warning
+    //    banner, and ensures switching back to HTTPS also clears any prior
+    //    non-loopback HTTP confirmation so a subsequent non-loopback http://
+    //    URL must be re-confirmed explicitly.
     drop(view);
     let (reopened, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.sync");
@@ -60238,5 +60244,63 @@ fn sync_settings_enforces_separate_passphrase_and_non_loopback_http_confirmation
         cx.debug_bounds("settings.sync.insecure-http.warning")
             .is_none(),
         "loopback http:// does not display the non-loopback plaintext warning banner"
+    );
+
+    // Confirm a non-loopback HTTP URL, then switch to HTTPS without manually
+    // unchecking the toggle: Save must clear allow_insecure_http, so entering a
+    // new non-loopback HTTP URL afterward is refused until confirmed again.
+    cx.update(|_window, app| {
+        reopened.update(app, |view, cx| {
+            view.set_sync_form_for_test("http://example.com/dav/", "alice", "", "", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.sync.allow-insecure-http");
+    cx.run_until_parked();
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| {
+            reopened
+                .read(app)
+                .sync_config_for_test()
+                .expect("saved")
+                .allow_insecure_http
+        }),
+        "explicit confirmation saved for non-loopback http://"
+    );
+    cx.update(|_window, app| {
+        reopened.update(app, |view, cx| {
+            view.set_sync_form_for_test("https://dav.example.com/dav/", "alice", "", "", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    let https_saved = cx
+        .update(|_window, app| reopened.read(app).sync_config_for_test())
+        .expect("saved https");
+    assert!(
+        !https_saved.allow_insecure_http,
+        "switching back to https:// clears allow_insecure_http"
+    );
+    cx.update(|_window, app| {
+        reopened.update(app, |view, cx| {
+            view.set_sync_form_for_test("http://other.example.com/dav/", "alice", "", "", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| {
+            reopened
+                .read(app)
+                .sync_config_for_test()
+                .expect("still https")
+                .url
+        }),
+        "https://dav.example.com/dav/",
+        "a new non-loopback http:// URL is refused after switching through https://"
     );
 }

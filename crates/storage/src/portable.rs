@@ -53,7 +53,7 @@ use crate::forwarding::ForwardStore;
 use crate::group::GroupStore;
 use crate::preferences::{KeymapEntry, Preferences, PreferencesStore};
 use crate::snippets::SnippetStore;
-use crate::store::{HostStore, data_directory, write_atomic_file};
+use crate::store::{HostStore, data_directory, write_atomic_export_file};
 use crate::trust::{HostTrust, TrustStore};
 use crate::vault::{VaultCipher, VaultContent};
 
@@ -865,7 +865,8 @@ impl ShelluneData {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        write_atomic_file(parent, name, &bytes).map_err(|error| write_error(error.to_string()))
+        write_atomic_export_file(parent, name, &bytes)
+            .map_err(|error| write_error(error.to_string()))
     }
 
     /// The format version of the document.

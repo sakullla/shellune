@@ -1676,3 +1676,41 @@ fn apply_enforces_private_unix_permissions_on_data_files_and_snapshots() {
     assert_eq!(mode(&snapshot_dir), 0o700);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn write_to_tightens_exported_file_without_changing_user_directory_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let export_dir = scratch("user-export-dir");
+    std::fs::create_dir_all(&export_dir).expect("create user export dir");
+    std::fs::set_permissions(&export_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("set 0o755 on user export dir");
+
+    let fixture = windows_machine();
+    let document =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Linux), None, None)
+            .expect("exported")
+            .document;
+    let export_file = export_dir.join("backup.json");
+    document.write_to(&export_file).expect("writes backup file");
+
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(
+        mode(&export_dir),
+        0o755,
+        "ShelluneData::write_to must NOT chmod a user-chosen export directory to 0o700"
+    );
+    assert_eq!(
+        mode(&export_file),
+        0o600,
+        "the exported backup file itself must be restricted to 0o600"
+    );
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
