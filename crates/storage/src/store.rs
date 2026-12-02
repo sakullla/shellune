@@ -328,6 +328,7 @@ fn should_tighten_existing_dir(dir: &Path) -> bool {
 
 /// Creates a fresh private directory (`0o700` on Unix) without `recursive`.
 pub(crate) fn create_private_dir_once(dir: &Path) -> std::io::Result<()> {
+    #[allow(unused_mut)]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {

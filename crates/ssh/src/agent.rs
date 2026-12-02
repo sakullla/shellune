@@ -632,7 +632,19 @@ pub(crate) mod test_agent {
     }
 
     fn unique_sock_path(prefix: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("shellune-{prefix}-{}.sock", uuid::Uuid::new_v4()))
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let short: String = prefix.chars().take(6).collect();
+        let name = format!("sh-{short}-{}-{seq}.s", std::process::id());
+        // macOS limits sockaddr_un.sun_path to 104 bytes while TMPDIR is often ~50+ bytes.
+        let candidate = std::env::temp_dir().join(&name);
+        if candidate.as_os_str().len() < 90 {
+            candidate
+        } else {
+            PathBuf::from("/tmp").join(name)
+        }
     }
 }
 
