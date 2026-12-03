@@ -1293,7 +1293,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let mcp_strings = copy::mcp_for(self.workspace.locale());
-        components::card(metrics)
+        let mut card = components::card(metrics)
             .w_full()
             .min_w_0()
             .flex()
@@ -1332,7 +1332,23 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_mcp_enabled(on, cx),
                 )),
-            ))
+            ));
+        if let Some(error) = self.mcp_visible_error() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .rounded(metrics.scale(radius::SMALL))
+                    .bg(theme::Tone::Danger.chip_background())
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .p(metrics.scale(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::Tone::Danger.text())
+                    .debug_selector(|| "settings.module.mcp.error".to_owned())
+                    .child(SharedString::from(error)),
+            );
+        }
+        card
     }
 
     /// The theme choice.

@@ -25216,7 +25216,6 @@ impl Render for ShelluneView {
         // language from here.
         self.workspace.locale().set_current();
         self.reap_aborted_ephemeral_ssh_secrets();
-        let _ = self.mcp.prune_cancelled_approvals();
         self.mcp_reset_reveal_if_hidden();
         if self.persist_preferences() {
             self.note_data_changed(cx);

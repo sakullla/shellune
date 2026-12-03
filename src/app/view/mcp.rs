@@ -89,12 +89,36 @@ impl ShelluneView {
         self.mcp.endpoint_url()
     }
 
+    /// Localized `mcp.json` read-problem message, when the file on disk could not be read.
+    pub(super) fn mcp_read_problem_message(&self) -> Option<String> {
+        let problem = self.mcp.read_problem.as_deref()?;
+        let strings = copy::mcp_for(self.workspace.locale());
+        Some(copy::fill(
+            strings.error_read_problem,
+            &[("reason", problem)],
+        ))
+    }
+
+    /// Active MCP error banner text shown on both Feature Modules and MCP Settings pages
+    /// (`read_problem` takes precedence over `status_error`). Never contains any secret.
+    pub(super) fn mcp_visible_error(&self) -> Option<String> {
+        self.mcp_read_problem_message()
+            .or_else(|| self.mcp.status_error.clone())
+    }
+
     /// Starts the local MCP Server during startup ONLY if `mcp.json` explicitly
     /// has `enabled: true` and the window is online.
     ///
     /// By default (`enabled: false`), this is a complete no-op and opens zero sockets (R1, R7).
     pub(super) fn mcp_start_if_enabled(&mut self, cx: &mut Context<Self>) {
-        if !self.mcp.online || !self.mcp.settings.enabled || self.mcp.read_problem.is_some() {
+        if !self.mcp.online {
+            return;
+        }
+        if let Some(msg) = self.mcp_read_problem_message() {
+            self.toast(Tone::Danger, msg, None, cx);
+            return;
+        }
+        if !self.mcp.settings.enabled {
             return;
         }
         self.mcp_start_server(cx);
@@ -102,35 +126,55 @@ impl ShelluneView {
 
     /// Toggles the local MCP Server module on or off (R1, R7).
     ///
-    /// Turning it off immediately stops loopback listening, disconnects active
+    /// Turning it off ALWAYS stops loopback listening immediately, disconnects active
     /// clients, cancels every pending approval prompt, and preserves `port` and
-    /// `AppSecret::McpToken` for future re-enablement.
+    /// `AppSecret::McpToken` — even if persisting `mcp.json` fails.
     pub fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.mcp.read_problem.is_some() {
+        if !enabled {
+            // Unconditionally stop listening and cancel pending approvals first (R1).
+            self.mcp.stop_server();
+            self.mcp.token_revealed = false;
+            self.mcp.settings.enabled = false;
+            if let Some(msg) = self.mcp_read_problem_message() {
+                self.toast(Tone::Danger, msg, None, cx);
+                cx.notify();
+                return;
+            }
+            let next = McpSettings::new(false, self.mcp.settings.port);
+            if let Err(error) = self.mcp.store.save(&next) {
+                let strings = copy::mcp_for(self.workspace.locale());
+                let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
+                self.mcp.status_error = Some(msg.clone());
+                self.toast(Tone::Danger, msg, None, cx);
+                cx.notify();
+                return;
+            }
+            self.mcp.settings = next;
+            self.mcp.status_error = None;
             cx.notify();
             return;
         }
-        if self.mcp.settings.enabled == enabled && (enabled == self.mcp.is_running()) {
+
+        if let Some(msg) = self.mcp_read_problem_message() {
+            self.toast(Tone::Danger, msg, None, cx);
+            cx.notify();
             return;
         }
-        let next = McpSettings::new(enabled, self.mcp.settings.port);
+        if self.mcp.settings.enabled && self.mcp.is_running() {
+            return;
+        }
+        let next = McpSettings::new(true, self.mcp.settings.port);
         if let Err(error) = self.mcp.store.save(&next) {
             let strings = copy::mcp_for(self.workspace.locale());
-            self.mcp.status_error = Some(copy::fill(
-                strings.error_save_failed,
-                &[("reason", &error.to_string())],
-            ));
+            let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
+            self.mcp.status_error = Some(msg.clone());
+            self.toast(Tone::Danger, msg, None, cx);
             cx.notify();
             return;
         }
         self.mcp.settings = next;
         self.mcp.status_error = None;
-        if enabled {
-            self.mcp_start_server(cx);
-        } else {
-            self.mcp.stop_server();
-            self.mcp.token_revealed = false;
-        }
+        self.mcp_start_server(cx);
         cx.notify();
     }
 
@@ -202,10 +246,9 @@ impl ShelluneView {
             Ok(token) => token,
             Err(reason) => {
                 let strings = copy::mcp_for(self.workspace.locale());
-                self.mcp.status_error = Some(copy::fill(
-                    strings.error_bind_failed,
-                    &[("reason", &reason)],
-                ));
+                let msg = copy::fill(strings.error_bind_failed, &[("reason", &reason)]);
+                self.mcp.status_error = Some(msg.clone());
+                self.toast(Tone::Danger, msg, None, cx);
                 cx.notify();
                 return;
             }
@@ -275,7 +318,8 @@ impl ShelluneView {
                         copy::fill(strings.error_bind_failed, &[("reason", &other.to_string())])
                     }
                 };
-                self.mcp.status_error = Some(msg);
+                self.mcp.status_error = Some(msg.clone());
+                self.toast(Tone::Danger, msg, None, cx);
             }
         }
         cx.notify();
@@ -295,7 +339,9 @@ impl ShelluneView {
 
     /// Applies the port typed into the MCP Settings port field.
     pub fn mcp_apply_port(&mut self, cx: &mut Context<Self>) {
-        if self.mcp.read_problem.is_some() {
+        if let Some(msg) = self.mcp_read_problem_message() {
+            self.toast(Tone::Danger, msg, None, cx);
+            cx.notify();
             return;
         }
         let raw = self.mcp.port_field.read(cx).text().trim().to_owned();
@@ -306,7 +352,9 @@ impl ShelluneView {
         };
         let Ok(port) = parsed else {
             let strings = copy::mcp_for(self.workspace.locale());
-            self.mcp.status_error = Some(strings.port_invalid.to_owned());
+            let msg = strings.port_invalid.to_owned();
+            self.mcp.status_error = Some(msg.clone());
+            self.toast(Tone::Danger, msg, None, cx);
             cx.notify();
             return;
         };
@@ -321,16 +369,17 @@ impl ShelluneView {
 
     /// Persists `port` to device-local `mcp.json` and restarts the loopback listener if enabled.
     pub fn mcp_set_port(&mut self, port: u16, cx: &mut Context<Self>) {
-        if self.mcp.read_problem.is_some() {
+        if let Some(msg) = self.mcp_read_problem_message() {
+            self.toast(Tone::Danger, msg, None, cx);
+            cx.notify();
             return;
         }
         let next = McpSettings::new(self.mcp.settings.enabled, port);
         if let Err(error) = self.mcp.store.save(&next) {
             let strings = copy::mcp_for(self.workspace.locale());
-            self.mcp.status_error = Some(copy::fill(
-                strings.error_save_failed,
-                &[("reason", &error.to_string())],
-            ));
+            let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
+            self.mcp.status_error = Some(msg.clone());
+            self.toast(Tone::Danger, msg, None, cx);
             cx.notify();
             return;
         }
@@ -354,10 +403,9 @@ impl ShelluneView {
             Ok(token) => token,
             Err(error) => {
                 let strings = copy::mcp_for(self.workspace.locale());
-                self.mcp.status_error = Some(copy::fill(
-                    strings.error_bind_failed,
-                    &[("reason", &error.to_string())],
-                ));
+                let msg = copy::fill(strings.error_bind_failed, &[("reason", &error.to_string())]);
+                self.mcp.status_error = Some(msg.clone());
+                self.toast(Tone::Danger, msg, None, cx);
                 cx.notify();
                 return;
             }
@@ -367,10 +415,9 @@ impl ShelluneView {
             && let Err(error) = handle.rotate_token(fresh.clone())
         {
             let strings = copy::mcp_for(self.workspace.locale());
-            self.mcp.status_error = Some(copy::fill(
-                strings.error_bind_failed,
-                &[("reason", &error.to_string())],
-            ));
+            let msg = copy::fill(strings.error_bind_failed, &[("reason", &error.to_string())]);
+            self.mcp.status_error = Some(msg.clone());
+            self.toast(Tone::Danger, msg, None, cx);
             cx.notify();
             return;
         }
@@ -461,9 +508,65 @@ impl ShelluneView {
     // Non-Blocking Interactive Approval Actions (R8)
     // -----------------------------------------------------------------------
 
-    /// Approves the front-most pending MCP approval request.
-    pub fn mcp_approve_current(&mut self, cx: &mut Context<Self>) {
-        self.mcp.prune_cancelled_approvals();
+    /// Approves only the exact pending MCP approval matching `request_id` (R8, R10).
+    ///
+    /// If `request_id` already timed out or was cancelled before the click landed,
+    /// surfaces an expiry toast and prunes cancelled items without touching any
+    /// unseen queued approval request.
+    pub fn mcp_approve_request(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .mcp
+            .pending_approvals
+            .iter()
+            .position(|pending| pending.request_id() == request_id)
+        else {
+            let _ = self.mcp.prune_cancelled_approvals();
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(Tone::Warning, strings.toast_approval_expired, None, cx);
+            cx.notify();
+            return;
+        };
+        if let Some(pending) = self.mcp.pending_approvals.remove(pos)
+            && !pending.approve()
+        {
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(Tone::Warning, strings.toast_approval_expired, None, cx);
+        }
+        let _ = self.mcp.prune_cancelled_approvals();
+        cx.notify();
+    }
+
+    /// Rejects only the exact pending MCP approval matching `request_id` (R8, R10).
+    ///
+    /// Never advances into or mutates an unseen queued approval if `request_id`
+    /// already timed out or was cancelled before the click arrived.
+    pub fn mcp_deny_request(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .mcp
+            .pending_approvals
+            .iter()
+            .position(|pending| pending.request_id() == request_id)
+        else {
+            let _ = self.mcp.prune_cancelled_approvals();
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(Tone::Warning, strings.toast_approval_expired, None, cx);
+            cx.notify();
+            return;
+        };
+        if let Some(pending) = self.mcp.pending_approvals.remove(pos)
+            && !pending.deny(Some("rejected by user in Shellune window".to_owned()))
+        {
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(Tone::Warning, strings.toast_approval_expired, None, cx);
+        }
+        let _ = self.mcp.prune_cancelled_approvals();
+        cx.notify();
+    }
+
+    /// Approves the front-most pending MCP approval without pruning first, so an
+    /// expired front item never shifts the action onto an unseen queued request.
+    #[cfg(test)]
+    pub(crate) fn mcp_approve_current_for_test(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.mcp.pending_approvals.pop_front() else {
             cx.notify();
             return;
@@ -472,20 +575,7 @@ impl ShelluneView {
             let strings = copy::mcp_for(self.workspace.locale());
             self.toast(Tone::Warning, strings.toast_approval_expired, None, cx);
         }
-        cx.notify();
-    }
-
-    /// Rejects the front-most pending MCP approval request.
-    pub fn mcp_deny_current(&mut self, cx: &mut Context<Self>) {
-        self.mcp.prune_cancelled_approvals();
-        let Some(pending) = self.mcp.pending_approvals.pop_front() else {
-            cx.notify();
-            return;
-        };
-        if !pending.deny(Some("rejected by user in Shellune window".to_owned())) {
-            let strings = copy::mcp_for(self.workspace.locale());
-            self.toast(Tone::Warning, strings.toast_approval_expired, None, cx);
-        }
+        let _ = self.mcp.prune_cancelled_approvals();
         cx.notify();
     }
 
@@ -956,6 +1046,7 @@ impl ShelluneView {
     pub(super) fn mcp_approval_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let pending = self.mcp.pending_approvals.front()?;
         let request = pending.request();
+        let request_id = request.request_id;
         let total = self.mcp.pending_approvals.len();
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
@@ -1052,6 +1143,8 @@ impl ShelluneView {
                     }),
             );
 
+        let deny_id = SharedString::from(format!("mcp.approval.deny.{request_id}"));
+        let approve_id = SharedString::from(format!("mcp.approval.approve.{request_id}"));
         header_row = header_row.child(
             div()
                 .flex()
@@ -1059,18 +1152,18 @@ impl ShelluneView {
                 .gap(metrics.scale(spacing::TIGHT))
                 .child(
                     components::compact_button(strings.approval_deny, Variant::Secondary, metrics)
-                        .id("mcp.approval.deny")
+                        .id(deny_id)
                         .debug_selector(|| "mcp.approval.deny".to_owned())
-                        .on_click(cx.listener(|view, _event, _window, cx| {
-                            view.mcp_deny_current(cx);
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.mcp_deny_request(request_id, cx);
                         })),
                 )
                 .child(
                     components::compact_button(approve_label, approve_variant, metrics)
-                        .id("mcp.approval.approve")
+                        .id(approve_id)
                         .debug_selector(|| "mcp.approval.approve".to_owned())
-                        .on_click(cx.listener(|view, _event, _window, cx| {
-                            view.mcp_approve_current(cx);
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.mcp_approve_request(request_id, cx);
                         })),
                 ),
         );
@@ -1486,6 +1579,22 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_pending_approval_count_for_test(&self) -> usize {
         self.mcp.pending_approvals.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_front_approval_id_for_test(&self) -> Option<Uuid> {
+        self.mcp
+            .pending_approvals
+            .front()
+            .map(shellune_mcp::PendingApproval::request_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_front_approval_is_cancelled_for_test(&self) -> bool {
+        self.mcp
+            .pending_approvals
+            .front()
+            .is_some_and(shellune_mcp::PendingApproval::is_cancelled)
     }
 
     #[cfg(test)]

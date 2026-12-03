@@ -61541,6 +61541,34 @@ fn mcp_http_post_blocking(
     })
 }
 
+fn mcp_http_delete_blocking(port: u16, token: &str, session_id: &str) -> std::io::Result<u16> {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+
+    let req = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let status = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(status)
+}
+
 fn spawn_mcp_post(
     port: u16,
     token: Option<String>,
@@ -62454,5 +62482,334 @@ fn mcp_notes_approval_notes_disabled_session_closed_and_stdio_bridge(cx: &mut Te
     assert!(
         !bridge_err.contains(&token),
         "stderr diagnostics must never contain Bearer Token"
+    );
+}
+
+#[gpui::test]
+fn mcp_approval_toctou_expired_front_never_approves_unseen_queued_command(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_mcp_enabled(true, cx));
+    });
+    cx.run_until_parked();
+    let (port, token) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().expect("port"),
+            v.mcp_token_for_test().expect("token"),
+        )
+    });
+
+    let sid_a = mcp_initialize_session(cx, port, &token);
+    let sid_b = mcp_initialize_session(cx, port, &token);
+    let sid_c = mcp_initialize_session(cx, port, &token);
+
+    // 1. Queue request A (benign draft) and wait for its banner to render with id_a bound.
+    let rx_a = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid_a.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":301,"method":"tools/call",
+            "params":{"name":"insert_terminal_text","arguments":{
+                "session_id": session_id.to_string(),
+                "text": "echo benign"
+            }}
+        })
+        .to_string(),
+    );
+    wait_for_mcp_approval(cx, &view, "mcp.approval.approve");
+    let id_a = cx
+        .update(|_window, app| view.read(app).mcp_front_approval_id_for_test())
+        .expect("id_a at front");
+
+    // 2. Queue unseen request B (destructive command) behind A while A is still displayed.
+    let rx_b = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid_b.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":302,"method":"tools/call",
+            "params":{"name":"execute_terminal_command","arguments":{
+                "session_id": session_id.to_string(),
+                "command": "rm -rf /tmp/must-never-auto-approve"
+            }}
+        })
+        .to_string(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test() == 2) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        2
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_id_for_test()),
+        Some(id_a),
+        "A is still the only prompt displayed to the user"
+    );
+
+    // 3. Cancel session A right before the user clicks Approve on A's rendered banner,
+    //    without triggering a repaint first (reproducing the exact TOCTOU window).
+    assert_eq!(
+        mcp_http_delete_blocking(port, &token, &sid_a).expect("delete sid_a"),
+        200
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if cx.update(|_window, app| view.read(app).mcp_front_approval_is_cancelled_for_test()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_is_cancelled_for_test()),
+        "front request A must be cancelled before the stale click lands"
+    );
+    let _ = pump_until_mcp_reply(cx, &rx_a);
+
+    // Clicking the already-rendered Approve button (bound to id_a) must NEVER approve B.
+    click(cx, "mcp.approval.approve");
+    cx.run_until_parked();
+
+    let sent_after_stale_click = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .read(app)
+            .sent()
+            .to_vec()
+    });
+    assert!(
+        sent_after_stale_click.is_empty(),
+        "stale click on expired A must NOT execute unseen queued command B: {sent_after_stale_click:?}"
+    );
+    let id_b = cx
+        .update(|_window, app| view.read(app).mcp_front_approval_id_for_test())
+        .expect("B remains pending and is now shown for review");
+    assert_ne!(id_b, id_a);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        1
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_titles())
+            .iter()
+            .any(|t| t
+                == crate::app::copy::mcp_for(crate::app::copy::Locale::English)
+                    .toast_approval_expired),
+        "stale click surfaces expired-approval toast"
+    );
+
+    // 4. Also verify non-ID `mcp_approve_current_for_test` pops front BEFORE pruning:
+    //    queue C behind B, cancel B via DELETE, then call mcp_approve_current_for_test.
+    let rx_c = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid_c.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":303,"method":"tools/call",
+            "params":{"name":"execute_terminal_command","arguments":{
+                "session_id": session_id.to_string(),
+                "command": "echo c-must-stay-pending"
+            }}
+        })
+        .to_string(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test() == 2) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        mcp_http_delete_blocking(port, &token, &sid_b).expect("delete sid_b"),
+        200
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if cx.update(|_window, app| view.read(app).mcp_front_approval_is_cancelled_for_test()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_approve_current_for_test(cx));
+    });
+    cx.run_until_parked();
+    let _ = pump_until_mcp_reply(cx, &rx_b);
+
+    let sent_after_current_call = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .read(app)
+            .sent()
+            .to_vec()
+    });
+    assert!(
+        sent_after_current_call.is_empty(),
+        "mcp_approve_current must never shift onto unseen queued request C"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        1,
+        "C must still be waiting for explicit user review"
+    );
+
+    // Stale deny targeting already-expired id_a must also leave live C untouched.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_deny_request(id_a, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        1,
+        "stale deny for id_a must never reject unseen request C"
+    );
+
+    // Explicitly reject C now that C is rendered in the banner.
+    wait_for_mcp_approval(cx, &view, "mcp.approval.deny");
+    click(cx, "mcp.approval.deny");
+    let c_reply = pump_until_mcp_reply(cx, &rx_c).expect("C rejected");
+    let c_json: serde_json::Value = serde_json::from_str(&c_reply.body).expect("json");
+    assert_eq!(
+        c_json["result"]["structuredContent"]["error"]["code"].as_str(),
+        Some("approval_denied")
+    );
+}
+
+#[gpui::test]
+fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure(
+    cx: &mut TestAppContext,
+) {
+    // 1. Enabling MCP from Feature Modules (Item::Modules) when the fixed port is in use
+    //    must surface an inline error on Feature Modules AND emit a Danger toast (R1, R7).
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy loopback port");
+    let occupied_port = occupied.local_addr().expect("addr").port();
+    let dir_port = TempDir::new("mcp-modules-port-in-use");
+    shellune_storage::McpSettingsStore::at(dir_port.path())
+        .save(&shellune_storage::McpSettings::new(false, occupied_port))
+        .expect("seed fixed port");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view_port, cx_port) = sync_window(cx, &dir_port, &secrets, Destination::Settings);
+
+    click(cx_port, "settings.category.workspace");
+    click(cx_port, "settings.item.modules");
+    click(cx_port, "settings.module.mcp");
+    cx_port.run_until_parked();
+
+    assert!(
+        !cx_port.update(|_window, app| view_port.read(app).mcp_running()),
+        "port-in-use must not report running"
+    );
+    assert!(
+        cx_port.debug_bounds("settings.module.mcp.error").is_some(),
+        "Feature Modules page must render MCP error inline"
+    );
+    assert!(
+        cx_port
+            .update(|_window, app| view_port.read(app).toast_entries())
+            .iter()
+            .any(|(tone, _)| *tone == crate::app::theme::Tone::Danger),
+        "port-in-use from Feature Modules must emit a Danger toast"
+    );
+    drop(view_port);
+    drop(occupied);
+
+    // 2. Corrupt mcp.json on startup & toggle from Feature Modules reports error visibly
+    //    and leaves the corrupt file on disk untouched.
+    let dir_corrupt = TempDir::new("mcp-corrupt-modules");
+    let corrupt_path = shellune_storage::McpSettingsStore::at(dir_corrupt.path()).path();
+    std::fs::write(&corrupt_path, b"{not-valid-json").expect("write corrupt mcp.json");
+    let (view_corrupt, cx_corrupt) = sync_window(cx, &dir_corrupt, &secrets, Destination::Settings);
+
+    cx_corrupt.update(|_window, app| {
+        let v = view_corrupt.read(app);
+        assert!(!v.mcp_enabled());
+        assert!(!v.mcp_running());
+        assert!(
+            v.toast_entries()
+                .iter()
+                .any(|(tone, _)| *tone == crate::app::theme::Tone::Danger),
+            "corrupt mcp.json on startup must surface a Danger toast"
+        );
+    });
+    click(cx_corrupt, "settings.category.workspace");
+    click(cx_corrupt, "settings.item.modules");
+    assert!(
+        cx_corrupt
+            .debug_bounds("settings.module.mcp.error")
+            .is_some(),
+        "corrupt mcp.json error is visible on Feature Modules"
+    );
+    click(cx_corrupt, "settings.module.mcp");
+    cx_corrupt.run_until_parked();
+    assert!(!cx_corrupt.update(|_window, app| view_corrupt.read(app).mcp_running()));
+    assert_eq!(
+        std::fs::read(&corrupt_path).expect("still present"),
+        b"{not-valid-json",
+        "corrupt mcp.json on disk must never be overwritten"
+    );
+    drop(view_corrupt);
+
+    // 3. Disabling a running MCP server MUST stop the live 127.0.0.1 listener immediately
+    //    even if persisting mcp.json fails (R1).
+    let dir_save_fail = TempDir::new("mcp-disable-save-fail");
+    let (view_live, cx_live) = sync_window(cx, &dir_save_fail, &secrets, Destination::Settings);
+    cx_live.update(|_window, app| {
+        view_live.update(app, |view, cx| view.set_mcp_enabled(true, cx));
+    });
+    cx_live.run_until_parked();
+    let live_port = cx_live.update(|_window, app| {
+        let v = view_live.read(app);
+        assert!(v.mcp_running());
+        v.mcp_bound_port_for_test().expect("bound port")
+    });
+
+    // Replace mcp.json with a directory so atomic rename onto mcp.json fails on save.
+    let mcp_path = shellune_storage::McpSettingsStore::at(dir_save_fail.path()).path();
+    std::fs::remove_file(&mcp_path).expect("remove mcp.json");
+    std::fs::create_dir(&mcp_path).expect("replace mcp.json with directory");
+
+    cx_live.update(|_window, app| {
+        view_live.update(app, |view, cx| view.set_mcp_enabled(false, cx));
+    });
+    cx_live.run_until_parked();
+
+    cx_live.update(|_window, app| {
+        let v = view_live.read(app);
+        assert!(
+            !v.mcp_running(),
+            "disabling MCP must ALWAYS stop the live server even if saving mcp.json fails"
+        );
+        assert!(!v.mcp_enabled());
+        assert!(
+            v.mcp_status_error_for_test().is_some(),
+            "save failure must be recorded as status_error"
+        );
+        assert!(
+            v.toast_entries()
+                .iter()
+                .any(|(tone, _)| *tone == crate::app::theme::Tone::Danger),
+            "save failure on disable must emit a Danger toast"
+        );
+    });
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", live_port)).is_err(),
+        "loopback port must be closed even when mcp.json persistence failed"
     );
 }
