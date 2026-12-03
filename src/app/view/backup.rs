@@ -2278,6 +2278,16 @@ impl ShelluneView {
                         self.change_text(plan.snippets()),
                     ))
                     .child(self.backup_count_row(
+                        "notes",
+                        strings.preview_notes,
+                        self.change_text(plan.notes()),
+                    ))
+                    .child(self.backup_count_row(
+                        "ai-providers",
+                        strings.preview_ai_providers,
+                        self.change_text(plan.ai_providers()),
+                    ))
+                    .child(self.backup_count_row(
                         "known-hosts",
                         strings.preview_known_hosts,
                         self.change_text(plan.known_hosts()),

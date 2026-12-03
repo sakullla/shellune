@@ -261,6 +261,10 @@ pub(crate) struct SecurityPage {
     pending_host_secrets: BTreeMap<HostId, PendingHostSecret>,
     /// AI provider API keys waiting to be sealed into or tombstoned in the vault (R5).
     pending_ai_secrets: BTreeMap<AiProviderId, PendingAiSecret>,
+    /// The AI provider form whose save waits for its API key change to reach the vault (R5).
+    ai_form_save: Option<AiProviderFormSave>,
+    /// The AI API key vault job running now, when the running job is one.
+    ai_job: Option<AiSecretsJob>,
     /// The host form whose save waits for its password to be in the vault
     /// (R1): its record is written only once the vault holds the password.
     host_form_save: Option<HostFormSave>,
@@ -307,6 +311,22 @@ enum PendingAiSecret {
     Set(SecretString),
     /// Remove (tombstone) the provider's API key from the vault.
     Remove,
+}
+
+/// An AI provider form save waiting for its API key change to seal into the Vault (R5).
+pub(crate) struct AiProviderFormSave {
+    /// Provider identifier whose API key is being set or removed.
+    pub(crate) id: AiProviderId,
+    /// Pre-validated next `AiProviderBook` to commit once the Vault write succeeds.
+    pub(crate) next_book: shellune_core::AiProviderBook,
+}
+
+/// What one in-flight AI API key vault job carries.
+struct AiSecretsJob {
+    /// API key changes currently being sealed/tombstoned in `vault.json`.
+    changes: BTreeMap<AiProviderId, PendingAiSecret>,
+    /// Pending `ai_providers.json` commit waiting on this Vault write, if any.
+    form: Option<AiProviderFormSave>,
 }
 
 /// The change a host or connection form saves.
@@ -793,6 +813,8 @@ impl SecurityPage {
             held_open: None,
             pending_host_secrets: BTreeMap::new(),
             pending_ai_secrets: BTreeMap::new(),
+            ai_form_save: None,
+            ai_job: None,
             host_form_save: None,
             host_job: None,
             legacy_forget: BTreeSet::new(),
@@ -4677,6 +4699,11 @@ impl ShelluneView {
             self.security_job_idle(cx);
             return;
         }
+        if let Some(job) = self.security.ai_job.take() {
+            self.ai_secrets_finished(job, result, cx);
+            self.security_job_idle(cx);
+            return;
+        }
         let strings = self.security_strings();
         match result {
             SecurityResult::Applied {
@@ -5118,9 +5145,10 @@ impl ShelluneView {
                 self.security.open_problem = Some(reason);
             }
         }
-        // Host passwords queued while the vault was being opened are written
-        // now that it is.
+        // Host passwords and AI keys queued while the vault was being opened
+        // are written now that it is.
         self.host_secrets_flush(cx);
+        self.ai_secrets_flush(cx);
         cx.notify();
     }
 
@@ -5196,6 +5224,9 @@ impl ShelluneView {
                 }
                 SecurityPending::HostSecrets => {
                     self.host_form_save_failed(reason);
+                }
+                SecurityPending::AiSecrets => {
+                    self.ai_provider_form_save_failed(reason);
                 }
                 _ => {}
             }
@@ -6879,6 +6910,8 @@ impl ShelluneView {
                 let reason = self.security_strings().lock_busy.to_owned();
                 if step == SecurityPending::HostSecrets {
                     self.host_form_save_failed(&reason);
+                } else if step == SecurityPending::AiSecrets {
+                    self.ai_provider_form_save_failed(&reason);
                 }
             }
             return waiting;
@@ -7108,7 +7141,9 @@ impl ShelluneView {
 
     /// Reads one AI provider's encrypted API key from the Vault (R5).
     ///
-    /// Never returns any key while the Vault is locked or still opening.
+    /// Checks queued changes AND in-flight Vault jobs before `self.security.content`
+    /// so prompts sent while a Vault write is running never race with stale state,
+    /// and never exposes any key while the Vault is locked.
     pub(crate) fn ai_api_key(
         &self,
         provider_id: AiProviderId,
@@ -7116,7 +7151,17 @@ impl ShelluneView {
         if self.security.lock.locked {
             return Err(crate::app::ai::AiVaultKeyError::Locked);
         }
-        if let Some(pending) = self.security.pending_ai_secrets.get(&provider_id) {
+        let waiting = self
+            .security
+            .pending_ai_secrets
+            .get(&provider_id)
+            .or_else(|| {
+                self.security
+                    .ai_job
+                    .as_ref()
+                    .and_then(|job| job.changes.get(&provider_id))
+            });
+        if let Some(pending) = waiting {
             return Ok(match pending {
                 PendingAiSecret::Set(secret) => Some(secret.clone()),
                 PendingAiSecret::Remove => None,
@@ -7139,7 +7184,38 @@ impl ShelluneView {
         Ok(None)
     }
 
-    /// Queues an AI provider API key set or removal for the encrypted Vault (R5).
+    /// Whether an AI provider form save is waiting for unlock or sealing in the Vault.
+    pub(crate) fn ai_provider_vault_save_in_flight(&self) -> bool {
+        self.security.ai_form_save.is_some()
+            || self
+                .security
+                .ai_job
+                .as_ref()
+                .is_some_and(|job| job.form.is_some())
+    }
+
+    /// Seals an AI provider's API key change into the encrypted Vault first, and
+    /// commits `ai_providers.json` only after the Vault write succeeds (R5).
+    pub(crate) fn begin_ai_provider_vault_save(
+        &mut self,
+        form: AiProviderFormSave,
+        secret: Option<SecretString>,
+        cx: &mut Context<Self>,
+    ) {
+        let change = match secret {
+            Some(secret) => PendingAiSecret::Set(secret),
+            None => PendingAiSecret::Remove,
+        };
+        self.security.pending_ai_secrets.insert(form.id, change);
+        self.security.ai_form_save = Some(form);
+        if self.security_wait_for_vault(SecurityPending::AiSecrets, cx) {
+            return;
+        }
+        self.ai_secrets_flush(cx);
+        cx.notify();
+    }
+
+    /// Queues a standalone AI provider API key removal (e.g. provider deletion) for the Vault.
     pub(crate) fn ai_secret_queue(
         &mut self,
         provider_id: AiProviderId,
@@ -7157,24 +7233,46 @@ impl ShelluneView {
         self.ai_secrets_flush(cx);
     }
 
+    /// Ends a pending AI provider form save that could not reach the Vault:
+    /// keeps the editor open with the error and never writes `ai_providers.json`.
+    pub(crate) fn ai_provider_form_save_failed(&mut self, reason: &str) {
+        if let Some(form) = self.security.ai_form_save.take() {
+            self.security.pending_ai_secrets.remove(&form.id);
+        }
+        self.ai_provider_form_save_message(reason);
+    }
+
+    fn ai_provider_form_save_message(&mut self, reason: &str) {
+        let locale = self.workspace.locale();
+        let message = copy::fill(copy::ai_for(locale).save_failed, &[("reason", reason)]);
+        if let Some(editor) = self.ai_provider_editor.as_mut() {
+            editor.problem = Some(message);
+        }
+    }
+
     /// Flushes queued AI provider API key changes into `vault.json` (v4).
     pub(crate) fn ai_secrets_flush(&mut self, cx: &mut Context<Self>) {
-        if self.security.busy() || self.security.lock.locked {
+        if self.security.ai_job.is_some() || self.security.busy() || self.security.lock.locked {
             return;
         }
-        if self.security.pending_ai_secrets.is_empty() {
+        if self.security.pending_ai_secrets.is_empty() && self.security.ai_form_save.is_none() {
             return;
         }
+        let form = self.security.ai_form_save.take();
         let mut changes = std::mem::take(&mut self.security.pending_ai_secrets);
         if !VaultStore::at(self.store.root()).exists() {
             changes.retain(|_, change| matches!(change, PendingAiSecret::Set(_)));
             if changes.is_empty() {
+                if let Some(form) = form {
+                    let _ = self.finish_ai_provider_form_save(form, cx);
+                }
                 return;
             }
         }
         let device = self.security.device.clone();
+        let writes = changes.clone();
         let edit: SecurityEdit = Box::new(move |content, _hosts, _connections| {
-            for (id, change) in changes {
+            for (id, change) in writes {
                 match change {
                     PendingAiSecret::Set(secret) => {
                         content.set_ai_secret(id, secret, &device);
@@ -7189,7 +7287,43 @@ impl ShelluneView {
                 records: Vec::new(),
             })
         });
+        self.security.ai_job = Some(AiSecretsJob { changes, form });
         self.security_run_quietly(edit, cx);
+    }
+
+    /// Handles completion of an `AiSecretsJob` without disturbing `self.security.dialog`.
+    fn ai_secrets_finished(
+        &mut self,
+        job: AiSecretsJob,
+        result: SecurityResult,
+        cx: &mut Context<Self>,
+    ) {
+        self.security.job_book = None;
+        let had_form = job.form.is_some();
+        match result {
+            SecurityResult::Applied {
+                content, previous, ..
+            } => {
+                if !self.security.lock.locked {
+                    self.security.content = Some(content);
+                }
+                if let Some(form) = job.form
+                    && let Err(reason) = self.finish_ai_provider_form_save(form, cx)
+                {
+                    self.security_rollback(*previous, cx);
+                    self.ai_provider_form_save_message(&reason);
+                }
+            }
+            SecurityResult::Refused(reason) | SecurityResult::Failed(reason) => {
+                if had_form {
+                    self.ai_provider_form_save_message(&reason);
+                } else {
+                    let msg = format!("{}: {reason}", self.security_strings().vault_failed);
+                    self.toast(Tone::Danger, msg, None, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Starts the one job that writes every waiting host password change, when
@@ -7364,6 +7498,7 @@ impl ShelluneView {
         self.security.import_writing = writing;
         if !writing {
             self.host_secrets_flush(cx);
+            self.ai_secrets_flush(cx);
         }
     }
 

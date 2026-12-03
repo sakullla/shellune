@@ -509,6 +509,8 @@ fn document_name(label: &str, strings: &SyncStrings) -> &'static str {
         "host groups" => strings.doc_groups,
         "forwarding rules" => strings.doc_forwards,
         "saved commands" => strings.doc_snippets,
+        "runbook notes" => strings.doc_notes,
+        "AI providers" => strings.doc_ai_providers,
         "trusted server identities" => strings.doc_trust,
         _ => strings.doc_preferences,
     }
@@ -953,6 +955,7 @@ impl ShelluneView {
         // The vault jobs that waited for this sync go now, onto what it left:
         // after the re-read of a vault it applied, which they wait for.
         self.host_secrets_flush(cx);
+        self.ai_secrets_flush(cx);
         self.start_next_in_sync_slot(cx);
         cx.notify();
     }
@@ -1124,10 +1127,12 @@ impl ShelluneView {
 
     /// Whether saves the window already showed are held back and not yet on disk.
     pub(super) fn held_writes_pending(&self) -> bool {
-        self.sync
-            .gate
-            .as_ref()
-            .is_some_and(|gate| gate.touched.any() || self.snippets.has_held_writes())
+        self.sync.gate.as_ref().is_some_and(|gate| {
+            gate.touched.any()
+                || self.snippets.has_held_writes()
+                || self.notes.has_held_writes()
+                || self.ai_providers.has_held_writes()
+        })
     }
 
     /// Keeps a close or quit back while saves are held: it happens once the writer is
@@ -3081,6 +3086,26 @@ impl ShelluneView {
     #[must_use]
     pub fn data_writes_held_for_test(&self) -> bool {
         self.data_writes_held()
+    }
+
+    /// Whether any held writes (including Runbook notes and AI providers) are pending.
+    #[cfg(test)]
+    #[must_use]
+    pub fn held_writes_pending_for_test(&self) -> bool {
+        self.held_writes_pending()
+    }
+
+    /// Holds data writes directly so tests can verify held-write accounting.
+    #[cfg(test)]
+    pub fn hold_data_writes_for_test(&mut self) {
+        self.hold_data_writes();
+    }
+
+    /// Localized label `document_name` assigns to a rebase/sync document kind.
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_document_name_for_test(&self, raw: &str) -> &'static str {
+        document_name(raw, copy::sync_for(self.workspace.locale()))
     }
 
     /// Whether a close or quit waits for held saves to be written.

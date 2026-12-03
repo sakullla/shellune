@@ -116,6 +116,12 @@ impl NoteLibrary {
         self.hold = true;
     }
 
+    /// Whether a change is being held back and is not on disk yet.
+    #[must_use]
+    pub fn has_held_writes(&self) -> bool {
+        self.hold && self.held
+    }
+
     /// Releases held writes and reports whether notes changed meanwhile.
     pub fn release_writes(&mut self) -> bool {
         self.hold = false;

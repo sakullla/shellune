@@ -180,6 +180,13 @@ impl TextArea {
         }
     }
 
+    /// Returns the placeholder text shown while empty.
+    #[cfg(test)]
+    #[must_use]
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     /// Marks the area as invalid so its border and focus halo use the danger swatch.
     #[allow(dead_code)]
     pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {

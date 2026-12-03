@@ -5879,6 +5879,10 @@ backup_strings! {
     preview_forwards: "Port forwards", "端口转发";
     /// Count row: saved commands
     preview_snippets: "Saved commands", "常用命令";
+    /// Count row: runbook notes
+    preview_notes: "Runbook notes", "运维笔记";
+    /// Count row: AI providers
+    preview_ai_providers: "AI providers", "AI 提供商";
     /// Count row: trusted keys
     preview_known_hosts: "Trusted server keys", "已信任的服务器指纹";
     /// Count row: preferences
@@ -6289,6 +6293,10 @@ sync_strings! {
     doc_forwards: "port forwards", "端口转发";
     /// Data document: saved commands
     doc_snippets: "saved commands", "常用命令";
+    /// Data document: runbook notes
+    doc_notes: "runbook notes", "运维笔记";
+    /// Data document: AI providers
+    doc_ai_providers: "AI providers", "AI 提供商";
     /// Data document: trusted keys
     doc_trust: "trusted keys", "已信任指纹";
     /// Data document: preferences

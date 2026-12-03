@@ -25,7 +25,7 @@ use shellune_storage::{AiHistoryMessage, AiMessageRole};
 use super::ShelluneView;
 use super::notes::{AI_MODAL_WIDTH, SIDE_PANEL_WIDTH};
 use super::shell::{ModalBehaviour, ModalContent, Tool};
-use crate::app::ai::{AiProviderEditor, AiStreamState, AiVaultKeyError};
+use crate::app::ai::{AiProviderEditor, AiProviderSaveError, AiStreamState, AiVaultKeyError};
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
@@ -43,6 +43,9 @@ const AI_MODAL_CHAT_MAX_HEIGHT: f32 = 300.0;
 
 /// Maximum height of a suggested command code block preview, before zoom.
 const AI_CODE_MAX_HEIGHT: f32 = 140.0;
+
+/// Maximum height of the append-to-note target picker before scrolling, before zoom.
+const AI_APPEND_PICKER_MAX_HEIGHT: f32 = 140.0;
 
 /// Maximum number of prior turns sent as conversation history to the model.
 const MAX_HISTORY_TURNS_SENT: usize = 20;
@@ -169,6 +172,11 @@ impl ShelluneView {
         }
         self.ensure_ai_prompt_field(cx);
         if self.shows_terminal(self.workspace.destination()) && self.active.is_some() {
+            if let Some(session_id) = self.active
+                && self.files.is_open(session_id)
+            {
+                self.toggle_files(session_id, cx);
+            }
             if self.tool == Some(Tool::Notes) || self.tool == Some(Tool::Ai) {
                 self.tool = None;
             }
@@ -382,6 +390,9 @@ impl ShelluneView {
     pub fn ai_send_prompt(&mut self, cx: &mut Context<Self>) {
         if !self.ai_enabled || self.ai_panel.is_streaming() {
             return;
+        }
+        if !self.notes_enabled {
+            self.ai_panel.strip_note_chips();
         }
         let prompt_text = self
             .ai_panel
@@ -1449,16 +1460,25 @@ impl ShelluneView {
                                 .child(strings.no_notes_to_append),
                         );
                     } else {
-                        for (n_idx, note) in self.notes.notes().iter().take(6).enumerate() {
+                        let mut targets = div()
+                            .id(("ai.append.scroll", idx))
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w_0()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .max_h(metrics.scale(AI_APPEND_PICKER_MAX_HEIGHT))
+                            .overflow_y_scroll();
+                        for (n_idx, note) in self.notes.notes().iter().enumerate() {
                             let target_id = note.id();
                             let addition = content.clone();
-                            picker = picker.child(
+                            targets = targets.child(
                                 components::compact_button(
                                     note.title().to_owned(),
                                     Variant::Ghost,
                                     metrics,
                                 )
-                                .id(("ai.append.target", idx * 100 + n_idx))
+                                .id(("ai.append.target", idx * 1000 + n_idx))
                                 .debug_selector(move || format!("ai.append.target.{n_idx}"))
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -1468,6 +1488,7 @@ impl ShelluneView {
                                 )),
                             );
                         }
+                        picker = picker.child(targets);
                     }
                     card = card.child(picker);
                 }
@@ -1560,8 +1581,11 @@ impl ShelluneView {
     }
 
     /// Validates and saves the active AI provider form, storing any API key in
-    /// the encrypted `VaultStore` (R5).
+    /// the encrypted `VaultStore` first before committing `ai_providers.json` (R5).
     pub fn save_ai_provider_editor(&mut self, cx: &mut Context<Self>) {
+        if self.ai_provider_vault_save_in_flight() {
+            return;
+        }
         let Some(editor) = self.ai_provider_editor.as_ref() else {
             return;
         };
@@ -1593,9 +1617,11 @@ impl ShelluneView {
             existing_has_key
         };
 
-        let result = match id {
-            Some(existing) => self
-                .ai_providers
+        // Validate against a clone first so `ai_providers.json` is never written
+        // ahead of the encrypted Vault update (R5).
+        let mut next = self.ai_providers.book().clone();
+        let validated = match id {
+            Some(existing) => next
                 .update(
                     existing,
                     name,
@@ -1606,7 +1632,7 @@ impl ShelluneView {
                     has_api_key,
                 )
                 .map(|()| existing),
-            None => self.ai_providers.create(
+            None => next.create(
                 name,
                 protocol,
                 base_url,
@@ -1616,13 +1642,57 @@ impl ShelluneView {
             ),
         };
 
-        match result {
-            Ok(saved_id) => {
-                if !raw_key.is_empty() {
-                    self.ai_secret_queue(saved_id, Some(SecretString::new(raw_key)), cx);
-                } else if clear_key {
-                    self.ai_secret_queue(saved_id, None, cx);
+        let saved_id = match validated {
+            Ok(saved_id) => saved_id,
+            Err(problem) => {
+                if let Some(editor) = self.ai_provider_editor.as_mut() {
+                    editor.problem = Some(AiProviderSaveError::Problem(problem).text(locale));
                 }
+                cx.notify();
+                return;
+            }
+        };
+
+        if !self.ai_providers.can_write() {
+            if let Err(error) = self.ai_providers.commit_book(next)
+                && let Some(editor) = self.ai_provider_editor.as_mut()
+            {
+                editor.problem = Some(error.text(locale));
+            }
+            cx.notify();
+            return;
+        }
+
+        let form = super::security::AiProviderFormSave {
+            id: saved_id,
+            next_book: next,
+        };
+        if !raw_key.is_empty() {
+            if let Some(editor) = self.ai_provider_editor.as_mut() {
+                editor.problem = None;
+            }
+            self.begin_ai_provider_vault_save(form, Some(SecretString::new(raw_key)), cx);
+        } else if clear_key {
+            if let Some(editor) = self.ai_provider_editor.as_mut() {
+                editor.problem = None;
+            }
+            self.begin_ai_provider_vault_save(form, None, cx);
+        } else {
+            let _ = self.finish_ai_provider_form_save(form, cx);
+        }
+        cx.notify();
+    }
+
+    /// Commits `ai_providers.json` after any required Vault API key write has
+    /// completed (or immediately when the edit carries no Vault key change).
+    pub(super) fn finish_ai_provider_form_save(
+        &mut self,
+        form: super::security::AiProviderFormSave,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let locale = self.workspace.locale();
+        match self.ai_providers.commit_book(form.next_book) {
+            Ok(()) => {
                 self.note_data_changed(cx);
                 self.ai_provider_editor = None;
                 self.toast(
@@ -1631,14 +1701,16 @@ impl ShelluneView {
                     None,
                     cx,
                 );
+                Ok(())
             }
             Err(error) => {
+                let message = error.text(locale);
                 if let Some(editor) = self.ai_provider_editor.as_mut() {
-                    editor.problem = Some(error.text(locale));
+                    editor.problem = Some(message.clone());
                 }
+                Err(message)
             }
         }
-        cx.notify();
     }
 
     /// Sets the default AI provider in Settings (R5).
@@ -2188,5 +2260,20 @@ impl ShelluneView {
             editor.problem = None;
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_editor_problem_for_test(&self) -> Option<String> {
+        self.ai_provider_editor
+            .as_ref()
+            .and_then(|editor| editor.problem.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_prompt_placeholder_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.ai_panel
+            .prompt
+            .as_ref()
+            .map(|area| area.read(cx).placeholder().to_owned())
     }
 }

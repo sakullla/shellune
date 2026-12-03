@@ -3621,6 +3621,7 @@ impl ShelluneView {
             if self.session_side_panel == Some(SessionSidePanel::Notes) {
                 self.session_side_panel = None;
             }
+            self.ai_panel.strip_note_chips();
         }
         if !self.ai_enabled {
             let _ = self.ai_panel.cancel_active();
@@ -5861,6 +5862,43 @@ impl ShelluneView {
         ];
         for (field, label) in labels {
             field.update(cx, |field, cx| field.set_placeholder(label, cx));
+        }
+        let notes_strings = copy::notes_for(self.workspace.locale());
+        if let Some(search) = self.notes_panel.search.as_ref() {
+            search.update(cx, |field, cx| {
+                field.set_placeholder(notes_strings.search_placeholder, cx);
+            });
+        }
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            editor.title.update(cx, |field, cx| {
+                field.set_placeholder(notes_strings.field_title_placeholder, cx);
+            });
+            editor.tags.update(cx, |field, cx| {
+                field.set_placeholder(notes_strings.field_tags_placeholder, cx);
+            });
+            editor.body.update(cx, |area, cx| {
+                area.set_placeholder(notes_strings.field_body_placeholder, cx);
+            });
+        }
+        let ai_strings = copy::ai_for(self.workspace.locale());
+        if let Some(prompt) = self.ai_panel.prompt.as_ref() {
+            prompt.update(cx, |area, cx| {
+                area.set_placeholder(ai_strings.prompt_placeholder, cx);
+            });
+        }
+        if let Some(editor) = self.ai_provider_editor.as_ref() {
+            editor.name.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.field_name_placeholder, cx);
+            });
+            editor.base_url.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.field_base_url_placeholder, cx);
+            });
+            editor.model.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.field_model_placeholder, cx);
+            });
+            editor.api_key.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.field_api_key_placeholder, cx);
+            });
         }
         // The import panel's two fields live only while it is open (T9: a language
         // switch with the panel open left both in the old language).
@@ -23493,6 +23531,12 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn files_docked_for_test(&self) -> bool {
         self.files_docked()
+    }
+
+    /// Whether the SFTP file browser is open for `id`, for a test.
+    #[cfg(test)]
+    pub fn files_open_for_test(&self, id: SessionId) -> bool {
+        self.files.is_open(id)
     }
 
     /// What the transfer strip says about the folders a batch left out, for a test.

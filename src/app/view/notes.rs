@@ -34,6 +34,9 @@ const NOTE_DETAIL_MAX_HEIGHT: f32 = 280.0;
 /// Maximum height of a rendered code block preview before scrolling, before zoom.
 const CODE_BLOCK_MAX_HEIGHT: f32 = 160.0;
 
+/// Maximum height of scrollable host/group scope pickers before scrolling, before zoom.
+const NOTE_PICKER_MAX_HEIGHT: f32 = 112.0;
+
 /// Width of the docked session side panel for notes / AI, before zoom.
 pub(super) const SIDE_PANEL_WIDTH: f32 = 360.0;
 
@@ -67,7 +70,7 @@ impl ShelluneView {
             if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
                 self.session_side_panel = None;
             }
-            self.ai_panel.append_note_for = None;
+            self.ai_panel.strip_note_chips();
         }
         let _ = self.persist_preferences();
         cx.notify();
@@ -117,6 +120,11 @@ impl ShelluneView {
             self.session_side_panel = None;
             self.notes_panel.reset_transient();
         } else {
+            if let Some(session_id) = self.active
+                && self.files.is_open(session_id)
+            {
+                self.toggle_files(session_id, cx);
+            }
             self.ensure_notes_search_field(cx);
             self.notes_panel.scope_filter = NotesFilter::Session;
             self.notes_panel.reset_transient();
@@ -495,10 +503,15 @@ impl ShelluneView {
         cx.notify();
     }
 
+    fn all_group_paths(&self) -> Vec<GroupPath> {
+        crate::app::hosts::drawn_paths(&self.book, &self.groups)
+    }
+
     fn note_is_dangling(&self, note: &Note) -> bool {
+        let groups = self.all_group_paths();
         note.is_dangling(
             |host_id| self.book.connection(host_id).is_some(),
-            |group_path| self.groups.contains(group_path),
+            |group_path| groups.contains(group_path),
         )
     }
 
@@ -514,7 +527,7 @@ impl ShelluneView {
                 None => (strings.dangling_host.to_owned(), Tone::Warning),
             },
             NoteScope::Group { group_path } => {
-                if self.groups.contains(group_path) {
+                if self.all_group_paths().contains(group_path) {
                     (
                         format!("{}: {}", strings.scope_group, group_path.to_canonical()),
                         Tone::Accent,
@@ -890,9 +903,9 @@ impl ShelluneView {
                 })),
             );
         }
-        // Offer group scope filters for groups that currently exist.
-        for (g_idx, group) in self.groups.paths().iter().take(4).enumerate() {
-            let group_path = group.clone();
+        // Offer group scope filters for all existing explicit and host-derived groups.
+        for (g_idx, group) in self.all_group_paths().into_iter().enumerate() {
+            let group_path = group;
             let active = self.notes_panel.scope_filter == NotesFilter::Group(group_path.clone());
             filters = filters.child(
                 components::compact_button(
@@ -905,6 +918,7 @@ impl ShelluneView {
                     metrics,
                 )
                 .id(("notes.filter.group", g_idx))
+                .debug_selector(move || format!("notes.filter.group.{g_idx}"))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.notes_panel.scope_filter = NotesFilter::Group(group_path.clone());
                     this.ensure_selected_note();
@@ -912,7 +926,15 @@ impl ShelluneView {
                 })),
             );
         }
-        root = root.child(filters);
+        root = root.child(
+            div()
+                .id("notes.filter.scroll")
+                .w_full()
+                .min_w_0()
+                .max_h(metrics.scale(NOTE_PICKER_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .child(filters),
+        );
 
         // Tag filter row (when tags exist).
         let tags = self.all_note_tags();
@@ -1048,11 +1070,11 @@ impl ShelluneView {
         }
         root = root.child(list);
 
-        // Selected note detail / reader pane.
+        // Selected note detail / reader pane (resolved strictly against visible notes).
         let active_note = self
             .notes_panel
             .selected
-            .and_then(|id| self.notes.get(id))
+            .and_then(|id| visible.iter().copied().find(|note| note.id() == id))
             .or_else(|| visible.first().copied());
         if let Some(note) = active_note {
             root = root.child(self.note_detail_view(note, in_side_panel, cx));
@@ -1215,25 +1237,26 @@ impl ShelluneView {
                             this.rebind_note_scope(id, NoteScope::Global, cx);
                         })),
                 );
-            // Offer quick rebind to existing saved hosts & groups.
-            for (h_idx, record) in self.book.connections().iter().take(4).enumerate() {
+            // Offer quick rebind to all saved SSH/desktop/serial records and all groups.
+            for (h_idx, record) in self.book.records().into_iter().enumerate() {
                 let host_id = record.id();
                 let label = copy::fill(strings.rebind_current_host, &[("name", record.name())]);
                 actions = actions.child(
                     components::compact_button(label, Variant::Ghost, metrics)
                         .id(("notes.rebind.host", h_idx))
+                        .debug_selector(move || format!("notes.rebind.host.{h_idx}"))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.rebind_note_scope(id, NoteScope::Host { host_id }, cx);
                         })),
                 );
             }
-            for (g_idx, group) in self.groups.paths().iter().take(4).enumerate() {
-                let group_path = group.clone();
+            for (g_idx, group_path) in self.all_group_paths().into_iter().enumerate() {
                 let canonical = group_path.to_canonical();
                 let label = copy::fill(strings.rebind_group, &[("path", canonical.as_str())]);
                 actions = actions.child(
                     components::compact_button(label, Variant::Ghost, metrics)
                         .id(("notes.rebind.group", g_idx))
+                        .debug_selector(move || format!("notes.rebind.group.{g_idx}"))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.rebind_note_scope(
                                 id,
@@ -1245,7 +1268,15 @@ impl ShelluneView {
                         })),
                 );
             }
-            rebind_box = rebind_box.child(actions);
+            rebind_box = rebind_box.child(
+                div()
+                    .id("notes.rebind.scroll")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(metrics.scale(NOTE_PICKER_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .child(actions),
+            );
             detail = detail.child(rebind_box);
         }
 
@@ -1411,7 +1442,7 @@ impl ShelluneView {
                 })),
             );
 
-        for (idx, record) in self.book.connections().iter().take(6).enumerate() {
+        for (idx, record) in self.book.records().into_iter().enumerate() {
             let host_id = record.id();
             let selected = editor.scope.host_id() == Some(host_id);
             scope_row = scope_row.child(
@@ -1435,8 +1466,7 @@ impl ShelluneView {
             );
         }
 
-        for (idx, group) in self.groups.paths().iter().take(6).enumerate() {
-            let group_path = group.clone();
+        for (idx, group_path) in self.all_group_paths().into_iter().enumerate() {
             let selected = editor.scope.group_path() == Some(&group_path);
             scope_row = scope_row.child(
                 components::compact_button(
@@ -1461,6 +1491,14 @@ impl ShelluneView {
             );
         }
 
+        let scope_picker = div()
+            .id("notes.editor.scope.scroll")
+            .w_full()
+            .min_w_0()
+            .max_h(metrics.scale(NOTE_PICKER_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .child(scope_row);
+
         div()
             .flex()
             .flex_col()
@@ -1483,7 +1521,7 @@ impl ShelluneView {
             )
             .child(components::field_row(strings.field_title, metrics).child(editor.title.clone()))
             .child(components::field_row(strings.field_tags, metrics).child(editor.tags.clone()))
-            .child(components::field_row(strings.field_scope, metrics).child(scope_row))
+            .child(components::field_row(strings.field_scope, metrics).child(scope_picker))
             .child(components::field_row(strings.field_body, metrics).child(editor.body.clone()))
             .when_some(editor.problem.as_ref(), |col, problem| {
                 col.child(
@@ -1549,5 +1587,25 @@ impl ShelluneView {
     pub(crate) fn notes_select_for_test(&mut self, id: NoteId, cx: &mut Context<Self>) {
         self.notes_panel.selected = Some(id);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_is_dangling_for_test(&self, id: NoteId) -> bool {
+        self.notes
+            .get(id)
+            .is_some_and(|note| self.note_is_dangling(note))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notes_search_placeholder_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.notes_panel
+            .search
+            .as_ref()
+            .map(|field| field.read(cx).placeholder().to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_notes_editor_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_new_note_tool(cx);
     }
 }

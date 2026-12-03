@@ -60723,7 +60723,23 @@ fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppC
     });
     cx.run_until_parked();
     click(cx, "settings.ai.editor.save");
-    cx.run_until_parked();
+    let vault_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < vault_deadline {
+        cx.run_until_parked();
+        if !cx.update(|_window, app| view.read(app).ai_provider_vault_save_in_flight()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_provider_vault_save_in_flight()),
+        "Vault-first AI provider save completed"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_providers_book_for_test().len()),
+        1,
+        "provider committed to ai_providers.json after Vault write succeeded"
+    );
 
     // Verify plaintext ai_providers.json NEVER contains the API key.
     let raw_providers =
@@ -60758,6 +60774,12 @@ fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppC
     // Verify recorded request carried the Vault API key and ZERO implicit terminal scrollback.
     let recorded = server.recorded_requests();
     assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-mock-vault-key-999"),
+        "Vault API key must be sent as Authorization Bearer header: {:?}",
+        recorded[0].headers
+    );
     assert!(
         recorded[0].body.contains("How do I validate nginx config?"),
         "{}",
@@ -60792,4 +60814,378 @@ fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppC
             .ai_history_messages_for_test("global")
             .is_empty()
     }));
+}
+
+#[gpui::test]
+fn runbook_notes_ssh_hosts_and_host_derived_groups_without_truncation(cx: &mut TestAppContext) {
+    let dir = TempDir::new("runbook-notes-ssh-groups");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    // Pre-populate 8 SSH hosts across 8 host-derived groups (no explicit GroupBook entries).
+    let mut book = shellune_storage::HostBook::new();
+    let mut host_ids = Vec::new();
+    for idx in 0..8 {
+        let mut host = shellune_core::HostConfig::new(
+            format!("ssh-node-{idx}"),
+            format!("10.20.0.{}", idx + 1),
+            22,
+            "ops",
+        )
+        .expect("valid ssh host");
+        host.set_group(Some(format!("env-{idx}")));
+        host_ids.push(host.id());
+        book.insert(host).expect("add ssh host");
+    }
+    dir.store().save(&book).expect("save host book");
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // A note scoped to a host-derived group must NOT be marked dangling.
+    let group_note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Env 7 Checklist",
+                vec!["env".to_owned()],
+                shellune_core::NoteScope::Group {
+                    group_path: shellune_core::GroupPath::parse("env-7").expect("group"),
+                },
+                "Verify env-7.",
+                cx,
+            )
+            .expect("group note created")
+        })
+    });
+    assert!(
+        !cx.update(|_window, app| view.read(app).note_is_dangling_for_test(group_note_id)),
+        "host-derived group scope must not be falsely flagged as dangling"
+    );
+
+    // Create a dangling note and verify all 8 SSH hosts & all 8 host-derived groups appear in rebind.
+    let orphan_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Dangling SSH Note",
+                    vec![],
+                    shellune_core::NoteScope::Host {
+                        host_id: shellune_core::HostId::new(),
+                    },
+                    "Rebind me to ssh-node-7.",
+                    cx,
+                )
+                .expect("orphan created");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(id, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.rebind.host.7").is_some(),
+        "SSH host #7 beyond old .take(4) cap must be reachable in dangling rebind UI"
+    );
+    assert!(
+        cx.debug_bounds("notes.rebind.group.7").is_some(),
+        "host-derived group #7 beyond old .take(4) cap must be reachable in dangling rebind UI"
+    );
+
+    // Rebind the dangling note to SSH host #7.
+    click(cx, "notes.rebind.host.7");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| {
+            let view = view.read(app);
+            assert!(!view.note_is_dangling_for_test(orphan_id));
+            view.notes_book_for_test()
+                .get(orphan_id)
+                .expect("orphan exists")
+                .scope()
+                .clone()
+        }),
+        shellune_core::NoteScope::Host {
+            host_id: host_ids[7],
+        }
+    );
+
+    // Open New Note editor and confirm SSH host #7 & host-derived group #7 are selectable.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_notes_editor_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.editor.scope.host.7").is_some(),
+        "SSH host #7 must be selectable in Runbook note editor"
+    );
+    assert!(
+        cx.debug_bounds("notes.editor.scope.group.7").is_some(),
+        "host-derived group #7 must be selectable in Runbook note editor"
+    );
+}
+
+#[gpui::test]
+fn ai_provider_vault_first_save_refuses_persist_on_locked_vault_cancel(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-vault-locked");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+
+    // Configure biometric lock with a cancelled unlock script and lock the Vault now.
+    let cancel_auth = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Err(shellune_storage::BiometricError::Cancelled)]),
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(cancel_auth);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+            view.security_lock_now_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    // Attempt to save an AI provider with an API key while Vault unlock is cancelled.
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Locked Cloud",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "https://api.example.com/v1",
+                "gpt-4.1-mini",
+                "sk-must-not-diverge",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.editor.save");
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_providers_book_for_test().is_empty()),
+        "cancelled Vault unlock must NOT write ai_providers.json with has_api_key: true"
+    );
+    assert!(
+        !shellune_storage::AiProviderStore::at(dir.path())
+            .path()
+            .exists(),
+        "ai_providers.json must not exist on disk when Vault write was aborted"
+    );
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_provider_editor_problem_for_test()
+            .is_some()),
+        "editor stays open and surfaces the Vault unlock cancellation error"
+    );
+}
+
+#[gpui::test]
+fn disabling_notes_strips_attached_note_chips_from_ai_context(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-disable-strips-chips");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Sensitive Runbook",
+                    vec![],
+                    shellune_core::NoteScope::Global,
+                    "Internal maintenance steps.",
+                    cx,
+                )
+                .expect("note created");
+            view.attach_note_to_ai(id, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().len()),
+        1
+    );
+
+    // Turning off Notes strips attached ContextChip::Note entries immediately (R1).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_notes_enabled(false, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().is_empty()),
+        "disabling Notes must immediately remove attached Note context chips"
+    );
+
+    // Re-enabling Notes, re-attaching, then applying saved preferences with notes_enabled=false
+    // must also strip attached Note context chips.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_notes_enabled(true, cx);
+            view.attach_note_to_ai(note_id, cx);
+        });
+    });
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().len()),
+        1
+    );
+    let mut prefs = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    prefs.notes_enabled = Some(false);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().is_empty()),
+        "apply_saved_preferences with notes_enabled=false must strip Note context chips"
+    );
+}
+
+#[gpui::test]
+fn held_writes_pending_tracks_notes_and_ai_providers_with_localized_document_names(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("held-writes-notes-ai");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // Document names for notes and AI providers must map to dedicated SyncStrings labels.
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        let strings = crate::app::copy::sync_for(crate::app::copy::Locale::English);
+        assert_eq!(
+            view.sync_document_name_for_test("runbook notes"),
+            strings.doc_notes
+        );
+        assert_eq!(
+            view.sync_document_name_for_test("AI providers"),
+            strings.doc_ai_providers
+        );
+        assert_ne!(
+            view.sync_document_name_for_test("runbook notes"),
+            strings.doc_preferences
+        );
+        assert_ne!(
+            view.sync_document_name_for_test("AI providers"),
+            strings.doc_preferences
+        );
+    });
+
+    // Held Runbook note write must set held_writes_pending().
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.hold_data_writes_for_test();
+            assert!(!view.held_writes_pending_for_test());
+            view.notes_create_for_test(
+                "Held Note",
+                vec![],
+                shellune_core::NoteScope::Global,
+                "Created during sync.",
+                cx,
+            )
+            .expect("held note created");
+            assert!(
+                view.held_writes_pending_for_test(),
+                "held note edit must be reported by held_writes_pending()"
+            );
+        });
+    });
+
+    // Held AI provider write (no API key) must also set held_writes_pending().
+    let dir2 = TempDir::new("held-writes-ai-only");
+    let (view2, cx2) = sync_window(cx, &dir2, &secrets, Destination::Settings);
+    cx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.hold_data_writes_for_test();
+            assert!(!view.held_writes_pending_for_test());
+            view.set_ai_provider_form_for_test(
+                "Held Local",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5-coder",
+                "",
+                cx,
+            );
+            view.save_ai_provider_editor(cx);
+            assert!(
+                view.held_writes_pending_for_test(),
+                "held AI provider edit must be reported by held_writes_pending()"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn notes_and_ai_side_panels_close_sftp_files_and_relabel_placeholders_on_locale_change(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let answers = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(answers), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Open SFTP Files, then open Notes side panel: Files closes and Notes side panel renders.
+    click(cx, "session.files");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).files_open_for_test(id)));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.toggle_notes_side_panel(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).files_open_for_test(id)),
+        "opening Notes side panel closes SFTP Files"
+    );
+    assert!(
+        cx.debug_bounds("notes.side_panel").is_some(),
+        "Notes side panel is visible"
+    );
+
+    // Re-open SFTP Files, then open AI side panel: Files closes and AI side panel renders.
+    click(cx, "session.files");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).files_open_for_test(id)));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_ai_panel(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).files_open_for_test(id)),
+        "opening AI side panel closes SFTP Files"
+    );
+    assert!(
+        cx.debug_bounds("ai.side_panel").is_some(),
+        "AI side panel is visible"
+    );
+
+    // Switch locale to Chinese and confirm lazy search/prompt placeholders relabelled.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(crate::app::copy::Locale::Chinese, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        let v = view.read(app);
+        assert_eq!(
+            v.notes_search_placeholder_for_test(app).as_deref(),
+            Some(crate::app::copy::notes_for(crate::app::copy::Locale::Chinese).search_placeholder)
+        );
+        assert_eq!(
+            v.ai_prompt_placeholder_for_test(app).as_deref(),
+            Some(crate::app::copy::ai_for(crate::app::copy::Locale::Chinese).prompt_placeholder)
+        );
+    });
 }

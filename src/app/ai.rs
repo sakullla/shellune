@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{Entity, ScrollHandle};
 
-use shellune_ai::ExplicitContext;
+use shellune_ai::{ContextChip, ExplicitContext};
 use shellune_core::{
     AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem,
 };
@@ -90,6 +90,12 @@ impl AiProviderLibrary {
         self.hold = true;
     }
 
+    /// Whether a change is being held back and is not on disk yet.
+    #[must_use]
+    pub fn has_held_writes(&self) -> bool {
+        self.hold && self.held
+    }
+
     /// Releases held writes and reports whether providers changed meanwhile.
     pub fn release_writes(&mut self) -> bool {
         self.hold = false;
@@ -138,61 +144,15 @@ impl AiProviderLibrary {
         self.write_problem.as_deref()
     }
 
-    /// Creates a new provider and commits atomically.
-    pub fn create(
-        &mut self,
-        name: impl Into<String>,
-        protocol: AiProtocol,
-        base_url: impl Into<String>,
-        model: impl Into<String>,
-        allow_insecure_http: bool,
-        has_api_key: bool,
-    ) -> Result<AiProviderId, AiProviderSaveError> {
-        let mut next = self.book.clone();
-        let id = next
-            .create(
-                name,
-                protocol,
-                base_url,
-                model,
-                allow_insecure_http,
-                has_api_key,
-            )
-            .map_err(AiProviderSaveError::Problem)?;
-        self.commit(next)?;
-        Ok(id)
-    }
-
-    /// Updates an existing provider in place and commits atomically.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(
-        &mut self,
-        id: AiProviderId,
-        name: impl Into<String>,
-        protocol: AiProtocol,
-        base_url: impl Into<String>,
-        model: impl Into<String>,
-        allow_insecure_http: bool,
-        has_api_key: bool,
-    ) -> Result<(), AiProviderSaveError> {
-        let mut next = self.book.clone();
-        next.update(
-            id,
-            name,
-            protocol,
-            base_url,
-            model,
-            allow_insecure_http,
-            has_api_key,
-        )
-        .map_err(AiProviderSaveError::Problem)?;
-        self.commit(next)
-    }
-
     /// Sets the default provider id and commits atomically.
     pub fn set_default(&mut self, id: Option<AiProviderId>) -> Result<(), AiProviderSaveError> {
         let mut next = self.book.clone();
         next.set_default(id).map_err(AiProviderSaveError::Problem)?;
+        self.commit(next)
+    }
+
+    /// Commits a pre-validated provider book atomically (used after a Vault API key write succeeds).
+    pub fn commit_book(&mut self, next: AiProviderBook) -> Result<(), AiProviderSaveError> {
         self.commit(next)
     }
 
@@ -432,6 +392,17 @@ impl AiPanelState {
     #[must_use]
     pub fn is_streaming(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// Strips any attached Runbook note chips from the pending explicit context
+    /// and closes any append-to-note picker (R1: disabling Notes stops AI access).
+    pub fn strip_note_chips(&mut self) {
+        for idx in (0..self.context.len()).rev() {
+            if matches!(self.context.chips().get(idx), Some(ContextChip::Note(_))) {
+                self.context.remove(idx);
+            }
+        }
+        self.append_note_for = None;
     }
 }
 
