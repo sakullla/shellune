@@ -1,0 +1,1044 @@
+//! Runbook notes: Markdown operational notes scoped globally or to a saved host
+//! or group, with code block extraction and dangling-scope detection (R2, R3, R4).
+//!
+//! A note is ordinary plaintext documentation, never a secret store: the model
+//! deliberately carries no field for a password, passphrase, private key or token,
+//! and every record is strictly validated on create, edit and load.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::group::{GroupBook, GroupPath};
+use crate::ids::{HostId, NoteId};
+
+/// The format version this build writes for `notes.json`.
+pub const NOTES_FORMAT_VERSION: u32 = 1;
+
+/// Maximum length of a note title, in Unicode scalar values.
+pub const MAX_NOTE_TITLE_CHARS: usize = 120;
+
+/// Maximum length of a note Markdown body, in Unicode scalar values.
+pub const MAX_NOTE_BODY_CHARS: usize = 64_000;
+
+/// Maximum number of tags per note.
+pub const MAX_NOTE_TAGS: usize = 16;
+
+/// Maximum length of a single tag, in Unicode scalar values.
+pub const MAX_NOTE_TAG_CHARS: usize = 32;
+
+/// Why a note cannot be created, edited or read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NoteProblem {
+    /// The title is empty or only whitespace.
+    #[error("a runbook note needs a title")]
+    EmptyTitle,
+    /// The title exceeds [`MAX_NOTE_TITLE_CHARS`].
+    #[error("the note title is longer than {max} characters; shorten it and save again")]
+    TitleTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// The title contains a control character (newline, tab, NUL, ...).
+    #[error("the note title contains a control character")]
+    ControlCharacterInTitle,
+    /// The Markdown body exceeds [`MAX_NOTE_BODY_CHARS`].
+    #[error("the note body is longer than {max} characters; shorten it and save again")]
+    BodyTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// Too many tags were supplied for one note.
+    #[error("a note can have at most {max} tags")]
+    TooManyTags {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// One of the tags is empty or only whitespace.
+    #[error("a note tag cannot be empty")]
+    EmptyTag,
+    /// One of the tags exceeds [`MAX_NOTE_TAG_CHARS`].
+    #[error("a note tag is longer than {max} characters")]
+    TagTooLong {
+        /// The limit that applies.
+        max: usize,
+    },
+    /// One of the tags contains a control character.
+    #[error("a note tag contains a control character")]
+    ControlCharacterInTag,
+    /// The note being edited is not in the book.
+    #[error("the runbook note {id} is not in this library any more; reload the list")]
+    Unknown {
+        /// The identifier that was asked for.
+        id: NoteId,
+    },
+}
+
+/// Which target a Runbook note belongs to (R2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NoteScope {
+    /// Visible across all sessions and in the standalone Runbook notes view.
+    #[default]
+    Global,
+    /// Bound to one saved host or connection by stable [`HostId`].
+    Host {
+        /// The saved host or connection this note belongs to.
+        host_id: HostId,
+    },
+    /// Bound to one host group path.
+    Group {
+        /// The group path this note belongs to.
+        group_path: GroupPath,
+    },
+}
+
+impl NoteScope {
+    /// Whether this note is globally scoped.
+    #[must_use]
+    pub fn is_global(&self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    /// The bound host identifier, when host-scoped.
+    #[must_use]
+    pub fn host_id(&self) -> Option<HostId> {
+        match self {
+            Self::Host { host_id } => Some(*host_id),
+            Self::Global | Self::Group { .. } => None,
+        }
+    }
+
+    /// The bound group path, when group-scoped.
+    #[must_use]
+    pub fn group_path(&self) -> Option<&GroupPath> {
+        match self {
+            Self::Group { group_path } => Some(group_path),
+            Self::Global | Self::Host { .. } => None,
+        }
+    }
+
+    /// Whether this scope points at a host or group that no longer exists (R2).
+    ///
+    /// A dangling note keeps its content intact so the user can inspect it and
+    /// rebind it to another host, group or global scope.
+    #[must_use]
+    pub fn is_dangling(
+        &self,
+        host_exists: impl Fn(HostId) -> bool,
+        group_exists: impl Fn(&GroupPath) -> bool,
+    ) -> bool {
+        match self {
+            Self::Global => false,
+            Self::Host { host_id } => !host_exists(*host_id),
+            Self::Group { group_path } => !group_exists(group_path),
+        }
+    }
+
+    /// Convenience form of [`Self::is_dangling`] checking against a host-id slice
+    /// and a [`GroupBook`].
+    #[must_use]
+    pub fn is_dangling_in(&self, host_ids: &[HostId], groups: &GroupBook) -> bool {
+        self.is_dangling(|id| host_ids.contains(&id), |path| groups.contains(path))
+    }
+}
+
+/// One fenced command/code block extracted from a Markdown note body (R3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteCodeBlock {
+    /// Optional language info token from the opening fence (e.g. `bash`, `sh`, `sql`).
+    pub language: Option<String>,
+    /// The normalized command/code text inside the fenced block (`\n` line endings).
+    pub code: String,
+    /// Zero-based position of this block within the note.
+    pub index: usize,
+}
+
+impl NoteCodeBlock {
+    /// Whether the block spans multiple lines (triggers terminal confirmation on insert).
+    #[must_use]
+    pub fn is_multiline(&self) -> bool {
+        self.code.contains(['\n', '\r'])
+    }
+
+    /// How many lines the block has, counting at least one.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.code.lines().count().max(1)
+    }
+}
+
+/// Extracts non-empty fenced Markdown code blocks (`` ``` `` or `~~~`) in order (R3).
+///
+/// Follows CommonMark fence rules: up to 3 leading spaces, fence length >= 3,
+/// closing fence uses the same character and at least the opening length, and
+/// `\r\n` line endings are normalized to `\n`. Empty or whitespace-only code
+/// blocks are skipped so UI callers never offer a blank insert/run button.
+#[must_use]
+pub fn extract_code_blocks(markdown: &str) -> Vec<NoteCodeBlock> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(char, usize, Option<String>, Vec<String>)> = None;
+
+    for raw_line in markdown.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((fence_char, fence_len, _, ref mut lines)) = open {
+            if is_closing_fence(line, fence_char, fence_len) {
+                let (_, _, language, collected) = open.take().expect("fence was open");
+                let code = collected.join("\n");
+                if !code.trim().is_empty() {
+                    let index = blocks.len();
+                    blocks.push(NoteCodeBlock {
+                        language,
+                        code,
+                        index,
+                    });
+                }
+            } else {
+                lines.push(line.to_owned());
+            }
+        } else if let Some((fence_char, fence_len, language)) = parse_opening_fence(line) {
+            open = Some((fence_char, fence_len, language, Vec::new()));
+        }
+    }
+
+    // Per CommonMark, an unclosed fence extends to the end of the document.
+    if let Some((_, _, language, collected)) = open {
+        let code = collected.join("\n");
+        if !code.trim().is_empty() {
+            let index = blocks.len();
+            blocks.push(NoteCodeBlock {
+                language,
+                code,
+                index,
+            });
+        }
+    }
+
+    blocks
+}
+
+fn strip_up_to_three_spaces(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < 3 && i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    &line[i..]
+}
+
+fn parse_opening_fence(line: &str) -> Option<(char, usize, Option<String>)> {
+    let rest = strip_up_to_three_spaces(line);
+    let first = rest.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let fence_len = rest.chars().take_while(|&ch| ch == first).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = rest[fence_len..].trim();
+    // CommonMark: backtick info strings cannot contain backticks.
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    let language = info
+        .split_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Some((first, fence_len, language))
+}
+
+fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
+    let rest = strip_up_to_three_spaces(line);
+    let count = rest.chars().take_while(|&ch| ch == fence_char).count();
+    count >= min_len && rest[count..].trim().is_empty()
+}
+
+/// Checks a note title.
+///
+/// # Errors
+///
+/// Returns [`NoteProblem::EmptyTitle`], [`NoteProblem::ControlCharacterInTitle`],
+/// or [`NoteProblem::TitleTooLong`].
+pub fn check_title(title: &str) -> Result<(), NoteProblem> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err(NoteProblem::EmptyTitle);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(NoteProblem::ControlCharacterInTitle);
+    }
+    if trimmed.chars().count() > MAX_NOTE_TITLE_CHARS {
+        return Err(NoteProblem::TitleTooLong {
+            max: MAX_NOTE_TITLE_CHARS,
+        });
+    }
+    Ok(())
+}
+
+/// Checks a note Markdown body.
+///
+/// # Errors
+///
+/// Returns [`NoteProblem::BodyTooLong`] when the body exceeds [`MAX_NOTE_BODY_CHARS`].
+pub fn check_body(body: &str) -> Result<(), NoteProblem> {
+    if body.chars().count() > MAX_NOTE_BODY_CHARS {
+        return Err(NoteProblem::BodyTooLong {
+            max: MAX_NOTE_BODY_CHARS,
+        });
+    }
+    Ok(())
+}
+
+/// Checks a single tag.
+///
+/// # Errors
+///
+/// Returns [`NoteProblem::EmptyTag`], [`NoteProblem::ControlCharacterInTag`],
+/// or [`NoteProblem::TagTooLong`].
+pub fn check_tag(tag: &str) -> Result<(), NoteProblem> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return Err(NoteProblem::EmptyTag);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(NoteProblem::ControlCharacterInTag);
+    }
+    if trimmed.chars().count() > MAX_NOTE_TAG_CHARS {
+        return Err(NoteProblem::TagTooLong {
+            max: MAX_NOTE_TAG_CHARS,
+        });
+    }
+    Ok(())
+}
+
+fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Result<Vec<String>, NoteProblem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in tags {
+        check_tag(&raw)?;
+        let trimmed = raw.trim().to_owned();
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed);
+            if out.len() > MAX_NOTE_TAGS {
+                return Err(NoteProblem::TooManyTags { max: MAX_NOTE_TAGS });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One saved Runbook note (R2, R3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Note {
+    id: NoteId,
+    title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(default)]
+    scope: NoteScope,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    updated_unix: u64,
+}
+
+impl Note {
+    /// Creates a new validated note with a fresh identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem`] if the title, tags or body fail validation.
+    pub fn new(
+        title: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        scope: NoteScope,
+        body: impl Into<String>,
+        updated_unix: u64,
+    ) -> Result<Self, NoteProblem> {
+        let title = title.into();
+        let body = body.into();
+        check_title(&title)?;
+        check_body(&body)?;
+        let tags = normalize_tags(tags)?;
+        Ok(Self {
+            id: NoteId::new(),
+            title: title.trim().to_owned(),
+            tags,
+            scope,
+            body,
+            updated_unix,
+        })
+    }
+
+    /// Stable identifier of this note.
+    #[must_use]
+    pub fn id(&self) -> NoteId {
+        self.id
+    }
+
+    /// Note title shown in lists and search results.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Optional tags/categories.
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Global, host, or group association.
+    #[must_use]
+    pub fn scope(&self) -> &NoteScope {
+        &self.scope
+    }
+
+    /// Markdown note body.
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// Last modification timestamp in seconds since the Unix epoch.
+    #[must_use]
+    pub fn updated_unix(&self) -> u64 {
+        self.updated_unix
+    }
+
+    /// Extracts fenced command/code blocks from the Markdown body.
+    #[must_use]
+    pub fn code_blocks(&self) -> Vec<NoteCodeBlock> {
+        extract_code_blocks(&self.body)
+    }
+
+    /// Whether this note carries `tag` (case-insensitive).
+    #[must_use]
+    pub fn has_tag(&self, tag: &str) -> bool {
+        let needle = tag.trim().to_lowercase();
+        !needle.is_empty() && self.tags.iter().any(|t| t.to_lowercase() == needle)
+    }
+
+    /// Whether this note matches a free-text search query (case-insensitive)
+    /// across title, body, tags, and bound group path.
+    #[must_use]
+    pub fn matches_query(&self, query: &str) -> bool {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        self.title.to_lowercase().contains(&needle)
+            || self.body.to_lowercase().contains(&needle)
+            || self.tags.iter().any(|t| t.to_lowercase().contains(&needle))
+            || self
+                .scope
+                .group_path()
+                .is_some_and(|path| path.to_canonical().to_lowercase().contains(&needle))
+    }
+
+    /// Whether this note's scope points at a deleted host or group.
+    #[must_use]
+    pub fn is_dangling(
+        &self,
+        host_exists: impl Fn(HostId) -> bool,
+        group_exists: impl Fn(&GroupPath) -> bool,
+    ) -> bool {
+        self.scope.is_dangling(host_exists, group_exists)
+    }
+}
+
+/// Relevance rank for sorting notes beside a live session (R2):
+/// host notes first, then group/ancestor-group notes, then global notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SessionRelevance {
+    Host = 0,
+    Group = 1,
+    Global = 2,
+}
+
+/// A versioned library of Runbook notes (`notes.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteBook {
+    version: u32,
+    #[serde(default)]
+    notes: Vec<Note>,
+}
+
+impl Default for NoteBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for NoteScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Global => formatter.write_str("global"),
+            Self::Host { host_id } => write!(formatter, "host:{host_id}"),
+            Self::Group { group_path } => write!(formatter, "group:{group_path}"),
+        }
+    }
+}
+
+impl NoteBook {
+    /// An empty library at the current format version.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            version: NOTES_FORMAT_VERSION,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Format version.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Every note, in stored order.
+    #[must_use]
+    pub fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
+    /// Number of saved notes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// Whether the library holds no notes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+
+    /// Looks up one note by id.
+    #[must_use]
+    pub fn get(&self, id: NoteId) -> Option<&Note> {
+        self.notes.iter().find(|note| note.id == id)
+    }
+
+    /// Adds a new note and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem`] if validation fails.
+    pub fn create(
+        &mut self,
+        title: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        scope: NoteScope,
+        body: impl Into<String>,
+        updated_unix: u64,
+    ) -> Result<NoteId, NoteProblem> {
+        let note = Note::new(title, tags, scope, body, updated_unix)?;
+        let id = note.id;
+        self.notes.push(note);
+        Ok(id)
+    }
+
+    /// Updates an existing note in place, keeping its stable id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem`] if validation fails or `id` is missing.
+    pub fn update(
+        &mut self,
+        id: NoteId,
+        title: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        scope: NoteScope,
+        body: impl Into<String>,
+        updated_unix: u64,
+    ) -> Result<(), NoteProblem> {
+        let title = title.into();
+        let body = body.into();
+        check_title(&title)?;
+        check_body(&body)?;
+        let tags = normalize_tags(tags)?;
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        note.title = title.trim().to_owned();
+        note.tags = tags;
+        note.scope = scope;
+        note.body = body;
+        note.updated_unix = updated_unix;
+        Ok(())
+    }
+
+    /// Appends Markdown text to an existing note body (R3, R8).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem::Unknown`] or [`NoteProblem::BodyTooLong`].
+    pub fn append_body(
+        &mut self,
+        id: NoteId,
+        addition: &str,
+        updated_unix: u64,
+    ) -> Result<(), NoteProblem> {
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        let combined = if note.body.trim().is_empty() {
+            addition.to_owned()
+        } else if addition.is_empty() {
+            note.body.clone()
+        } else if note.body.ends_with("\n\n") {
+            format!("{}{addition}", note.body)
+        } else if note.body.ends_with('\n') {
+            format!("{}\n{addition}", note.body)
+        } else {
+            format!("{}\n\n{addition}", note.body)
+        };
+        check_body(&combined)?;
+        note.body = combined;
+        note.updated_unix = updated_unix;
+        Ok(())
+    }
+
+    /// Rebinds a note (for example a dangling note whose host/group was deleted)
+    /// to a new scope without altering its title, tags, or body (R2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem::Unknown`] when `id` is missing.
+    pub fn rebind_scope(
+        &mut self,
+        id: NoteId,
+        scope: NoteScope,
+        updated_unix: u64,
+    ) -> Result<(), NoteProblem> {
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        note.scope = scope;
+        note.updated_unix = updated_unix;
+        Ok(())
+    }
+
+    /// Updates group-scoped notes whose group path is `from` or lies under `from`
+    /// when a group is renamed or moved (R2). Returns how many notes were updated.
+    pub fn rename_group(&mut self, from: &GroupPath, to: &GroupPath, updated_unix: u64) -> usize {
+        let mut updated = 0;
+        for note in &mut self.notes {
+            if let NoteScope::Group { group_path } = &note.scope
+                && let Some(rebased) = group_path.rebase(from, to)
+            {
+                note.scope = NoteScope::Group {
+                    group_path: rebased,
+                };
+                note.updated_unix = updated_unix;
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Removes one note, returning what was removed.
+    pub fn remove(&mut self, id: NoteId) -> Option<Note> {
+        let index = self.notes.iter().position(|note| note.id == id)?;
+        Some(self.notes.remove(index))
+    }
+
+    /// Filters notes by optional free-text query, optional tag, and optional scope.
+    #[must_use]
+    pub fn search(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        scope_filter: Option<&NoteScope>,
+    ) -> Vec<&Note> {
+        self.notes
+            .iter()
+            .filter(|note| note.matches_query(query))
+            .filter(|note| tag.is_none_or(|t| note.has_tag(t)))
+            .filter(|note| scope_filter.is_none_or(|scope| note.scope() == scope))
+            .collect()
+    }
+
+    /// Returns notes relevant to an active session, ordered by relevance:
+    /// notes bound to `host_id` first, then notes bound to `group_path` (or its
+    /// ancestor groups), then global notes (R2).
+    #[must_use]
+    pub fn for_session(
+        &self,
+        host_id: Option<HostId>,
+        group_path: Option<&GroupPath>,
+    ) -> Vec<&Note> {
+        let mut ranked: Vec<(SessionRelevance, usize, &Note)> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, note)| {
+                let rank = match note.scope() {
+                    NoteScope::Host { host_id: note_host }
+                        if host_id.is_some_and(|h| h == *note_host) =>
+                    {
+                        SessionRelevance::Host
+                    }
+                    NoteScope::Group {
+                        group_path: note_group,
+                    } if group_path.is_some_and(|g| g.starts_with(note_group)) => {
+                        SessionRelevance::Group
+                    }
+                    NoteScope::Global => SessionRelevance::Global,
+                    _ => return None,
+                };
+                Some((rank, index, note))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+        ranked.into_iter().map(|(_, _, note)| note).collect()
+    }
+
+    /// Returns identifiers of notes whose bound host or group no longer exists (R2).
+    #[must_use]
+    pub fn dangling_ids(
+        &self,
+        host_exists: impl Fn(HostId) -> bool,
+        group_exists: impl Fn(&GroupPath) -> bool,
+    ) -> Vec<NoteId> {
+        self.notes
+            .iter()
+            .filter(|note| note.is_dangling(&host_exists, &group_exists))
+            .map(Note::id)
+            .collect()
+    }
+
+    /// Validates a deserialized note library strictly (R2, R4).
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the document cannot be used: unsupported format version,
+    /// duplicate note id, or any record that this build would refuse to create.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != NOTES_FORMAT_VERSION {
+            return Err(format!(
+                "format version {} is not the version this build writes ({NOTES_FORMAT_VERSION}). The notes library was not loaded and nothing was overwritten.",
+                self.version
+            ));
+        }
+        let mut seen = HashSet::new();
+        for note in &self.notes {
+            check_title(&note.title).map_err(|problem| {
+                format!("the note {} has an unusable title: {problem}", note.id)
+            })?;
+            check_body(&note.body).map_err(|problem| {
+                format!("the note {} has an unusable body: {problem}", note.id)
+            })?;
+            if note.tags.len() > MAX_NOTE_TAGS {
+                return Err(format!(
+                    "the note {} has {} tags, more than the {MAX_NOTE_TAGS} limit",
+                    note.id,
+                    note.tags.len()
+                ));
+            }
+            for tag in &note.tags {
+                check_tag(tag).map_err(|problem| {
+                    format!("the note {} has an unusable tag: {problem}", note.id)
+                })?;
+            }
+            if !seen.insert(note.id) {
+                return Err(format!(
+                    "two runbook notes share the id {}; the library was not loaded",
+                    note.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_cover_global_host_and_group_scopes_and_validate_strictly() {
+        let mut book = NoteBook::new();
+        let host_id = HostId::new();
+        let prod = GroupPath::parse("Prod").expect("path");
+        let prod_web = GroupPath::parse("Prod/Web").expect("path");
+
+        let g_id = book
+            .create(
+                "  Incident Checklist  ",
+                ["ops".to_owned(), "OPS".to_owned(), "  linux ".to_owned()],
+                NoteScope::Global,
+                "# Steps\n```bash\nuptime\n```",
+                100,
+            )
+            .expect("global note");
+        let h_id = book
+            .create(
+                "Web-01 Restart",
+                ["nginx".to_owned()],
+                NoteScope::Host { host_id },
+                "```sh\nsystemctl restart nginx\n```",
+                101,
+            )
+            .expect("host note");
+        let grp_id = book
+            .create(
+                "Prod Deployment",
+                ["deploy".to_owned()],
+                NoteScope::Group {
+                    group_path: prod.clone(),
+                },
+                "Check canary metrics",
+                102,
+            )
+            .expect("group note");
+
+        let global = book.get(g_id).expect("global exists");
+        assert_eq!(global.title(), "Incident Checklist");
+        assert_eq!(
+            global.tags(),
+            &["ops", "linux"],
+            "deduplicated case-insensitively"
+        );
+        assert!(global.scope().is_global());
+
+        // Session view prioritizes host -> group (including ancestor) -> global.
+        let ordered = book.for_session(Some(host_id), Some(&prod_web));
+        let ids: Vec<NoteId> = ordered.into_iter().map(Note::id).collect();
+        assert_eq!(ids, vec![h_id, grp_id, g_id]);
+
+        // Unrelated session only sees global notes.
+        let other = book.for_session(Some(HostId::new()), None);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].id(), g_id);
+
+        // Search matches title, body, tags, and group path.
+        assert_eq!(book.search("nginx", None, None).len(), 1);
+        assert_eq!(book.search("canary", None, None).len(), 1);
+        assert_eq!(book.search("prod", None, None).len(), 1);
+        assert_eq!(book.search("", Some("LINUX"), None).len(), 1);
+        assert_eq!(book.search("", None, Some(&NoteScope::Global)).len(), 1);
+    }
+
+    #[test]
+    fn invalid_titles_tags_and_bodies_are_refused() {
+        let mut book = NoteBook::new();
+        assert_eq!(
+            book.create("   ", [], NoteScope::Global, "body", 1),
+            Err(NoteProblem::EmptyTitle)
+        );
+        assert_eq!(
+            book.create("line1\nline2", [], NoteScope::Global, "body", 1),
+            Err(NoteProblem::ControlCharacterInTitle)
+        );
+        assert_eq!(
+            book.create(
+                "t".repeat(MAX_NOTE_TITLE_CHARS + 1),
+                [],
+                NoteScope::Global,
+                "",
+                1
+            ),
+            Err(NoteProblem::TitleTooLong {
+                max: MAX_NOTE_TITLE_CHARS
+            })
+        );
+        assert_eq!(
+            book.create(
+                "ok",
+                [],
+                NoteScope::Global,
+                "x".repeat(MAX_NOTE_BODY_CHARS + 1),
+                1
+            ),
+            Err(NoteProblem::BodyTooLong {
+                max: MAX_NOTE_BODY_CHARS
+            })
+        );
+        assert_eq!(
+            book.create("ok", ["  ".to_owned()], NoteScope::Global, "", 1),
+            Err(NoteProblem::EmptyTag)
+        );
+        assert_eq!(
+            book.create(
+                "ok",
+                ["a".repeat(MAX_NOTE_TAG_CHARS + 1)],
+                NoteScope::Global,
+                "",
+                1
+            ),
+            Err(NoteProblem::TagTooLong {
+                max: MAX_NOTE_TAG_CHARS
+            })
+        );
+        let too_many: Vec<String> = (0..=MAX_NOTE_TAGS).map(|i| format!("t{i}")).collect();
+        assert_eq!(
+            book.create("ok", too_many, NoteScope::Global, "", 1),
+            Err(NoteProblem::TooManyTags { max: MAX_NOTE_TAGS })
+        );
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    fn dangling_scopes_are_detected_and_notes_can_be_rebound_or_group_renamed() {
+        let mut book = NoteBook::new();
+        let kept_host = HostId::new();
+        let deleted_host = HostId::new();
+        let prod = GroupPath::parse("Prod").expect("path");
+        let staging = GroupPath::parse("Staging").expect("path");
+        let prod_api = GroupPath::parse("Prod/Api").expect("path");
+
+        let host_note = book
+            .create(
+                "Deleted host note",
+                [],
+                NoteScope::Host {
+                    host_id: deleted_host,
+                },
+                "keep me",
+                1,
+            )
+            .expect("created");
+        let group_note = book
+            .create(
+                "Group note",
+                [],
+                NoteScope::Group {
+                    group_path: prod_api.clone(),
+                },
+                "keep me too",
+                2,
+            )
+            .expect("created");
+        let global_note = book
+            .create("Global", [], NoteScope::Global, "ok", 3)
+            .expect("created");
+
+        let mut groups = GroupBook::new();
+        groups.insert(&staging).expect("inserted");
+        let dangling = book.dangling_ids(|id| id == kept_host, |p| groups.contains(p));
+        assert_eq!(dangling, vec![host_note, group_note]);
+        assert!(
+            !book
+                .get(global_note)
+                .expect("exists")
+                .is_dangling(|id| id == kept_host, |p| groups.contains(p))
+        );
+
+        // Rebinding preserves body and clears dangling status.
+        book.rebind_scope(host_note, NoteScope::Host { host_id: kept_host }, 10)
+            .expect("rebound");
+        assert_eq!(book.get(host_note).expect("exists").body(), "keep me");
+        assert_eq!(book.get(host_note).expect("exists").updated_unix(), 10);
+
+        // Renaming Prod -> Staging updates Prod/Api -> Staging/Api.
+        assert_eq!(book.rename_group(&prod, &staging, 11), 1);
+        assert_eq!(
+            book.get(group_note).expect("exists").scope(),
+            &NoteScope::Group {
+                group_path: GroupPath::parse("Staging/Api").expect("path")
+            }
+        );
+        groups
+            .insert(&GroupPath::parse("Staging/Api").expect("path"))
+            .expect("inserted");
+        assert!(
+            book.dangling_ids(|id| id == kept_host, |p| groups.contains(p))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn extract_code_blocks_handles_backticks_tildes_nested_and_multiline() {
+        let md = "\
+# Runbook
+
+Check disk:
+```bash
+df -h
+```
+
+Empty block ignored:
+```
+   
+```
+
+Multi-line tilde block with CRLF:
+~~~sh\r
+systemctl status nginx\r
+journalctl -u nginx -n 20\r
+~~~
+
+Nested fence:
+````markdown
+```bash
+echo nested
+```
+````
+
+Unclosed fence at EOF:
+```sql
+SELECT 1;
+";
+        let blocks = extract_code_blocks(md);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].language.as_deref(), Some("bash"));
+        assert_eq!(blocks[0].code, "df -h");
+        assert!(!blocks[0].is_multiline());
+        assert_eq!(blocks[0].index, 0);
+
+        assert_eq!(blocks[1].language.as_deref(), Some("sh"));
+        assert_eq!(
+            blocks[1].code,
+            "systemctl status nginx\njournalctl -u nginx -n 20"
+        );
+        assert!(blocks[1].is_multiline());
+        assert_eq!(blocks[1].line_count(), 2);
+
+        assert_eq!(blocks[2].language.as_deref(), Some("markdown"));
+        assert_eq!(blocks[2].code, "```bash\necho nested\n```");
+
+        assert_eq!(blocks[3].language.as_deref(), Some("sql"));
+        assert_eq!(blocks[3].code, "SELECT 1;\n");
+    }
+
+    #[test]
+    fn append_body_and_json_round_trip_preserve_records_without_secret_keys() {
+        let mut book = NoteBook::new();
+        let id = book
+            .create("Fix", ["ops".to_owned()], NoteScope::Global, "Step 1", 10)
+            .expect("created");
+        book.append_body(id, "Step 2", 20).expect("appended");
+        assert_eq!(book.get(id).expect("exists").body(), "Step 1\n\nStep 2");
+        assert_eq!(book.get(id).expect("exists").updated_unix(), 20);
+
+        let json = serde_json::to_string_pretty(&book).expect("encodes");
+        for forbidden in ["password", "passphrase", "secret", "token", "private_key"] {
+            assert!(!json.to_ascii_lowercase().contains(forbidden), "{json}");
+        }
+        let decoded: NoteBook = serde_json::from_str(&json).expect("decodes");
+        assert_eq!(decoded, book);
+        assert_eq!(decoded.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_ids_and_unknown_versions() {
+        let future: NoteBook =
+            serde_json::from_str(r#"{"version":9,"notes":[]}"#).expect("decodes");
+        assert!(future.validate().is_err());
+
+        let dup = concat!(
+            r#"{"version":1,"notes":["#,
+            r#"{"id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","title":"a","body":"1"},"#,
+            r#"{"id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","title":"b","body":"2"}]}"#
+        );
+        let book: NoteBook = serde_json::from_str(dup).expect("decodes");
+        assert!(book.validate().is_err());
+    }
+}

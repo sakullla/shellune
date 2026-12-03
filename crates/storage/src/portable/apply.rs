@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use shellune_core::{
-    ConnectionRecord, ForwardBook, GroupBook, HostConfig, HostId, SNIPPETS_FORMAT_VERSION,
-    SecretString, SnippetBook,
+    AI_PROVIDERS_FORMAT_VERSION, AiProviderBook, ConnectionRecord, ForwardBook, GroupBook,
+    HostConfig, HostId, NOTES_FORMAT_VERSION, NoteBook, SNIPPETS_FORMAT_VERSION, SecretString,
+    SnippetBook,
 };
 
 use super::{
@@ -32,13 +33,15 @@ use crate::vault::VaultContent;
 
 /// Every data file a document covers, in the order they are written: the host
 /// records first, because they are what a user cannot recreate.
-const DATA_FILES: [&str; 6] = [
+const DATA_FILES: [&str; 8] = [
     crate::store::FILE_NAME,
     crate::group::FILE_NAME,
     crate::forwarding::FILE_NAME,
     crate::snippets::FILE_NAME,
     crate::trust::TRUST_FILE_NAME,
     crate::preferences::FILE_NAME,
+    crate::notes::FILE_NAME,
+    crate::ai_providers::FILE_NAME,
 ];
 
 /// Writes one data file (directory, name, bytes); replaced in tests to make a
@@ -118,6 +121,8 @@ pub struct ApplyPlan {
     forwards: Change,
     snippets: Change,
     known_hosts: Change,
+    notes: Change,
+    ai_providers: Change,
     preferences_changed: bool,
     keymap_changed: bool,
     fallbacks: Vec<PlatformFallback>,
@@ -158,6 +163,8 @@ impl fmt::Debug for ApplyPlan {
             .field("forwards", &self.forwards)
             .field("snippets", &self.snippets)
             .field("known_hosts", &self.known_hosts)
+            .field("notes", &self.notes)
+            .field("ai_providers", &self.ai_providers)
             .field("preferences_changed", &self.preferences_changed)
             .field("trust_conflicts", &self.trust_conflicts)
             .field("secrets", &self.secrets.len())
@@ -250,6 +257,8 @@ impl ApplyPlan {
             platform,
             mode,
         );
+        let notes = plan_notes(shared.notes(), &local.notes, mode)?;
+        let ai_providers = plan_ai_providers(shared.ai_providers(), &local.ai_providers, mode)?;
         let next = LocalState {
             hosts,
             groups,
@@ -257,6 +266,8 @@ impl ApplyPlan {
             snippets,
             known_hosts,
             preferences,
+            notes,
+            ai_providers,
         };
 
         let keymap_of = |preferences: &Preferences| {
@@ -292,6 +303,21 @@ impl ApplyPlan {
             known_hosts: diff(
                 local.known_hosts.entries().iter().map(trust_key),
                 next.known_hosts.entries().iter().map(trust_key),
+            ),
+            notes: diff(
+                local.notes.notes().iter().map(|note| (note.id(), note)),
+                next.notes.notes().iter().map(|note| (note.id(), note)),
+            ),
+            ai_providers: diff(
+                local
+                    .ai_providers
+                    .providers()
+                    .iter()
+                    .map(|provider| (provider.id(), provider)),
+                next.ai_providers
+                    .providers()
+                    .iter()
+                    .map(|provider| (provider.id(), provider)),
             ),
             preferences_changed: next.preferences != local.preferences,
             keymap_changed: keymap_of(&next.preferences) != keymap_of(&local.preferences),
@@ -377,6 +403,8 @@ impl ApplyPlan {
             forwards: Change::default(),
             snippets: Change::default(),
             known_hosts: Change::default(),
+            notes: Change::default(),
+            ai_providers: Change::default(),
             preferences_changed: false,
             keymap_changed: false,
             fallbacks: Vec::new(),
@@ -472,6 +500,18 @@ impl ApplyPlan {
     #[must_use]
     pub fn known_hosts(&self) -> Change {
         self.known_hosts
+    }
+
+    /// Runbook notes.
+    #[must_use]
+    pub fn notes(&self) -> Change {
+        self.notes
+    }
+
+    /// Non-secret AI provider configurations.
+    #[must_use]
+    pub fn ai_providers(&self) -> Change {
+        self.ai_providers
     }
 
     /// Whether any preference changes, key bindings included.
@@ -1136,6 +1176,62 @@ fn plan_snippets(
     Ok(book)
 }
 
+fn plan_notes(
+    incoming: &NoteBook,
+    local: &NoteBook,
+    mode: ApplyMode,
+) -> Result<NoteBook, PortableError> {
+    if mode == ApplyMode::Replace {
+        return Ok(incoming.clone());
+    }
+    let merged = merge_by(local.notes(), incoming.notes(), shellune_core::Note::id);
+    let book: NoteBook = serde_json::from_value(serde_json::json!({
+        "version": NOTES_FORMAT_VERSION,
+        "notes": merged,
+    }))
+    .map_err(|error| PortableError::Corrupt {
+        reason: format!("the combined runbook notes cannot be stored: {error}"),
+    })?;
+    book.validate()
+        .map_err(|reason| PortableError::Corrupt { reason })?;
+    Ok(book)
+}
+
+fn plan_ai_providers(
+    incoming: &AiProviderBook,
+    local: &AiProviderBook,
+    mode: ApplyMode,
+) -> Result<AiProviderBook, PortableError> {
+    if mode == ApplyMode::Replace {
+        return Ok(incoming.clone());
+    }
+    let merged = merge_by(
+        local.providers(),
+        incoming.providers(),
+        shellune_core::AiProviderConfig::id,
+    );
+    let default_provider_id = incoming
+        .default_provider_id()
+        .filter(|id| merged.iter().any(|p| p.id() == *id))
+        .or_else(|| {
+            local
+                .default_provider_id()
+                .filter(|id| merged.iter().any(|p| p.id() == *id))
+        })
+        .or_else(|| merged.first().map(shellune_core::AiProviderConfig::id));
+    let book: AiProviderBook = serde_json::from_value(serde_json::json!({
+        "version": AI_PROVIDERS_FORMAT_VERSION,
+        "default_provider_id": default_provider_id,
+        "providers": merged,
+    }))
+    .map_err(|error| PortableError::Corrupt {
+        reason: format!("the combined AI providers cannot be stored: {error}"),
+    })?;
+    book.validate()
+        .map_err(|reason| PortableError::Corrupt { reason })?;
+    Ok(book)
+}
+
 /// The combined server identities.
 ///
 /// A merge is a union keyed by server: an identity only one side has is kept,
@@ -1301,6 +1397,12 @@ fn changed_files(
             DATA_FILES[5],
             bytes(&local.preferences)?,
             bytes(&next.preferences)?,
+        ),
+        (DATA_FILES[6], bytes(&local.notes)?, bytes(&next.notes)?),
+        (
+            DATA_FILES[7],
+            bytes(&local.ai_providers)?,
+            bytes(&next.ai_providers)?,
         ),
     ];
     Ok(pairs
@@ -1553,5 +1655,91 @@ mod tests {
         );
         assert!(!change.is_empty());
         assert!(Change::default().is_empty());
+    }
+
+    #[test]
+    fn failed_ai_providers_write_rolls_back_notes_and_hosts_cleanly() {
+        let root = scratch("notes-ai-rollback");
+        let data = LocalData::at(&root);
+        let mut local = state_with(&["old"]);
+        local
+            .notes
+            .create(
+                "Original Note",
+                [],
+                shellune_core::NoteScope::Global,
+                "v1",
+                10,
+            )
+            .expect("note");
+        crate::HostStore::at(&root)
+            .save(&local.hosts)
+            .expect("hosts");
+        crate::NoteStore::at(&root)
+            .save(&local.notes)
+            .expect("notes");
+        let before_notes = std::fs::read(root.join(crate::notes::FILE_NAME)).expect("notes");
+        let local = data.load().expect("loads");
+
+        let mut incoming = state_with(&["new"]);
+        incoming
+            .notes
+            .create(
+                "Incoming Note",
+                [],
+                shellune_core::NoteScope::Global,
+                "v2",
+                20,
+            )
+            .expect("note");
+        incoming
+            .ai_providers
+            .create(
+                "Anthropic",
+                shellune_core::AiProtocol::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-20250514",
+                false,
+                true,
+            )
+            .expect("provider");
+
+        let document = ShelluneData::export_from_vault(
+            &incoming,
+            &ExportOptions::new(Platform::Linux),
+            None,
+            None,
+        )
+        .expect("exported")
+        .document;
+        let plan = document
+            .plan(&local, Platform::Linux, ApplyMode::Replace, None)
+            .expect("planned");
+        assert!(plan.files().any(|name| name == crate::notes::FILE_NAME));
+        assert!(
+            plan.files()
+                .any(|name| name == crate::ai_providers::FILE_NAME)
+        );
+
+        let err = plan
+            .apply_files(&data, "import", &mut |root, name, bytes| {
+                if name == crate::ai_providers::FILE_NAME {
+                    return Err("simulated failure on ai_providers.json".to_owned());
+                }
+                write_atomic_file(root, name, bytes).map_err(|e| e.to_string())
+            })
+            .expect_err("fails on ai_providers.json");
+        assert!(matches!(err, PortableError::Apply { restored: true, .. }));
+        assert_eq!(
+            std::fs::read(root.join(crate::notes::FILE_NAME)).expect("notes"),
+            before_notes,
+            "notes.json rolled back to previous bytes"
+        );
+        assert!(
+            !root.join(crate::ai_providers::FILE_NAME).exists(),
+            "ai_providers.json was not left behind"
+        );
+        assert_eq!(data.load().expect("reloads"), local);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -12,6 +12,7 @@
 //! * user-facing text never contains a secret, which is why secrets use
 //!   [`SecretString`] and errors use fixed, structured variants.
 
+mod ai;
 mod auth;
 mod batch;
 mod connection;
@@ -23,6 +24,7 @@ mod group;
 mod host;
 mod ids;
 pub mod io_budget;
+mod note;
 mod session;
 mod shell;
 mod snippet;
@@ -30,6 +32,13 @@ mod task;
 mod vault;
 mod workspace;
 
+pub use ai::{
+    AI_PROVIDERS_FORMAT_VERSION, AiProtocol, AiProviderBook, AiProviderConfig, AiProviderProblem,
+    MAX_AI_BASE_URL_CHARS, MAX_AI_MODEL_CHARS, MAX_AI_PROVIDER_NAME_CHARS,
+    ai_requires_insecure_http_confirmation, check_base_url as check_ai_base_url,
+    check_model as check_ai_model, check_provider_name as check_ai_provider_name,
+    is_loopback_host as is_ai_loopback_host,
+};
 pub use auth::{AuthMethod, AuthMethodKind};
 pub use batch::{
     BATCH_FORMAT_VERSION, BatchBook, BatchEvent, BatchEventKind, BatchProblem, BatchRun,
@@ -66,7 +75,16 @@ pub use host::{
     SerialParity, SerialStopBits, VncConfig, VncSecurity, X11Forwarding, connection_jump_fault,
     jump_faults,
 };
-pub use ids::{CredentialId, ForwardId, HostId, KeyId, PaneId, SessionId, TabId, TransferId};
+pub use ids::{
+    AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
+    TransferId,
+};
+pub use note::{
+    MAX_NOTE_BODY_CHARS, MAX_NOTE_TAG_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS,
+    NOTES_FORMAT_VERSION, Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope,
+    check_body as check_note_body, check_tag as check_note_tag, check_title as check_note_title,
+    extract_code_blocks,
+};
 pub use session::{
     Capability, EventTag, Session, SessionCapabilities, SessionFailure, SessionKind, SessionState,
     SessionTransitionError,
@@ -82,8 +100,8 @@ pub use task::{
     TransferState, TransferUpdate, TransferUpdateError, partial_path,
 };
 pub use vault::{
-    CredentialMeta, HostSecretMeta, KeyRotation, ManagedKeyMeta, VaultCatalog, VaultError,
-    VaultRecordVersion, VaultTombstone,
+    AiSecretMeta, CredentialMeta, HostSecretMeta, KeyRotation, ManagedKeyMeta, VaultCatalog,
+    VaultError, VaultRecordVersion, VaultTombstone,
 };
 pub use workspace::{
     MAX_TAB_NAME_CHARS, PaneNode, PaneTarget, PanelConfig, PanelSection, PendingConnection,

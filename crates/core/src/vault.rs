@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::host::{ConnectionRecord, HostConfig};
-use crate::ids::{CredentialId, HostId, KeyId};
+use crate::ids::{AiProviderId, CredentialId, HostId, KeyId};
 
 /// The version of one vault record: how many times it changed and which device
 /// wrote the change (ADR-5).
@@ -403,6 +403,92 @@ impl HostSecretMeta {
         let now = SystemTime::now();
         Self {
             host: self.host,
+            updated_at: now,
+            version: self.version.clone(),
+            deleted: Some(VaultTombstone::new(now, self.version.clone())),
+        }
+    }
+}
+
+/// The public metadata of one AI provider's API key stored in the encrypted
+/// vault (R5, ADR-3).
+///
+/// Keyed by [`AiProviderId`], versioned and tombstoned under the same rules as
+/// [`HostSecretMeta`]: the API key body stays inside the encrypted vault
+/// ciphertext and is wiped on drop, while only this metadata travels in sync
+/// baselines and conflict previews.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSecretMeta {
+    provider: AiProviderId,
+    updated_at: SystemTime,
+    version: VaultRecordVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deleted: Option<VaultTombstone>,
+}
+
+impl AiSecretMeta {
+    /// A live record for `provider`, written at `version`.
+    #[must_use]
+    pub fn new(provider: AiProviderId, version: VaultRecordVersion) -> Self {
+        Self {
+            provider,
+            updated_at: SystemTime::now(),
+            version,
+            deleted: None,
+        }
+    }
+
+    /// The AI provider this API key belongs to.
+    #[must_use]
+    pub fn provider(&self) -> AiProviderId {
+        self.provider
+    }
+
+    /// When the record last changed, deletion included.
+    #[must_use]
+    pub fn updated_at(&self) -> SystemTime {
+        self.updated_at
+    }
+
+    /// The version of the record.
+    #[must_use]
+    pub fn version(&self) -> &VaultRecordVersion {
+        &self.version
+    }
+
+    /// The deletion tombstone, when deleted.
+    #[must_use]
+    pub fn deleted(&self) -> Option<&VaultTombstone> {
+        self.deleted.as_ref()
+    }
+
+    /// Whether the record is live rather than a tombstone.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.deleted.is_none()
+    }
+
+    /// The live record replacing this one (live or tombstoned) when `device_id`
+    /// writes a new API key: counter increments by one.
+    #[must_use]
+    pub fn revised(&self, device_id: impl Into<String>) -> Self {
+        Self {
+            provider: self.provider,
+            updated_at: SystemTime::now(),
+            version: VaultRecordVersion::new(self.version.counter() + 1, device_id),
+            deleted: None,
+        }
+    }
+
+    /// Marks this record deleted as a tombstone, keeping its version.
+    #[must_use]
+    pub fn tombstone(&self) -> Self {
+        if self.deleted.is_some() {
+            return self.clone();
+        }
+        let now = SystemTime::now();
+        Self {
+            provider: self.provider,
             updated_at: now,
             version: self.version.clone(),
             deleted: Some(VaultTombstone::new(now, self.version.clone())),
@@ -1264,5 +1350,28 @@ mod tests {
 
     fn hosts_snapshot(hosts: &[HostConfig]) -> Vec<HostConfig> {
         hosts.to_vec()
+    }
+
+    #[test]
+    fn an_ai_secret_meta_record_is_revised_and_tombstoned_under_its_provider() {
+        let provider = AiProviderId::new();
+        let initial = AiSecretMeta::new(provider, VaultRecordVersion::new(1, "device-a"));
+        assert_eq!(initial.provider(), provider);
+        assert!(initial.is_live());
+        assert_eq!(initial.version(), &VaultRecordVersion::new(1, "device-a"));
+
+        let revised = initial.revised("device-b");
+        assert!(revised.is_live());
+        assert_eq!(revised.version(), &VaultRecordVersion::new(2, "device-b"));
+
+        let deleted = revised.tombstone();
+        assert!(!deleted.is_live());
+        assert!(deleted.deleted().is_some());
+        assert_eq!(deleted.version(), &VaultRecordVersion::new(2, "device-b"));
+        assert_eq!(deleted.tombstone(), deleted);
+
+        let json = serde_json::to_string(&deleted).expect("encodes");
+        let back: AiSecretMeta = serde_json::from_str(&json).expect("decodes");
+        assert_eq!(back, deleted);
     }
 }

@@ -23,9 +23,9 @@ use std::time::SystemTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shellune_core::{
-    AuthMethodKind, ConnectionRecord, CredentialId, CredentialMeta, HostConfig, HostId,
-    HostSecretMeta, KeyId, ManagedKeyMeta, SecretString, VaultCatalog, VaultRecordVersion,
-    VaultTombstone,
+    AiProviderConfig, AiProviderId, AiSecretMeta, AuthMethodKind, ConnectionRecord, CredentialId,
+    CredentialMeta, HostConfig, HostId, HostSecretMeta, KeyId, ManagedKeyMeta, SecretString,
+    VaultCatalog, VaultRecordVersion, VaultTombstone,
 };
 use zeroize::Zeroize as _;
 use zeroize::Zeroizing;
@@ -135,6 +135,51 @@ pub enum HostSecretState {
     /// to read or to migrate.
     Tombstoned,
     /// The vault has never held a record for this host.
+    Absent,
+}
+
+/// One AI provider's API key: its public metadata and the secret value (R5, ADR-3).
+///
+/// Keyed by [`AiProviderId`]; a tombstone keeps the metadata and wipes the body.
+#[derive(Clone, Debug)]
+pub struct VaultAiSecretRecord {
+    meta: AiSecretMeta,
+    secret: SecretString,
+}
+
+impl VaultAiSecretRecord {
+    /// A record with this metadata. A tombstone drops any secret body.
+    #[must_use]
+    pub fn new(meta: AiSecretMeta, secret: SecretString) -> Self {
+        let secret = if meta.is_live() {
+            secret
+        } else {
+            SecretString::new("")
+        };
+        Self { meta, secret }
+    }
+
+    /// The public metadata.
+    #[must_use]
+    pub fn meta(&self) -> &AiSecretMeta {
+        &self.meta
+    }
+
+    /// The API key, when the record is live.
+    #[must_use]
+    pub fn secret(&self) -> Option<&SecretString> {
+        self.meta.is_live().then_some(&self.secret)
+    }
+}
+
+/// What the vault knows about one AI provider's API key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiSecretState {
+    /// The vault holds a live API key.
+    Live,
+    /// The API key was deleted; a tombstone travels in sync.
+    Tombstoned,
+    /// The vault has never held an API key for this provider.
     Absent,
 }
 
@@ -251,6 +296,7 @@ pub struct VaultContent {
     keys: BTreeMap<KeyId, VaultKeyRecord>,
     credentials: BTreeMap<CredentialId, VaultCredentialRecord>,
     host_secrets: BTreeMap<HostId, VaultHostSecretRecord>,
+    ai_secrets: BTreeMap<AiProviderId, VaultAiSecretRecord>,
     references: Vec<HostReference>,
     trust: HostTrust,
 }
@@ -570,6 +616,112 @@ impl VaultContent {
         !self.host_secrets.is_empty()
     }
 
+    /// Every AI provider API key record, live and deleted, ordered by provider id.
+    pub fn ai_secret_records(&self) -> impl Iterator<Item = &VaultAiSecretRecord> {
+        self.ai_secrets.values()
+    }
+
+    /// The AI provider API key record for `provider`, live or deleted.
+    #[must_use]
+    pub fn ai_secret_record(&self, provider: AiProviderId) -> Option<&VaultAiSecretRecord> {
+        self.ai_secrets.get(&provider)
+    }
+
+    /// The live API key for `provider`, when present.
+    #[must_use]
+    pub fn ai_secret(&self, provider: AiProviderId) -> Option<&SecretString> {
+        self.ai_secrets
+            .get(&provider)
+            .and_then(VaultAiSecretRecord::secret)
+    }
+
+    /// Whether the vault holds a live key, tombstone, or nothing for `provider`.
+    #[must_use]
+    pub fn ai_secret_state(&self, provider: AiProviderId) -> AiSecretState {
+        match self.ai_secrets.get(&provider) {
+            Some(record) if record.meta.is_live() => AiSecretState::Live,
+            Some(_) => AiSecretState::Tombstoned,
+            None => AiSecretState::Absent,
+        }
+    }
+
+    /// Adds an AI provider API key record as-is (for decoder and sync merge).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultStoreError::Invalid`] if the vault already holds a record
+    /// for this provider.
+    pub fn insert_ai_secret(&mut self, record: VaultAiSecretRecord) -> Result<(), VaultStoreError> {
+        let provider = record.meta.provider();
+        if self.ai_secrets.contains_key(&provider) {
+            return Err(VaultStoreError::Invalid {
+                reason: format!("the vault already holds the API key of AI provider {provider}"),
+            });
+        }
+        self.ai_secrets.insert(provider, record);
+        Ok(())
+    }
+
+    /// Saves `secret` as the API key of `provider`, written by `device_id`.
+    /// Returns whether anything changed.
+    pub fn set_ai_secret(
+        &mut self,
+        provider: AiProviderId,
+        secret: SecretString,
+        device_id: &str,
+    ) -> bool {
+        let meta = match self.ai_secrets.get(&provider) {
+            Some(record) if record.meta.is_live() && record.secret.expose() == secret.expose() => {
+                return false;
+            }
+            Some(record) => record.meta.revised(device_id),
+            None => AiSecretMeta::new(provider, VaultRecordVersion::new(1, device_id)),
+        };
+        self.ai_secrets
+            .insert(provider, VaultAiSecretRecord::new(meta, secret));
+        true
+    }
+
+    /// Deletes the API key of `provider`, keeping a tombstone with an empty body.
+    /// Returns whether a live record was tombstoned.
+    pub fn remove_ai_secret(&mut self, provider: AiProviderId) -> bool {
+        match self.ai_secrets.get_mut(&provider) {
+            Some(record) if record.meta.is_live() => {
+                let meta = record.meta.tombstone();
+                *record = VaultAiSecretRecord::new(meta, SecretString::new(""));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Tombstones live AI provider API keys whose provider is gone or no longer
+    /// marked as having an API key. Returns how many records became tombstones.
+    pub fn prune_ai_secrets(&mut self, providers: &[AiProviderConfig]) -> usize {
+        let wanted: std::collections::BTreeSet<AiProviderId> = providers
+            .iter()
+            .filter(|provider| provider.has_api_key())
+            .map(AiProviderConfig::id)
+            .collect();
+        let stale: Vec<AiProviderId> = self
+            .ai_secrets
+            .values()
+            .filter(|record| record.meta.is_live() && !wanted.contains(&record.meta.provider()))
+            .map(|record| record.meta.provider())
+            .collect();
+        stale
+            .into_iter()
+            .filter(|provider| self.remove_ai_secret(*provider))
+            .count()
+    }
+
+    /// Whether the vault holds any AI provider API key record (live or deleted),
+    /// which is what bumps the vault file format to version 4.
+    #[must_use]
+    pub fn has_ai_secret_records(&self) -> bool {
+        !self.ai_secrets.is_empty()
+    }
+
     /// The reference snapshot the vault holds.
     #[must_use]
     pub fn references(&self) -> &[HostReference] {
@@ -747,6 +899,22 @@ struct WireBody {
     /// holds none writes no field, so it stays the body format 2 wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     host_secrets: Vec<WireHostSecret>,
+    /// Syncable AI provider API keys, added with format 4. Absent in older
+    /// bodies and omitted when empty so format 2/3 bodies remain unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ai_secrets: Vec<WireAiSecret>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireAiSecret {
+    meta: AiSecretMeta,
+    secret: String,
+}
+
+impl Drop for WireAiSecret {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -836,6 +1004,18 @@ pub(super) fn encode(content: &VaultContent) -> Result<Zeroizing<Vec<u8>>, Vault
                 },
             })
             .collect(),
+        ai_secrets: content
+            .ai_secrets
+            .values()
+            .map(|record| WireAiSecret {
+                meta: record.meta.clone(),
+                secret: if record.meta.is_live() {
+                    record.secret.expose().to_owned()
+                } else {
+                    String::new()
+                },
+            })
+            .collect(),
     };
     let outcome = serde_json::to_vec(&wire);
     for key in &mut wire.keys {
@@ -893,6 +1073,16 @@ pub(super) fn decode(bytes: &mut [u8]) -> Result<VaultContent, VaultStoreError> 
             let secret = SecretString::new(std::mem::take(&mut host_secret.secret));
             content
                 .insert_host_secret(VaultHostSecretRecord::new(host_secret.meta.clone(), secret))
+                .map_err(|error| match error {
+                    VaultStoreError::Invalid { reason } => corrupt(reason),
+                    other => other,
+                })?;
+        }
+        for mut ai_secret in wire.ai_secrets {
+            // Moved out, not destructured: `WireAiSecret` wipes on drop.
+            let secret = SecretString::new(std::mem::take(&mut ai_secret.secret));
+            content
+                .insert_ai_secret(VaultAiSecretRecord::new(ai_secret.meta.clone(), secret))
                 .map_err(|error| match error {
                     VaultStoreError::Invalid { reason } => corrupt(reason),
                     other => other,
@@ -1470,6 +1660,7 @@ mod tests {
         assert!(std::mem::needs_drop::<WireKey>());
         assert!(std::mem::needs_drop::<WireCredential>());
         assert!(std::mem::needs_drop::<WireHostSecret>());
+        assert!(std::mem::needs_drop::<WireAiSecret>());
 
         // Duplicate key id fails mid-decode; the plaintext buffer is wiped and
         // remaining WireKey/WireCredential entries drop cleanly through Drop.

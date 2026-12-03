@@ -1057,8 +1057,12 @@ fn host_passwords_round_trip_and_make_the_file_format_three() {
             &secrets,
         )
         .expect("an orphan host password does not block the save");
-    assert_eq!(file_version(&store), u64::from(VAULT_FORMAT_VERSION));
-    assert_eq!(VAULT_FORMAT_VERSION, 3);
+    assert_eq!(
+        file_version(&store),
+        u64::from(shellune_storage::VAULT_HOST_SECRET_FORMAT_VERSION)
+    );
+    assert_eq!(shellune_storage::VAULT_HOST_SECRET_FORMAT_VERSION, 3);
+    assert_eq!(VAULT_FORMAT_VERSION, 4);
     let text = file_text(&store);
     assert!(!text.contains("db-password"), "no password in the clear");
 
@@ -1100,7 +1104,10 @@ fn host_passwords_round_trip_and_make_the_file_format_three() {
             &secrets,
         )
         .expect("saved");
-    assert_eq!(file_version(&store), u64::from(VAULT_FORMAT_VERSION));
+    assert_eq!(
+        file_version(&store),
+        u64::from(shellune_storage::VAULT_HOST_SECRET_FORMAT_VERSION)
+    );
     let reopened = store
         .open(&UnsealSource::LocalMachine, &secrets)
         .expect("opens");
@@ -1186,12 +1193,13 @@ fn a_version_two_file_of_the_earlier_build_still_opens_and_stays_two_without_hos
 }
 
 #[test]
-fn a_file_newer_than_format_three_is_refused_and_kept() {
-    let root = scratch("version-four");
+fn a_file_newer_than_supported_format_is_refused_and_kept() {
+    let root = scratch("version-five");
     std::fs::create_dir_all(&root).expect("scratch");
     let store = VaultStore::at(&root);
     let mut document: serde_json::Value = serde_json::from_str(VERSION_TWO_FIXTURE).expect("json");
-    document["version"] = serde_json::json!(4);
+    let future = VAULT_FORMAT_VERSION + 1;
+    document["version"] = serde_json::json!(future);
     let newer = serde_json::to_string_pretty(&document).expect("json");
     std::fs::write(store.path(), &newer).expect("write");
     let secrets = MemorySecrets::new();
@@ -1199,10 +1207,10 @@ fn a_file_newer_than_format_three_is_refused_and_kept() {
     assert!(matches!(
         store.open(&source, &secrets),
         Err(VaultStoreError::UnsupportedVersion {
-            found: 4,
-            supported: 3,
+            found,
+            supported,
             ..
-        })
+        }) if found == future && supported == VAULT_FORMAT_VERSION
     ));
     assert!(matches!(
         store.save(
@@ -1347,6 +1355,138 @@ fn vault_directory_file_and_snapshots_enforce_private_unix_permissions() {
         mode(&snapshots[0].path().join(VAULT_FILE_NAME)),
         0o600,
         "snapshot vault copy must be 0o600"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ai_api_keys_bump_vault_to_v4_only_when_present_and_support_tombstones_and_pruning() {
+    use shellune_core::{AiProtocol, AiProviderConfig, AiProviderId};
+    use shellune_storage::{AiSecretState, VAULT_HOST_SECRET_FORMAT_VERSION};
+
+    let root = scratch("ai-secrets-v4");
+    let store = VaultStore::at(&root);
+    let secrets = MemorySecrets::new();
+
+    // Without host_secrets or ai_secrets, vault writes v2.
+    let mut vault = VaultContent::new();
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v2 save");
+    assert_eq!(file_version(&store), u64::from(VAULT_BASE_FORMAT_VERSION));
+
+    // With host_secrets only, vault writes v3.
+    let host_id = HostId::new();
+    vault.set_host_secret(host_id, SecretString::new("host-pw"), "device-a");
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v3 save");
+    assert_eq!(
+        file_version(&store),
+        u64::from(VAULT_HOST_SECRET_FORMAT_VERSION)
+    );
+
+    // Adding an AI provider API key bumps the envelope to v4.
+    let provider_a = AiProviderConfig::new(
+        "OpenAI",
+        AiProtocol::OpenAiCompatible,
+        "https://api.openai.com/v1",
+        "gpt-4.1",
+        false,
+        true,
+    )
+    .expect("provider");
+    let provider_orphan = AiProviderId::new();
+    assert!(vault.set_ai_secret(
+        provider_a.id(),
+        SecretString::new("sk-test-openai-secret"),
+        "device-a"
+    ));
+    assert!(
+        !vault.set_ai_secret(
+            provider_a.id(),
+            SecretString::new("sk-test-openai-secret"),
+            "device-b"
+        ),
+        "setting identical AI key is a no-op"
+    );
+    assert!(vault.set_ai_secret(
+        provider_orphan,
+        SecretString::new("sk-orphan-secret"),
+        "device-a"
+    ));
+
+    store
+        .save(
+            &vault,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v4 save");
+    assert_eq!(file_version(&store), u64::from(VAULT_FORMAT_VERSION));
+    assert_eq!(file_version(&store), 4);
+    let raw = file_text(&store);
+    assert!(!raw.contains("sk-test-openai-secret"), "never plaintext");
+    assert!(!raw.contains("sk-orphan-secret"), "never plaintext");
+
+    let mut opened = store
+        .open(&UnsealSource::LocalMachine, &secrets)
+        .expect("v4 opens");
+    assert_eq!(
+        opened.ai_secret(provider_a.id()).map(SecretString::expose),
+        Some("sk-test-openai-secret")
+    );
+    assert_eq!(opened.ai_secret_state(provider_a.id()), AiSecretState::Live);
+    assert_eq!(opened.ai_secret_state(provider_orphan), AiSecretState::Live);
+
+    // Pruning tombstones orphaned keys; tombstones keep format v4 and drop secret bodies.
+    assert_eq!(
+        opened.prune_ai_secrets(std::slice::from_ref(&provider_a)),
+        1
+    );
+    assert_eq!(
+        opened.ai_secret_state(provider_orphan),
+        AiSecretState::Tombstoned
+    );
+    assert!(opened.ai_secret(provider_orphan).is_none());
+
+    store
+        .save(
+            &opened,
+            &[],
+            &[UnsealSource::LocalMachine],
+            cheap_kdf(),
+            &secrets,
+        )
+        .expect("v4 tombstone save");
+    assert_eq!(file_version(&store), 4);
+
+    let reopened = store
+        .open(&UnsealSource::LocalMachine, &secrets)
+        .expect("reopens");
+    assert_eq!(
+        reopened.ai_secret_state(provider_orphan),
+        AiSecretState::Tombstoned
+    );
+    assert_eq!(
+        reopened
+            .ai_secret(provider_a.id())
+            .map(SecretString::expose),
+        Some("sk-test-openai-secret")
     );
     let _ = std::fs::remove_dir_all(&root);
 }

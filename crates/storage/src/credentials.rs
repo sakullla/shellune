@@ -62,6 +62,10 @@ pub enum AppSecret {
     /// moving a vault to another machine goes through sync or a local export,
     /// never through this entry.
     VaultLocalUnseal,
+    /// The local Bearer Token authenticating clients to the loopback MCP Server
+    /// (R7, R11). Strictly device-local: never written to `vault.json`, portable
+    /// backups, or WebDAV sync.
+    McpToken,
 }
 
 impl AppSecret {
@@ -73,6 +77,7 @@ impl AppSecret {
             Self::WebDavPassword => "webdav",
             Self::SyncPassphrase => "sync-passphrase",
             Self::VaultLocalUnseal => "vault-local-unseal",
+            Self::McpToken => "mcp-token",
         }
     }
 }
@@ -661,6 +666,25 @@ mod tests {
             AppSecret::VaultLocalUnseal.user(),
             AppSecret::SyncPassphrase.user()
         );
+        assert_eq!(AppSecret::McpToken.user(), "mcp-token");
+        assert_ne!(
+            AppSecret::McpToken.user(),
+            AppSecret::VaultLocalUnseal.user()
+        );
+        store
+            .save_app(AppSecret::McpToken, &SecretString::new("mcp-bearer-token"))
+            .expect("mcp token saved");
+        assert_eq!(
+            store
+                .load_app(AppSecret::McpToken)
+                .expect("read")
+                .map(|secret| secret.expose().to_owned()),
+            Some("mcp-bearer-token".to_owned())
+        );
+        store
+            .forget_app(AppSecret::McpToken)
+            .expect("mcp token forgotten");
+        assert!(store.load_app(AppSecret::McpToken).expect("read").is_none());
     }
 
     #[test]

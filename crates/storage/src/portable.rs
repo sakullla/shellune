@@ -44,13 +44,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shellune_core::{
-    ConnectionDefaults, ConnectionRecord, ForwardBook, GROUPS_FORMAT_VERSION, GroupBook, HostId,
-    SecretString, SnippetBook,
+    AI_PROVIDERS_FORMAT_VERSION, AiProviderBook, ConnectionDefaults, ConnectionRecord, ForwardBook,
+    GROUPS_FORMAT_VERSION, GroupBook, HostId, NOTES_FORMAT_VERSION, NoteBook, SecretString,
+    SnippetBook,
 };
 
+use crate::ai_providers::AiProviderStore;
 use crate::book::{FORMAT_VERSION, HostBook, RecentConnection};
 use crate::forwarding::ForwardStore;
 use crate::group::GroupStore;
+use crate::notes::NoteStore;
 use crate::preferences::{KeymapEntry, Preferences, PreferencesStore};
 use crate::snippets::SnippetStore;
 use crate::store::{HostStore, data_directory, write_atomic_export_file};
@@ -328,6 +331,10 @@ pub struct SharedData {
     known_hosts: HostTrust,
     #[serde(default)]
     preferences: SharedPreferences,
+    #[serde(default, skip_serializing_if = "NoteBook::is_empty")]
+    notes: NoteBook,
+    #[serde(default, skip_serializing_if = "AiProviderBook::is_empty")]
+    ai_providers: AiProviderBook,
 }
 
 impl SharedData {
@@ -365,6 +372,18 @@ impl SharedData {
     #[must_use]
     pub fn preferences(&self) -> &SharedPreferences {
         &self.preferences
+    }
+
+    /// The Runbook notes.
+    #[must_use]
+    pub fn notes(&self) -> &NoteBook {
+        &self.notes
+    }
+
+    /// The non-secret AI provider metadata.
+    #[must_use]
+    pub fn ai_providers(&self) -> &AiProviderBook {
+        &self.ai_providers
     }
 }
 
@@ -668,6 +687,8 @@ impl ShelluneData {
                         local.known_hosts.clone()
                     },
                     preferences: SharedPreferences::from_preferences(&local.preferences),
+                    notes: local.notes.clone(),
+                    ai_providers: local.ai_providers.clone(),
                 },
                 platforms,
                 secrets: None,
@@ -775,6 +796,8 @@ impl ShelluneData {
                 ("forwards", shellune_core::FORWARD_FORMAT_VERSION),
                 ("snippets", shellune_core::SNIPPETS_FORMAT_VERSION),
                 ("known_hosts", crate::trust::TRUST_FORMAT_VERSION),
+                ("notes", NOTES_FORMAT_VERSION),
+                ("ai_providers", AI_PROVIDERS_FORMAT_VERSION),
             ] {
                 let found = shared
                     .get(key)
@@ -797,6 +820,16 @@ impl ShelluneData {
                 object
                     .get("shared")
                     .and_then(|shared| shared.get("preferences")),
+            ),
+            (
+                "the runbook notes".to_owned(),
+                object.get("shared").and_then(|shared| shared.get("notes")),
+            ),
+            (
+                "the AI providers".to_owned(),
+                object
+                    .get("shared")
+                    .and_then(|shared| shared.get("ai_providers")),
             ),
             ("the platform sections".to_owned(), object.get("platforms")),
         ];
@@ -1057,6 +1090,8 @@ impl ShelluneData {
         shared.forwards.validate()?;
         shared.snippets.validate()?;
         shared.known_hosts.validate()?;
+        shared.notes.validate()?;
+        shared.ai_providers.validate()?;
         for (name, section) in &self.platforms {
             if !section.is_object() {
                 return Err(format!(
@@ -1218,6 +1253,12 @@ impl LocalData {
                 .load()
                 .map_err(|error| local("trusted server identities", &error))?,
             preferences: PreferencesStore::at(&self.root).load(),
+            notes: NoteStore::at(&self.root)
+                .load()
+                .map_err(|error| local("runbook notes", &error))?,
+            ai_providers: AiProviderStore::at(&self.root)
+                .load()
+                .map_err(|error| local("AI providers", &error))?,
         })
     }
 }
@@ -1237,6 +1278,10 @@ pub struct LocalState {
     pub known_hosts: HostTrust,
     /// `preferences.json`.
     pub preferences: Preferences,
+    /// `notes.json`.
+    pub notes: NoteBook,
+    /// `ai_providers.json`.
+    pub ai_providers: AiProviderBook,
 }
 
 impl LocalState {
@@ -1249,6 +1294,8 @@ impl LocalState {
             && self.forwards.rules().is_empty()
             && self.snippets.is_empty()
             && self.known_hosts.is_empty()
+            && self.notes.is_empty()
+            && self.ai_providers.is_empty()
     }
 }
 

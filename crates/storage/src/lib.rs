@@ -62,6 +62,8 @@
 //!
 //! [`HostConfig`]: shellune_core::HostConfig
 
+mod ai_history;
+mod ai_providers;
 mod audit;
 mod batch;
 mod biometric;
@@ -70,6 +72,8 @@ mod credentials;
 mod error;
 mod forwarding;
 mod group;
+mod mcp;
+mod notes;
 mod platforms;
 mod portable;
 mod preferences;
@@ -81,6 +85,12 @@ mod trust;
 mod vault;
 mod workspace;
 
+pub use ai_history::{
+    AI_HISTORY_FORMAT_VERSION, AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore,
+    AiMessageRole, FILE_NAME as AI_HISTORY_FILE_NAME, MAX_AI_CONVERSATIONS, MAX_AI_MESSAGE_CHARS,
+    MAX_AI_MESSAGES_PER_CONVERSATION,
+};
+pub use ai_providers::{AiProviderStore, FILE_NAME as AI_PROVIDERS_FILE_NAME};
 pub use audit::{CONFIG_KEYS, LOG_FIELDS, StoreEvent};
 pub use batch::{
     BatchStore, DIRECTORY as BATCH_DIRECTORY, RUNS_DIRECTORY as BATCH_RUNS_DIRECTORY, RunLog,
@@ -105,6 +115,10 @@ pub use forwarding::{FILE_NAME as FORWARD_FILE_NAME, ForwardStore};
 pub use group::{
     FILE_NAME as GROUP_FILE_NAME, GroupDeletion, GroupError, GroupService, GroupStore, GroupUpdate,
 };
+pub use mcp::{
+    FILE_NAME as MCP_SETTINGS_FILE_NAME, MCP_SETTINGS_FORMAT_VERSION, McpSettings, McpSettingsStore,
+};
+pub use notes::{FILE_NAME as NOTES_FILE_NAME, NoteStore};
 pub use platforms::{FILE_NAME as PLATFORMS_FILE_NAME, PlatformStore};
 pub use portable::{
     ApplyMode, ApplyOutcome, ApplyPlan, Change, ConflictSection, DocumentConflict, DocumentMerge,
@@ -134,9 +148,10 @@ pub use trust::{
     TrustVerdict, is_sha256_fingerprint,
 };
 pub use vault::{
-    HostReference, HostSecretState, KeySource, MigrationReport, PassphrasePurpose, UnsealSource,
-    VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT, VAULT_FORMAT_VERSION, VaultCipher,
-    VaultContent, VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore,
-    VaultStoreError, WrapRecord,
+    AiSecretState, HostReference, HostSecretState, KeySource, MigrationReport, PassphrasePurpose,
+    UnsealSource, VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT, VAULT_FORMAT_VERSION,
+    VAULT_HOST_SECRET_FORMAT_VERSION, VaultAiSecretRecord, VaultCipher, VaultContent,
+    VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore, VaultStoreError,
+    WrapRecord,
 };
 pub use workspace::{FILE_NAME as WORKSPACE_FILE_NAME, WorkspaceStore};

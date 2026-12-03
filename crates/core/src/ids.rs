@@ -92,6 +92,16 @@ define_id! {
     CredentialId
 }
 
+define_id! {
+    /// Identifies one saved Runbook note.
+    NoteId
+}
+
+define_id! {
+    /// Identifies one configured AI model provider.
+    AiProviderId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

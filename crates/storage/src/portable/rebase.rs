@@ -25,8 +25,10 @@ use serde_json::{Map, Value};
 use shellune_core::{GroupBook, GroupPath};
 
 use super::{LocalData, LocalState, PortableError};
+use crate::ai_providers::AiProviderStore;
 use crate::forwarding::ForwardStore;
 use crate::group::GroupStore;
+use crate::notes::NoteStore;
 use crate::preferences::PreferencesStore;
 use crate::snippets::SnippetStore;
 use crate::store::HostStore;
@@ -48,6 +50,10 @@ pub struct Touched {
     pub known_hosts: bool,
     /// `preferences.json`.
     pub preferences: bool,
+    /// `notes.json`.
+    pub notes: bool,
+    /// `ai_providers.json`.
+    pub ai_providers: bool,
 }
 
 impl Touched {
@@ -60,6 +66,8 @@ impl Touched {
             || self.snippets
             || self.known_hosts
             || self.preferences
+            || self.notes
+            || self.ai_providers
     }
 }
 
@@ -83,6 +91,8 @@ const FORWARDS: &str = "forwarding rules";
 const SNIPPETS: &str = "saved commands";
 const TRUST: &str = "trusted server identities";
 const PREFERENCES: &str = "preferences";
+const NOTES: &str = "runbook notes";
+const AI_PROVIDERS: &str = "AI providers";
 
 impl LocalData {
     /// Re-applies the edits in `ours` (made since `base` was read) to the files as
@@ -150,6 +160,20 @@ impl LocalData {
             let store = PreferencesStore::at(root);
             store
                 .save(&state.preferences)
+                .map_err(|error| failed(store.path(), &error))?;
+            written = true;
+        }
+        if state.notes != theirs.notes {
+            let store = NoteStore::at(root);
+            store
+                .save(&state.notes)
+                .map_err(|error| failed(store.path(), &error))?;
+            written = true;
+        }
+        if state.ai_providers != theirs.ai_providers {
+            let store = AiProviderStore::at(root);
+            store
+                .save(&state.ai_providers)
                 .map_err(|error| failed(store.path(), &error))?;
             written = true;
         }
@@ -231,6 +255,26 @@ pub fn rebase_state(
             |_| Ok(()),
         );
         take(PREFERENCES, merged, &mut state.preferences, &mut dropped);
+    }
+    if touched.notes {
+        let merged = rebase_document(
+            &base.notes,
+            &ours.notes,
+            &theirs.notes,
+            |_| {},
+            shellune_core::NoteBook::validate,
+        );
+        take(NOTES, merged, &mut state.notes, &mut dropped);
+    }
+    if touched.ai_providers {
+        let merged = rebase_document(
+            &base.ai_providers,
+            &ours.ai_providers,
+            &theirs.ai_providers,
+            repair_ai_providers,
+            shellune_core::AiProviderBook::validate,
+        );
+        take(AI_PROVIDERS, merged, &mut state.ai_providers, &mut dropped);
     }
     (state, dropped)
 }
@@ -427,6 +471,38 @@ pub(super) fn repair_groups(book: &mut Value) {
     }
     if let Ok(Value::Array(repaired)) = serde_json::to_value(tree.paths()) {
         *groups = repaired;
+    }
+}
+
+/// Keeps a merged AI provider book consistent: if `default_provider_id` points
+/// at a provider that was removed by one side, falls back to the first
+/// remaining provider (or removes the field when empty).
+pub(super) fn repair_ai_providers(book: &mut Value) {
+    let Some(object) = book.as_object_mut() else {
+        return;
+    };
+    let ids: Vec<Value> = object
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let valid = object
+        .get("default_provider_id")
+        .is_some_and(|default_id| ids.contains(default_id));
+    if !valid {
+        match ids.first().cloned() {
+            Some(first) => {
+                object.insert("default_provider_id".to_owned(), first);
+            }
+            None => {
+                object.remove("default_provider_id");
+            }
+        }
     }
 }
 

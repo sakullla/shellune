@@ -132,6 +132,8 @@ fn windows_machine() -> Fixture {
             snippets,
             known_hosts,
             preferences,
+            notes: shellune_core::NoteBook::new(),
+            ai_providers: shellune_core::AiProviderBook::new(),
         },
         password_host,
         key_host,
@@ -195,6 +197,12 @@ fn save_state(root: &Path, state: &LocalState) {
     PreferencesStore::at(root)
         .save(&state.preferences)
         .expect("preferences");
+    shellune_storage::NoteStore::at(root)
+        .save(&state.notes)
+        .expect("notes");
+    shellune_storage::AiProviderStore::at(root)
+        .save(&state.ai_providers)
+        .expect("ai_providers");
 }
 
 /// Every file in a directory tree, with its bytes, for "nothing changed" checks.
@@ -1713,4 +1721,218 @@ fn write_to_tightens_exported_file_without_changing_user_directory_permissions()
         "the exported backup file itself must be restricted to 0o600"
     );
     let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn empty_notes_and_ai_providers_stay_omitted_and_legacy_v1_v2_backups_load_cleanly() {
+    let fixture = windows_machine();
+    let exported =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Windows), None, None)
+            .expect("exports")
+            .document;
+    let json = String::from_utf8(exported.to_json().expect("encodes")).expect("utf8");
+    assert!(
+        !json.contains("\"notes\""),
+        "empty notes book must be omitted to stay byte-compatible: {json}"
+    );
+    assert!(
+        !json.contains("\"ai_providers\""),
+        "empty ai_providers book must be omitted to stay byte-compatible: {json}"
+    );
+
+    // Loading a legacy backup JSON with neither field succeeds and yields empty books.
+    let parsed = ShelluneData::from_json(json.as_bytes()).expect("legacy json loads");
+    assert!(parsed.shared().notes().is_empty());
+    assert!(parsed.shared().ai_providers().is_empty());
+
+    // Applying a legacy backup does not corrupt hosts, groups, forwards or snippets.
+    let root = scratch("legacy-apply");
+    let data = LocalData::at(&root);
+    let local = data.load().expect("empty");
+    let plan = parsed
+        .plan(&local, Platform::Windows, ApplyMode::Replace, None)
+        .expect("planned");
+    let applied = plan.apply(&data, "legacy-import").expect("applied");
+    assert_eq!(applied.state.hosts.connection_count(), 3);
+    assert!(applied.state.notes.is_empty());
+    assert!(applied.state.ai_providers.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_local_data() {
+    use shellune_core::{AiProtocol, NoteScope};
+    use shellune_storage::{
+        AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole, McpSettings,
+        McpSettingsStore,
+    };
+
+    let src = scratch("notes-ai-src");
+    let dst = scratch("notes-ai-dst");
+
+    let mut fixture = windows_machine();
+    let note_id = fixture
+        .state
+        .notes
+        .create(
+            "Nginx Runbook",
+            ["ops".to_owned(), "nginx".to_owned()],
+            NoteScope::Host {
+                host_id: fixture.password_host,
+            },
+            "```bash\nnginx -t && systemctl reload nginx\n```",
+            1_700_000_500,
+        )
+        .expect("note");
+    let provider_id = fixture
+        .state
+        .ai_providers
+        .create(
+            "OpenAI",
+            AiProtocol::OpenAiCompatible,
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            false,
+            true,
+        )
+        .expect("provider");
+    fixture.state.preferences.notes_enabled = Some(false);
+    fixture.state.preferences.ai_enabled = Some(false);
+    save_state(&src, &fixture.state);
+
+    // Write device-local files on src that MUST NOT travel in ShelluneData.
+    let mut history = AiHistoryBook::new();
+    history.push_message(
+        "global",
+        Some(provider_id),
+        AiHistoryMessage {
+            role: AiMessageRole::User,
+            content: "local-only prompt".to_owned(),
+            created_unix: 100,
+            cancelled: false,
+        },
+    );
+    AiHistoryStore::at(&src).save(&history).expect("history");
+    McpSettingsStore::at(&src)
+        .save(&McpSettings::new(true, 39_444))
+        .expect("mcp");
+
+    let loaded_src = LocalData::at(&src).load().expect("loads src");
+    let exported =
+        ShelluneData::export_from_vault(&loaded_src, &options(Platform::Linux), None, None)
+            .expect("exports")
+            .document;
+    let json = String::from_utf8(exported.to_json().expect("encodes")).expect("utf8");
+    assert!(json.contains("Nginx Runbook"), "{json}");
+    assert!(json.contains("https://api.openai.com/v1"), "{json}");
+    assert!(!json.contains("local-only prompt"), "history excluded");
+    assert!(!json.contains("39444"), "mcp config excluded");
+    assert!(!json.contains("notes_enabled"), "R1 toggle excluded");
+    assert!(!json.contains("ai_enabled"), "R1 toggle excluded");
+
+    // Pre-seed device-local settings on dst and verify import preserves them.
+    PreferencesStore::at(&dst)
+        .save(&Preferences {
+            notes_enabled: Some(true),
+            ai_enabled: Some(true),
+            ..Preferences::default()
+        })
+        .expect("dst prefs");
+    McpSettingsStore::at(&dst)
+        .save(&McpSettings::new(false, 0))
+        .expect("dst mcp");
+
+    let dst_data = LocalData::at(&dst);
+    let dst_local = dst_data.load().expect("loads dst");
+    let plan = exported
+        .plan(&dst_local, Platform::Linux, ApplyMode::Replace, None)
+        .expect("planned");
+    assert_eq!(plan.notes().added, 1);
+    assert_eq!(plan.ai_providers().added, 1);
+    let applied = plan.apply(&dst_data, "import").expect("applied");
+    assert_eq!(
+        applied.state.notes.get(note_id).expect("note").title(),
+        "Nginx Runbook"
+    );
+    assert_eq!(
+        applied
+            .state
+            .ai_providers
+            .get(provider_id)
+            .expect("provider")
+            .name(),
+        "OpenAI"
+    );
+    // R1 toggles on dst were preserved.
+    assert_eq!(applied.state.preferences.notes_enabled, Some(true));
+    assert_eq!(applied.state.preferences.ai_enabled, Some(true));
+    // Device-local history & mcp on dst were untouched.
+    assert!(AiHistoryStore::at(&dst).load().expect("loads").is_empty());
+    assert!(!McpSettingsStore::at(&dst).load().expect("loads").enabled);
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn portable_rejects_corrupt_higher_version_and_secret_keys_in_notes_and_ai_providers() {
+    let fixture = windows_machine();
+    let base =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Linux), None, None)
+            .expect("exports")
+            .document;
+    let base_val: serde_json::Value =
+        serde_json::from_slice(&base.to_json().expect("json")).expect("value");
+
+    // Higher notes version -> UnsupportedVersion
+    let mut future_notes = base_val.clone();
+    future_notes["shared"]["notes"] = serde_json::json!({ "version": 9, "notes": [] });
+    assert!(matches!(
+        ShelluneData::from_json(&serde_json::to_vec(&future_notes).expect("json")),
+        Err(PortableError::UnsupportedVersion { found: 9, .. })
+    ));
+
+    // Higher ai_providers version -> UnsupportedVersion
+    let mut future_ai = base_val.clone();
+    future_ai["shared"]["ai_providers"] = serde_json::json!({ "version": 8, "providers": [] });
+    assert!(matches!(
+        ShelluneData::from_json(&serde_json::to_vec(&future_ai).expect("json")),
+        Err(PortableError::UnsupportedVersion { found: 8, .. })
+    ));
+
+    // Secret key injected in notes -> Corrupt without leaking value
+    let mut secret_notes = base_val.clone();
+    secret_notes["shared"]["notes"] = serde_json::json!({
+        "version": 1,
+        "notes": [{
+            "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+            "title": "bad",
+            "body": "ok",
+            "password": "do-not-leak-password"
+        }]
+    });
+    let err = ShelluneData::from_json(&serde_json::to_vec(&secret_notes).expect("json"))
+        .expect_err("secret key rejected")
+        .to_string();
+    assert!(err.contains("password"), "{err}");
+    assert!(!err.contains("do-not-leak-password"), "{err}");
+
+    // Secret key injected in ai_providers -> Corrupt without leaking value
+    let mut secret_ai = base_val;
+    secret_ai["shared"]["ai_providers"] = serde_json::json!({
+        "version": 1,
+        "providers": [{
+            "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+            "name": "OpenAI",
+            "protocol": "openai_compatible",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4.1",
+            "token": "sk-do-not-leak"
+        }]
+    });
+    let err = ShelluneData::from_json(&serde_json::to_vec(&secret_ai).expect("json"))
+        .expect_err("token key rejected")
+        .to_string();
+    assert!(err.contains("token"), "{err}");
+    assert!(!err.contains("sk-do-not-leak"), "{err}");
 }

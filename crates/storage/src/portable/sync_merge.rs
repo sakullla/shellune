@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::rebase::{repair_groups, repair_hosts};
+use super::rebase::{repair_ai_providers, repair_groups, repair_hosts};
 use super::{Platform, PortableError, ShelluneData, merge_recent_connections};
 
 /// The part of the data a conflict is in.
@@ -51,6 +51,10 @@ pub enum ConflictSection {
     KnownHost,
     /// A shared preference.
     Preferences,
+    /// A Runbook note.
+    Note,
+    /// An AI model provider configuration.
+    AiProvider,
     /// A setting of this platform only (key bindings, text size, a host's
     /// machine-specific file).
     ThisPlatform,
@@ -119,9 +123,9 @@ pub fn merge_documents(
     platform: Platform,
     answers: &BTreeMap<String, MergeSide>,
 ) -> Result<DocumentMerge, PortableError> {
-    let base_value = without_recents(to_value(base)?);
-    let local_value = without_recents(to_value(local)?);
-    let remote_value = without_recents(to_value(remote)?);
+    let base_value = normalize_for_merge(without_recents(to_value(base)?));
+    let local_value = normalize_for_merge(without_recents(to_value(local)?));
+    let remote_value = normalize_for_merge(without_recents(to_value(remote)?));
 
     let mut merger = Merger {
         answers,
@@ -195,6 +199,9 @@ pub fn merge_documents(
     if let Some(groups) = merged.pointer_mut("/shared/groups") {
         repair_groups(groups);
     }
+    if let Some(ai_providers) = merged.pointer_mut("/shared/ai_providers") {
+        repair_ai_providers(ai_providers);
+    }
     let bytes = serde_json::to_vec(&merged).map_err(|error| PortableError::Encode {
         reason: error.to_string(),
     })?;
@@ -221,6 +228,28 @@ fn to_value(document: &ShelluneData) -> Result<Value, PortableError> {
 fn without_recents(mut value: Value) -> Value {
     if let Some(Value::Array(recents)) = value.pointer_mut("/shared/hosts/recents") {
         recents.clear();
+    }
+    value
+}
+
+/// Ensures optional skipped-when-empty shared books (`notes`, `ai_providers`)
+/// are materialized as empty books prior to three-way merging so deleting the
+/// last record on one side while adding a record on the other merges cleanly
+/// record-by-record instead of colliding on object presence.
+fn normalize_for_merge(mut value: Value) -> Value {
+    if let Some(shared) = value.get_mut("shared").and_then(Value::as_object_mut) {
+        shared.entry("notes".to_owned()).or_insert_with(|| {
+            serde_json::json!({
+                "version": shellune_core::NOTES_FORMAT_VERSION,
+                "notes": [],
+            })
+        });
+        shared.entry("ai_providers".to_owned()).or_insert_with(|| {
+            serde_json::json!({
+                "version": shellune_core::AI_PROVIDERS_FORMAT_VERSION,
+                "providers": [],
+            })
+        });
     }
     value
 }
@@ -482,6 +511,8 @@ fn describe(path: &[Segment]) -> (ConflictSection, Option<String>, String) {
         ["shared", "snippets", ..] => ConflictSection::Snippet,
         ["shared", "known_hosts", ..] => ConflictSection::KnownHost,
         ["shared", "preferences", ..] => ConflictSection::Preferences,
+        ["shared", "notes", ..] => ConflictSection::Note,
+        ["shared", "ai_providers", ..] => ConflictSection::AiProvider,
         ["platforms", ..] => ConflictSection::ThisPlatform,
         _ => ConflictSection::Other,
     };

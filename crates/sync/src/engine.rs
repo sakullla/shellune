@@ -79,16 +79,16 @@ use std::sync::Arc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use shellune_core::{
-    CredentialId, CredentialMeta, HostId, HostSecretMeta, KeyId, ManagedKeyMeta, SecretString,
-    VaultRecordVersion,
+    AiProviderId, AiSecretMeta, CredentialId, CredentialMeta, HostId, HostSecretMeta, KeyId,
+    ManagedKeyMeta, SecretString, VaultRecordVersion,
 };
 use shellune_storage::{
     AppSecret, ApplyMode, ApplyOutcome, ApplyPlan, Change, DocumentConflict, ExportOptions,
     HostReference, HostSecretState, KdfParams, LocalData, LocalState, MergeSide, PassphrasePurpose,
     Platform, PlatformFallback, PortableError, SecretBundle, SecretError, SecretStore,
-    ShelluneData, SnapshotStore, TrustConflict, UnsealSource, VaultCipher, VaultContent,
-    VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore, VaultStoreError,
-    merge_documents, merge_recent_connections,
+    ShelluneData, SnapshotStore, TrustConflict, UnsealSource, VaultAiSecretRecord, VaultCipher,
+    VaultContent, VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore,
+    VaultStoreError, merge_documents, merge_recent_connections,
 };
 
 use crate::config::{
@@ -237,6 +237,10 @@ pub struct PullReport {
     pub snippets: Change,
     /// Accepted server identities.
     pub known_hosts: Change,
+    /// Runbook notes.
+    pub notes: Change,
+    /// Non-secret AI provider configurations.
+    pub ai_providers: Change,
     /// Whether any preference changed.
     pub preferences_changed: bool,
     /// Whether this platform's key bindings changed.
@@ -304,6 +308,9 @@ pub enum VaultRecordKind {
     /// One host's remembered password. Its identifier is the host's; the name
     /// of the conflict and of each side is the host's name on that side.
     HostSecret,
+    /// One AI provider's API key. Its identifier is the provider's; the name
+    /// of the conflict and of each side is the provider's name on that side.
+    AiSecret,
 }
 
 /// One side of a per-record vault conflict, as the interface shows it: public
@@ -1103,6 +1110,7 @@ impl SyncService {
             content.keys().count()
                 + content.credentials().count()
                 + content.host_secret_records().count()
+                + content.ai_secret_records().count()
                 > 0
         };
         let own_vault_records = local_vault
@@ -2590,6 +2598,10 @@ fn holds_baseline(base: &VaultBaseline, content: &VaultContent) -> bool {
             .host_secrets
             .keys()
             .all(|id| content.host_secret_record(*id).is_some())
+        && base
+            .ai_secrets
+            .keys()
+            .all(|id| content.ai_secret_record(*id).is_some())
 }
 
 /// Which records of `state` that remember a password have it in the vault
@@ -2636,6 +2648,29 @@ fn name_host_secret_conflicts(
             };
             let local_name = name_in(&local.hosts, host);
             let remote_name = name_in(document.shared().hosts(), host);
+            here.name = local_name.clone().unwrap_or_default();
+            there.name = remote_name.clone().unwrap_or_default();
+            *name = local_name.or(remote_name).unwrap_or_default();
+        } else if let VaultConflict::Record {
+            kind: VaultRecordKind::AiSecret,
+            id,
+            name,
+            local: here,
+            remote: there,
+        } = conflict
+        {
+            let Ok(provider) = uuid::Uuid::parse_str(id).map(AiProviderId::from_uuid) else {
+                continue;
+            };
+            let local_name = local
+                .ai_providers
+                .get(provider)
+                .map(|p| p.name().to_owned());
+            let remote_name = document
+                .shared()
+                .ai_providers()
+                .get(provider)
+                .map(|p| p.name().to_owned());
             here.name = local_name.clone().unwrap_or_default();
             there.name = remote_name.clone().unwrap_or_default();
             *name = local_name.or(remote_name).unwrap_or_default();
@@ -2703,6 +2738,8 @@ fn pull_report(
         forwards: plan.forwards(),
         snippets: plan.snippets(),
         known_hosts: plan.known_hosts(),
+        notes: plan.notes(),
+        ai_providers: plan.ai_providers(),
         preferences_changed: plan.preferences_changed(),
         keymap_changed: plan.keymap_changed(),
         fallbacks: plan.fallbacks().to_vec(),
@@ -2766,6 +2803,8 @@ fn document_is_empty(document: &ShelluneData) -> bool {
         && shared.forwards().rules().is_empty()
         && shared.snippets().is_empty()
         && shared.known_hosts().is_empty()
+        && shared.notes().is_empty()
+        && shared.ai_providers().is_empty()
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -2961,6 +3000,23 @@ impl RecordView for VaultHostSecretRecord {
     }
 }
 
+impl RecordView for VaultAiSecretRecord {
+    fn state(&self) -> RecordState<'_> {
+        RecordState {
+            counter: self.meta().version().counter(),
+            device_id: self.meta().version().device_id(),
+            deleted: !self.meta().is_live(),
+        }
+    }
+    fn meta_name(&self) -> &str {
+        ""
+    }
+    fn same_body_as(&self, other: &Self) -> bool {
+        self.meta() == other.meta()
+            && self.secret().map(SecretString::expose) == other.secret().map(SecretString::expose)
+    }
+}
+
 /// The fingerprint of the public part of a vault: the metadata of every record
 /// (version and tombstone included) and the accepted server identities. No
 /// secret, and no host-reference mirror: references are a function of the
@@ -3005,6 +3061,18 @@ fn vault_fingerprint(content: &VaultContent) -> String {
             .collect();
         value["host_secrets"] = serde_json::json!(host_secrets);
     }
+    if content.has_ai_secret_records() {
+        let ai_secrets: Vec<(String, serde_json::Value)> = content
+            .ai_secret_records()
+            .map(|r| {
+                (
+                    r.meta().provider().to_string(),
+                    serde_json::to_value(r.meta()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        value["ai_secrets"] = serde_json::json!(ai_secrets);
+    }
     hash(&serde_json::to_vec(&value).unwrap_or_default())
 }
 
@@ -3025,6 +3093,11 @@ fn vault_global(content: &VaultContent) -> u64 {
                 .host_secret_records()
                 .map(|record| record.meta().version().counter()),
         )
+        .chain(
+            content
+                .ai_secret_records()
+                .map(|record| record.meta().version().counter()),
+        )
         .max()
         .unwrap_or(0)
 }
@@ -3035,6 +3108,10 @@ fn vault_live_records(content: &VaultContent) -> usize {
         + content.credentials().filter(|r| r.meta().is_live()).count()
         + content
             .host_secret_records()
+            .filter(|r| r.meta().is_live())
+            .count()
+        + content
+            .ai_secret_records()
             .filter(|r| r.meta().is_live())
             .count()
 }
@@ -3063,6 +3140,15 @@ fn baseline_of(content: &VaultContent, vault_id: &str) -> VaultBaseline {
                 (
                     record.meta().host(),
                     base(&HostSecretMetaView(record.meta())),
+                )
+            })
+            .collect(),
+        ai_secrets: content
+            .ai_secret_records()
+            .map(|record| {
+                (
+                    record.meta().provider(),
+                    base(&AiSecretMetaView(record.meta())),
                 )
             })
             .collect(),
@@ -3106,6 +3192,7 @@ fn repair_baseline(local: &VaultContent, remote: &VaultContent, vault_id: &str) 
     older(&mut base.keys, &remote_base.keys);
     older(&mut base.credentials, &remote_base.credentials);
     older(&mut base.host_secrets, &remote_base.host_secrets);
+    older(&mut base.ai_secrets, &remote_base.ai_secrets);
     base.trust
         .retain(|server, print| remote_base.trust.get(server) == Some(print));
     base.global_counter = 0;
@@ -3141,6 +3228,21 @@ struct CredentialMetaView<'a>(&'a CredentialMeta);
 struct HostSecretMetaView<'a>(&'a HostSecretMeta);
 
 impl RecordMetaView for HostSecretMetaView<'_> {
+    fn version_counter(&self) -> u64 {
+        self.0.version().counter()
+    }
+    fn version_device_id(&self) -> &str {
+        self.0.version().device_id()
+    }
+    fn is_live(&self) -> bool {
+        self.0.is_live()
+    }
+}
+
+/// The AI provider API key kind's adapter.
+struct AiSecretMetaView<'a>(&'a AiSecretMeta);
+
+impl RecordMetaView for AiSecretMetaView<'_> {
     fn version_counter(&self) -> u64 {
         self.0.version().counter()
     }
@@ -3287,6 +3389,20 @@ fn merge_vault(
                 .map_err(SyncError::Vault)?;
         }
     }
+    let ai_secret_outcomes = ai_secret_decisions(
+        local_content,
+        remote_content,
+        baseline,
+        choices,
+        &mut conflicts,
+    );
+    for (_id, record, _changed) in &ai_secret_outcomes {
+        if let Some(record) = record {
+            content
+                .insert_ai_secret((*record).clone())
+                .map_err(SyncError::Vault)?;
+        }
+    }
     content.set_trust(merged_trust(
         local_content,
         remote_content,
@@ -3338,6 +3454,12 @@ fn merge_vault(
                         .iter()
                         .find(|(_id, _record, changed)| *changed)
                         .map(|(id, _record, _changed)| StampRecord::HostSecret(*id))
+                })
+                .or_else(|| {
+                    ai_secret_outcomes
+                        .iter()
+                        .find(|(_id, _record, changed)| *changed)
+                        .map(|(id, _record, _changed)| StampRecord::AiSecret(*id))
                 })
                 .unwrap_or_else(|| top_record(&content));
             stamped_content(&content, device_id, stamp, floor)?
@@ -3456,6 +3578,46 @@ fn host_secret_decisions<'a>(
                 remote.and_then(|content| content.host_secret_record(id)),
                 baseline.and_then(|base| base.host_secrets.get(&id)),
                 VaultRecordKind::HostSecret,
+                choices,
+                conflicts,
+            );
+            (id, record, changed)
+        })
+        .collect()
+}
+
+/// The AI provider API keys of the merged vault, in provider-id order.
+fn ai_secret_decisions<'a>(
+    local: Option<&'a VaultContent>,
+    remote: Option<&'a VaultContent>,
+    baseline: Option<&VaultBaseline>,
+    choices: &[VaultChoice],
+    conflicts: &mut Vec<VaultConflict>,
+) -> Vec<(AiProviderId, Option<&'a VaultAiSecretRecord>, bool)> {
+    let mut ids: Vec<AiProviderId> = local
+        .map(|content| {
+            content
+                .ai_secret_records()
+                .map(|record| record.meta().provider())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(content) = remote {
+        ids.extend(
+            content
+                .ai_secret_records()
+                .map(|record| record.meta().provider()),
+        );
+    }
+    make_unique(&mut ids);
+    ids.into_iter()
+        .map(|id| {
+            let (record, changed) = record_decision(
+                id,
+                local.and_then(|content| content.ai_secret_record(id)),
+                remote.and_then(|content| content.ai_secret_record(id)),
+                baseline.and_then(|base| base.ai_secrets.get(&id)),
+                VaultRecordKind::AiSecret,
                 choices,
                 conflicts,
             );
@@ -3712,6 +3874,8 @@ enum StampRecord {
     Credential(CredentialId),
     /// A host's remembered password.
     HostSecret(HostId),
+    /// An AI provider's API key.
+    AiSecret(AiProviderId),
 }
 
 /// The highest vault version this machine has applied, from its baseline.
@@ -3737,6 +3901,11 @@ fn top_record(content: &VaultContent) -> StampRecord {
     for record in content.host_secret_records() {
         if record.meta().version().counter() == global {
             return StampRecord::HostSecret(record.meta().host());
+        }
+    }
+    for record in content.ai_secret_records() {
+        if record.meta().version().counter() == global {
+            return StampRecord::AiSecret(record.meta().provider());
         }
     }
     // An empty vault has no record to stamp; `stamped_content` keeps it.
@@ -3806,6 +3975,21 @@ fn stamped_content(
             .unwrap_or_else(|| SecretString::new(""));
         stamped
             .insert_host_secret(VaultHostSecretRecord::new(meta, body))
+            .map_err(SyncError::Vault)?;
+    }
+    for record in content.ai_secret_records() {
+        let meta = record.meta();
+        let meta = if stamp == StampRecord::AiSecret(meta.provider()) {
+            with_version(meta, version.clone())?
+        } else {
+            meta.clone()
+        };
+        let body = record
+            .secret()
+            .map(|secret| SecretString::new(secret.expose()))
+            .unwrap_or_else(|| SecretString::new(""));
+        stamped
+            .insert_ai_secret(VaultAiSecretRecord::new(meta, body))
             .map_err(SyncError::Vault)?;
     }
     stamped.set_references(content.references());

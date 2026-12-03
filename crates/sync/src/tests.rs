@@ -140,6 +140,12 @@ fn save_state(root: &Path, state: &LocalState) {
     PreferencesStore::at(root)
         .save(&state.preferences)
         .expect("preferences");
+    shellune_storage::NoteStore::at(root)
+        .save(&state.notes)
+        .expect("notes");
+    shellune_storage::AiProviderStore::at(root)
+        .save(&state.ai_providers)
+        .expect("ai_providers");
 }
 
 /// Every data file (snapshots, settings and state left out), for "nothing
@@ -3155,5 +3161,273 @@ fn sync_files_enforce_private_unix_permissions() {
         mode(&a.root.join(crate::BASE_FILE_NAME)),
         0o600,
         "sync-base.json must be 0o600"
+    );
+}
+
+#[test]
+fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_device_local_state() {
+    use shellune_core::{AiProtocol, NoteScope};
+    use shellune_storage::{
+        AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole, ConflictSection,
+        McpSettings, McpSettingsStore, MergeSide,
+    };
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("notes-ai-a", Platform::Linux);
+    let b = Machine::new("notes-ai-b", Platform::Macos);
+    a.connect(&server);
+    b.connect(&server);
+
+    // Machine A creates a host, a note, an AI provider, and a Vault v4 API key,
+    // plus device-local history, MCP settings, MCP token, and R1 toggles.
+    let mut host_id = HostId::new();
+    let mut note_a_id = shellune_core::NoteId::new();
+    let mut provider_id = shellune_core::AiProviderId::new();
+    a.edit(|state| {
+        host_id = add_host(state, "prod-web");
+        note_a_id = state
+            .notes
+            .create(
+                "Deploy Checklist",
+                ["deploy".to_owned()],
+                NoteScope::Host { host_id },
+                "```bash\nsystemctl status app\n```",
+                100,
+            )
+            .expect("note");
+        provider_id = state
+            .ai_providers
+            .create(
+                "OpenAI",
+                AiProtocol::OpenAiCompatible,
+                "https://api.openai.com/v1",
+                "gpt-4.1",
+                false,
+                true,
+            )
+            .expect("provider");
+        state.preferences.notes_enabled = Some(false);
+        state.preferences.ai_enabled = Some(false);
+    });
+
+    // Save Vault v4 with AI API key on machine A.
+    let mut vault_a = VaultContent::new();
+    vault_a.set_ai_secret(provider_id, SecretString::new("sk-openai-v1"), "device-a");
+    VaultStore::at(&a.root)
+        .save_records(
+            &vault_a,
+            &a.load().hosts.records(),
+            &[UnsealSource::LocalMachine],
+            KdfParams::new(64, 1, 1).expect("kdf"),
+            &*a.secrets,
+        )
+        .expect("vault saved");
+
+    // Device-local state on A that MUST NOT sync.
+    let mut hist = AiHistoryBook::new();
+    hist.push_message(
+        "global",
+        Some(provider_id),
+        AiHistoryMessage {
+            role: AiMessageRole::User,
+            content: "private-local-chat".to_owned(),
+            created_unix: 100,
+            cancelled: false,
+        },
+    );
+    AiHistoryStore::at(&a.root).save(&hist).expect("history");
+    McpSettingsStore::at(&a.root)
+        .save(&McpSettings::new(true, 41_234))
+        .expect("mcp");
+    a.secrets
+        .save_app(AppSecret::McpToken, &SecretString::new("mcp-local-token-a"))
+        .expect("mcp token");
+
+    // A uploads; verify remote payload excludes all device-local items & plaintext API key.
+    expect_uploaded(a.service.sync());
+    let remote_json = remote_text(&server);
+    assert!(remote_json.contains("Deploy Checklist"), "{remote_json}");
+    assert!(
+        remote_json.contains("https://api.openai.com/v1"),
+        "{remote_json}"
+    );
+    assert!(
+        !remote_json.contains("sk-openai-v1"),
+        "API key encrypted in vault"
+    );
+    assert!(
+        !remote_json.contains("private-local-chat"),
+        "history excluded"
+    );
+    assert!(!remote_json.contains("41234"), "mcp port excluded");
+    assert!(
+        !remote_json.contains("mcp-local-token-a"),
+        "mcp token excluded"
+    );
+    assert!(!remote_json.contains("notes_enabled"), "R1 toggle excluded");
+    assert!(!remote_json.contains("ai_enabled"), "R1 toggle excluded");
+
+    // B sets its own local R1 toggles & MCP settings before pulling.
+    b.edit(|state| {
+        state.preferences.notes_enabled = Some(true);
+        state.preferences.ai_enabled = Some(true);
+    });
+    McpSettingsStore::at(&b.root)
+        .save(&McpSettings::new(false, 0))
+        .expect("b mcp");
+
+    // B pulls notes, AI provider metadata, and Vault v4 API key.
+    let pulled = expect_pulled(b.service.sync());
+    assert_eq!(pulled.notes.added, 1);
+    assert_eq!(pulled.ai_providers.added, 1);
+    let b_state = b.load();
+    assert_eq!(
+        b_state.notes.get(note_a_id).expect("note synced").title(),
+        "Deploy Checklist"
+    );
+    assert_eq!(
+        b_state
+            .ai_providers
+            .get(provider_id)
+            .expect("provider synced")
+            .model(),
+        "gpt-4.1"
+    );
+    assert_eq!(b_state.preferences.notes_enabled, Some(true));
+    assert_eq!(b_state.preferences.ai_enabled, Some(true));
+    assert!(
+        AiHistoryStore::at(&b.root)
+            .load()
+            .expect("loads")
+            .is_empty()
+    );
+    assert!(!McpSettingsStore::at(&b.root).load().expect("loads").enabled);
+    assert!(
+        b.secrets
+            .load_app(AppSecret::McpToken)
+            .expect("loads")
+            .is_none()
+    );
+    let b_vault = VaultStore::at(&b.root)
+        .open(&UnsealSource::LocalMachine, &*b.secrets)
+        .expect("b vault opens");
+    assert_eq!(
+        b_vault.ai_secret(provider_id).map(SecretString::expose),
+        Some("sk-openai-v1")
+    );
+
+    // Concurrent non-conflicting change: A deletes the last note while B adds a new note.
+    a.edit(|state| {
+        state.notes.remove(note_a_id);
+    });
+    expect_uploaded(a.service.sync());
+
+    let mut note_b_id = shellune_core::NoteId::new();
+    b.edit(|state| {
+        note_b_id = state
+            .notes
+            .create("B Note", [], NoteScope::Global, "echo hi", 200)
+            .expect("b note");
+    });
+    // Automatic sync merges B's addition with A's deletion of the last note cleanly!
+    match b.service.sync().expect("syncs cleanly") {
+        SyncOutcome::Merged(report) => {
+            assert_eq!(report.state.notes.len(), 1);
+            assert!(report.state.notes.get(note_a_id).is_none());
+            assert!(report.state.notes.get(note_b_id).is_some());
+        }
+        other => panic!("expected clean auto-merge of notes, got {other:?}"),
+    }
+    expect_pulled(a.service.sync());
+    assert_eq!(a.load().notes.len(), 1);
+    assert!(a.load().notes.get(note_b_id).is_some());
+
+    // Conflicting edits to the same note and the same AI API key surface structured conflicts.
+    a.edit(|state| {
+        state
+            .notes
+            .update(note_b_id, "Title A", [], NoteScope::Global, "echo hi", 300)
+            .expect("update a");
+    });
+    let mut vault_a2 = VaultStore::at(&a.root)
+        .open(&UnsealSource::LocalMachine, &*a.secrets)
+        .expect("open a");
+    vault_a2.set_ai_secret(provider_id, SecretString::new("sk-key-from-a"), "device-a");
+    VaultStore::at(&a.root)
+        .save_records(
+            &vault_a2,
+            &a.load().hosts.records(),
+            &[UnsealSource::LocalMachine],
+            KdfParams::new(64, 1, 1).expect("kdf"),
+            &*a.secrets,
+        )
+        .expect("save a");
+    expect_uploaded(a.service.sync());
+
+    b.edit(|state| {
+        state
+            .notes
+            .update(note_b_id, "Title B", [], NoteScope::Global, "echo hi", 300)
+            .expect("update b");
+    });
+    let mut vault_b2 = VaultStore::at(&b.root)
+        .open(&UnsealSource::LocalMachine, &*b.secrets)
+        .expect("open b");
+    vault_b2.set_ai_secret(provider_id, SecretString::new("sk-key-from-b"), "device-b");
+    VaultStore::at(&b.root)
+        .save_records(
+            &vault_b2,
+            &b.load().hosts.records(),
+            &[UnsealSource::LocalMachine],
+            KdfParams::new(64, 1, 1).expect("kdf"),
+            &*b.secrets,
+        )
+        .expect("save b");
+
+    let conflict = expect_conflict(b.service.sync());
+    assert_eq!(conflict.vault.len(), 1);
+    match &conflict.vault[0] {
+        VaultConflict::Record { kind, id, name, .. } => {
+            assert_eq!(*kind, VaultRecordKind::AiSecret);
+            assert_eq!(id, &provider_id.to_string());
+            assert_eq!(name, "OpenAI");
+        }
+        other => panic!("expected AiSecret vault conflict, got {other:?}"),
+    }
+    assert_eq!(conflict.document.len(), 1);
+    assert_eq!(conflict.document[0].section, ConflictSection::Note);
+    assert_eq!(conflict.document[0].field, "title");
+
+    // Resolve both conflicts choosing B's note title and A's API key.
+    let vault_choices = vec![VaultChoice {
+        key: VaultChoiceKey::Record {
+            kind: VaultRecordKind::AiSecret,
+            id: provider_id.to_string(),
+        },
+        side: VaultChoiceSide::Remote,
+    }];
+    let doc_answers =
+        std::collections::BTreeMap::from([(conflict.document[0].key.clone(), MergeSide::Local)]);
+    match b
+        .service
+        .resolve_records(&vault_choices, &doc_answers)
+        .expect("resolved")
+    {
+        SyncOutcome::Merged(report) => {
+            assert_eq!(
+                report.state.notes.get(note_b_id).expect("note").title(),
+                "Title B"
+            );
+        }
+        other => panic!("expected merged resolution, got {other:?}"),
+    }
+    let resolved_vault = VaultStore::at(&b.root)
+        .open(&UnsealSource::LocalMachine, &*b.secrets)
+        .expect("b vault opens");
+    assert_eq!(
+        resolved_vault
+            .ai_secret(provider_id)
+            .map(SecretString::expose),
+        Some("sk-key-from-a")
     );
 }

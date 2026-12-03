@@ -190,6 +190,28 @@ pub struct Preferences {
     /// a value outside 1-3600 is clamped when read. Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub long_command_secs: Option<u32>,
+    /// Whether the Runbook Notes module is enabled (R1). Absent means on (`true`).
+    /// Local to this computer: excluded from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_enabled: Option<bool>,
+    /// Whether the Built-in AI Assistant module is enabled (R1). Absent means on (`true`).
+    /// Local to this computer: excluded from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_enabled: Option<bool>,
+}
+
+impl Preferences {
+    /// Whether Runbook Notes is enabled (defaults to `true` per R1).
+    #[must_use]
+    pub fn notes_enabled(&self) -> bool {
+        self.notes_enabled.unwrap_or(true)
+    }
+
+    /// Whether the Built-in AI Assistant is enabled (defaults to `true` per R1).
+    #[must_use]
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled.unwrap_or(true)
+    }
 }
 
 /// A preferences file at a known location.
@@ -305,10 +327,44 @@ mod tests {
             notify_program: Some(false),
             notify_long_command: Some(true),
             long_command_secs: Some(45),
+            notes_enabled: Some(false),
+            ai_enabled: Some(false),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r1_feature_toggles_default_to_on_and_stay_device_local() {
+        let defaults = Preferences::default();
+        assert!(defaults.notes_enabled());
+        assert!(defaults.ai_enabled());
+
+        let local = Preferences {
+            theme: Some("light".to_owned()),
+            notes_enabled: Some(false),
+            ai_enabled: Some(false),
+            ..Preferences::default()
+        };
+        let remote = Preferences {
+            theme: Some("dark".to_owned()),
+            notes_enabled: Some(true),
+            ai_enabled: Some(true),
+            ..Preferences::default()
+        };
+        let shared = crate::portable::SharedPreferences::from_preferences(&remote);
+        let json = serde_json::to_string(&shared).expect("encodes");
+        assert!(!json.contains("notes_enabled"), "{json}");
+        assert!(!json.contains("ai_enabled"), "{json}");
+
+        for only_set in [true, false] {
+            let mut applied = local.clone();
+            shared.apply_to(&mut applied, only_set);
+            assert_eq!(applied.theme.as_deref(), Some("dark"));
+            assert_eq!(applied.notes_enabled, Some(false));
+            assert_eq!(applied.ai_enabled, Some(false));
+        }
     }
 
     #[test]

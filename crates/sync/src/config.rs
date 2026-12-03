@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shellune_core::{CredentialId, HostId, KeyId};
+use shellune_core::{AiProviderId, CredentialId, HostId, KeyId};
 
 /// The settings file in the data directory.
 pub const CONFIG_FILE_NAME: &str = "sync.json";
@@ -364,6 +364,10 @@ pub struct VaultBaseline {
     /// an older build wrote has none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub host_secrets: BTreeMap<HostId, VaultRecordBase>,
+    /// Every AI provider API key, live and deleted, by provider. A baseline
+    /// an older build wrote has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ai_secrets: BTreeMap<AiProviderId, VaultRecordBase>,
     /// Every accepted server identity, as `host:port` to fingerprint.
     pub trust: BTreeMap<String, String>,
 }
@@ -551,6 +555,14 @@ mod tests {
                 HostId::new(),
                 VaultRecordBase {
                     counter: 2,
+                    device_id: "device-a".to_owned(),
+                    deleted: false,
+                },
+            )]),
+            ai_secrets: BTreeMap::from([(
+                AiProviderId::new(),
+                VaultRecordBase {
+                    counter: 1,
                     device_id: "device-a".to_owned(),
                     deleted: false,
                 },

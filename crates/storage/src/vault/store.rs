@@ -56,10 +56,18 @@ pub const VAULT_FORMAT: &str = "shellune-vault";
 /// refuses it instead. A vault without any stays at
 /// [`VAULT_BASE_FORMAT_VERSION`], so a machine that never remembered a host
 /// password in the vault can still go back to an older build. Both are read.
-pub const VAULT_FORMAT_VERSION: u32 = 3;
+/// Format 4 adds syncable AI provider API keys (`ai_secrets`) in the sealed
+/// body. A vault writes format 4 only when it holds an AI API key record (live
+/// or tombstoned), format 3 when it holds host passwords without AI keys, and
+/// [`VAULT_BASE_FORMAT_VERSION`] (2) otherwise, preserving backward
+/// compatibility with earlier builds. Formats 2, 3, and 4 are all read.
+pub const VAULT_FORMAT_VERSION: u32 = 4;
+
+/// Format version written for a vault that holds host passwords but no AI API keys.
+pub const VAULT_HOST_SECRET_FORMAT_VERSION: u32 = 3;
 
 /// The oldest format this build reads, and the one it still writes for a vault
-/// that holds no host password record.
+/// that holds neither host passwords nor AI API keys.
 pub const VAULT_BASE_FORMAT_VERSION: u32 = 2;
 
 /// The snapshot reason of a vault save, so the copies are named in the folder
@@ -651,11 +659,14 @@ impl VaultStore {
     }
 }
 
-/// The format a save of `content` writes: 3 when it holds a host password
-/// record, live or deleted, and 2 otherwise (see [`VAULT_FORMAT_VERSION`]).
+/// The format a save of `content` writes: 4 when it holds an AI provider API
+/// key record (live or deleted), 3 when it holds a host password record, and 2
+/// otherwise (see [`VAULT_FORMAT_VERSION`]).
 fn format_version_for(content: &VaultContent) -> u32 {
-    if content.has_host_secret_records() {
+    if content.has_ai_secret_records() {
         VAULT_FORMAT_VERSION
+    } else if content.has_host_secret_records() {
+        VAULT_HOST_SECRET_FORMAT_VERSION
     } else {
         VAULT_BASE_FORMAT_VERSION
     }
