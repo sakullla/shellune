@@ -367,10 +367,15 @@ impl AiClient {
             .headers()
             .get("content-type")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
+            .unwrap_or("");
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
 
-        if content_type.starts_with("application/json") {
+        if media_type == "application/json" {
             return parse_non_streaming_json(
                 provider.protocol(),
                 response,
@@ -379,12 +384,21 @@ impl AiClient {
                 &mut on_event,
             );
         }
+        if !media_type.is_empty() && media_type != "text/event-stream" {
+            return Err(AiError::InvalidResponse {
+                reason: redact_secret(
+                    &format!("unexpected response content-type \"{media_type}\""),
+                    api_key,
+                ),
+            });
+        }
 
         let reader = BufReader::new(response.into_body().into_reader());
         let mut sse = SseReader::new(reader);
         let mut full_content = String::new();
         let mut finish_reason: Option<FinishReason> = None;
         let mut model: Option<String> = None;
+        let mut seen_protocol_event = false;
 
         while let Some(event) = sse
             .next_event(&cancel)
@@ -405,6 +419,7 @@ impl AiClient {
                     &mut full_content,
                     &mut finish_reason,
                     &mut model,
+                    &mut seen_protocol_event,
                     &mut on_event,
                 )?,
                 AiProtocol::Anthropic => handle_anthropic_event(
@@ -414,6 +429,7 @@ impl AiClient {
                     &mut full_content,
                     &mut finish_reason,
                     &mut model,
+                    &mut seen_protocol_event,
                     &mut on_event,
                 )?,
             };
@@ -425,6 +441,12 @@ impl AiClient {
 
         if cancel.load(Ordering::Acquire) {
             return Err(AiError::Cancelled);
+        }
+
+        if !seen_protocol_event {
+            return Err(AiError::InvalidResponse {
+                reason: "SSE stream ended without any valid provider events".to_owned(),
+            });
         }
 
         on_event(StreamEvent::Done {
@@ -445,12 +467,14 @@ fn handle_openai_event<F>(
     full_content: &mut String,
     finish_reason: &mut Option<FinishReason>,
     model: &mut Option<String>,
+    seen_protocol_event: &mut bool,
     on_event: &mut F,
 ) -> Result<bool, AiError>
 where
     F: FnMut(StreamEvent),
 {
     if data == "[DONE]" {
+        *seen_protocol_event = true;
         return Ok(true);
     }
 
@@ -458,7 +482,7 @@ where
         reason: redact_secret(&format!("invalid OpenAI SSE JSON: {error}"), api_key),
     })?;
 
-    if let Some(error_obj) = value.get("error") {
+    if let Some(error_obj) = value.get("error").filter(|v| !v.is_null()) {
         return Err(classify_inline_error(error_obj, api_key));
     }
 
@@ -468,26 +492,28 @@ where
         *model = Some(m.to_owned());
     }
 
-    if let Some(choices) = value.get("choices").and_then(Value::as_array)
-        && let Some(choice) = choices.first()
-    {
-        if let Some(delta_text) = choice
-            .get("delta")
-            .and_then(|delta| delta.get("content"))
-            .and_then(Value::as_str)
-            && !delta_text.is_empty()
-        {
-            full_content.push_str(delta_text);
-            on_event(StreamEvent::TextDelta(delta_text.to_owned()));
-        }
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            *finish_reason = Some(FinishReason::parse(reason));
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        *seen_protocol_event = true;
+        if let Some(choice) = choices.first() {
+            if let Some(delta_text) = choice
+                .get("delta")
+                .and_then(|delta| delta.get("content"))
+                .and_then(Value::as_str)
+                && !delta_text.is_empty()
+            {
+                full_content.push_str(delta_text);
+                on_event(StreamEvent::TextDelta(delta_text.to_owned()));
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                *finish_reason = Some(FinishReason::parse(reason));
+            }
         }
     }
 
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_anthropic_event<F>(
     event_name: Option<&str>,
     data: &str,
@@ -495,6 +521,7 @@ fn handle_anthropic_event<F>(
     full_content: &mut String,
     finish_reason: &mut Option<FinishReason>,
     model: &mut Option<String>,
+    seen_protocol_event: &mut bool,
     on_event: &mut F,
 ) -> Result<bool, AiError>
 where
@@ -512,6 +539,7 @@ where
 
     match kind {
         "message_start" => {
+            *seen_protocol_event = true;
             if model.is_none()
                 && let Some(m) = value
                     .get("message")
@@ -522,6 +550,7 @@ where
             }
         }
         "content_block_start" => {
+            *seen_protocol_event = true;
             if let Some(block) = value.get("content_block")
                 && block.get("type").and_then(Value::as_str) == Some("text")
                 && let Some(text) = block.get("text").and_then(Value::as_str)
@@ -532,6 +561,7 @@ where
             }
         }
         "content_block_delta" => {
+            *seen_protocol_event = true;
             if let Some(delta) = value.get("delta")
                 && delta.get("type").and_then(Value::as_str) == Some("text_delta")
                 && let Some(text) = delta.get("text").and_then(Value::as_str)
@@ -541,7 +571,11 @@ where
                 on_event(StreamEvent::TextDelta(text.to_owned()));
             }
         }
+        "content_block_stop" => {
+            *seen_protocol_event = true;
+        }
         "message_delta" => {
+            *seen_protocol_event = true;
             if let Some(reason) = value
                 .get("delta")
                 .and_then(|delta| delta.get("stop_reason"))
@@ -551,13 +585,18 @@ where
             }
         }
         "message_stop" => {
+            *seen_protocol_event = true;
             return Ok(true);
         }
         "error" => {
-            let error_obj = value.get("error").unwrap_or(&value);
+            let error_obj = value
+                .get("error")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&value);
             return Err(classify_inline_error(error_obj, api_key));
         }
-        // ping, content_block_stop, and any future informational events.
+        // ping and any future informational events do not by themselves prove
+        // a valid completion stream.
         _ => {}
     }
 
@@ -596,7 +635,7 @@ where
             reason: redact_secret(&format!("invalid JSON response: {error}"), api_key),
         })?;
 
-    if let Some(error_obj) = value.get("error") {
+    if let Some(error_obj) = value.get("error").filter(|v| !v.is_null()) {
         return Err(classify_inline_error(error_obj, api_key));
     }
 
@@ -613,9 +652,14 @@ where
                 .ok_or_else(|| AiError::InvalidResponse {
                     reason: "OpenAI response did not contain choices".to_owned(),
                 })?;
-            let text = choice
+            let message = choice
                 .get("message")
-                .and_then(|msg| msg.get("content"))
+                .and_then(Value::as_object)
+                .ok_or_else(|| AiError::InvalidResponse {
+                    reason: "OpenAI response choice did not contain a message object".to_owned(),
+                })?;
+            let text = message
+                .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
@@ -626,14 +670,18 @@ where
             (text, reason)
         }
         AiProtocol::Anthropic => {
+            let blocks = value
+                .get("content")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AiError::InvalidResponse {
+                    reason: "Anthropic response did not contain a content array".to_owned(),
+                })?;
             let mut text = String::new();
-            if let Some(blocks) = value.get("content").and_then(Value::as_array) {
-                for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("text")
-                        && let Some(piece) = block.get("text").and_then(Value::as_str)
-                    {
-                        text.push_str(piece);
-                    }
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(piece) = block.get("text").and_then(Value::as_str)
+                {
+                    text.push_str(piece);
                 }
             }
             let reason = value

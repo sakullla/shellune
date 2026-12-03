@@ -77,6 +77,17 @@ pub enum MockResponse {
         /// Raw JSON body.
         body: String,
     },
+    /// Sends a fixed response with arbitrary status, optional `Content-Type`, and body.
+    Raw {
+        /// HTTP status code.
+        status: u16,
+        /// Optional `Content-Type` header value.
+        content_type: Option<String>,
+        /// Extra response headers.
+        headers: Vec<(String, String)>,
+        /// Raw response body.
+        body: String,
+    },
     /// Drops the TCP connection immediately without sending a response.
     DropConnection,
 }
@@ -341,6 +352,30 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<State>>, stop: &Arc<At
             let _ = writer.write_all(body.as_bytes());
             let _ = writer.flush();
         }
+        MockResponse::Raw {
+            status,
+            content_type,
+            headers,
+            body,
+        } => {
+            let reason = status_reason(status);
+            let mut head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(ct) = content_type {
+                head.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = writer.write_all(head.as_bytes());
+            if !body.is_empty() {
+                let _ = writer.write_all(body.as_bytes());
+            }
+            let _ = writer.flush();
+        }
         MockResponse::SseStream {
             header_delay,
             frames,
@@ -405,6 +440,7 @@ fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

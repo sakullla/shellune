@@ -810,3 +810,228 @@ fn non_streaming_json_fallback_works_for_both_protocols() {
     assert_eq!(anthropic_res.content, "Fallback Anthropic reply");
     assert_eq!(anthropic_res.finish_reason, Some(FinishReason::Stop));
 }
+
+#[test]
+fn unexpected_2xx_responses_protocol_mismatches_and_malformed_json_return_invalid_response() {
+    let server = MockAiServer::start();
+    let client = AiClient::new();
+    let openai = openai_provider(server.base_url("v1"));
+    let anthropic = anthropic_provider(server.base_url(""));
+
+    // 1. HTML 200 (e.g. corporate proxy / SSO login page) -> InvalidResponse.
+    server.enqueue(MockResponse::Raw {
+        status: 200,
+        content_type: Some("text/html; charset=utf-8".to_owned()),
+        headers: Vec::new(),
+        body: "<html><body>Sign in required</body></html>".to_owned(),
+    });
+    let err = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("HTML 200 must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // 2. Plaintext 200 -> InvalidResponse.
+    server.enqueue(MockResponse::Raw {
+        status: 200,
+        content_type: Some("text/plain".to_owned()),
+        headers: Vec::new(),
+        body: "OK".to_owned(),
+    });
+    let err = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("text/plain 200 must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // 3. Empty 200 without Content-Type and 204 No Content -> InvalidResponse.
+    server.enqueue(MockResponse::Raw {
+        status: 200,
+        content_type: None,
+        headers: Vec::new(),
+        body: String::new(),
+    });
+    let err = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("empty 200 must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    server.enqueue(MockResponse::Raw {
+        status: 204,
+        content_type: None,
+        headers: Vec::new(),
+        body: String::new(),
+    });
+    let err = client
+        .stream_chat(
+            &anthropic,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("empty 204 must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // 4. Empty SSE stream (only ping/comments, zero completion events) -> InvalidResponse.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(": keep-alive\n\n"),
+            SseFrame::immediate("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+    let err = client
+        .stream_chat(
+            &anthropic,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("ping-only SSE must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // 5. SSE protocol mismatch: OpenAiCompatible reading Anthropic SSE frames -> InvalidResponse.
+    server.enqueue(MockResponse::anthropic_sse(
+        "claude-sonnet-4-20250514",
+        &["wrong protocol"],
+    ));
+    let err = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("OpenAI reading Anthropic SSE must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // 6. SSE protocol mismatch: Anthropic reading OpenAI SSE frames (even without [DONE]) -> InvalidResponse.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![SseFrame::immediate(format!(
+            "data: {}\n\n",
+            json!({
+                "model": "gpt-4.1",
+                "choices": [{ "index": 0, "delta": { "content": "wrong" }, "finish_reason": "stop" }]
+            })
+        ))],
+        tail_delay: Duration::ZERO,
+    });
+    let err = client
+        .stream_chat(
+            &anthropic,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("Anthropic reading OpenAI SSE must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // 7. Malformed Anthropic non-streaming 200 JSON lacking a "content" array -> InvalidResponse.
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "gpt-4.1",
+            "choices": [{ "message": { "role": "assistant", "content": "wrong shape" } }]
+        })
+        .to_string(),
+    });
+    let err = client
+        .stream_chat(
+            &anthropic,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("Anthropic JSON without content array must fail");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+}
+
+#[test]
+fn openai_compatible_explicit_null_error_field_does_not_fail_valid_responses() {
+    let server = MockAiServer::start();
+    let client = AiClient::new();
+    let openai = openai_provider(server.base_url("v1"));
+
+    // 1. SSE chunk with `"error": null`.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "model": "gateway-model",
+                    "error": null,
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "gateway ok" },
+                        "finish_reason": "stop"
+                    }]
+                })
+            )),
+            SseFrame::immediate("data: [DONE]\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+    let sse_res = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("SSE with error: null succeeds");
+    assert_eq!(sse_res.content, "gateway ok");
+    assert_eq!(sse_res.finish_reason, Some(FinishReason::Stop));
+
+    // 2. Non-streaming JSON with `"error": null`.
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "gateway-model",
+            "error": null,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "json ok" },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string(),
+    });
+    let json_res = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("JSON with error: null succeeds");
+    assert_eq!(json_res.content, "json ok");
+    assert_eq!(json_res.finish_reason, Some(FinishReason::Stop));
+}
