@@ -30,6 +30,8 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
             let aliases = match (item, locale) {
                 (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
                 (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
+                (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio",
+                (Item::McpServer, Locale::English) => "mcp server stdio http token port",
                 _ => "",
             };
             [
@@ -200,6 +202,7 @@ impl ShelluneView {
             Item::ImportBackup => control(self, "settings.backup.import"),
             Item::Modules => control(self, "settings.module.notes"),
             Item::AiProviders => control(self, "settings.ai.add"),
+            Item::McpServer => control(self, "settings.mcp.enabled"),
             Item::Version => control(self, "status.version"),
             Item::Update => control(self, "settings.update.auto"),
         };

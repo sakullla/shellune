@@ -37,6 +37,8 @@ pub mod hosts;
 pub mod icons;
 pub mod keymap;
 pub mod layout;
+/// Local MCP Server controller and GPUI backend bridge (R1, R7, R8, R10, R11).
+pub mod mcp;
 pub mod monogram;
 pub mod nav;
 /// Runbook notes library and panel state (R2, R3, R4).

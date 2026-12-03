@@ -114,6 +114,7 @@ pub(crate) enum Item {
     Sync,
     Modules,
     AiProviders,
+    McpServer,
     Version,
     Update,
 }
@@ -143,7 +144,7 @@ const DATA: [Item; 4] = [
     Item::ImportBackup,
 ];
 const SYNC: [Item; 1] = [Item::Sync];
-const WORKSPACE: [Item; 2] = [Item::Modules, Item::AiProviders];
+const WORKSPACE: [Item; 3] = [Item::Modules, Item::AiProviders, Item::McpServer];
 const ABOUT: [Item; 2] = [Item::Version, Item::Update];
 
 impl Category {
@@ -253,7 +254,7 @@ impl Item {
                 Category::Data
             }
             Self::Sync => Category::Sync,
-            Self::Modules | Self::AiProviders => Category::Workspace,
+            Self::Modules | Self::AiProviders | Self::McpServer => Category::Workspace,
             Self::Version | Self::Update => Category::About,
         }
     }
@@ -268,6 +269,7 @@ impl Item {
                 | Self::Sync
                 | Self::Modules
                 | Self::AiProviders
+                | Self::McpServer
                 | Self::Update
                 | Self::KeysAndPassword
                 | Self::HostTrust
@@ -302,6 +304,7 @@ impl Item {
             Self::Sync => "sync",
             Self::Modules => "modules",
             Self::AiProviders => "ai-providers",
+            Self::McpServer => "mcp-server",
             Self::Version => "version",
             Self::Update => "update",
         }
@@ -335,6 +338,7 @@ impl Item {
             Self::Sync => copy::sync_for(locale).settings_title,
             Self::Modules => copy::ai_for(locale).settings_modules,
             Self::AiProviders => copy::ai_for(locale).settings_providers,
+            Self::McpServer => copy::mcp_for(locale).settings_item,
             Self::Version => ux.settings_version,
             Self::Update => copy::update_for(locale).page_title,
         }
@@ -368,6 +372,7 @@ impl Item {
             Self::Sync => copy::sync_for(locale).settings_hint,
             Self::Modules => copy::ai_for(locale).settings_modules_hint,
             Self::AiProviders => copy::ai_for(locale).settings_providers_hint,
+            Self::McpServer => copy::mcp_for(locale).settings_item_hint,
             Self::Version => "",
             Self::Update => copy::update_for(locale).page_hint,
         }
@@ -1056,6 +1061,7 @@ impl ShelluneView {
             Item::Sync => self.sync_settings_page(cx),
             Item::Modules => self.settings_modules_page(cx),
             Item::AiProviders => self.settings_ai_providers_page(cx),
+            Item::McpServer => self.settings_mcp_server_page(cx),
             Item::Update => self.update_settings_page(cx),
             _ => self.settings_item_row(item, cx),
         }
@@ -1275,16 +1281,18 @@ impl ShelluneView {
             | Item::Sync
             | Item::Modules
             | Item::AiProviders
+            | Item::McpServer
             | Item::Update
             | Item::HostsFile
             | Item::Version => div().flex().flex_col(),
         }
     }
 
-    /// R1 independent module switches (Runbook Notes and Built-in AI Assistant).
+    /// R1 independent module switches (Runbook Notes, Built-in AI Assistant, and Local MCP Server).
     fn settings_modules_page(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
+        let mcp_strings = copy::mcp_for(self.workspace.locale());
         components::card(metrics)
             .w_full()
             .min_w_0()
@@ -1312,6 +1320,17 @@ impl ShelluneView {
                     self.ai_enabled(),
                     cx,
                     |view, on, cx| view.set_ai_enabled(on, cx),
+                )),
+            ))
+            .child(self.settings_row(
+                "module-mcp",
+                mcp_strings.module_label,
+                mcp_strings.module_hint,
+                div().child(self.switch_control(
+                    "settings.module.mcp",
+                    self.mcp_enabled(),
+                    cx,
+                    |view, on, cx| view.set_mcp_enabled(on, cx),
                 )),
             ))
     }

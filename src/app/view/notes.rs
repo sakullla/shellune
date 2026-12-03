@@ -71,6 +71,7 @@ impl ShelluneView {
                 self.session_side_panel = None;
             }
             self.ai_panel.strip_note_chips();
+            self.mcp_cancel_note_approvals();
         }
         let _ = self.persist_preferences();
         cx.notify();
@@ -583,7 +584,7 @@ impl ShelluneView {
             .collect()
     }
 
-    fn ensure_selected_note(&mut self) {
+    pub(super) fn ensure_selected_note(&mut self) {
         let visible_ids: Vec<NoteId> = self.filtered_notes().iter().map(|n| n.id()).collect();
         if let Some(selected) = self.notes_panel.selected
             && visible_ids.contains(&selected)

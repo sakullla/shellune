@@ -32,7 +32,7 @@ use shellune_ssh::RemoteEvent;
 use shellune_ssh::{AgentForwardStatus, PtySize, X11Status};
 use shellune_storage::{
     AiHistoryStore, AiProviderStore, BookError, ForwardStore, GroupService, HostBook, HostKey,
-    HostStore, HostTrust, ImportOutcome, ImportPreview, ImportedHost, NoteStore,
+    HostStore, HostTrust, ImportOutcome, ImportPreview, ImportedHost, McpSettingsStore, NoteStore,
     PreferencesProblem, PreferencesStore, SecretStore, SnippetStore, StorageError, TrustStore,
 };
 use shellune_terminal::GridSize;
@@ -66,6 +66,7 @@ use crate::app::hosts::{
 use crate::app::icons::{self, Icon};
 use crate::app::keymap::ToggleFocusMode;
 use crate::app::keymap::{self, Keymap, Problem};
+use crate::app::mcp::McpController;
 use crate::app::nav::{Destination, Platform};
 use crate::app::notes::{NoteLibrary, NotesPanelState};
 use crate::app::remote::{
@@ -102,6 +103,7 @@ mod files_menu;
 mod forwarding;
 pub(crate) mod home;
 mod host_dialog;
+mod mcp;
 mod notes;
 mod overlays;
 mod panes;
@@ -850,6 +852,8 @@ pub struct ShelluneView {
     ai_provider_delete: Option<shellune_core::AiProviderId>,
     /// Currently open session right-side context panel (Notes or AI).
     session_side_panel: Option<SessionSidePanel>,
+    /// Device-local loopback MCP Server controller and approval queue (R1, R7, R8, R11).
+    mcp: McpController,
     /// The field of the command editor that takes the keyboard on the next draw.
     ///
     /// The dialog is opened from a button or the palette, neither of which has a window to
@@ -2962,6 +2966,9 @@ impl ShelluneView {
         // Old update files are removed, and one check runs a while after the window
         // opened when the automatic switch is on (R2).
         self.start_updates(cx);
+        // Local MCP Server defaults to off and starts here only when explicitly
+        // enabled in device-local `mcp.json` (R1, R7).
+        self.mcp_start_if_enabled(cx);
     }
 
     /// The shell's fields, its text fields and their bindings, with nothing read from
@@ -3118,6 +3125,13 @@ impl ShelluneView {
         let note_store = NoteStore::at(store.root());
         let ai_provider_store = AiProviderStore::at(store.root());
         let ai_history_store = AiHistoryStore::at(store.root());
+        let mcp_store = McpSettingsStore::at(store.root());
+        let (mcp_initial_settings, _) = mcp_store.load_reported();
+        let mcp_port_placeholder = copy::mcp_for(workspace.locale()).port_placeholder;
+        let mcp_port_initial = mcp_initial_settings.port.to_string();
+        let mcp_port_field =
+            cx.new(|cx| TextField::with_text(mcp_port_placeholder, &mcp_port_initial, cx));
+        let mcp_controller = McpController::load(mcp_store, online, mcp_port_field);
         // The group tree lives in the same directory as the hosts, and one service
         // writes both so a moved branch and the hosts in it cannot part.
         let group_service = GroupService::at(store.root());
@@ -3284,6 +3298,7 @@ impl ShelluneView {
             ai_provider_editor: None,
             ai_provider_delete: None,
             session_side_panel: None,
+            mcp: mcp_controller,
             snippet_focus_pending: None,
             field_focus_pending: None,
             sync: sync_center,
@@ -3622,6 +3637,7 @@ impl ShelluneView {
                 self.session_side_panel = None;
             }
             self.ai_panel.strip_note_chips();
+            self.mcp_cancel_note_approvals();
         }
         if !self.ai_enabled {
             let _ = self.ai_panel.cancel_active();
@@ -5886,6 +5902,7 @@ impl ShelluneView {
                 area.set_placeholder(ai_strings.prompt_placeholder, cx);
             });
         }
+        self.relabel_mcp_fields(cx);
         if let Some(editor) = self.ai_provider_editor.as_ref() {
             editor.name.update(cx, |field, cx| {
                 field.set_placeholder(ai_strings.field_name_placeholder, cx);
@@ -25199,6 +25216,8 @@ impl Render for ShelluneView {
         // language from here.
         self.workspace.locale().set_current();
         self.reap_aborted_ephemeral_ssh_secrets();
+        let _ = self.mcp.prune_cancelled_approvals();
+        self.mcp_reset_reveal_if_hidden();
         if self.persist_preferences() {
             self.note_data_changed(cx);
         }
@@ -25758,6 +25777,7 @@ impl Render for ShelluneView {
                     .h_full()
                     .children(header)
                     .children(notice)
+                    .children(self.mcp_approval_banner(cx))
                     .child(self.page_entrance(self.destination_panel(window, cx))),
             );
         // Floating layers, drawn after the page and so above it, the later the

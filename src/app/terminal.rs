@@ -3060,9 +3060,6 @@ impl TerminalPane {
     }
 
     /// Bounded scrollback tail text without mutating active selection or viewport (R6, R8).
-    ///
-    /// Consumed by T6 MCP `read_terminal_output` and terminal tests.
-    #[allow(dead_code)]
     #[must_use]
     pub fn tail_text(
         &self,
@@ -4599,6 +4596,36 @@ impl TerminalPane {
         self.write_snippet(trimmed, execute, cx);
         cx.notify();
         SnippetOffer::Written
+    }
+
+    /// Writes text or submits a command that the user has already explicitly
+    /// approved in Shellune's MCP window approval banner (R8).
+    ///
+    /// Returns `false` if the session is no longer live and accepts no input.
+    #[must_use]
+    pub fn write_mcp_approved(
+        &mut self,
+        text: &str,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.accepts_input() {
+            return false;
+        }
+        if execute {
+            let trimmed = crate::app::snippets::body_for_terminal(text);
+            if trimmed.trim().is_empty() {
+                return false;
+            }
+            self.write_snippet(trimmed, true, cx);
+        } else {
+            if text.is_empty() {
+                return false;
+            }
+            self.write_paste(text, cx);
+        }
+        cx.notify();
+        true
     }
 
     /// Writes the held paste into this pane only.

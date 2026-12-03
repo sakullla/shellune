@@ -6530,12 +6530,14 @@ dependencies = [
  "shellune-ai",
  "shellune-core",
  "shellune-desktop",
+ "shellune-mcp",
  "shellune-serial",
  "shellune-ssh",
  "shellune-storage",
  "shellune-sync",
  "shellune-terminal",
  "shellune-update",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

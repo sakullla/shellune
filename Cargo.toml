@@ -41,10 +41,12 @@ test = false
 gpui = "=0.2.2"
 shellune-ai = { path = "crates/ai" }
 shellune-core = { path = "crates/core" }
+shellune-mcp = { path = "crates/mcp" }
 shellune-ssh = { path = "crates/ssh" }
 shellune-storage = { path = "crates/storage" }
 notify-rust = { workspace = true }
 futures-channel = { workspace = true }
+uuid = { workspace = true }
 # WebDAV sync of the portable data file (settings, state, conflicts).
 shellune-sync = { path = "crates/sync" }
 shellune-terminal = { path = "crates/terminal" }
@@ -95,6 +97,8 @@ portable-pty = { workspace = true }
 serde_json = { workspace = true }
 # The window's AI tests run against the crate's loopback mock SSE server.
 shellune-ai = { path = "crates/ai", features = ["test-support"] }
+# The window's MCP tests exercise the loopback HTTP server and stdio bridge.
+shellune-mcp = { path = "crates/mcp", features = ["test-support"] }
 # The SSH tests drive a real OpenSSH server and scripted sessions, which the crate
 # only builds for tests.
 shellune-ssh = { path = "crates/ssh", features = ["test-support"] }

@@ -7470,8 +7470,8 @@ ai_strings! {
     /// Settings item: module toggles (R1)
     settings_modules: "Feature modules", "功能模块开关";
     /// Settings item hint: module toggles
-    settings_modules_hint: "Independently enable or disable Runbook notes and the built-in AI assistant. Turning a module off hides its entries and preserves all saved data.",
-        "独立启停运维笔记与内置 AI 助手；关闭后隐藏关联入口并保留所有已保存数据。";
+    settings_modules_hint: "Independently enable or disable Runbook notes, the built-in AI assistant, and the local MCP server. Turning a module off stops active work and preserves all saved data.",
+        "独立启停运维笔记、内置 AI 助手与本地 MCP Server；关闭后中止活跃请求/监听并保留所有已保存数据。";
     /// Toggle row: Runbook Notes
     module_notes_label: "Runbook notes", "运维笔记";
     /// Toggle row hint: Runbook Notes
@@ -7653,6 +7653,164 @@ pub fn ai_for(locale: Locale) -> &'static AiStrings {
     match locale {
         Locale::English => &ENGLISH_AI,
         Locale::Chinese => &CHINESE_AI,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local MCP Server & Window Approval Banner (R1, R7, R8, R10, R11)
+// ---------------------------------------------------------------------------
+
+/// Declares [`McpStrings`] and its two tables from one list.
+macro_rules! mcp_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the local MCP Server settings and interactive approval banner.
+        pub struct McpStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl McpStrings {
+            /// Every string of the table, in declaration order, for the completeness test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The MCP strings in English.
+        pub static ENGLISH_MCP: McpStrings = McpStrings { $($field: $en,)* };
+        /// The MCP strings in Chinese.
+        pub static CHINESE_MCP: McpStrings = McpStrings { $($field: $zh,)* };
+    };
+}
+
+mcp_strings! {
+    /// Settings item label
+    settings_item: "Local MCP Server", "本地 MCP Server";
+    /// Settings item hint
+    settings_item_hint: "Expose desensitized read tools and human-approved terminal/note tools strictly on 127.0.0.1 for external AI clients (Claude Code, Cursor, Codex). Off by default; device-local only.",
+        "仅在本地回环地址 127.0.0.1 提供脱敏只读查询与逐次人工审批的终端/笔记工具，供 Claude Code、Cursor、Codex 等外部 AI 客户端接入。默认关闭，配置与令牌仅留本机。";
+    /// R1 toggle row label in Feature Modules and MCP settings
+    module_label: "Local MCP Server", "本地 MCP Server";
+    /// R1 toggle row hint
+    module_hint: "Off by default. Turning it off immediately stops listening on 127.0.0.1, disconnects clients, and cancels pending approvals while preserving your port and Bearer Token.",
+        "默认关闭。关闭后立即停止 127.0.0.1 监听、断开已有客户端并取消待处理审批，同时保留端口与认证令牌配置。";
+    /// Status row label
+    status_label: "Listener status", "监听状态";
+    /// Status badge: running
+    status_running: "Listening on 127.0.0.1", "正在 127.0.0.1 监听";
+    /// Status badge: stopped
+    status_stopped: "Stopped", "已停止";
+    /// Status badge: error
+    status_error: "Start failed", "启动失败";
+    /// Endpoint row label
+    endpoint_label: "Streamable HTTP endpoint", "Streamable HTTP 地址";
+    /// Endpoint row hint
+    endpoint_hint: "Loopback only. Every HTTP request requires a valid Bearer Token and loopback Origin header.",
+        "仅监听回环地址；所有 HTTP 请求均强制校验 Bearer Token 与 Origin 头。";
+    /// Endpoint value when stopped
+    endpoint_stopped: "Enable the server to allocate a 127.0.0.1 endpoint.", "开启服务后将分配 127.0.0.1 监听地址。";
+    /// Copy endpoint button
+    copy_url: "Copy URL", "复制地址";
+    /// Port row label
+    port_label: "Loopback port", "回环端口";
+    /// Port row hint
+    port_hint: "Use 0 to pick a free loopback port automatically, or enter a fixed port (1–65535). Device-local; never synced.",
+        "填 0 自动分配空闲回环端口，或指定固定端口（1–65535）。仅存本机，不参与同步。";
+    /// Port field placeholder
+    port_placeholder: "0 (auto)", "0（自动分配）";
+    /// Apply port button
+    port_apply: "Apply port", "应用端口";
+    /// Auto port quick button
+    port_auto: "Auto (0)", "自动端口 (0)";
+    /// Validation error: invalid port
+    port_invalid: "Enter a port number between 0 and 65535.", "请输入 0 到 65535 之间的端口号。";
+    /// Error: port in use
+    error_port_in_use: "Loopback port {port} is already in use. Choose another port or click Auto (0).",
+        "回环端口 {port} 已被占用，请更换其他端口或点击「自动端口 (0)」。";
+    /// Error: bind failed
+    error_bind_failed: "Could not start local MCP Server: {reason}", "无法启动本地 MCP Server：{reason}";
+    /// Error: settings read problem
+    error_read_problem: "Could not read mcp.json ({reason}). The server stays off and the file on disk was left untouched.",
+        "读取 mcp.json 失败（{reason}）。服务保持关闭，磁盘原文件未被覆盖。";
+    /// Error: settings save failed
+    error_save_failed: "Could not save local MCP settings: {reason}", "保存本机 MCP 配置失败：{reason}";
+    /// Warning: keyring persistence failed
+    warning_keyring_ephemeral: "Could not save the Bearer Token to the system credential store ({reason}). Using an in-memory session token until restart.",
+        "无法将认证令牌写入系统凭据存储（{reason}），当前仅在内存中生效，重启后需重新配置客户端。";
+    /// Token row label
+    token_label: "Bearer Token", "认证令牌 (Bearer Token)";
+    /// Token row hint
+    token_hint: "Stored only in this device's credential store and never written to sync or backup files. Rotating immediately invalidates the old token.",
+        "仅保存在本机系统凭据存储中，永不写入同步或备份文件。轮换后旧令牌立即失效。";
+    /// Token placeholder when not yet generated
+    token_unissued: "Generated automatically when the server starts.", "首次开启服务时自动生成。";
+    /// Reveal token button
+    token_show: "Show", "显示";
+    /// Hide token button
+    token_hide: "Hide", "隐藏";
+    /// Copy token button
+    token_copy: "Copy token", "复制令牌";
+    /// Rotate token button
+    token_rotate: "Rotate token", "轮换令牌";
+    /// Client config copy row label
+    client_config_label: "Client configuration snippets", "外部客户端配置片段";
+    /// Client config copy row hint
+    client_config_hint: "Paste into Claude Code, Cursor, Codex, or any MCP client. Stdio uses `shellune mcp-stdio` with the token passed via SHELLUNE_MCP_TOKEN.",
+        "一键复制并粘贴至 Claude Code、Cursor、Codex 等 MCP 客户端；stdio 桥接通过 `shellune mcp-stdio` 及 SHELLUNE_MCP_TOKEN 环境变量鉴权。";
+    /// Copy Streamable HTTP snippet button
+    copy_http_config: "Copy Streamable HTTP config", "复制 Streamable HTTP 配置";
+    /// Copy stdio snippet button
+    copy_stdio_config: "Copy stdio bridge config", "复制 stdio 桥接配置";
+    /// Toast: token copied (no secret echoed)
+    toast_token_copied: "MCP Bearer Token copied to clipboard", "已复制 MCP 认证令牌到剪贴板";
+    /// Toast: token rotated
+    toast_token_rotated: "MCP Bearer Token rotated; previous token is now invalid", "已轮换 MCP 认证令牌，旧令牌立即失效";
+    /// Toast: HTTP config copied
+    toast_http_config_copied: "MCP Streamable HTTP client config copied to clipboard", "已复制 MCP Streamable HTTP 客户端配置";
+    /// Toast: stdio config copied
+    toast_stdio_config_copied: "MCP stdio bridge client config copied to clipboard", "已复制 MCP stdio 桥接客户端配置";
+    /// Toast: approval expired before click
+    toast_approval_expired: "This MCP approval request already timed out or was cancelled.", "该 MCP 审批请求已超时或被取消。";
+    /// Approval banner heading
+    approval_title: "MCP Approval Required", "需要人工审批 MCP 操作";
+    /// Approval banner queue badge
+    approval_queue: "{current} of {total} pending", "待审批 {current} / {total}";
+    /// Approval banner field label: caller
+    approval_caller: "Client", "调用客户端";
+    /// Approval banner field label: operation
+    approval_operation: "Operation", "操作类型";
+    /// Approval banner field label: target
+    approval_target: "Target", "目标对象";
+    /// Approval banner field label: tags (create_note)
+    approval_tags: "Tags", "标签";
+    /// Approval banner field label: content
+    approval_content: "Full content to apply", "完整待应用内容";
+    /// Approval banner timeout hint
+    approval_timeout_hint: "Non-blocking: you can keep using terminals while deciding. Auto-cancels after {seconds}s.",
+        "非阻塞提示：审批期间可正常操作终端；{seconds} 秒未处理将自动超时取消。";
+    /// Operation label: insert_terminal_text
+    op_insert_terminal: "Insert draft text into terminal (no Enter)", "向终端插入草稿文本（不提交执行）";
+    /// Operation label: execute_terminal_command
+    op_execute_terminal: "Execute command in terminal", "在终端提交并执行命令";
+    /// Operation label: create_note
+    op_create_note: "Create Runbook note", "新建运维笔记";
+    /// Operation label: append_note
+    op_append_note: "Append to Runbook note", "追加内容到运维笔记";
+    /// Approve button (non-exec)
+    approval_approve: "Approve", "批准";
+    /// Approve button (execute command)
+    approval_approve_exec: "Approve & Execute", "批准并执行";
+    /// Reject button
+    approval_deny: "Reject", "拒绝";
+}
+
+/// The MCP strings of one language.
+#[must_use]
+pub fn mcp_for(locale: Locale) -> &'static McpStrings {
+    match locale {
+        Locale::English => &ENGLISH_MCP,
+        Locale::Chinese => &CHINESE_MCP,
     }
 }
 
@@ -7984,6 +8142,20 @@ mod ux_tests {
             assert!(!en.trim().is_empty() && !zh.trim().is_empty());
             assert_ne!(en, zh, "{en} is not translated");
             for name in ["{host}", "{max}", "{reason}"] {
+                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_mcp_tables_are_complete_and_translated() {
+        let english = ENGLISH_MCP.all();
+        let chinese = CHINESE_MCP.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for name in ["{port}", "{reason}", "{current}", "{total}", "{seconds}"] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
         }
