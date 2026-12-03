@@ -33,6 +33,7 @@ use alacritty_terminal::term::color::COUNT as COLOR_COUNT;
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use shellune_core::TerminalMode;
 use smol_str::SmolStr;
 
@@ -425,6 +426,19 @@ pub struct HistoryPosition {
     pub column: usize,
     /// Length in UTF-8 bytes.
     pub length: usize,
+}
+
+/// Bounded plain-text tail sampled from the terminal scrollback and screen (R6, R8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedTerminalText {
+    /// Captured plain-text lines joined by `\n`, bounded by the requested line and byte caps.
+    pub text: String,
+    /// Number of lines included in [`Self::text`].
+    pub lines_returned: usize,
+    /// Total logical lines available in the terminal buffer (excluding trailing blank rows).
+    pub total_lines: usize,
+    /// Whether any lines or bytes were omitted to stay within the requested caps.
+    pub truncated: bool,
 }
 
 /// A grid row that still names the same content after lines scroll into history.
@@ -2081,6 +2095,137 @@ impl TerminalCore {
     #[must_use]
     pub fn selection_text(&self) -> Option<String> {
         self.term.selection_to_string()
+    }
+
+    /// Samples up to `max_lines` and `max_bytes` from the tail of the terminal
+    /// scrollback and screen without mutating selection or viewport state (R6, R8).
+    ///
+    /// Trailing blank screen rows below the last visible line are omitted, while
+    /// soft-wrapped rows are rejoined into logical lines. When the newest line
+    /// alone exceeds `max_bytes`, its tail is sliced at a valid UTF-8 character
+    /// boundary.
+    #[must_use]
+    pub fn tail_text(&self, max_lines: usize, max_bytes: usize) -> BoundedTerminalText {
+        let grid = self.term.grid();
+        if grid.columns() == 0 {
+            return BoundedTerminalText::default();
+        }
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        if top > bottom {
+            return BoundedTerminalText::default();
+        }
+        let last_col = grid.last_column();
+
+        let mut last_content_row = None;
+        for row in (top..=bottom).rev() {
+            if Self::row_has_visible_content(&grid[Line(row)]) {
+                last_content_row = Some(row);
+                break;
+            }
+        }
+        let Some(last_content_row) = last_content_row else {
+            return BoundedTerminalText::default();
+        };
+
+        let mut total_lines = 0usize;
+        for row in top..=last_content_row {
+            if row == last_content_row || !grid[Line(row)][last_col].flags.contains(Flags::WRAPLINE)
+            {
+                total_lines += 1;
+            }
+        }
+
+        if max_lines == 0 || max_bytes == 0 {
+            return BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines,
+                truncated: true,
+            };
+        }
+
+        let mut kept_lines: Vec<String> = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut truncated_by_bytes = false;
+        let mut end_row = last_content_row;
+
+        while kept_lines.len() < max_lines {
+            let mut start_row = end_row;
+            while start_row > top
+                && grid[Line(start_row - 1)][last_col]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+            {
+                start_row -= 1;
+            }
+
+            let mut line = String::new();
+            for row in start_row..=end_row {
+                line.push_str(&self.line_text(Line(row)));
+            }
+            line.truncate(line.trim_end_matches(' ').len());
+
+            if kept_lines.is_empty() {
+                if line.len() <= max_bytes {
+                    used_bytes = line.len();
+                    kept_lines.push(line);
+                } else {
+                    truncated_by_bytes = true;
+                    let mut start = line.len() - max_bytes;
+                    while !line.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    let slice = &line[start..];
+                    if !slice.is_empty() {
+                        kept_lines.push(slice.to_owned());
+                    }
+                    break;
+                }
+            } else {
+                let needed = line.len().saturating_add(1);
+                if used_bytes.saturating_add(needed) > max_bytes {
+                    truncated_by_bytes = true;
+                    break;
+                }
+                used_bytes += needed;
+                kept_lines.push(line);
+            }
+
+            if start_row == top {
+                break;
+            }
+            end_row = start_row - 1;
+        }
+
+        kept_lines.reverse();
+        let lines_returned = kept_lines.len();
+        let truncated = lines_returned < total_lines || truncated_by_bytes;
+        BoundedTerminalText {
+            text: kept_lines.join("\n"),
+            lines_returned,
+            total_lines,
+            truncated,
+        }
+    }
+
+    fn row_has_visible_content(
+        row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
+    ) -> bool {
+        let len = row.line_length().0;
+        for column in 0..len {
+            let cell = &row[Column(column)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            if (cell.c != ' ' && cell.c != '\0') || cell.zerowidth().is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Selects a whole row, which is what a triple click does in other terminals.
@@ -7184,5 +7329,247 @@ mod tests {
         let effects = terminal.feed(b"\x1b]7;file:///C:/Users/demo\x07");
         assert_eq!(effects.directory.as_deref(), Some("C:/Users/demo"));
         assert_eq!(terminal.directory(), Some("C:/Users/demo"));
+    }
+
+    #[test]
+    fn tail_text_empty_buffer_returns_zero_lines_and_not_truncated() {
+        let mut terminal = TerminalCore::new(80, 24, 100);
+        assert_eq!(
+            terminal.tail_text(200, 32_768),
+            BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines: 0,
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            terminal.tail_text(0, 0),
+            BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines: 0,
+                truncated: false,
+            }
+        );
+
+        // Styled spaces without visible characters remain empty.
+        terminal.feed(b"\x1b[44m     \x1b[0m");
+        assert_eq!(terminal.tail_text(10, 1024), BoundedTerminalText::default());
+
+        // Clearing content returns back to an empty buffer.
+        terminal.feed(b"visible output\r\n");
+        assert_eq!(terminal.tail_text(10, 1024).total_lines, 1);
+        terminal.clear_screen_and_scrollback();
+        assert_eq!(terminal.tail_text(10, 1024), BoundedTerminalText::default());
+    }
+
+    #[test]
+    fn tail_text_reads_multiline_scrollback_and_respects_line_caps() {
+        let mut terminal = TerminalCore::new(40, 5, 100);
+        for index in 0..20 {
+            terminal.feed(format!("line-{index:02}\r\n").as_bytes());
+        }
+        assert!(terminal.history() > 0);
+
+        let last_five = terminal.tail_text(5, 4096);
+        assert_eq!(
+            last_five,
+            BoundedTerminalText {
+                text: "line-15\nline-16\nline-17\nline-18\nline-19".to_owned(),
+                lines_returned: 5,
+                total_lines: 20,
+                truncated: true,
+            }
+        );
+
+        let all_exact = terminal.tail_text(20, 4096);
+        assert_eq!(all_exact.lines_returned, 20);
+        assert_eq!(all_exact.total_lines, 20);
+        assert!(!all_exact.truncated);
+        assert!(all_exact.text.starts_with("line-00\n"));
+        assert!(all_exact.text.ends_with("\nline-19"));
+
+        let all_over = terminal.tail_text(200, 32_768);
+        assert_eq!(all_over, all_exact);
+
+        assert_eq!(
+            terminal.tail_text(0, 4096),
+            BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines: 20,
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            terminal.tail_text(5, 0),
+            BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines: 20,
+                truncated: true,
+            }
+        );
+
+        // Interior blank lines are preserved while trailing unused screen rows are omitted.
+        let mut with_gap = TerminalCore::new(40, 8, 50);
+        with_gap.feed(b"first\r\n\r\nthird\r\n");
+        assert_eq!(
+            with_gap.tail_text(10, 1024),
+            BoundedTerminalText {
+                text: "first\n\nthird".to_owned(),
+                lines_returned: 3,
+                total_lines: 3,
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn tail_text_respects_byte_caps_and_utf8_char_boundaries() {
+        let mut multi = TerminalCore::new(40, 8, 50);
+        multi.feed(b"alpha\r\nbeta\r\ngamma\r\n");
+        // "beta\ngamma" is 10 bytes; "alpha\nbeta\ngamma" is 16 bytes.
+        assert_eq!(
+            multi.tail_text(10, 16),
+            BoundedTerminalText {
+                text: "alpha\nbeta\ngamma".to_owned(),
+                lines_returned: 3,
+                total_lines: 3,
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            multi.tail_text(10, 15),
+            BoundedTerminalText {
+                text: "beta\ngamma".to_owned(),
+                lines_returned: 2,
+                total_lines: 3,
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            multi.tail_text(10, 9),
+            BoundedTerminalText {
+                text: "gamma".to_owned(),
+                lines_returned: 1,
+                total_lines: 3,
+                truncated: true,
+            }
+        );
+
+        // Multi-byte CJK truncation must never split a UTF-8 code point.
+        let mut cjk = TerminalCore::new(40, 6, 50);
+        cjk.feed("你好世界测试数据".as_bytes()); // 8 chars * 3 bytes = 24 bytes.
+        let capped = cjk.tail_text(10, 10);
+        assert_eq!(
+            capped,
+            BoundedTerminalText {
+                text: "试数据".to_owned(),
+                lines_returned: 1,
+                total_lines: 1,
+                truncated: true,
+            }
+        );
+        assert!(capped.text.len() <= 10);
+
+        let exact = cjk.tail_text(10, 24);
+        assert_eq!(
+            exact,
+            BoundedTerminalText {
+                text: "你好世界测试数据".to_owned(),
+                lines_returned: 1,
+                total_lines: 1,
+                truncated: false,
+            }
+        );
+
+        let too_small = cjk.tail_text(10, 2);
+        assert_eq!(
+            too_small,
+            BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines: 1,
+                truncated: true,
+            }
+        );
+
+        // 4-byte emoji truncation respects UTF-8 boundaries.
+        let mut emoji = TerminalCore::new(40, 4, 20);
+        emoji.feed("🚀🔥🎉🌟".as_bytes());
+        assert_eq!(
+            emoji.tail_text(10, 5),
+            BoundedTerminalText {
+                text: "🌟".to_owned(),
+                lines_returned: 1,
+                total_lines: 1,
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            emoji.tail_text(10, 3),
+            BoundedTerminalText {
+                text: String::new(),
+                lines_returned: 0,
+                total_lines: 1,
+                truncated: true,
+            }
+        );
+
+        // Soft-wrapped wide CJK across narrow columns rejoins without panicking on leading spacer.
+        let mut wrapped = TerminalCore::new(5, 4, 20);
+        wrapped.feed("abcd你好世界".as_bytes());
+        assert_eq!(
+            wrapped.tail_text(10, 1024),
+            BoundedTerminalText {
+                text: "abcd你好世界".to_owned(),
+                lines_returned: 1,
+                total_lines: 1,
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            wrapped.tail_text(10, 7),
+            BoundedTerminalText {
+                text: "世界".to_owned(),
+                lines_returned: 1,
+                total_lines: 1,
+                truncated: true,
+            }
+        );
+    }
+
+    #[test]
+    fn tail_text_does_not_mutate_selection_or_display_offset() {
+        let mut terminal = TerminalCore::new(40, 5, 100);
+        for index in 0..20 {
+            terminal.feed(format!("line-{index:02}\r\n").as_bytes());
+        }
+        terminal.scroll(6);
+        terminal.begin_selection(1, 0, Side::Left, SelectionType::Simple);
+        terminal.extend_selection(2, 6, Side::Right);
+
+        let before_text = terminal.selection_text();
+        let before_range = terminal.selection_range();
+        let before_offset = terminal.display_offset();
+        assert!(before_text.is_some());
+        assert!(before_range.is_some());
+        assert_eq!(before_offset, 6);
+
+        let tail = terminal.tail_text(3, 4096);
+        assert_eq!(
+            tail,
+            BoundedTerminalText {
+                text: "line-17\nline-18\nline-19".to_owned(),
+                lines_returned: 3,
+                total_lines: 20,
+                truncated: true,
+            }
+        );
+        assert_eq!(terminal.selection_text(), before_text);
+        assert_eq!(terminal.selection_range(), before_range);
+        assert_eq!(terminal.display_offset(), before_offset);
     }
 }

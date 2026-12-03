@@ -40,9 +40,10 @@ pub use blocks::{
     MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, ProgramNotice, RerunCheck, WorkingDirectory,
 };
 pub use core::{
-    CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand, HistoryMatch, LinkKind,
-    MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, RenderedCell, RenderedCursor, RenderedRow, RowLink,
-    SIXEL_DA1, ShownPalette, Snapshot, TerminalCore, TerminalEffects, VisibleImage,
+    BoundedTerminalText, CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand,
+    HistoryMatch, LinkKind, MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, RenderedCell, RenderedCursor,
+    RenderedRow, RowLink, SIXEL_DA1, ShownPalette, Snapshot, TerminalCore, TerminalEffects,
+    VisibleImage,
 };
 pub use highlight::{LinkRefusal, osc8_target_allowed};
 pub use input::{
