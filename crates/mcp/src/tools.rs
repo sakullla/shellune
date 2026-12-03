@@ -266,7 +266,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "insert_terminal_text".to_owned(),
-            description: "Insert draft text into an open terminal session without pressing Enter. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            description: "Insert single-line draft text (no line breaks or control/escape characters) into an open terminal session without pressing Enter. Requires explicit per-call human approval in the Shellune window. Use execute_terminal_command to run commands.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -277,7 +277,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "text": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Exact draft text to insert into the terminal input line."
+                        "description": "Exact single-line draft text to insert into the terminal input line (line breaks and control/escape characters are rejected)."
                     }
                 },
                 "required": ["session_id", "text"],
@@ -452,7 +452,7 @@ struct AppendNoteArgs {
 }
 
 /// Dispatches one `tools/call` invocation to the backend and approval gate.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn dispatch_tool_call(
     tool_name: &str,
     raw_arguments: Value,
@@ -461,6 +461,7 @@ pub(crate) async fn dispatch_tool_call(
     approval_gate: &dyn ApprovalGate,
     approval_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
+    session_closed_rx: &mut watch::Receiver<bool>,
 ) -> ToolCallOutcome {
     let args_value = if raw_arguments.is_null() {
         json!({})
@@ -620,6 +621,11 @@ pub(crate) async fn dispatch_tool_call(
                     "text exceeds the {MAX_TERMINAL_INPUT_BYTES}-byte limit"
                 ));
             }
+            if shellune_terminal::paste_needs_confirmation(&args.text) {
+                return ToolCallOutcome::InvalidParams(
+                    "insert_terminal_text only accepts single-line draft text without line breaks or control/escape characters; use execute_terminal_command to execute commands".to_owned(),
+                );
+            }
             let session_label = match backend
                 .preflight_terminal_session(args.session_id.clone())
                 .await
@@ -639,6 +645,7 @@ pub(crate) async fn dispatch_tool_call(
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
+                session_closed_rx,
             )
             .await
             {
@@ -688,6 +695,7 @@ pub(crate) async fn dispatch_tool_call(
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
+                session_closed_rx,
             )
             .await
             {
@@ -744,6 +752,7 @@ pub(crate) async fn dispatch_tool_call(
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
+                session_closed_rx,
             )
             .await
             {
@@ -792,6 +801,7 @@ pub(crate) async fn dispatch_tool_call(
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
+                session_closed_rx,
             )
             .await
             {
@@ -813,8 +823,9 @@ async fn await_approval(
     approval_gate: &dyn ApprovalGate,
     timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
+    session_closed_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), ApprovalError> {
-    if *shutdown_rx.borrow() {
+    if *shutdown_rx.borrow() || *session_closed_rx.borrow() {
         return Err(ApprovalError::Cancelled);
     }
 
@@ -829,18 +840,21 @@ async fn await_approval(
     let decision = {
         use std::future::Future as _;
         let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
+        let mut session_closed_fut = std::pin::pin!(session_closed_rx.changed());
         let mut sleep_fut = std::pin::pin!(tokio::time::sleep(timeout));
         let mut approval_fut = approval_gate.request_approval(request);
 
         enum WaitOutcome {
-            Shutdown,
+            Cancelled,
             TimedOut,
             Approval(Result<ApprovalDecision, ApprovalError>),
         }
 
         let outcome = std::future::poll_fn(|cx| {
-            if shutdown_fut.as_mut().poll(cx).is_ready() {
-                return std::task::Poll::Ready(WaitOutcome::Shutdown);
+            if shutdown_fut.as_mut().poll(cx).is_ready()
+                || session_closed_fut.as_mut().poll(cx).is_ready()
+            {
+                return std::task::Poll::Ready(WaitOutcome::Cancelled);
             }
             if sleep_fut.as_mut().poll(cx).is_ready() {
                 return std::task::Poll::Ready(WaitOutcome::TimedOut);
@@ -853,7 +867,7 @@ async fn await_approval(
         .await;
 
         match outcome {
-            WaitOutcome::Shutdown => return Err(ApprovalError::Cancelled),
+            WaitOutcome::Cancelled => return Err(ApprovalError::Cancelled),
             WaitOutcome::TimedOut => return Err(ApprovalError::TimedOut { timeout_secs }),
             WaitOutcome::Approval(res) => res?,
         }

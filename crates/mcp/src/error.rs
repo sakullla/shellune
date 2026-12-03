@@ -58,8 +58,8 @@ pub enum ApprovalError {
         /// Timeout that elapsed.
         timeout_secs: u64,
     },
-    /// The server stopped or the connection was cancelled while awaiting approval.
-    #[error("approval was cancelled because the local MCP server stopped")]
+    /// The server stopped or the MCP session was terminated while awaiting approval.
+    #[error("approval was cancelled because the MCP session closed or the server stopped")]
     Cancelled,
     /// No Shellune window approval receiver is attached to handle interactive approval.
     #[error("interactive approval is currently unavailable in the Shellune window")]

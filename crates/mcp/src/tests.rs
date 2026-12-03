@@ -1836,6 +1836,321 @@ fn from_terminal_block_maps_real_command_block_with_utf8_safe_truncation() {
     assert!(mapped.output.len() <= 14);
 }
 
+#[test]
+fn insert_terminal_text_rejects_line_breaks_control_chars_and_paste_breakout() {
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (gate, mut approval_rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0),
+            token.clone(),
+            backend.clone(),
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+
+        let dangerous_inputs = [
+            "whoami\n",
+            "whoami\r",
+            "whoami\r\n",
+            "echo a\u{2028}id",
+            "echo a\u{2029}id",
+            "safe\x1b[201~id\r",
+            "\x03",
+            "\x04",
+            "foo\x7fbar",
+            "foo\u{009b}201~bar",
+        ];
+
+        for (idx, payload) in dangerous_inputs.iter().enumerate() {
+            let reply = post_json(
+                addr,
+                token.expose(),
+                Some(&sid),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 200 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "insert_terminal_text",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "text": payload
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(reply.status, 200, "payload={payload:?}");
+            let parsed: Value = serde_json::from_str(&reply.body).expect("json");
+            assert_eq!(
+                parsed["error"]["code"], -32602,
+                "must reject dangerous draft payload {payload:?}: {}",
+                reply.body
+            );
+            assert!(
+                parsed["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("execute_terminal_command")),
+                "error should direct caller to execute_terminal_command: {}",
+                reply.body
+            );
+        }
+
+        // Zero approval prompts emitted and zero bytes inserted.
+        assert!(approval_rx.try_recv().is_none());
+        assert!(
+            backend.state().sessions["sess-live-1"]
+                .inserted_texts
+                .is_empty()
+        );
+
+        // Safe single-line draft with tab still passes validation and awaits approval.
+        let tok_ok = token.expose().to_owned();
+        let sid_ok = sid.clone();
+        let ok_call = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_ok,
+                Some(&sid_ok),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 250,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "insert_terminal_text",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "text": "printf\t'hello'"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending = recv_approval(&mut approval_rx).await;
+        assert!(pending.approve());
+        let ok_reply = ok_call.await.expect("join");
+        let ok_json: Value = serde_json::from_str(&ok_reply.body).expect("json");
+        assert_eq!(ok_json["result"]["isError"], false);
+        assert_eq!(
+            backend.state().sessions["sess-live-1"].inserted_texts,
+            vec!["printf\t'hello'".to_owned()]
+        );
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn delete_session_cancels_in_flight_approval_prompt_immediately() {
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (gate, mut approval_rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0).with_approval_timeout(Duration::from_secs(30)),
+            token.clone(),
+            backend.clone(),
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+
+        let tok_call = token.expose().to_owned();
+        let sid_call = sid.clone();
+        let exec_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_call,
+                Some(&sid_call),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 300,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute_terminal_command",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "command": "echo cancelled-by-delete"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let pending = recv_approval(&mut approval_rx).await;
+        assert!(!pending.is_cancelled());
+
+        // Terminate the MCP session via DELETE /mcp while approval is pending.
+        let tok_del = token.expose().to_owned();
+        let sid_del = sid.clone();
+        let del_reply = tokio::task::spawn_blocking(move || {
+            send_raw_http(
+                addr,
+                format!(
+                    "DELETE /mcp HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{}\r\n\
+                     Authorization: Bearer {tok_del}\r\n\
+                     Mcp-Session-Id: {sid_del}\r\n\
+                     Connection: close\r\n\r\n",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(del_reply.status, 200);
+
+        // In-flight POST must return approval_cancelled promptly, and pending approval must be cancelled.
+        let reply = tokio::time::timeout(Duration::from_secs(2), exec_task)
+            .await
+            .expect("DELETE /mcp must cancel in-flight approval immediately")
+            .expect("join");
+        let parsed: Value = serde_json::from_str(&reply.body).expect("json");
+        assert_eq!(parsed["result"]["isError"], true);
+        assert_eq!(
+            parsed["result"]["structuredContent"]["error"]["code"],
+            "approval_cancelled"
+        );
+        assert!(pending.is_cancelled());
+        assert!(!pending.approve());
+        assert!(
+            backend.state().sessions["sess-live-1"]
+                .executed_commands
+                .is_empty()
+        );
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn http_framing_bounds_header_lines_closes_on_404_405_and_cancels_stalled_body_on_shutdown() {
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (gate, _rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0),
+            token.clone(),
+            backend,
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let addr = server.local_addr();
+
+        // 1. Oversized header line without newline returns 431 immediately (bounded line read).
+        let oversized_reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let mut stream = TcpStream::connect(addr).expect("connect");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("timeout");
+                let mut req = Vec::with_capacity(40 * 1024);
+                req.extend_from_slice(b"POST /mcp HTTP/1.1\r\nX-Big: ");
+                req.resize(req.len() + 36 * 1024, b'A');
+                let _ = stream.write_all(&req);
+                let _ = stream.flush();
+                let mut resp = String::new();
+                let _ = stream.read_to_string(&mut resp);
+                resp
+            }),
+        )
+        .await
+        .expect("431 must return promptly without waiting for read timeout")
+        .expect("join");
+        assert!(
+            oversized_reply.starts_with("HTTP/1.1 431"),
+            "expected 431, got: {oversized_reply}"
+        );
+
+        // 2. 404 and 405 always respond with Connection: close even when client asks for keep-alive.
+        let tok_404 = token.expose().to_owned();
+        let reply_404 = tokio::task::spawn_blocking(move || {
+            send_raw_http(
+                addr,
+                format!(
+                    "POST /unknown HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{}\r\n\
+                     Authorization: Bearer {tok_404}\r\n\
+                     Content-Length: 4\r\n\
+                     Connection: keep-alive\r\n\r\nbody",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(reply_404.status, 404);
+        assert_eq!(reply_404.header("Connection"), Some("close"));
+
+        let tok_405 = token.expose().to_owned();
+        let reply_405 = tokio::task::spawn_blocking(move || {
+            send_raw_http(
+                addr,
+                format!(
+                    "PUT /mcp HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{}\r\n\
+                     Authorization: Bearer {tok_405}\r\n\
+                     Content-Length: 4\r\n\
+                     Connection: keep-alive\r\n\r\nbody",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(reply_405.status, 405);
+        assert_eq!(reply_405.header("Connection"), Some("close"));
+
+        // 3. Stalled POST body upload is interrupted promptly on server shutdown.
+        let tok_stall = token.expose().to_owned();
+        let stalled_client = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 Authorization: Bearer {tok_stall}\r\n\
+                 Content-Length: 1024\r\n\r\nhello",
+                addr.port()
+            );
+            stream.write_all(head.as_bytes()).expect("write partial");
+            stream.flush().expect("flush");
+            let mut buf = [0u8; 64];
+            stream.read(&mut buf)
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        server.shutdown().await;
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stalled_client)
+            .await
+            .expect("stalled body reader must close promptly on shutdown")
+            .expect("join");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "expected closed socket on shutdown, got {read_res:?}"
+        );
+    });
+}
+
 async fn recv_approval(rx: &mut crate::ApprovalReceiver) -> crate::PendingApproval {
     tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await

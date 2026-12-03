@@ -401,6 +401,7 @@ async fn handle_single_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let mut session_closed_rx = session.closed_tx.subscribe();
             let caller = McpCallerInfo {
                 client_name: session.client_name,
                 client_version: session.client_version,
@@ -415,6 +416,7 @@ async fn handle_single_message(
                 ctx.approval_gate.as_ref(),
                 ctx.approval_timeout,
                 shutdown_rx,
+                &mut session_closed_rx,
             )
             .await;
 

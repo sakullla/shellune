@@ -39,6 +39,12 @@ const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 /// Maximum number of HTTP headers accepted per request.
 const MAX_HTTP_HEADERS: usize = 64;
 
+/// Maximum chunked-encoding size/trailer line size (4 KiB).
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+
+/// Maximum number of chunked trailing header lines accepted.
+const MAX_CHUNK_TRAILERS: usize = 64;
+
 /// Maximum HTTP request body size (1 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
@@ -607,22 +613,18 @@ async fn handle_connection(
             break;
         }
 
-        // 3. Route path check (`/mcp`).
+        // 3. Route path check (`/mcp`). Always close on 404 to avoid keep-alive
+        // desynchronization when a request carried an unread body.
         if req.path() != MCP_ENDPOINT_PATH && req.path() != "/mcp/" {
-            let close = req.wants_close();
-            let conn = if close { "close" } else { "keep-alive" };
             let _ = write_json_response(
                 reader.get_mut(),
                 404,
                 "Not Found",
-                &[("Connection", conn)],
+                &[("Connection", "close")],
                 br#"{"error":"not_found","message":"MCP endpoint is served at /mcp."}"#,
             )
             .await;
-            if close {
-                break;
-            }
-            continue;
+            break;
         }
 
         let should_close = req.wants_close();
@@ -630,7 +632,7 @@ async fn handle_connection(
 
         match req.method.as_str() {
             "POST" => {
-                let body = match read_http_body(&mut reader, &req).await {
+                let body = match read_http_body(&mut reader, &req, &mut shutdown_rx).await {
                     Ok(bytes) => bytes,
                     Err(BodyReadError::TooLarge) => {
                         let _ = write_json_response(
@@ -655,7 +657,7 @@ async fn handle_connection(
                         .await;
                         break;
                     }
-                    Err(BodyReadError::Io) => break,
+                    Err(BodyReadError::Io | BodyReadError::Shutdown) => break,
                 };
 
                 let session_header = req.header("mcp-session-id");
@@ -842,13 +844,11 @@ async fn handle_connection(
                     reader.get_mut(),
                     405,
                     "Method Not Allowed",
-                    &[("Allow", "POST, GET, DELETE"), ("Connection", conn_header)],
+                    &[("Allow", "POST, GET, DELETE"), ("Connection", "close")],
                     br#"{"error":"method_not_allowed","message":"Only POST, GET, and DELETE are supported on /mcp."}"#,
                 )
                 .await;
-                if should_close {
-                    break;
-                }
+                break;
             }
         }
     }
@@ -918,24 +918,79 @@ async fn serve_sse_stream(
     }
 }
 
+enum BoundedLineError {
+    Eof,
+    TooLong,
+    InvalidUtf8,
+    Timeout,
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(String, usize), BoundedLineError> {
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(remaining_time) = deadline.checked_duration_since(now) else {
+            return Err(BoundedLineError::Timeout);
+        };
+        let available = tokio::time::timeout(remaining_time, reader.fill_buf())
+            .await
+            .map_err(|_| BoundedLineError::Timeout)?
+            .map_err(|_| BoundedLineError::Eof)?;
+
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(BoundedLineError::Eof);
+            }
+            let len = buf.len();
+            let line = String::from_utf8(buf).map_err(|_| BoundedLineError::InvalidUtf8)?;
+            return Ok((line, len));
+        }
+
+        let remaining_cap = max_bytes.saturating_sub(buf.len());
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if take > remaining_cap {
+                return Err(BoundedLineError::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let len = buf.len();
+            let line = String::from_utf8(buf).map_err(|_| BoundedLineError::InvalidUtf8)?;
+            return Ok((line, len));
+        }
+
+        if available.len() > remaining_cap {
+            return Err(BoundedLineError::TooLong);
+        }
+        let chunk_len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+}
+
 async fn read_http_head(
     reader: &mut BufReader<TcpStream>,
     timeout: Duration,
 ) -> Result<ParsedHttpRequest, ReadRequestError> {
     let mut total_bytes = 0usize;
-    let mut request_line = String::new();
 
-    let n = tokio::time::timeout(timeout, reader.read_line(&mut request_line))
+    let (request_line, n) = read_bounded_line(reader, MAX_HTTP_HEADER_BYTES, timeout)
         .await
-        .map_err(|_| ReadRequestError::Timeout)?
-        .map_err(|_| ReadRequestError::Eof)?;
-    if n == 0 {
-        return Err(ReadRequestError::Eof);
-    }
+        .map_err(|err| match err {
+            BoundedLineError::Eof => ReadRequestError::Eof,
+            BoundedLineError::TooLong => ReadRequestError::HeadersTooLarge,
+            BoundedLineError::InvalidUtf8 => {
+                ReadRequestError::BadRequest("invalid UTF-8 in request line")
+            }
+            BoundedLineError::Timeout => ReadRequestError::Timeout,
+        })?;
     total_bytes += n;
-    if total_bytes > MAX_HTTP_HEADER_BYTES {
-        return Err(ReadRequestError::HeadersTooLarge);
-    }
 
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
@@ -957,18 +1012,22 @@ async fn read_http_head(
     let mut headers = HashMap::new();
     let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let bytes = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| ReadRequestError::Timeout)?
-            .map_err(|_| ReadRequestError::Eof)?;
-        if bytes == 0 {
-            return Err(ReadRequestError::Eof);
-        }
-        total_bytes += bytes;
-        if total_bytes > MAX_HTTP_HEADER_BYTES {
+        let remaining_budget = MAX_HTTP_HEADER_BYTES.saturating_sub(total_bytes);
+        if remaining_budget == 0 {
             return Err(ReadRequestError::HeadersTooLarge);
         }
+        let (line, bytes) = read_bounded_line(reader, remaining_budget, HTTP_READ_TIMEOUT)
+            .await
+            .map_err(|err| match err {
+                BoundedLineError::Eof => ReadRequestError::Eof,
+                BoundedLineError::TooLong => ReadRequestError::HeadersTooLarge,
+                BoundedLineError::InvalidUtf8 => {
+                    ReadRequestError::BadRequest("invalid UTF-8 in HTTP header")
+                }
+                BoundedLineError::Timeout => ReadRequestError::Timeout,
+            })?;
+        total_bytes += bytes;
+
         let clean = line.trim_end_matches(['\r', '\n']);
         if clean.is_empty() {
             break;
@@ -1006,9 +1065,36 @@ enum BodyReadError {
     TooLarge,
     BadRequest(&'static str),
     Io,
+    Shutdown,
 }
 
 async fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    req: &ParsedHttpRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>, BodyReadError> {
+    use std::future::Future as _;
+    use std::task::Poll;
+
+    if *shutdown_rx.borrow() {
+        return Err(BodyReadError::Shutdown);
+    }
+
+    let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
+    let mut body_fut = std::pin::pin!(read_http_body_inner(reader, req));
+    std::future::poll_fn(|cx| {
+        if shutdown_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(BodyReadError::Shutdown));
+        }
+        if let Poll::Ready(res) = body_fut.as_mut().poll(cx) {
+            return Poll::Ready(res);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn read_http_body_inner(
     reader: &mut BufReader<TcpStream>,
     req: &ParsedHttpRequest,
 ) -> Result<Vec<u8>, BodyReadError> {
@@ -1042,28 +1128,41 @@ async fn read_http_body(
 async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, BodyReadError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_line(&mut size_line))
+        let (size_line, _) = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES, HTTP_READ_TIMEOUT)
             .await
-            .map_err(|_| BodyReadError::Io)?
-            .map_err(|_| BodyReadError::Io)?;
-        if n == 0 {
-            return Err(BodyReadError::Io);
-        }
+            .map_err(|err| match err {
+                BoundedLineError::TooLong => BodyReadError::BadRequest("chunk size line too long"),
+                BoundedLineError::InvalidUtf8 => {
+                    BodyReadError::BadRequest("invalid UTF-8 in chunk size")
+                }
+                BoundedLineError::Eof | BoundedLineError::Timeout => BodyReadError::Io,
+            })?;
         let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| BodyReadError::BadRequest("invalid chunk size"))?;
         if chunk_len == 0 {
-            // Drain trailing headers until empty line.
-            loop {
-                let mut trailer = String::new();
-                let m = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_line(&mut trailer))
-                    .await
-                    .map_err(|_| BodyReadError::Io)?
-                    .map_err(|_| BodyReadError::Io)?;
-                if m == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+            // Drain trailing headers until empty line (bounded).
+            let mut finished_trailers = false;
+            for _ in 0..=MAX_CHUNK_TRAILERS {
+                let (trailer, _) =
+                    read_bounded_line(reader, MAX_CHUNK_LINE_BYTES, HTTP_READ_TIMEOUT)
+                        .await
+                        .map_err(|err| match err {
+                            BoundedLineError::TooLong => {
+                                BodyReadError::BadRequest("chunk trailer line too long")
+                            }
+                            BoundedLineError::InvalidUtf8 => {
+                                BodyReadError::BadRequest("invalid UTF-8 in chunk trailer")
+                            }
+                            BoundedLineError::Eof | BoundedLineError::Timeout => BodyReadError::Io,
+                        })?;
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    finished_trailers = true;
                     break;
                 }
+            }
+            if !finished_trailers {
+                return Err(BodyReadError::BadRequest("too many chunk trailers"));
             }
             break;
         }
