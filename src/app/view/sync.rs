@@ -1145,7 +1145,9 @@ impl ShelluneView {
     ) -> bool {
         // A form save that waits for the running writer is held back like the
         // saves above.
-        let form_waits = self.host_form_save_in_flight() && self.sync_slot_busy();
+        let form_waits = (self.host_form_save_in_flight()
+            || self.ai_provider_form_save_in_flight())
+            && self.sync_slot_busy();
         if !self.held_writes_pending() && !form_waits {
             return false;
         }
@@ -1170,9 +1172,12 @@ impl ShelluneView {
     /// Closes the window, or quits, when that waited for the held saves and they are
     /// written now. Returns whether the exit was carried out.
     fn finish_exit_after_held_writes(&mut self, cx: &mut Context<Self>) -> bool {
-        // A form whose password is on its way to the vault writes its record
-        // first; its finish carries the exit out.
-        if self.sync.gate.is_some() || self.host_form_save_in_flight() {
+        // A form whose password or AI API key is on its way to the vault writes
+        // its record first; its finish carries the exit out.
+        if self.sync.gate.is_some()
+            || self.host_form_save_in_flight()
+            || self.ai_provider_form_save_in_flight()
+        {
             return false;
         }
         let Some(exit) = self.exit_after_held_writes.take() else {

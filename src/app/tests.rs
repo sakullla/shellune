@@ -60726,13 +60726,13 @@ fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppC
     let vault_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < vault_deadline {
         cx.run_until_parked();
-        if !cx.update(|_window, app| view.read(app).ai_provider_vault_save_in_flight()) {
+        if !cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(
-        !cx.update(|_window, app| view.read(app).ai_provider_vault_save_in_flight()),
+        !cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()),
         "Vault-first AI provider save completed"
     );
     assert_eq!(
@@ -61188,4 +61188,266 @@ fn notes_and_ai_side_panels_close_sftp_files_and_relabel_placeholders_on_locale_
             Some(crate::app::copy::ai_for(crate::app::copy::Locale::Chinese).prompt_placeholder)
         );
     });
+}
+
+#[gpui::test]
+async fn ai_provider_vault_save_rebases_concurrent_sync_and_defers_close(cx: &mut TestAppContext) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let (machine_a, machine_b) = (TempDir::new("ai-sync-a"), TempDir::new("ai-sync-b"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    // Machine A seeds a cloud AI provider and uploads it to the WebDAV server.
+    let mut cloud_book = shellune_core::AiProviderBook::new();
+    cloud_book
+        .create(
+            "Cloud Provider",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://cloud.example.com/v1",
+            "gpt-4.1",
+            false,
+            false,
+        )
+        .expect("cloud provider");
+    shellune_storage::AiProviderStore::at(machine_a.path())
+        .save(&cloud_book)
+        .expect("save machine A providers");
+    configure_sync(&machine_a, &secrets, &server, true);
+    let (view_a, cx_a) = sync_window(cx, &machine_a, &secrets, Destination::Hosts);
+    drop(view_a);
+    let _ = cx_a;
+
+    // Machine B opens with sync configured; hold the sync finish while pulling A's provider.
+    configure_sync(&machine_b, &secrets, &server, true);
+    let (view, cx) = sync_window(cx, &machine_b, &secrets, Destination::Settings);
+    // Add a second cloud provider on A and push via a fresh sync on A so B's next poll pulls it.
+    let mut cloud_book2 = cloud_book.clone();
+    cloud_book2
+        .create(
+            "Cloud Anthropic",
+            shellune_core::AiProtocol::Anthropic,
+            "https://api.anthropic.com",
+            "claude-sonnet-4",
+            false,
+            false,
+        )
+        .expect("second cloud provider");
+    shellune_storage::AiProviderStore::at(machine_a.path())
+        .save(&cloud_book2)
+        .expect("save updated machine A providers");
+    let (view_a2, _) = sync_window(cx, &machine_a, &secrets, Destination::Hosts);
+    drop(view_a2);
+
+    // Hold sync finish on B while B pulls "Cloud Anthropic" from A.
+    hold_sync_finish(&view, cx);
+    after_poll(cx);
+    assert!(sync_finish_held(&view, cx));
+
+    // Submit a new AI provider with an API key on B while the sync is running.
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Local With Key",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5-coder",
+                "sk-rebased-vault-key",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.editor.save");
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_provider_form_save_in_flight()),
+        "AI provider save waits in flight behind active sync"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).security_job_running()),
+        "no Vault job runs concurrently with active sync"
+    );
+
+    // Closing the window while the AI provider form save waits behind sync must defer exit.
+    assert!(
+        !request_real_close(cx, &view),
+        "close must wait for queued AI provider form save"
+    );
+    assert!(exit_waiting(&view, cx));
+
+    // Release sync: B adopts "Cloud Anthropic", then flushes the AI Vault write, rebases
+    // "Local With Key" onto the live book without wiping out "Cloud Anthropic", and ONLY
+    // THEN carries out the deferred window close.
+    let windows_before_release = cx.windows().len();
+    release_sync_finish(&view, cx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if cx.windows().len() < windows_before_release {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        cx.windows().len() < windows_before_release,
+        "deferred close executes once the queued AI provider Vault save finishes"
+    );
+
+    let on_disk = shellune_storage::AiProviderStore::at(machine_b.path())
+        .load()
+        .expect("ai_providers.json readable");
+    let names: Vec<&str> = on_disk
+        .providers()
+        .iter()
+        .map(shellune_core::AiProviderConfig::name)
+        .collect();
+    assert!(
+        names.contains(&"Cloud Provider"),
+        "existing synced provider preserved: {names:?}"
+    );
+    assert!(
+        names.contains(&"Cloud Anthropic"),
+        "newly pulled sync provider preserved (not overwritten by stale snapshot): {names:?}"
+    );
+    let local = on_disk
+        .providers()
+        .iter()
+        .find(|p| p.name() == "Local With Key")
+        .expect("local provider committed after sync");
+    assert!(local.has_api_key());
+    let vault = open_vault(&machine_b, &secrets);
+    assert_eq!(
+        vault
+            .ai_secret(local.id())
+            .map(shellune_core::SecretString::expose),
+        Some("sk-rebased-vault-key")
+    );
+}
+
+#[gpui::test]
+fn ai_provider_vault_save_rebases_concurrent_edits_and_toasts_when_editor_closed(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-rebase-concurrent-edits");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    // Pre-populate 3 providers: P1 (default), P2, P3.
+    let mut initial = shellune_core::AiProviderBook::new();
+    let p1 = initial
+        .create(
+            "Provider One",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://p1.example.com/v1",
+            "model-v1",
+            false,
+            false,
+        )
+        .expect("p1");
+    let p2 = initial
+        .create(
+            "Provider Two",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://p2.example.com/v1",
+            "model-2",
+            false,
+            false,
+        )
+        .expect("p2");
+    let p3 = initial
+        .create(
+            "Provider Three",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://p3.example.com/v1",
+            "model-3",
+            false,
+            false,
+        )
+        .expect("p3");
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(&initial)
+        .expect("save initial providers");
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+
+    // Hold Vault open in flight so P1's Vault-first save queues until release.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_hold_open_for_test(true);
+            view.security_reread_for_test(cx);
+            view.open_edit_ai_provider(p1, cx);
+            view.set_ai_provider_form_for_test(
+                "Provider One",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "https://p1.example.com/v1",
+                "model-v2",
+                "sk-p1-updated",
+                cx,
+            );
+            view.save_ai_provider_editor(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_provider_form_save_in_flight()),
+        "P1 save is queued while Vault open is held"
+    );
+
+    // While P1's Vault save waits, delete P2 and set P3 as default.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.delete_ai_provider(p2, cx);
+            view.set_default_ai_provider(p3, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Release Vault open and wait for P1's Vault write + rebase commit to finish.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.security_release_open_for_test(cx));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if !cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let on_disk = shellune_storage::AiProviderStore::at(dir.path())
+        .load()
+        .expect("ai_providers.json readable");
+    let updated_p1 = on_disk.get(p1).expect("P1 still present");
+    assert_eq!(updated_p1.model(), "model-v2");
+    assert!(updated_p1.has_api_key());
+    assert!(
+        on_disk.get(p2).is_none(),
+        "P2 deletion must NOT be resurrected by stale snapshot"
+    );
+    assert_eq!(
+        on_disk.default_provider_id(),
+        Some(p3),
+        "default provider change to P3 must NOT be reverted by stale snapshot"
+    );
+
+    // Verify reporting an AI provider save error when the editor is closed surfaces a toast
+    // instead of silently dropping the error.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.report_ai_provider_form_error(
+                "Could not save AI provider: simulated disk full".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_titles())
+            .iter()
+            .any(|title| title == "Could not save AI provider: simulated disk full"),
+        "closing editor before an async failure must fall back to a visible Danger toast"
+    );
 }

@@ -1583,7 +1583,7 @@ impl ShelluneView {
     /// Validates and saves the active AI provider form, storing any API key in
     /// the encrypted `VaultStore` first before committing `ai_providers.json` (R5).
     pub fn save_ai_provider_editor(&mut self, cx: &mut Context<Self>) {
-        if self.ai_provider_vault_save_in_flight() {
+        if self.ai_provider_form_save_pending() {
             return;
         }
         let Some(editor) = self.ai_provider_editor.as_ref() else {
@@ -1618,8 +1618,11 @@ impl ShelluneView {
         };
 
         // Validate against a clone first so `ai_providers.json` is never written
-        // ahead of the encrypted Vault update (R5).
-        let mut next = self.ai_providers.book().clone();
+        // ahead of the encrypted Vault update (R5). Keep `base_book` so any
+        // concurrent sync/import or edits to other providers are preserved via
+        // 3-way rebase when committing after the async Vault write finishes.
+        let base_book = self.ai_providers.book().clone();
+        let mut next = base_book.clone();
         let validated = match id {
             Some(existing) => next
                 .update(
@@ -1654,10 +1657,8 @@ impl ShelluneView {
         };
 
         if !self.ai_providers.can_write() {
-            if let Err(error) = self.ai_providers.commit_book(next)
-                && let Some(editor) = self.ai_provider_editor.as_mut()
-            {
-                editor.problem = Some(error.text(locale));
+            if let Err(error) = self.ai_providers.commit_book(next) {
+                self.report_ai_provider_form_error(error.text(locale), cx);
             }
             cx.notify();
             return;
@@ -1665,6 +1666,8 @@ impl ShelluneView {
 
         let form = super::security::AiProviderFormSave {
             id: saved_id,
+            editing: id,
+            base_book,
             next_book: next,
         };
         if !raw_key.is_empty() {
@@ -1677,24 +1680,66 @@ impl ShelluneView {
                 editor.problem = None;
             }
             self.begin_ai_provider_vault_save(form, None, cx);
-        } else {
-            let _ = self.finish_ai_provider_form_save(form, cx);
+        } else if let Err(message) = self.finish_ai_provider_form_save(form, cx) {
+            self.report_ai_provider_form_error(message, cx);
         }
         cx.notify();
     }
 
     /// Commits `ai_providers.json` after any required Vault API key write has
     /// completed (or immediately when the edit carries no Vault key change).
+    ///
+    /// Rebases the single-provider change onto the live `self.ai_providers.book()`
+    /// if sync, backup import, or edits to other providers updated the book while
+    /// the Vault write or unlock was in flight (R4, R5).
     pub(super) fn finish_ai_provider_form_save(
         &mut self,
         form: super::security::AiProviderFormSave,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let locale = self.workspace.locale();
-        match self.ai_providers.commit_book(form.next_book) {
+        let to_commit = if self.ai_providers.book() == &form.base_book {
+            form.next_book
+        } else {
+            let base = shellune_storage::LocalState {
+                ai_providers: form.base_book,
+                ..Default::default()
+            };
+            let ours = shellune_storage::LocalState {
+                ai_providers: form.next_book,
+                ..Default::default()
+            };
+            let theirs = shellune_storage::LocalState {
+                ai_providers: self.ai_providers.book().clone(),
+                ..Default::default()
+            };
+            let (merged, dropped) = shellune_storage::rebase_state(
+                &base,
+                &ours,
+                &theirs,
+                shellune_storage::Touched {
+                    ai_providers: true,
+                    ..Default::default()
+                },
+            );
+            if !dropped.is_empty() {
+                return Err(AiProviderSaveError::Problem(
+                    shellune_core::AiProviderProblem::Unknown { id: form.id },
+                )
+                .text(locale));
+            }
+            merged.ai_providers
+        };
+        match self.ai_providers.commit_book(to_commit) {
             Ok(()) => {
                 self.note_data_changed(cx);
-                self.ai_provider_editor = None;
+                if self
+                    .ai_provider_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.id == form.editing)
+                {
+                    self.ai_provider_editor = None;
+                }
                 self.toast(
                     Tone::Positive,
                     copy::ai_for(locale).toast_provider_saved,
@@ -1703,13 +1748,7 @@ impl ShelluneView {
                 );
                 Ok(())
             }
-            Err(error) => {
-                let message = error.text(locale);
-                if let Some(editor) = self.ai_provider_editor.as_mut() {
-                    editor.problem = Some(message.clone());
-                }
-                Err(message)
-            }
+            Err(error) => Err(error.text(locale)),
         }
     }
 

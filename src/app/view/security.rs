@@ -317,7 +317,12 @@ enum PendingAiSecret {
 pub(crate) struct AiProviderFormSave {
     /// Provider identifier whose API key is being set or removed.
     pub(crate) id: AiProviderId,
-    /// Pre-validated next `AiProviderBook` to commit once the Vault write succeeds.
+    /// Editor target id (`None` for a newly created provider, `Some(id)` when editing).
+    pub(crate) editing: Option<AiProviderId>,
+    /// Snapshot of `AiProviderBook` at submit time so concurrent sync/import/edits
+    /// can be 3-way rebased onto the live book before committing.
+    pub(crate) base_book: shellune_core::AiProviderBook,
+    /// Pre-validated next `AiProviderBook` produced from `base_book`.
     pub(crate) next_book: shellune_core::AiProviderBook,
 }
 
@@ -5141,7 +5146,7 @@ impl ShelluneView {
                         self.security.held_verify = None;
                     }
                 }
-                self.security_abort_pending(&reason);
+                self.security_abort_pending(&reason, cx);
                 self.security.open_problem = Some(reason);
             }
         }
@@ -5190,7 +5195,7 @@ impl ShelluneView {
             self.security.held_open = None;
         }
         if !self.security.lock.pending.is_empty() {
-            self.security_abort_pending(&cancel_reason);
+            self.security_abort_pending(&cancel_reason, cx);
         }
         // What the credential store handed over this session is dropped with
         // the content: the next unlock reads it again (ADR-3, R6).
@@ -5212,7 +5217,7 @@ impl ShelluneView {
     }
 
     /// Fails every queued connection step waiting on a verification or vault open.
-    fn security_abort_pending(&mut self, reason: &str) {
+    fn security_abort_pending(&mut self, reason: &str, cx: &mut Context<Self>) {
         let aborted = std::mem::take(&mut self.security.lock.pending);
         for step in aborted {
             match step {
@@ -5226,7 +5231,7 @@ impl ShelluneView {
                     self.host_form_save_failed(reason);
                 }
                 SecurityPending::AiSecrets => {
-                    self.ai_provider_form_save_failed(reason);
+                    self.ai_provider_form_save_failed(reason, cx);
                 }
                 _ => {}
             }
@@ -5533,7 +5538,7 @@ impl ShelluneView {
                     }
                 };
                 self.security_set_notice(Tone::Warning, reason.clone(), cx);
-                self.security_abort_pending(&reason);
+                self.security_abort_pending(&reason, cx);
             }
         }
         cx.notify();
@@ -6911,7 +6916,7 @@ impl ShelluneView {
                 if step == SecurityPending::HostSecrets {
                     self.host_form_save_failed(&reason);
                 } else if step == SecurityPending::AiSecrets {
-                    self.ai_provider_form_save_failed(&reason);
+                    self.ai_provider_form_save_failed(&reason, cx);
                 }
             }
             return waiting;
@@ -7185,13 +7190,24 @@ impl ShelluneView {
     }
 
     /// Whether an AI provider form save is waiting for unlock or sealing in the Vault.
-    pub(crate) fn ai_provider_vault_save_in_flight(&self) -> bool {
+    pub(crate) fn ai_provider_form_save_pending(&self) -> bool {
         self.security.ai_form_save.is_some()
             || self
                 .security
                 .ai_job
                 .as_ref()
                 .is_some_and(|job| job.form.is_some())
+    }
+
+    /// Whether an AI provider form save is on its way to the Vault and will finish
+    /// without further user interaction (a close/quit waits for it; one waiting for
+    /// a locked-Vault unlock is the user's to finish).
+    pub(crate) fn ai_provider_form_save_in_flight(&self) -> bool {
+        self.security
+            .ai_job
+            .as_ref()
+            .is_some_and(|job| job.form.is_some())
+            || (self.security.ai_form_save.is_some() && !self.security.lock.locked)
     }
 
     /// Seals an AI provider's API key change into the encrypted Vault first, and
@@ -7234,19 +7250,34 @@ impl ShelluneView {
     }
 
     /// Ends a pending AI provider form save that could not reach the Vault:
-    /// keeps the editor open with the error and never writes `ai_providers.json`.
-    pub(crate) fn ai_provider_form_save_failed(&mut self, reason: &str) {
+    /// surfaces the error on the editor (or as a Danger toast if closed) and
+    /// never writes `ai_providers.json`.
+    pub(crate) fn ai_provider_form_save_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
         if let Some(form) = self.security.ai_form_save.take() {
             self.security.pending_ai_secrets.remove(&form.id);
+            self.ai_provider_form_save_message(reason, cx);
+            self.exit_after_form_save(false, cx);
         }
-        self.ai_provider_form_save_message(reason);
     }
 
-    fn ai_provider_form_save_message(&mut self, reason: &str) {
+    /// Wraps a raw Vault/unlock failure reason with `ai.save_failed` and surfaces it.
+    fn ai_provider_form_save_message(&mut self, reason: &str, cx: &mut Context<Self>) {
         let locale = self.workspace.locale();
         let message = copy::fill(copy::ai_for(locale).save_failed, &[("reason", reason)]);
+        self.report_ai_provider_form_error(message, cx);
+    }
+
+    /// Displays an already-formatted AI provider save error in the open editor,
+    /// falling back to a Danger toast if the user closed the editor meanwhile.
+    pub(crate) fn report_ai_provider_form_error(
+        &mut self,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(editor) = self.ai_provider_editor.as_mut() {
             editor.problem = Some(message);
+        } else {
+            self.toast(Tone::Danger, message, None, cx);
         }
     }
 
@@ -7264,7 +7295,14 @@ impl ShelluneView {
             changes.retain(|_, change| matches!(change, PendingAiSecret::Set(_)));
             if changes.is_empty() {
                 if let Some(form) = form {
-                    let _ = self.finish_ai_provider_form_save(form, cx);
+                    let saved = match self.finish_ai_provider_form_save(form, cx) {
+                        Ok(()) => true,
+                        Err(message) => {
+                            self.report_ai_provider_form_error(message, cx);
+                            false
+                        }
+                    };
+                    self.exit_after_form_save(saved, cx);
                 }
                 return;
             }
@@ -7300,6 +7338,7 @@ impl ShelluneView {
     ) {
         self.security.job_book = None;
         let had_form = job.form.is_some();
+        let mut form_saved = false;
         match result {
             SecurityResult::Applied {
                 content, previous, ..
@@ -7307,21 +7346,31 @@ impl ShelluneView {
                 if !self.security.lock.locked {
                     self.security.content = Some(content);
                 }
-                if let Some(form) = job.form
-                    && let Err(reason) = self.finish_ai_provider_form_save(form, cx)
-                {
-                    self.security_rollback(*previous, cx);
-                    self.ai_provider_form_save_message(&reason);
+                let written = match job.form {
+                    Some(form) => self.finish_ai_provider_form_save(form, cx),
+                    None => Ok(()),
+                };
+                match written {
+                    Ok(()) => {
+                        form_saved = true;
+                    }
+                    Err(message) => {
+                        self.security_rollback(*previous, cx);
+                        self.report_ai_provider_form_error(message, cx);
+                    }
                 }
             }
             SecurityResult::Refused(reason) | SecurityResult::Failed(reason) => {
                 if had_form {
-                    self.ai_provider_form_save_message(&reason);
+                    self.ai_provider_form_save_message(&reason, cx);
                 } else {
                     let msg = format!("{}: {reason}", self.security_strings().vault_failed);
                     self.toast(Tone::Danger, msg, None, cx);
                 }
             }
+        }
+        if had_form {
+            self.exit_after_form_save(form_saved, cx);
         }
         cx.notify();
     }
