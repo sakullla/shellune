@@ -7014,9 +7014,13 @@ impl ShelluneView {
         if self.snippet_note.is_some_and(|note| note.session == id) {
             self.snippet_note = None;
         }
-        // Which sentences were unfolded says nothing about a session that is over,
-        // and keeping the id would unfold the view of a session that reuses it.
-        self.diagnostics.remove(&id);
+        if why != ResourceEnd::ConnectionLost {
+            // Which sentences were unfolded says nothing about a session that is closing
+            // or restarting, and keeping the id would unfold the view of a session that
+            // reuses it. A session that just ended stays on screen for inspection, so its
+            // unfolded diagnostics must remain open.
+            self.diagnostics.remove(&id);
+        }
         // Layers that name this session describe something that is going away (R5).
         if self.session_menu.is_some_and(|(session, _)| session == id) {
             self.session_menu = None;
@@ -13660,19 +13664,23 @@ impl ShelluneView {
                 let failure = report
                     .session_failure()
                     .unwrap_or(shellune_core::SessionFailure::ProcessExited { code: Some(0) });
-                self.workspace.session_failed(id, failure);
-                // The connection is over, so what it owned ends with it: a transfer that
-                // was running on it is failed (never completed, never "cancelled" by
-                // someone who did not cancel it), the file view, the forwardings and the
-                // display bridge go with it. One door for every way a connection ends.
-                self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
+                if self.workspace.session_failed(id, failure) {
+                    // The connection is over, so what it owned ends with it: a transfer that
+                    // was running on it is failed (never completed, never "cancelled" by
+                    // someone who did not cancel it), the file view, the forwardings and the
+                    // display bridge go with it. Run only on the transition into ended so
+                    // later repaints (hover, scroll, diagnostics animation) on an ended pane
+                    // do not keep tearing down UI state such as open menus or diagnostics.
+                    self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
+                }
             }
             PaneState::Failed(failure) | PaneState::Lost(failure) => {
                 // A program that never started and a session that was lost both end
                 // the session; what differs is the reason the record now states, and
                 // everything that belonged to the connection goes with it either way.
-                self.workspace.session_failed(id, failure);
-                self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
+                if self.workspace.session_failed(id, failure) {
+                    self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
+                }
             }
         }
         cx.notify();

@@ -164,13 +164,20 @@ pub(crate) enum HostLayout {
 
 /// The height of one host card, before zoom: its padding, the tile beside the two
 /// lines of name and address, a subtle divider, and the line of facts and actions under them.
-const HOST_CARD_HEIGHT: f32 = 108.0;
+const HOST_CARD_HEIGHT: f32 = 112.0;
 
 /// The narrowest a card becomes before the grid drops a column, before zoom.
-const HOST_CARD_MIN_WIDTH: f32 = 264.0;
+/// Keeps three balanced columns at the default window width while giving the footer room
+/// for the group tag, relative timestamp, and actions side by side without clipping.
+const HOST_CARD_MIN_WIDTH: f32 = 276.0;
 
 /// Compact icon target size inside a host card's header and footer, before zoom.
 const CARD_TOOL_SIZE: f32 = 24.0;
+
+/// Floor and ceiling widths for a group tag pill inside a card footer, before zoom, so
+/// a tag truncates cleanly instead of collapsing to zero width or crowding out the time.
+const CARD_TAG_MIN_WIDTH: f32 = 36.0;
+const CARD_TAG_MAX_WIDTH: f32 = 88.0;
 
 /// The hover group scoped to a host's avatar tile so hovering the card keeps the
 /// avatar visible and only pointing directly at the tile offers the selection checkbox.
@@ -1051,6 +1058,10 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .w_full()
+                    .pt(metrics.scale(spacing::TIGHT))
+                    .mt(metrics.scale(spacing::HALF))
+                    .border_t_1()
+                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
                     .when(folded, |slot| slot.justify_center())
                     .child(
                         local
@@ -1898,16 +1909,27 @@ impl ShelluneView {
 
     fn home_heading(&self, list: &HostList) -> Div {
         let metrics = self.metrics();
+        let connected_label =
+            copy::session_state_label(&SessionState::Connected, self.workspace.locale());
         let count = if list.matched_len() == list.total() {
             list.matched_len().to_string()
         } else {
             format!("{} / {}", list.matched_len(), list.total())
         };
+        let open_count = list
+            .rows()
+            .iter()
+            .filter(|row| match row {
+                HostListRow::Host(host) => self.host_is_open(host.id),
+                HostListRow::Connection(conn) => self.connection_is_open(conn.id),
+                HostListRow::Group(_) => false,
+            })
+            .count();
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.scale(spacing::TIGHT + 2.0))
             .min_w_0()
             .pb(metrics.scale(spacing::HAIRLINE))
             .child(
@@ -1935,6 +1957,29 @@ impl ShelluneView {
                     .debug_selector(|| "header.count".to_owned())
                     .child(components::line_text(count)),
             )
+            .when(open_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.scale(spacing::NARROW))
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HALF))
+                        .rounded_full()
+                        .bg(theme::swatch(palette::POSITIVE_TINT))
+                        .border_1()
+                        .border_color(theme::faded(theme::swatch(palette::POSITIVE), 0.28))
+                        .text_size(metrics.caption_size())
+                        .font_weight(metrics.medium_weight())
+                        .text_color(theme::swatch(palette::POSITIVE))
+                        .debug_selector(|| "header.live".to_owned())
+                        .child(components::status_dot(Tone::Positive, metrics))
+                        .child(components::line_text(format!(
+                            "{open_count} {connected_label}"
+                        ))),
+                )
+            })
     }
 
     /// The toolbar of the list: the sidebar's switch, the search, the filter menu, the
@@ -2977,7 +3022,10 @@ impl ShelluneView {
                 .items_center()
                 .w_full()
                 .gap(metrics.scale(spacing::SNUG))
+                .mt(metrics.scale(spacing::SNUG))
                 .pt(metrics.scale(spacing::BASE))
+                .border_t_1()
+                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.55))
                 .debug_selector(|| "home.more".to_owned())
                 .child(
                     div()
@@ -4596,6 +4644,7 @@ fn start_chip(
         .bg(theme::swatch(palette::CARD))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
+        .elevation(theme::Elevation::Raised)
         .text_size(metrics.label_size())
         .font_weight(metrics.medium_weight())
         .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -4793,12 +4842,22 @@ fn host_row_element(
                         }),
                 ),
         );
-    let beside = (host.key_missing.is_some() || host.vault_missing.is_some()).then(|| {
+    let beside = (card || host.key_missing.is_some() || host.vault_missing.is_some()).then(|| {
         let mut badges = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
             .min_w_0();
+        if card && host.open {
+            badges = badges.child(card_live_pill(number, "hosts", metrics, ux));
+        }
+        if card {
+            badges = badges.child(components::tag(
+                SharedString::new_static(SSH_LABEL),
+                metrics,
+            ));
+        }
         if let Some((label, tip)) = host.key_missing.clone() {
             badges = badges.child(
                 div()
@@ -4955,17 +5014,7 @@ fn host_row_element(
                 metrics,
             ))
             .child(card_foot(
-                card_facts(
-                    number,
-                    "hosts",
-                    Some(SharedString::new_static(SSH_LABEL)),
-                    host.group.clone(),
-                    last,
-                    host.open,
-                    query,
-                    metrics,
-                    ux,
-                ),
+                card_facts(number, "hosts", host.group.clone(), last, query, metrics),
                 tools,
                 connect_button,
                 metrics,
@@ -5040,9 +5089,13 @@ fn connection_row_element(
         };
         let mut badges = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
             .min_w_0()
+            .when(card && connection.open, |row| {
+                row.child(card_live_pill(number, "hosts.connection", metrics, ux))
+            })
             .child(proto_tag);
         if let Some((label, tip)) = connection.vault_missing.clone() {
             badges = badges.child(
@@ -5212,13 +5265,10 @@ fn connection_row_element(
                 card_facts(
                     number,
                     "hosts.connection",
-                    None,
                     connection.group.clone(),
                     last,
-                    connection.open,
                     query,
                     metrics,
-                    ux,
                 ),
                 tools,
                 connect_button,
@@ -5278,11 +5328,14 @@ fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -
         .flex_1()
         .min_w_0()
         .px(metrics.scale(spacing::SNUG))
-        .py(metrics.scale(spacing::TIGHT + 2.0))
+        .py(metrics.scale(spacing::SNUG))
         .rounded(px(radius::LARGE))
         .bg(fill)
         .border_1()
         .border_color(edge)
+        .when(!picked && !chosen, |card| {
+            card.elevation(theme::Elevation::Raised)
+        })
         .cursor_pointer()
         .when(!picked && !chosen, |card| {
             card.hover(|style| {
@@ -5374,20 +5427,46 @@ fn card_foot(facts: Div, tools: Div, connect: Stateful<Div>, metrics: Metrics) -
         .child(actions)
 }
 
-/// The quiet facts at a card's foot: the live-session dot, the group and when it was
-/// last reached. They carry the same selectors as a row's, so the record reads the
-/// same to a test in either layout.
-#[allow(clippy::too_many_arguments)]
+/// The live-session pill shown beside a connected record's title on a card.
+fn card_live_pill(
+    number: usize,
+    prefix: &'static str,
+    metrics: Metrics,
+    ux: &'static UxStrings,
+) -> Stateful<Div> {
+    let connected_label =
+        copy::session_state_label(&SessionState::Connected, copy::Locale::current());
+    div()
+        .id(SharedString::from(format!("{prefix}.state.{number}")))
+        .debug_selector(move || format!("{prefix}.state.{number}"))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.scale(spacing::HALF))
+        .h(metrics.scale(TAG_HEIGHT))
+        .px(metrics.scale(spacing::NARROW))
+        .rounded_full()
+        .bg(theme::swatch(palette::POSITIVE_TINT))
+        .border_1()
+        .border_color(theme::faded(theme::swatch(palette::POSITIVE), 0.28))
+        .text_size(metrics.caption_size())
+        .font_weight(metrics.medium_weight())
+        .text_color(theme::swatch(palette::POSITIVE))
+        .tooltip(components::tooltip(ux.hosts_status_connected))
+        .child(components::status_dot(Tone::Positive, metrics))
+        .child(components::line_text(connected_label))
+}
+
+/// The quiet facts at a card's foot: the group tag and when it was last reached.
+/// Keeping the live-session pill in the card header leaves the footer plenty of room so
+/// neither the group tag nor the relative timestamp is ever clipped by the action bar.
 fn card_facts(
     number: usize,
     prefix: &'static str,
-    protocol: Option<SharedString>,
     group: Option<SharedString>,
     last: Option<(SharedString, SharedString)>,
-    open: bool,
     query: &str,
     metrics: Metrics,
-    ux: &'static UxStrings,
 ) -> Div {
     div()
         .flex()
@@ -5396,32 +5475,6 @@ fn card_facts(
         .gap(metrics.scale(spacing::NARROW))
         .min_w_0()
         .overflow_hidden()
-        .when(open, |facts| {
-            facts.child(
-                div()
-                    .id(SharedString::from(format!("{prefix}.state.{number}")))
-                    .debug_selector(move || format!("{prefix}.state.{number}"))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::POSITIVE))
-                    .tooltip(components::tooltip(ux.hosts_status_connected))
-                    .child(components::status_dot(Tone::Positive, metrics))
-                    // A card has the room to say it, so the live session is a word
-                    // as well as a dot.
-                    .child(components::line_text(ux.hosts_status_connected)),
-            )
-        })
-        .children(protocol.map(|protocol| {
-            div()
-                .flex_none()
-                .text_size(metrics.caption_size())
-                .font_weight(metrics.medium_weight())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(components::line_text(protocol))
-        }))
         .children(group.map(|group| {
             let marks = if query.is_empty() {
                 Vec::new()
@@ -5434,26 +5487,36 @@ fn card_facts(
                 highlighted_tag(group, marks, metrics)
             };
             pill.flex_shrink()
-                .min_w_0()
+                .min_w(metrics.scale(CARD_TAG_MIN_WIDTH))
+                .max_w(metrics.scale(CARD_TAG_MAX_WIDTH))
                 .debug_selector(move || format!("{prefix}.tag.{number}"))
         }))
         .children(last.map(|(last, exact)| {
             div()
                 .id(SharedString::from(format!("{prefix}.last.{number}")))
                 .debug_selector(move || format!("{prefix}.last.{number}"))
-                .flex_none()
+                .flex_shrink()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(metrics.scale(spacing::HAIRLINE))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .tooltip(components::tooltip(exact))
-                .child(icons::icon(
-                    Icon::Clock,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_PLACEHOLDER),
-                ))
-                .child(components::line_text(last))
+                .child(
+                    icons::icon(
+                        Icon::Clock,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_PLACEHOLDER),
+                    )
+                    .flex_none(),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(components::line_text(last)),
+                )
         }))
 }
 

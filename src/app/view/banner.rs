@@ -19,17 +19,17 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton, SharedString, Stateful, Window,
-    div,
+    Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, SharedString,
+    Stateful, Window, div, px,
 };
 use shellune_core::{SessionId, SessionKind};
 
 use super::{ShelluneView, may_reconnect};
 use crate::app::components::{self, Progress, Variant};
 use crate::app::copy;
-use crate::app::icons::Icon;
+use crate::app::icons::{self, Icon};
 use crate::app::terminal::{self, TerminalPane};
-use crate::app::theme::{self, Tone, palette, spacing};
+use crate::app::theme::{self, Tone, palette, radius, spacing};
 use crate::app::workspace::{SessionPhase, SessionStatus, SessionStep};
 
 /// The tallest the unfolded diagnostic grows before it scrolls, in logical pixels.
@@ -39,6 +39,9 @@ pub(crate) const DIAGNOSTIC_MAX_HEIGHT: f32 = 160.0;
 /// [`DIAGNOSTIC_MAX_HEIGHT`] allows at the window's text size: a short pane - 720x480
 /// at 200% - keeps rows of its last screen under the details (T9).
 pub(crate) const DIAGNOSTIC_MAX_SHARE: f32 = 0.4;
+
+/// The height of the copy button inside the unfolded diagnostic header, before zoom.
+const BANNER_COPY_HEIGHT: f32 = 24.0;
 
 /// The narrowest a banner draws its commands with their words, in logical pixels; a
 /// narrower one - a split pane, a small window at 200% - draws them as icons named by
@@ -430,6 +433,7 @@ impl ShelluneView {
                 match keystroke.key.as_str() {
                     "enter" | "space" if bare && !modifiers.shift => {
                         cx.stop_propagation();
+                        window.prevent_default();
                         keyed(view, window, cx);
                     }
                     "tab" if bare => {
@@ -437,6 +441,17 @@ impl ShelluneView {
                         view.step_banner_focus(id, stop, modifiers.shift, window, cx);
                     }
                     _ => {}
+                }
+            }))
+            .capture_key_up(cx.listener(move |_view, event: &KeyUpEvent, window, cx| {
+                // GPUI's `on_click` also fires on focused KeyUp for Enter/Space during the
+                // bubble phase; suppress it in capture because `on_key_down` already ran it.
+                let keystroke = &event.keystroke;
+                let modifiers = &keystroke.modifiers;
+                let bare = !modifiers.control && !modifiers.alt && !modifiers.platform;
+                if matches!(keystroke.key.as_str(), "enter" | "space") && bare && !modifiers.shift {
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
             }))
             .on_click(cx.listener(move |view, _event, window, cx| {
@@ -534,6 +549,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let copied = text.to_owned();
         let hover = theme::swatch(palette::TEXT_PRIMARY);
+        let hover_bg = theme::swatch_over(palette::SURFACE_HOVER, palette::CARD);
         div()
             .id(SharedString::from(format!("{selector}.{id:?}")))
             .debug_selector(move || selector.to_owned())
@@ -541,12 +557,20 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
+            .w_full()
             .min_w_0()
+            .px(metrics.scale(spacing::TIGHT + 2.0))
+            .py(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::CARD))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.75))
             .font_family(terminal::monospace_family())
             .text_size(metrics.caption_size())
+            .line_height(gpui::relative(1.45))
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .cursor_pointer()
-            .hover(move |style| style.text_color(hover))
+            .hover(move |style| style.text_color(hover).bg(hover_bg))
             .tooltip(components::tooltip(copy::ux().copy_click_hint))
             .on_click(cx.listener(move |view, _event, _window, cx| {
                 cx.stop_propagation();
@@ -668,18 +692,25 @@ impl ShelluneView {
             } else {
                 strings.session_details_show
             };
+            let chevron = if open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            };
             let button = if narrow {
-                components::icon_only_button(
+                components::icon_only_button(chevron, metrics).size(metrics.hit_target())
+            } else {
+                components::icon_label_button(
+                    chevron,
+                    label,
                     if open {
-                        Icon::ChevronUp
+                        Variant::Secondary
                     } else {
-                        Icon::ChevronDown
+                        Variant::Ghost
                     },
                     metrics,
                 )
-                .size(metrics.hit_target())
-            } else {
-                components::compact_button(label, Variant::Ghost, metrics)
+                .h(metrics.compact_control_height())
             };
             let button = button
                 .flex_none()
@@ -713,10 +744,12 @@ impl ShelluneView {
             let copy_button = components::icon_label_button(
                 Icon::Copy,
                 ux.banner_copy_diagnostic,
-                Variant::Ghost,
+                Variant::Secondary,
                 metrics,
             )
-            .h(metrics.compact_control_height())
+            .h(metrics.scale(BANNER_COPY_HEIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .text_size(metrics.caption_size())
             .flex_none()
             .id(SharedString::from(format!("terminal.failure.copy.{id:?}")))
             .debug_selector(|| "terminal.failure.copy".to_owned());
@@ -740,9 +773,9 @@ impl ShelluneView {
                 .max_h(metrics.scale(DIAGNOSTIC_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .track_scroll(&self.banner_detail_scroll)
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.scale(spacing::NARROW))
                 .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::NARROW))
+                .py(metrics.scale(spacing::TIGHT))
                 .bg(theme::swatch(palette::SURFACE))
                 .border_b_1()
                 .border_color(theme::swatch(palette::BORDER))
@@ -751,14 +784,20 @@ impl ShelluneView {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.scale(spacing::NARROW))
+                        .child(icons::icon(
+                            Icon::Terminal,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        ))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .font_weight(metrics.medium_weight())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                 .child(ux.banner_diagnostic),
                         )
                         .child(copy_button),

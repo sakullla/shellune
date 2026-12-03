@@ -2257,11 +2257,31 @@ pub fn toast(
                         .text_color(theme::swatch(palette::TEXT_PRIMARY)),
                 )
                 .children(detail.map(|detail| {
+                    // Collapse multi-line details (e.g. copied logs or diagnostics) into a
+                    // compact single-paragraph preview so toast cards never grow tall enough
+                    // to cover the window; the full text remains in the hover tooltip.
+                    let flattened: String = detail
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" \u{00B7} ");
+                    let preview = if flattened.chars().count() > 120 {
+                        let clipped: String = flattened.chars().take(119).collect();
+                        SharedString::from(format!("{clipped}\u{2026}"))
+                    } else if flattened.is_empty() {
+                        detail
+                    } else {
+                        SharedString::from(flattened)
+                    };
                     div()
+                        .min_w_0()
+                        .max_h(metrics.caption_size() * 3.0)
+                        .overflow_hidden()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .line_clamp(2)
-                        .child(detail)
+                        .child(preview)
                 })),
         )
 }

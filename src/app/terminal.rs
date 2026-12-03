@@ -7265,8 +7265,8 @@ impl TerminalPane {
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
             .pl(metrics.scale(spacing::BASE - 2.0))
-            .pr(metrics.scale(spacing::HAIRLINE))
-            .py(px(spacing::HALF))
+            .pr(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HALF))
             .text_size(metrics.caption_size())
             .text_color(muted)
             .child(
@@ -7274,7 +7274,14 @@ impl TerminalPane {
                     .id("serial.device.label")
                     .min_w_0()
                     .truncate()
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(px(spacing::HALF))
+                    .rounded(px(radius::SMALL))
+                    .bg(theme::swatch(shell_palette::SURFACE))
+                    .border_1()
+                    .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.75))
                     .font_family(monospace_family())
+                    .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
                     .tooltip(components::tooltip(SharedString::from(
                         device_summary.clone(),
                     )))
@@ -7510,40 +7517,46 @@ impl TerminalPane {
                     )
             })
             .when(!live, |row| {
-                row.child(
-                    components::compact_button(
-                        strings.serial_reconnect,
-                        components::Variant::Primary,
-                        metrics,
+                row.child(components::divider_vertical(metrics))
+                    .child(
+                        components::icon_label_button(
+                            Icon::Refresh,
+                            strings.serial_reconnect,
+                            components::Variant::Secondary,
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id("serial.reconnect")
+                        .debug_selector(|| "serial.reconnect".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(
+                            strings.serial_reconnect,
+                        )))
+                        .on_click(cx.listener(
+                            |_this, _event, _window, cx| {
+                                cx.emit(PaneRequest::SerialReconnect(None));
+                            },
+                        )),
                     )
-                    .h(metrics.hit_target())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .id("serial.reconnect")
-                    .debug_selector(|| "serial.reconnect".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(
-                        strings.serial_reconnect,
-                    )))
-                    .on_click(cx.listener(|_this, _event, _window, cx| {
-                        cx.emit(PaneRequest::SerialReconnect(None));
-                    })),
-                )
-                .child(
-                    components::compact_button(
-                        strings.serial_ports_refresh,
-                        components::Variant::Secondary,
-                        metrics,
+                    .child(
+                        components::compact_button(
+                            strings.serial_ports_refresh,
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .h(metrics.hit_target())
+                        .px(metrics.scale(spacing::TIGHT))
+                        .id("serial.ports.refresh")
+                        .debug_selector(|| "serial.ports.refresh".to_owned())
+                        .tooltip(components::tooltip(SharedString::from(
+                            strings.serial_ports_refresh,
+                        )))
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.refresh_serial_ports(cx);
+                            },
+                        )),
                     )
-                    .h(metrics.hit_target())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .id("serial.ports.refresh")
-                    .debug_selector(|| "serial.ports.refresh".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(
-                        strings.serial_ports_refresh,
-                    )))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.refresh_serial_ports(cx);
-                    })),
-                )
             })
             .when_some(serial.note().map(str::to_owned), |row, note| {
                 let tone = serial.note_tone();
@@ -7589,15 +7602,45 @@ impl TerminalPane {
                                 })),
                         ),
                 )
-            })
-            .when(!live, |row| {
-                let mut row = row.child(
-                    div()
-                        .truncate()
-                        .debug_selector(|| "serial.ports".to_owned())
-                        .child(SharedString::from(ports_line(serial, self.locale))),
-                );
-                for (index, port) in serial.ports().ports().iter().enumerate() {
+            });
+
+        let ports_text = if !live {
+            ports_line(serial, self.locale)
+        } else {
+            String::new()
+        };
+        let detected_ports = if !live { serial.ports().ports() } else { &[] };
+        let ports_row =
+            (!live && (!ports_text.is_empty() || !detected_ports.is_empty())).then(|| {
+                let missing_saved =
+                    crate::app::serial::DeviceChoice::of(serial.ports(), serial.device())
+                        == crate::app::serial::DeviceChoice::Missing;
+                let mut sub = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
+                    .pl(metrics.scale(spacing::BASE - 2.0))
+                    .pr(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HALF))
+                    .border_t_1()
+                    .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.5))
+                    .text_size(metrics.caption_size())
+                    .text_color(if missing_saved {
+                        Tone::Warning.text()
+                    } else {
+                        muted
+                    });
+                if !ports_text.is_empty() {
+                    sub = sub.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector(|| "serial.ports".to_owned())
+                            .child(SharedString::from(ports_text)),
+                    );
+                }
+                for (index, port) in detected_ports.iter().enumerate() {
                     let path = port.path().to_owned();
                     let label = port.name().to_owned();
                     let hint = crate::app::copy::fill(
@@ -7605,14 +7648,18 @@ impl TerminalPane {
                         &[("port", &label)],
                     );
                     let selector = format!("serial.port.{index}");
-                    row = row.child(
-                        components::compact_button(
-                            label.clone(),
-                            components::Variant::Ghost,
+                    const SERIAL_PORT_CHIP_HEIGHT: f32 = 24.0;
+                    sub = sub.child(
+                        components::icon_label_button(
+                            Icon::Plug,
+                            label,
+                            components::Variant::Secondary,
                             metrics,
                         )
-                        .h(metrics.hit_target())
+                        .h(metrics.scale(SERIAL_PORT_CHIP_HEIGHT))
                         .px(metrics.scale(spacing::TIGHT))
+                        .font_family(monospace_family())
+                        .text_size(metrics.caption_size())
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector.clone())
                         .tooltip(components::tooltip(SharedString::from(hint)))
@@ -7623,8 +7670,9 @@ impl TerminalPane {
                         )),
                     );
                 }
-                row
+                sub
             });
+
         Some(
             div()
                 .flex()
@@ -7634,7 +7682,8 @@ impl TerminalPane {
                 .bg(theme::swatch(shell_palette::CHROME))
                 .border_t_1()
                 .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
-                .child(row),
+                .child(row)
+                .children(ports_row),
         )
     }
     /// The status line under the grid, 28 high (R3, ADR-7).
@@ -7787,29 +7836,21 @@ impl TerminalPane {
             .overflow_hidden()
             .debug_selector(|| "terminal.bar.left".to_owned())
             .children(slot_left)
-            // The program is named on the session's half and the tab; down here it is
-            // only repeated once it stopped, beside how it stopped.
-            .when(!live, |row| {
-                // The program that stopped is named here; its state is only spelled out
-                // when this bar is the session's only one. A pane that carries the
-                // session's half already has the session's own status beside the target,
-                // and saying it twice is what let one session read as two different
-                // states (R17).
-                let row = row.child(
+            // A pane without the session's half names the program and its stopped state
+            // here; when the session's half is present it already carries the target and
+            // status, so repeating the device/shell name beside it would duplicate it.
+            .when(!live && !has_slot, |row| {
+                row.child(
                     div()
                         .truncate()
                         .debug_selector(|| "terminal.shell".to_owned())
                         .child(SharedString::from(self.origin.label().to_owned())),
-                );
-                if has_slot {
-                    row
-                } else {
-                    row.child(components::chip(
-                        self.state.label(self.locale),
-                        tone,
-                        metrics,
-                    ))
-                }
+                )
+                .child(components::chip(
+                    self.state.label(self.locale),
+                    tone,
+                    metrics,
+                ))
             })
             .when(self.input_busy, |row| {
                 row.child(components::chip(
@@ -10495,7 +10536,7 @@ impl TerminalPane {
             ux.terminal_jump_bottom
         };
         let label = crate::app::copy::fill(template, &[("lines", &offset.to_string())]);
-        let hover = theme::swatch(shell_palette::SURFACE_HOVER);
+        let hover = theme::swatch_over(shell_palette::SURFACE_HOVER, shell_palette::RAISED);
         let accent = theme::swatch(shell_palette::ACCENT);
         let pill = div()
             .id("terminal.scroll_bottom")

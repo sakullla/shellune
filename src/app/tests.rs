@@ -36919,6 +36919,51 @@ async fn host_card_footer_keeps_metadata_and_actions_non_overlapping(cx: &mut Te
     );
 }
 
+/// A connected host card with a group tag and a recent connection timestamp keeps every
+/// footer fact (status pill, group tag, and last-connected clock/label) visible, non-zero,
+/// and strictly to the left of its actions across both 2-column and 3-column layouts.
+#[gpui::test]
+async fn connected_host_card_keeps_status_group_and_last_time_unclipped(cx: &mut TestAppContext) {
+    let dir = TempDir::new("hosts-card-connected-unclipped");
+    let host = stored_host("镜像发布", "192.168.92.244", 22, "root", Some("青山"));
+    seed(&dir.store(), vec![host]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let _id = live_remote(cx, &view);
+    click(cx, "nav.hosts");
+    cx.run_until_parked();
+
+    for width in [DEFAULT_WINDOW_SIZE.0, 1280.0] {
+        cx.simulate_resize(size(px(width), px(720.0)));
+        cx.run_until_parked();
+        let card = bounds_of(cx, "hosts.row.0");
+        let state = bounds_of(cx, "hosts.state.0");
+        let tag = bounds_of(cx, "hosts.tag.0");
+        let last = bounds_of(cx, "hosts.last.0");
+        let edit = bounds_of(cx, "hosts.edit.0");
+        let connect = bounds_of(cx, "hosts.connect.0");
+        assert!(
+            state.size.width >= px(24.0)
+                && tag.size.width >= px(24.0)
+                && last.size.width >= px(24.0),
+            "width={width}: every card fact keeps visible room: state={state:?} tag={tag:?} last={last:?}"
+        );
+        assert!(
+            state.bottom() <= tag.top() + px(0.5)
+                && tag.right() <= last.left() + px(0.5)
+                && last.right() <= edit.left() + px(0.5)
+                && edit.right() <= connect.left() + px(0.5),
+            "width={width}: status sits in header above footer facts and actions: state={state:?} tag={tag:?} last={last:?} edit={edit:?} connect={connect:?}"
+        );
+        assert!(
+            wholly_inside(state, card)
+                && wholly_inside(tag, card)
+                && wholly_inside(last, card)
+                && wholly_inside(connect, card),
+            "width={width}: all facts and actions fit inside card {card:?}"
+        );
+    }
+}
+
 /// The other ways to start step aside in a window too small for the whole book, so
 /// they never cut the last line of cards off.
 #[gpui::test]
@@ -41398,6 +41443,65 @@ async fn a_long_diagnostic_unfolds_under_the_banner_scrolls_and_copies(cx: &mut 
     }
     click(cx, "terminal.failure.details");
     assert!(!cx.update(|_window, app| view.read(app).diagnostics_open(id)));
+}
+
+/// Unfolding diagnostics on an ended terminal banner stays open when the ended pane emits
+/// subsequent redraw notifications (hover, animation frames, viewport resize) and when
+/// activated via keyboard Enter (KeyDown + KeyUp must not double-toggle it closed).
+#[gpui::test]
+async fn ended_banner_diagnostics_stay_open_across_pane_notifications_and_keyboard_activation(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    lose_pane_with(&view, cx, id, "the shell exited with code 0");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("ended session keeps its terminal pane");
+
+    click(cx, "terminal.failure.details");
+    assert!(
+        cx.update(|_window, app| view.read(app).diagnostics_open(id)),
+        "clicking Show details unfolds diagnostics"
+    );
+
+    // Simulate subsequent notifications from the ended pane (hover, animation frame,
+    // scroll, resize): sync_pane must not clear diagnostics on an already-ended session.
+    cx.update(|_window, app| {
+        pane.update(app, |_pane, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).diagnostics_open(id)),
+        "diagnostics stay open after ended pane notifies"
+    );
+    assert!(
+        cx.debug_bounds("terminal.failure.detail").is_some(),
+        "diagnostic detail panel remains visible after pane notify"
+    );
+
+    // Clicking again closes diagnostics cleanly.
+    click(cx, "terminal.failure.details");
+    assert!(
+        !cx.update(|_window, app| view.read(app).diagnostics_open(id)),
+        "clicking Hide details collapses diagnostics"
+    );
+
+    // Keyboard Enter (both KeyDown and KeyUp) must toggle open once, not bounce back closed.
+    cx.simulate_keystrokes("tab tab");
+    cx.run_until_parked();
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).diagnostics_open(id)),
+        "Enter KeyDown+KeyUp opens diagnostics once without bouncing back"
+    );
 }
 
 /// A remote reconnect that asks nothing runs under a banner over the last screen: a
