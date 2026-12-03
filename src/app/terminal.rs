@@ -1009,6 +1009,8 @@ pub enum PaneRequest {
     Platform(String),
     /// Open the snippets / shortcut commands manager for this terminal.
     OpenSnippets,
+    /// Send the current terminal selection to the built-in AI assistant (R1, R6).
+    SendSelectionToAi(String),
     /// Split this terminal's pane along `axis`.
     Split(shellune_core::SplitAxis),
     /// Start writing this terminal's output to a file the user picks (R3).
@@ -1271,6 +1273,7 @@ pub struct TerminalPane {
     /// Cancel drops it. Program keys are not answers to this prompt.
     pending_paste: Option<PendingPaste>,
     paste_waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ai_enabled: bool,
     search_open: bool,
     /// When set, typed text edits the search query instead of the shell.
     ///
@@ -1596,6 +1599,7 @@ enum ContextCommand {
     JumpBottom,
     Clear,
     Snippets,
+    AskAi,
     SplitRight,
     SplitDown,
     LogStop,
@@ -1777,6 +1781,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -1911,6 +1916,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2044,6 +2050,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2270,6 +2277,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2774,6 +2782,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3044,10 +3053,37 @@ impl TerminalPane {
         self.core.extend_selection(to_row, to_column, Side::Right);
     }
 
-    /// The selected text, without copying it.
-    #[cfg(any(test, feature = "ui-capture"))]
+    /// The selected text, without copying it (R6).
+    #[must_use]
     pub fn selected_text(&self) -> Option<String> {
         self.core.selection_text()
+    }
+
+    /// Bounded scrollback tail text without mutating active selection or viewport (R6, R8).
+    ///
+    /// Consumed by T6 MCP `read_terminal_output` and terminal tests.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn tail_text(
+        &self,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> shellune_terminal::BoundedTerminalText {
+        self.core.tail_text(max_lines, max_bytes)
+    }
+
+    /// Whether the backing session is live and accepts terminal input (R3, R6, R8).
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.state.accepts_input()
+    }
+
+    /// Controls whether the right-click context menu shows the AI assistant entry (R1).
+    pub fn set_ai_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.ai_enabled != enabled {
+            self.ai_enabled = enabled;
+            cx.notify();
+        }
     }
 
     /// Bytes the pane sent to the shell.
@@ -4527,6 +4563,22 @@ impl TerminalPane {
         execute: bool,
         cx: &mut Context<Self>,
     ) -> SnippetOffer {
+        self.stage_command_confirmed(body, execute, false, cx)
+    }
+
+    /// Stages a command into this terminal with optional mandatory confirmation (R3, R6).
+    ///
+    /// When `always_confirm` is `true` (used for Runbook "Confirm & Run" and AI
+    /// "Confirm & Run"), even single-line commands wait behind the explicit
+    /// `PendingPaste` confirmation dialog before any bytes are written.
+    #[must_use]
+    pub fn stage_command_confirmed(
+        &mut self,
+        body: &str,
+        execute: bool,
+        always_confirm: bool,
+        cx: &mut Context<Self>,
+    ) -> SnippetOffer {
         // The body arrives as it is saved; the rule about its trailing line breaks lives in
         // one place so the editor, the list and this pane cannot disagree about what will
         // be typed.
@@ -4534,7 +4586,7 @@ impl TerminalPane {
         if trimmed.trim().is_empty() {
             return SnippetOffer::Empty;
         }
-        if paste_needs_confirmation(trimmed) {
+        if always_confirm || paste_needs_confirmation(trimmed) {
             self.set_pending_paste(Some(PendingPaste {
                 text: trimmed.to_owned(),
                 target: self.origin.label().to_owned(),
@@ -4639,8 +4691,7 @@ impl TerminalPane {
             .is_some_and(|paste| paste.execute)
     }
 
-    /// Command blocks recorded from shell integration, including a running one.
-    #[cfg(test)]
+    /// Command blocks recorded from shell integration, including a running one (R6, R8).
     #[must_use]
     pub fn command_blocks(&self) -> Vec<CommandBlock> {
         self.core.command_blocks()
@@ -4888,6 +4939,9 @@ impl TerminalPane {
         rows.push(MenuRow::Context(ContextCommand::Clear, can_clear));
         rows.push(MenuRow::Divider);
         rows.push(MenuRow::Context(ContextCommand::Snippets, can_snippets));
+        if self.ai_enabled {
+            rows.push(MenuRow::Context(ContextCommand::AskAi, can_copy));
+        }
         rows.push(MenuRow::Context(ContextCommand::SplitRight, true));
         rows.push(MenuRow::Context(ContextCommand::SplitDown, true));
         rows.push(MenuRow::Divider);
@@ -5056,6 +5110,13 @@ impl TerminalPane {
             ContextCommand::Snippets => {
                 self.close_menus(cx);
                 cx.emit(PaneRequest::OpenSnippets);
+            }
+            ContextCommand::AskAi => {
+                let selected = self.core.selection_text();
+                self.close_menus(cx);
+                if let Some(text) = selected.filter(|text| !text.trim().is_empty()) {
+                    cx.emit(PaneRequest::SendSelectionToAi(text));
+                }
             }
             ContextCommand::SplitRight => {
                 self.close_menus(cx);
@@ -7031,6 +7092,12 @@ impl TerminalPane {
                 Icon::Play,
                 None,
                 "terminal.menu.snippets",
+            ),
+            ContextCommand::AskAi => (
+                crate::app::copy::ai_for(self.locale).terminal_ask_ai,
+                Icon::Layers,
+                None,
+                "terminal.menu.ask_ai",
             ),
             ContextCommand::SplitRight => (
                 strings.pane_split_right,

@@ -31,9 +31,9 @@ use shellune_core::{
 use shellune_ssh::RemoteEvent;
 use shellune_ssh::{AgentForwardStatus, PtySize, X11Status};
 use shellune_storage::{
-    BookError, ForwardStore, GroupService, HostBook, HostKey, HostStore, HostTrust, ImportOutcome,
-    ImportPreview, ImportedHost, PreferencesProblem, PreferencesStore, SecretStore, SnippetStore,
-    StorageError, TrustStore,
+    AiHistoryStore, AiProviderStore, BookError, ForwardStore, GroupService, HostBook, HostKey,
+    HostStore, HostTrust, ImportOutcome, ImportPreview, ImportedHost, NoteStore,
+    PreferencesProblem, PreferencesStore, SecretStore, SnippetStore, StorageError, TrustStore,
 };
 use shellune_terminal::GridSize;
 
@@ -47,6 +47,7 @@ use crate::app::actions::{
     SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitPaneDown, SplitPaneRight, ToggleLanguage,
     ToggleSidebar, ZoomPane,
 };
+use crate::app::ai::{AiHistoryLibrary, AiPanelState, AiProviderEditor, AiProviderLibrary};
 use crate::app::components::{ControlState, Variant};
 use crate::app::copy::{self, Locale, Strings};
 #[cfg(any(test, feature = "ui-capture"))]
@@ -66,6 +67,7 @@ use crate::app::icons::{self, Icon};
 use crate::app::keymap::ToggleFocusMode;
 use crate::app::keymap::{self, Keymap, Problem};
 use crate::app::nav::{Destination, Platform};
+use crate::app::notes::{NoteLibrary, NotesPanelState};
 use crate::app::remote::{
     self, AttemptLink, ChainDraft, LinkEvent, MethodChoice, RemoteFailure, RemotePanel,
     RemoteStatus, X11Answer,
@@ -91,6 +93,7 @@ use shellune_storage::KeymapPreferences;
 // their steps through it (R3).
 use self::security::{HostFormEdit, HostFormSave, SecurityPending};
 
+mod ai;
 mod backup;
 pub(crate) mod banner;
 pub(crate) mod batch;
@@ -99,6 +102,7 @@ mod files_menu;
 mod forwarding;
 pub(crate) mod home;
 mod host_dialog;
+mod notes;
 mod overlays;
 mod panes;
 pub(crate) mod security;
@@ -566,6 +570,15 @@ pub(super) struct PasteEditor {
     _watch: gpui::Subscription,
 }
 
+/// Active right-side session context panel (Runbook notes or Built-in AI assistant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionSidePanel {
+    /// Runbook notes contextualized to the active session (R2, R3).
+    Notes,
+    /// Built-in AI assistant with explicit context chips (R5, R6).
+    Ai,
+}
+
 /// The application shell view.
 pub struct ShelluneView {
     workspace: Workspace,
@@ -817,6 +830,26 @@ pub struct ShelluneView {
     snippets: SnippetLibrary,
     /// The manager of those commands: its editor, its deletion question and its row.
     snippet_panel: SnippetsPanel,
+    /// Independent R1 toggle for Runbook Notes (defaults to `true`, device-local).
+    notes_enabled: bool,
+    /// Independent R1 toggle for Built-in AI Assistant (defaults to `true`, device-local).
+    ai_enabled: bool,
+    /// Saved Runbook notes (`notes.json`, R2-R4).
+    notes: NoteLibrary,
+    /// UI state for the Runbook notes modal and session side panel.
+    notes_panel: NotesPanelState,
+    /// Saved non-secret AI model provider configurations (`ai_providers.json`, R5).
+    ai_providers: AiProviderLibrary,
+    /// Device-local AI conversation history (`ai_history.json`, R5, R11).
+    ai_history: AiHistoryLibrary,
+    /// UI state for the Built-in AI Assistant panel.
+    ai_panel: AiPanelState,
+    /// Active AI provider editor form in Settings.
+    ai_provider_editor: Option<AiProviderEditor>,
+    /// AI provider awaiting delete confirmation in Settings.
+    ai_provider_delete: Option<shellune_core::AiProviderId>,
+    /// Currently open session right-side context panel (Notes or AI).
+    session_side_panel: Option<SessionSidePanel>,
     /// The field of the command editor that takes the keyboard on the next draw.
     ///
     /// The dialog is opened from a button or the palette, neither of which has a window to
@@ -1730,6 +1763,8 @@ impl ShelluneView {
             Some(shell::Tool::Forwards) => Some("forwards"),
             Some(shell::Tool::Transfers) => Some("transfers"),
             Some(shell::Tool::Snippets) => Some("snippets"),
+            Some(shell::Tool::Notes) => Some("notes"),
+            Some(shell::Tool::Ai) => Some("ai"),
             None => None,
         }
     }
@@ -3080,6 +3115,9 @@ impl ShelluneView {
         // The saved commands live beside the hosts, in the same data directory. Reading
         // them here starts nothing; a damaged file is kept and reported by the library.
         let snippet_store = SnippetStore::at(store.root());
+        let note_store = NoteStore::at(store.root());
+        let ai_provider_store = AiProviderStore::at(store.root());
+        let ai_history_store = AiHistoryStore::at(store.root());
         // The group tree lives in the same directory as the hosts, and one service
         // writes both so a moved branch and the hosts in it cannot part.
         let group_service = GroupService::at(store.root());
@@ -3236,6 +3274,16 @@ impl ShelluneView {
             forwards: ForwardCenter::new(),
             snippets: SnippetLibrary::load(snippet_store),
             snippet_panel: SnippetsPanel::new(),
+            notes_enabled: true,
+            ai_enabled: true,
+            notes: NoteLibrary::load(note_store),
+            notes_panel: NotesPanelState::new(),
+            ai_providers: AiProviderLibrary::load(ai_provider_store),
+            ai_history: AiHistoryLibrary::load(ai_history_store),
+            ai_panel: AiPanelState::new(),
+            ai_provider_editor: None,
+            ai_provider_delete: None,
+            session_side_panel: None,
             snippet_focus_pending: None,
             field_focus_pending: None,
             sync: sync_center,
@@ -3562,6 +3610,31 @@ impl ShelluneView {
                 .long_command_secs
                 .unwrap_or(crate::app::workspace::DEFAULT_LONG_COMMAND_SECS),
         );
+        // R1 independent module toggles (device-local; absent defaults to enabled).
+        self.notes_enabled = saved.notes_enabled();
+        self.ai_enabled = saved.ai_enabled();
+        if !self.notes_enabled {
+            if self.tool == Some(shell::Tool::Notes) {
+                self.tool = None;
+                self.notes_panel.reset_transient();
+            }
+            if self.session_side_panel == Some(SessionSidePanel::Notes) {
+                self.session_side_panel = None;
+            }
+        }
+        if !self.ai_enabled {
+            let _ = self.ai_panel.cancel_active();
+            if self.tool == Some(shell::Tool::Ai) {
+                self.tool = None;
+            }
+            if self.session_side_panel == Some(SessionSidePanel::Ai) {
+                self.session_side_panel = None;
+            }
+        }
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            let ai_enabled = self.ai_enabled;
+            pane.update(cx, |pane, cx| pane.set_ai_enabled(ai_enabled, cx));
+        }
         self.saved_preferences = Some(self.current_preferences());
     }
 
@@ -3637,6 +3710,9 @@ impl ShelluneView {
             notify_program: Some(self.workspace.notify_settings().program),
             notify_long_command: Some(self.workspace.notify_settings().long_command),
             long_command_secs: Some(self.workspace.notify_settings().long_command_secs),
+            // R1 independent module switches (device-local, excluded from sync).
+            notes_enabled: Some(self.notes_enabled),
+            ai_enabled: Some(self.ai_enabled),
         }
     }
 
@@ -4964,6 +5040,7 @@ impl ShelluneView {
                     self.hosts.retain_selected(&self.book);
                 }
                 if let Some((from, to)) = &renamed_target {
+                    let _ = self.notes.rename_group(from, to);
                     if let Some(filter) = self.hosts.filter().group().cloned()
                         && let Some(rebased) = rebase_group_path(&filter, from, to)
                     {
@@ -5874,10 +5951,12 @@ impl ShelluneView {
         let shortcuts = terminal::TerminalShortcuts::of(&self.keymap);
         let highlight = self.highlight_output;
         let focus_mode = self.focus_mode;
+        let ai_enabled = self.ai_enabled;
         pane.update(cx, |pane, cx| {
             pane.set_shortcuts(shortcuts, cx);
             pane.set_highlight(highlight, cx);
             pane.set_focus_mode(focus_mode);
+            pane.set_ai_enabled(ai_enabled, cx);
         });
         let pane_focus = pane.read(cx).focus_handle().clone();
         let paste_waiting = Some(pane.read(cx).paste_waiting_flag());
@@ -6613,6 +6692,13 @@ impl ShelluneView {
                     self.active = Some(id);
                 }
                 self.open_snippets(false, cx);
+                return;
+            }
+            terminal::PaneRequest::SendSelectionToAi(text) => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                self.attach_selection_text_to_ai(text, cx);
                 return;
             }
             terminal::PaneRequest::Split(axis) => {
@@ -16770,6 +16856,11 @@ impl ShelluneView {
         {
             return true;
         }
+        if self.tool == Some(shell::Tool::Notes) && self.notes_panel.editor.is_some() {
+            self.notes_panel.editor = None;
+            cx.notify();
+            return true;
+        }
         if self.tool.is_some() {
             self.tool = None;
             self.remember_tool_focus_pending = false;
@@ -16778,6 +16869,7 @@ impl ShelluneView {
             self.forward_confirm = None;
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
+            self.notes_panel.reset_transient();
             self.restore_focus_pending = true;
             cx.notify();
             return true;

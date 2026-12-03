@@ -16,6 +16,8 @@
 //! * [`update`] — where an update is and what each failure is called (R2, R3);
 //! * [`view`] — the composition the user actually sees.
 
+/// Built-in AI assistant state: provider library, local history, and explicit context (R5, R6).
+pub mod ai;
 /// The batch task panel: its model, its preview and its run (R19, R21).
 pub mod batch;
 #[cfg(feature = "ui-capture")]
@@ -37,6 +39,8 @@ pub mod keymap;
 pub mod layout;
 pub mod monogram;
 pub mod nav;
+/// Runbook notes library and panel state (R2, R3, R4).
+pub mod notes;
 /// Desktop notifications for terminals in the background (R2).
 pub mod notify;
 pub mod os_icons;

@@ -703,6 +703,16 @@ impl ShelluneView {
                 "session.more.split_down",
                 Icon::SplitDown,
             ),
+            BarControl::Notes => (
+                crate::app::copy::notes_for(self.workspace.locale()).title,
+                "session.more.notes",
+                Icon::File,
+            ),
+            BarControl::Ai => (
+                crate::app::copy::ai_for(self.workspace.locale()).panel_title,
+                "session.more.ai",
+                Icon::Layers,
+            ),
         };
         menu_entry(label, selector, Some(icon), true, false, metrics).on_click(cx.listener(
             move |this, _event, window, cx| {
@@ -720,6 +730,8 @@ impl ShelluneView {
                     }
                     BarControl::SplitRight => this.split_active(SplitAxis::LeftRight, window, cx),
                     BarControl::SplitDown => this.split_active(SplitAxis::TopBottom, window, cx),
+                    BarControl::Notes => this.toggle_notes_side_panel(cx),
+                    BarControl::Ai => this.toggle_ai_side_panel(cx),
                 }
             },
         ))

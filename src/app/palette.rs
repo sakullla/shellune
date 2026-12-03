@@ -57,6 +57,16 @@ pub enum Command {
     ManageSnippets,
     /// Opens the manager on a command that has not been written yet.
     NewSnippet,
+    /// Opens the standalone Runbook notes manager (R1, R2).
+    OpenNotes,
+    /// Opens the Runbook notes manager directly on a new note draft (R1, R2).
+    NewNote,
+    /// Toggles the Runbook notes session side panel (R1, R2).
+    ToggleNotesPanel,
+    /// Opens or focuses the Built-in AI Assistant panel (R1, R5).
+    OpenAiAssistant,
+    /// Attaches the active terminal's selected text to the AI assistant (R1, R6).
+    AskAiWithSelection,
     /// Opens the global file transfers dialog.
     OpenTransfers,
     /// Opens the batch tasks centre.

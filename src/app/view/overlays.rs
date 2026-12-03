@@ -584,6 +584,65 @@ impl ShelluneView {
             current: false,
         });
 
+        // R1: Runbook notes palette entries exist ONLY while notes_enabled is true.
+        if self.notes_enabled {
+            let notes = copy::notes_for(locale);
+            entries.push(Entry {
+                command: Command::OpenNotes,
+                group: Group::Actions,
+                title: notes.palette_open.to_owned(),
+                detail: notes.subtitle.to_owned(),
+                shortcut: None,
+                icon: Icon::File,
+                current: false,
+            });
+            entries.push(Entry {
+                command: Command::NewNote,
+                group: Group::Actions,
+                title: notes.palette_new.to_owned(),
+                detail: notes.title.to_owned(),
+                shortcut: None,
+                icon: Icon::Plus,
+                current: false,
+            });
+            if self.active.is_some() {
+                entries.push(Entry {
+                    command: Command::ToggleNotesPanel,
+                    group: Group::Actions,
+                    title: notes.palette_toggle_panel.to_owned(),
+                    detail: notes.title.to_owned(),
+                    shortcut: None,
+                    icon: Icon::Sidebar,
+                    current: false,
+                });
+            }
+        }
+
+        // R1: Built-in AI assistant palette entries exist ONLY while ai_enabled is true.
+        if self.ai_enabled {
+            let ai = copy::ai_for(locale);
+            entries.push(Entry {
+                command: Command::OpenAiAssistant,
+                group: Group::Actions,
+                title: ai.palette_open.to_owned(),
+                detail: ai.context_privacy_hint.to_owned(),
+                shortcut: None,
+                icon: Icon::Layers,
+                current: false,
+            });
+            if self.active.is_some() {
+                entries.push(Entry {
+                    command: Command::AskAiWithSelection,
+                    group: Group::Actions,
+                    title: ai.palette_ask_selection.to_owned(),
+                    detail: ai.panel_title.to_owned(),
+                    shortcut: None,
+                    icon: Icon::Layers,
+                    current: false,
+                });
+            }
+        }
+
         let security = copy::security_for(locale);
         for destination in Destination::PAGES {
             entries.push(Entry {
@@ -1065,6 +1124,15 @@ impl ShelluneView {
             .and_then(|entry| entry.shortcut)
     }
 
+    /// All commands currently listed in the palette, for R1 module toggle tests.
+    #[cfg(test)]
+    pub fn palette_commands(&self) -> Vec<Command> {
+        self.palette_entries()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect()
+    }
+
     /// The detail line the palette lists for one entry, for localization tests.
     #[cfg(test)]
     pub fn palette_detail(&self, title: &str) -> Option<String> {
@@ -1233,6 +1301,11 @@ impl ShelluneView {
             Command::RunSnippet(id) => self.use_snippet(id, true, cx),
             Command::ManageSnippets => self.open_snippets(false, cx),
             Command::NewSnippet => self.open_snippets(true, cx),
+            Command::OpenNotes => self.open_notes_tool(cx),
+            Command::NewNote => self.open_new_note_tool(cx),
+            Command::ToggleNotesPanel => self.toggle_notes_side_panel(cx),
+            Command::OpenAiAssistant => self.open_ai_panel(cx),
+            Command::AskAiWithSelection => self.ai_attach_active_selection(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
             Command::OpenBatchTasks => self.open_batch_tool(cx),
             Command::CloseTab(id) => self.request_close_session(id, cx),
@@ -1803,6 +1876,20 @@ impl ShelluneView {
                         this.open_saved_forwards(id, cx);
                     })),
                 );
+        }
+        if self.notes_enabled {
+            menu = menu.child(
+                item(
+                    copy::notes_for(self.workspace.locale()).host_menu_notes,
+                    "host.menu.notes",
+                    Icon::File,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.close_host_menu(window, cx);
+                    this.open_notes_for_host(id, cx);
+                })),
+            );
         }
         let delete_label = if is_ssh {
             strings.host_delete

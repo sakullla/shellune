@@ -834,7 +834,50 @@ impl ShelluneView {
             };
             column = column.child(area).children(self.standalone_session_bar(cx));
         } else if let Some(tree) = self.active_tab_tree(cx) {
-            column = column.child(tree);
+            let side = match self.session_side_panel {
+                Some(super::SessionSidePanel::Notes) if self.notes_enabled => {
+                    Some(self.notes_side_panel(cx))
+                }
+                Some(super::SessionSidePanel::Ai) if self.ai_enabled => {
+                    Some(self.ai_side_panel(cx))
+                }
+                _ => None,
+            };
+            if let Some(panel) = side {
+                if self.files_dock_capable() {
+                    column = column.child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .size_full()
+                            .child(div().flex_1().min_w_0().min_h_0().child(tree))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(crate::app::components::HAIRLINE_WIDTH))
+                                    .h_full()
+                                    .bg(theme::swatch(palette::BORDER)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(self.side_panel_width())
+                                    .h_full()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(panel),
+                            ),
+                    );
+                } else {
+                    column = column
+                        .child(div().flex_1().min_w_0().min_h_0().size_full().child(panel))
+                        .children(self.standalone_session_bar(cx));
+                }
+            } else {
+                column = column.child(tree);
+            }
         }
         // A session with no terminal on screen - still connecting, or ended without one
         // - keeps its bar at the bottom all the same.

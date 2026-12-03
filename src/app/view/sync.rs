@@ -572,6 +572,8 @@ fn touched_differ(a: &LocalState, b: &LocalState, touched: Touched) -> bool {
         || (touched.groups && a.groups != b.groups)
         || (touched.forwards && a.forwards != b.forwards)
         || (touched.snippets && a.snippets != b.snippets)
+        || (touched.notes && a.notes != b.notes)
+        || (touched.ai_providers && a.ai_providers != b.ai_providers)
         || (touched.known_hosts && a.known_hosts != b.known_hosts)
         || (touched.preferences && a.preferences != b.preferences)
 }
@@ -583,6 +585,8 @@ fn touched_labels(touched: Touched) -> Vec<&'static str> {
         (touched.groups, "host groups"),
         (touched.forwards, "forwarding rules"),
         (touched.snippets, "saved commands"),
+        (touched.notes, "runbook notes"),
+        (touched.ai_providers, "AI providers"),
         (touched.known_hosts, "trusted server identities"),
         (touched.preferences, "preferences"),
     ]
@@ -1217,6 +1221,8 @@ impl ShelluneView {
         }
         let base = Box::new(self.data_in_memory());
         self.snippets.hold_writes();
+        self.notes.hold_writes();
+        self.ai_providers.hold_writes();
         self.sync.gate = Some(DataGate {
             base,
             touched: Touched::default(),
@@ -1230,6 +1236,8 @@ impl ShelluneView {
             groups: self.groups.clone(),
             forwards: self.forwards.book().clone(),
             snippets: self.snippets.book().clone(),
+            notes: self.notes.book().clone(),
+            ai_providers: self.ai_providers.book().clone(),
             known_hosts: self.trust_book.clone(),
             preferences: self.saved_preferences.clone().unwrap_or_default(),
         }
@@ -1243,6 +1251,12 @@ impl ShelluneView {
         };
         if self.snippets.release_writes() {
             gate.touched.snippets = true;
+        }
+        if self.notes.release_writes() {
+            gate.touched.notes = true;
+        }
+        if self.ai_providers.release_writes() {
+            gate.touched.ai_providers = true;
         }
         let touched = gate.touched;
         if !touched.any() {
@@ -2391,6 +2405,8 @@ impl ShelluneView {
             ConflictSection::Groups => strings.section_groups,
             ConflictSection::Forward => strings.section_forward,
             ConflictSection::Snippet => strings.section_snippet,
+            ConflictSection::Note => strings.section_notes,
+            ConflictSection::AiProvider => strings.section_ai_providers,
             ConflictSection::KnownHost => strings.section_known_host,
             ConflictSection::Preferences => strings.section_preferences,
             ConflictSection::ThisPlatform => strings.section_platform,

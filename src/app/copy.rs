@@ -6362,6 +6362,10 @@ sync_strings! {
     /// Section names of a place
     section_snippet: "Saved command", "常用命令";
     /// Section names of a place
+    section_notes: "Runbook note", "运维笔记";
+    /// Section names of a place
+    section_ai_providers: "AI provider", "AI 提供商";
+    /// Section names of a place
     section_known_host: "Trusted server", "已信任服务器";
     /// Section names of a place
     section_preferences: "Preference", "偏好设置";
@@ -7234,6 +7238,450 @@ pub fn security_for(locale: Locale) -> &'static SecurityStrings {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runbook Notes (R1, R2, R3, R4)
+// ---------------------------------------------------------------------------
+
+/// Declares [`NotesStrings`] and its two tables from one list.
+macro_rules! notes_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the Runbook notes modal, session side panel, and Settings toggle.
+        pub struct NotesStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl NotesStrings {
+            /// Every string of the table, in declaration order, for the completeness test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The notes strings in English.
+        pub static ENGLISH_NOTES: NotesStrings = NotesStrings { $($field: $en,)* };
+        /// The notes strings in Chinese.
+        pub static CHINESE_NOTES: NotesStrings = NotesStrings { $($field: $zh,)* };
+    };
+}
+
+notes_strings! {
+    /// Tool title and toolbar button
+    title: "Runbook notes", "运维笔记";
+    /// Subtitle for standalone manager
+    subtitle: "Markdown runbooks scoped globally or to saved hosts and groups",
+        "支持全局或关联主机/分组的 Markdown 运维笔记";
+    /// Plaintext warning in editor (R2)
+    plaintext_warning: "Plaintext notes — never store passwords, private keys, or API tokens here.",
+        "笔记以普通文本保存，请勿在此存放密码、私钥或 API 令牌。";
+    /// Search placeholder
+    search_placeholder: "Search notes by title, tag, or body", "按标题、标签或正文搜索笔记";
+    /// Empty list
+    empty: "No runbook notes yet", "暂无运维笔记";
+    /// Empty search
+    empty_search: "No notes match the current filter", "没有符合当前筛选条件的笔记";
+    /// New note action
+    new_note: "New note", "新建笔记";
+    /// Edit note action
+    edit: "Edit", "编辑";
+    /// Save note action
+    save: "Save note", "保存笔记";
+    /// Cancel edit action
+    cancel: "Cancel", "取消";
+    /// Delete note action
+    delete: "Delete", "删除";
+    /// Confirm delete button
+    delete_confirm: "Delete note", "确认删除";
+    /// Confirm delete prompt
+    delete_prompt: "Delete \"{title}\"?", "删除“{title}”？";
+    /// Field: title
+    field_title: "Title", "标题";
+    /// Field: title placeholder
+    field_title_placeholder: "e.g. Nginx 502 triage checklist", "例如：Nginx 502 排障步骤";
+    /// Field: tags
+    field_tags: "Tags (comma-separated)", "标签（逗号分隔）";
+    /// Field: tags placeholder
+    field_tags_placeholder: "ops, nginx, prod", "运维, nginx, 生产";
+    /// Field: scope
+    field_scope: "Scope", "关联作用域";
+    /// Field: body
+    field_body: "Markdown body", "Markdown 正文";
+    /// Field: body placeholder
+    field_body_placeholder: "Write steps and fenced ```sh command blocks…",
+        "编写排障步骤与 ```sh 命令代码块……";
+    /// Scope labels
+    scope_all: "All", "全部";
+    /// Scope label for current session relevance
+    scope_session: "This session", "当前会话";
+    /// Scope label: global
+    scope_global: "Global", "全局";
+    /// Scope label: host
+    scope_host: "Host", "主机";
+    /// Scope label: group
+    scope_group: "Group", "分组";
+    /// Scope label: dangling
+    scope_dangling: "Unlinked", "失效关联";
+    /// Dangling host scope tag
+    dangling_host: "Deleted host", "已删除主机";
+    /// Dangling group scope tag
+    dangling_group: "Deleted group", "已删除分组";
+    /// Dangling notice banner
+    dangling_notice: "The linked host or group no longer exists. Your note content is intact — rebind it below.",
+        "该笔记关联的主机或分组已不存在，正文已完整保留，可在下方重新归属。";
+    /// Rebind action button
+    rebind: "Rebind scope", "重新归属";
+    /// Rebind to global
+    rebind_global: "Move to Global", "转为全局笔记";
+    /// Rebind to current host
+    rebind_current_host: "Link to {name}", "关联到 {name}";
+    /// Rebind to group
+    rebind_group: "Link to group {path}", "关联到分组 {path}";
+    /// Code blocks section heading
+    code_blocks_heading: "Command blocks", "命令代码块";
+    /// Insert code block button (R3)
+    insert_code: "Insert", "插入到终端";
+    /// Confirm and run code block button (R3)
+    run_code: "Confirm & Run", "确认后运行";
+    /// Attach note to AI button (R3)
+    attach_to_ai: "Attach to AI", "附带到 AI";
+    /// Read error banner title (R4)
+    read_error_title: "Notes file could not be loaded", "无法加载运维笔记文件";
+    /// Read error banner hint (R4)
+    read_error_hint: "The file on disk was left untouched. Fix or restore it before saving new notes.",
+        "磁盘上的原文件未被覆写；请先修复或恢复该文件后再保存新笔记。";
+    /// Toast: saved
+    toast_saved: "Runbook note saved", "运维笔记已保存";
+    /// Toast: deleted
+    toast_deleted: "Runbook note deleted", "运维笔记已删除";
+    /// Toast: rebound
+    toast_rebound: "Note scope updated", "笔记关联已更新";
+    /// Toast: appended
+    toast_appended: "Appended to note \"{title}\"", "已追加到笔记“{title}”";
+    /// Toast: attached to AI
+    toast_attached_ai: "Attached note to AI context", "已将笔记附带到 AI 上下文";
+    /// Palette / menu entries
+    palette_open: "Open Runbook notes", "打开运维笔记";
+    /// Palette: new note
+    palette_new: "New Runbook note", "新建运维笔记";
+    /// Palette: toggle side panel
+    palette_toggle_panel: "Toggle Runbook notes side panel", "切换会话运维笔记侧栏";
+    /// Host menu entry
+    host_menu_notes: "Runbook notes", "查看运维笔记";
+    /// All tags chip
+    all_tags: "All tags", "全部标签";
+    /// Validation errors
+    problem_empty_title: "Enter a title for this note.", "请填写笔记标题。";
+    /// Validation: title too long
+    problem_title_long: "The title cannot exceed {max} characters.", "标题不能超过 {max} 个字符。";
+    /// Validation: control char in title
+    problem_title_control: "The title cannot contain control characters.", "标题不能包含控制字符。";
+    /// Validation: body too long
+    problem_body_long: "The body cannot exceed {max} characters.", "正文不能超过 {max} 个字符。";
+    /// Validation: too many tags
+    problem_too_many_tags: "A note can have at most {max} tags.", "每条笔记最多包含 {max} 个标签。";
+    /// Validation: empty tag
+    problem_empty_tag: "Tags cannot be blank.", "标签不能为空。";
+    /// Validation: tag too long
+    problem_tag_long: "Each tag cannot exceed {max} characters.", "单个标签不能超过 {max} 个字符。";
+    /// Validation: control char in tag
+    problem_tag_control: "Tags cannot contain control characters.", "标签不能包含控制字符。";
+    /// Validation: unknown id
+    problem_unknown: "This note is no longer in the library.", "该笔记已不在列表中。";
+    /// Save failed
+    save_failed: "Could not save notes: {reason}", "保存笔记失败：{reason}";
+}
+
+/// The notes strings of one language.
+#[must_use]
+pub fn notes_for(locale: Locale) -> &'static NotesStrings {
+    match locale {
+        Locale::English => &ENGLISH_NOTES,
+        Locale::Chinese => &CHINESE_NOTES,
+    }
+}
+
+/// Why a Runbook note cannot be saved, in a language.
+#[must_use]
+pub fn note_problem_text(problem: &shellune_core::NoteProblem, locale: Locale) -> String {
+    let strings = notes_for(locale);
+    match problem {
+        shellune_core::NoteProblem::EmptyTitle => strings.problem_empty_title.to_owned(),
+        shellune_core::NoteProblem::TitleTooLong { max } => {
+            fill(strings.problem_title_long, &[("max", &max.to_string())])
+        }
+        shellune_core::NoteProblem::ControlCharacterInTitle => {
+            strings.problem_title_control.to_owned()
+        }
+        shellune_core::NoteProblem::BodyTooLong { max } => {
+            fill(strings.problem_body_long, &[("max", &max.to_string())])
+        }
+        shellune_core::NoteProblem::TooManyTags { max } => {
+            fill(strings.problem_too_many_tags, &[("max", &max.to_string())])
+        }
+        shellune_core::NoteProblem::EmptyTag => strings.problem_empty_tag.to_owned(),
+        shellune_core::NoteProblem::TagTooLong { max } => {
+            fill(strings.problem_tag_long, &[("max", &max.to_string())])
+        }
+        shellune_core::NoteProblem::ControlCharacterInTag => strings.problem_tag_control.to_owned(),
+        shellune_core::NoteProblem::Unknown { .. } => strings.problem_unknown.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in AI Assistant & R1 Workspace Modules (R1, R5, R6, R9)
+// ---------------------------------------------------------------------------
+
+/// Declares [`AiStrings`] and its two tables from one list.
+macro_rules! ai_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the Built-in AI Assistant, Settings modules, and provider management.
+        pub struct AiStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl AiStrings {
+            /// Every string of the table, in declaration order, for the completeness test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The AI strings in English.
+        pub static ENGLISH_AI: AiStrings = AiStrings { $($field: $en,)* };
+        /// The AI strings in Chinese.
+        pub static CHINESE_AI: AiStrings = AiStrings { $($field: $zh,)* };
+    };
+}
+
+ai_strings! {
+    /// Settings category label
+    settings_category: "Workspace", "工作区扩展";
+    /// Settings item: module toggles (R1)
+    settings_modules: "Feature modules", "功能模块开关";
+    /// Settings item hint: module toggles
+    settings_modules_hint: "Independently enable or disable Runbook notes and the built-in AI assistant. Turning a module off hides its entries and preserves all saved data.",
+        "独立启停运维笔记与内置 AI 助手；关闭后隐藏关联入口并保留所有已保存数据。";
+    /// Toggle row: Runbook Notes
+    module_notes_label: "Runbook notes", "运维笔记";
+    /// Toggle row hint: Runbook Notes
+    module_notes_hint: "Markdown operational notes linked to hosts and groups with confirm-to-run command blocks. Saved notes are kept when turned off.",
+        "关联主机与分组的 Markdown 运维笔记及确认执行代码块；关闭后保留已存笔记。";
+    /// Toggle row: Built-in AI Assistant
+    module_ai_label: "Built-in AI assistant", "内置 AI 助手";
+    /// Toggle row hint: Built-in AI Assistant
+    module_ai_hint: "Explicit-context streaming AI assistant for terminal troubleshooting. Turning off cancels active requests and keeps providers, Vault keys, and local history.",
+        "按需附带上下文的流式终端排障助手；关闭后立即中止活跃请求，并保留提供商配置、密码库密钥与本机历史。";
+    /// Settings item: AI providers (R5)
+    settings_providers: "AI providers", "AI 模型提供商";
+    /// Settings item hint: AI providers
+    settings_providers_hint: "Configure OpenAI-compatible and Anthropic endpoints. API keys are stored encrypted in the Vault; chat history stays local to this device.",
+        "配置 OpenAI 兼容与 Anthropic 模型端点。API Key 加密存入密码库，对话历史仅留本机。";
+    /// Add provider button
+    add_provider: "Add provider", "新增提供商";
+    /// Edit provider button
+    edit_provider: "Edit", "编辑";
+    /// Set default provider button
+    set_default: "Set default", "设为默认";
+    /// Default provider badge
+    default_badge: "Default", "默认";
+    /// Delete provider button
+    delete_provider: "Delete", "删除";
+    /// Confirm delete provider
+    delete_provider_confirm: "Delete provider", "确认删除";
+    /// No providers configured message
+    no_providers: "No AI providers configured yet", "尚未配置 AI 模型提供商";
+    /// Open AI provider settings button
+    open_provider_settings: "Configure providers", "配置模型提供商";
+    /// Field: provider name
+    field_name: "Name", "名称";
+    /// Field: provider name placeholder
+    field_name_placeholder: "e.g. OpenAI, Claude, Local Ollama", "例如：OpenAI、Claude、本地 Ollama";
+    /// Field: protocol
+    field_protocol: "Protocol", "协议类型";
+    /// Protocol option: OpenAI-compatible
+    protocol_openai: "OpenAI-compatible", "OpenAI 兼容";
+    /// Protocol option: Anthropic
+    protocol_anthropic: "Anthropic", "Anthropic 协议";
+    /// Field: base URL
+    field_base_url: "Base URL", "接口地址 (Base URL)";
+    /// Field: base URL placeholder
+    field_base_url_placeholder: "https://api.openai.com/v1", "https://api.openai.com/v1（或 http://127.0.0.1:11434/v1）";
+    /// Field: model
+    field_model: "Model", "模型标识";
+    /// Field: model placeholder
+    field_model_placeholder: "e.g. gpt-4.1 or claude-sonnet-4-20250514", "例如：gpt-4.1 或 claude-sonnet-4-20250514";
+    /// Field: API key
+    field_api_key: "API key (stored in encrypted Vault)", "API Key（加密存入密码库）";
+    /// Field: API key placeholder
+    field_api_key_placeholder: "Optional for local models; leave blank to keep existing key",
+        "本地模型可留空；编辑时留空则保留已有密钥";
+    /// Clear stored API key toggle
+    clear_api_key: "Remove stored API key", "清除已存 API Key";
+    /// Key stored badge
+    key_stored_badge: "Key in Vault", "密钥已入密码库";
+    /// Key not set badge
+    key_none_badge: "No API key", "无 API Key";
+    /// Insecure HTTP warning badge
+    insecure_http_badge: "Plaintext HTTP", "明文 HTTP";
+    /// Insecure HTTP confirmation checkbox label (R5)
+    insecure_http_confirm: "I understand this non-loopback http:// endpoint sends requests and keys without TLS",
+        "我已了解该非回环 http:// 地址未经 TLS 加密，确认允许发送请求";
+    /// Save provider button
+    save_provider: "Save provider", "保存提供商";
+    /// Cancel provider edit
+    cancel: "Cancel", "取消";
+    /// AI assistant panel title
+    panel_title: "AI assistant", "AI 助手";
+    /// Explicit context privacy hint (R6)
+    context_privacy_hint: "Terminal output is never sent automatically. Attach only what you want to share.",
+        "不会自动读取或上传终端内容，仅发送您显式附带的上下文。";
+    /// Attach selection button
+    attach_selection: "+ Selection", "+ 选中文本";
+    /// Attach command block button
+    attach_block: "+ Command block", "+ 命令块";
+    /// Attach host metadata button
+    attach_host: "+ Host info", "+ 主机信息";
+    /// Command block picker heading
+    pick_block_heading: "Choose a recent command block to attach", "选择要附带的最近命令块";
+    /// No command blocks available (R6)
+    no_command_blocks: "No command blocks recorded yet (enable shell integration in your shell).",
+        "当前终端暂无可附带的命令块（需启用 shell 集成）。";
+    /// No selection available
+    no_selection_toast: "Select text in the active terminal first", "请先在当前终端中选中文本";
+    /// No active host metadata
+    no_host_toast: "No saved host metadata for this session", "当前会话没有关联的已保存主机信息";
+    /// Prompt placeholder
+    prompt_placeholder: "Ask about an error, command, or runbook…", "询问报错原因、命令用法或排障建议……";
+    /// Send button
+    send: "Send", "发送";
+    /// Cancel streaming button (R5)
+    stop: "Cancel", "取消生成";
+    /// Streaming status label
+    streaming: "Streaming…", "正在生成……";
+    /// Cancelled badge
+    cancelled_badge: "Cancelled", "已取消";
+    /// Clear conversation button
+    clear_chat: "Clear chat", "清空当前对话";
+    /// Clear all local history button
+    clear_all_history: "Clear all history", "清空全部本机历史";
+    /// Empty chat message
+    empty_chat: "Start a conversation or attach terminal context above.",
+        "在下方输入问题，或在上方显式附带终端上下文开始对话。";
+    /// User role label
+    role_user: "You", "你";
+    /// Assistant role label
+    role_assistant: "Assistant", "AI 助手";
+    /// Vault locked guidance banner (R5)
+    vault_locked_title: "Vault is locked", "密码库已锁定";
+    /// Vault locked guidance detail
+    vault_locked_body: "Unlock the Vault to read this provider's encrypted API key.",
+        "请先解锁密码库，以读取该提供商加密保存的 API Key。";
+    /// Unlock Vault button
+    unlock_vault: "Unlock Vault", "解锁密码库";
+    /// Save reply as new note (R3)
+    save_as_note: "Save as note", "保存为新笔记";
+    /// Append reply to existing note (R3)
+    append_to_note: "Append to note", "追加到已有笔记";
+    /// Pick note to append to
+    pick_note_to_append: "Choose a note to append to", "选择要追加的目标笔记";
+    /// No notes to append to
+    no_notes_to_append: "No existing notes — use Save as note first.", "暂无已有笔记，请先保存为新笔记。";
+    /// Suggested command insert (R6)
+    insert_command: "Insert", "插入（不执行）";
+    /// Suggested command confirm-run (R6)
+    run_command: "Confirm & Run", "确认后执行";
+    /// Terminal context menu entry (R1, R6)
+    terminal_ask_ai: "Send selection to AI", "发送选中内容到 AI";
+    /// Command palette entries
+    palette_open: "Open AI assistant", "打开内置 AI 助手";
+    /// Palette: ask AI with selection
+    palette_ask_selection: "Send terminal selection to AI", "将终端选中文本发送给 AI";
+    /// Providers file load error
+    providers_read_error: "AI providers file could not be loaded (original file preserved).",
+        "无法加载 AI 提供商配置文件（磁盘原文件已保留未被覆写）。";
+    /// History file load error
+    history_read_error: "Local AI history file could not be loaded (original file preserved).",
+        "无法加载本机 AI 对话历史文件（磁盘原文件已保留未被覆写）。";
+    /// Toast: provider saved
+    toast_provider_saved: "AI provider saved", "AI 提供商已保存";
+    /// Toast: provider deleted
+    toast_provider_deleted: "AI provider removed", "AI 提供商已删除";
+    /// Toast: history cleared
+    toast_history_cleared: "Local AI history cleared", "本机 AI 对话历史已清空";
+    /// Validation errors
+    problem_empty_name: "Enter a name for this provider.", "请填写提供商名称。";
+    /// Validation: name too long
+    problem_name_long: "The provider name cannot exceed {max} characters.", "名称不能超过 {max} 个字符。";
+    /// Validation: control char in name
+    problem_name_control: "The provider name cannot contain control characters.", "名称不能包含控制字符。";
+    /// Validation: empty base URL
+    problem_empty_url: "Enter the provider's base URL.", "请填写接口地址 (Base URL)。";
+    /// Validation: base URL too long
+    problem_url_long: "The base URL cannot exceed {max} characters.", "接口地址不能超过 {max} 个字符。";
+    /// Validation: invalid base URL
+    problem_invalid_url: "Enter a valid http:// or https:// base URL without embedded credentials or query.",
+        "请输入有效的 http:// 或 https:// 地址（不含内嵌凭据、查询串或锚点）。";
+    /// Validation: unconfirmed insecure http
+    problem_insecure_http: "Confirm the plaintext HTTP risk checkbox to use http://{host}.",
+        "使用非回环明文地址 http://{host} 前请先勾选风险确认。";
+    /// Validation: empty model
+    problem_empty_model: "Enter a model identifier.", "请填写模型标识。";
+    /// Validation: model too long
+    problem_model_long: "The model identifier cannot exceed {max} characters.", "模型标识不能超过 {max} 个字符。";
+    /// Validation: control char in model
+    problem_model_control: "The model identifier cannot contain control characters.", "模型标识不能包含控制字符。";
+    /// Validation: unknown provider
+    problem_unknown: "This AI provider is no longer configured.", "该 AI 提供商已不存在。";
+    /// Save failed
+    save_failed: "Could not save AI provider: {reason}", "保存 AI 提供商失败：{reason}";
+}
+
+/// The AI strings of one language.
+#[must_use]
+pub fn ai_for(locale: Locale) -> &'static AiStrings {
+    match locale {
+        Locale::English => &ENGLISH_AI,
+        Locale::Chinese => &CHINESE_AI,
+    }
+}
+
+/// Why an AI provider configuration cannot be saved, in a language.
+#[must_use]
+pub fn ai_provider_problem_text(
+    problem: &shellune_core::AiProviderProblem,
+    locale: Locale,
+) -> String {
+    let strings = ai_for(locale);
+    match problem {
+        shellune_core::AiProviderProblem::EmptyName => strings.problem_empty_name.to_owned(),
+        shellune_core::AiProviderProblem::NameTooLong { max } => {
+            fill(strings.problem_name_long, &[("max", &max.to_string())])
+        }
+        shellune_core::AiProviderProblem::ControlCharacterInName => {
+            strings.problem_name_control.to_owned()
+        }
+        shellune_core::AiProviderProblem::EmptyBaseUrl => strings.problem_empty_url.to_owned(),
+        shellune_core::AiProviderProblem::BaseUrlTooLong { max } => {
+            fill(strings.problem_url_long, &[("max", &max.to_string())])
+        }
+        shellune_core::AiProviderProblem::InvalidBaseUrl => strings.problem_invalid_url.to_owned(),
+        shellune_core::AiProviderProblem::InsecureHttpNotConfirmed { host } => {
+            fill(strings.problem_insecure_http, &[("host", host)])
+        }
+        shellune_core::AiProviderProblem::EmptyModel => strings.problem_empty_model.to_owned(),
+        shellune_core::AiProviderProblem::ModelTooLong { max } => {
+            fill(strings.problem_model_long, &[("max", &max.to_string())])
+        }
+        shellune_core::AiProviderProblem::ControlCharacterInModel => {
+            strings.problem_model_control.to_owned()
+        }
+        shellune_core::AiProviderProblem::Unknown { .. } => strings.problem_unknown.to_owned(),
+    }
+}
+
 /// Why a shortcut command cannot be saved, in a language.
 ///
 /// The domain crate words its refusals in English so they stay language-neutral; the
@@ -7500,6 +7948,34 @@ mod ux_tests {
                 "{expected}",
                 "{signed}",
             ] {
+                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_notes_tables_are_complete_and_translated() {
+        let english = ENGLISH_NOTES.all();
+        let chinese = CHINESE_NOTES.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for name in ["{title}", "{name}", "{path}", "{max}", "{reason}"] {
+                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_ai_tables_are_complete_and_translated() {
+        let english = ENGLISH_AI.all();
+        let chinese = CHINESE_AI.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for name in ["{host}", "{max}", "{reason}"] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
         }

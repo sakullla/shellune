@@ -198,6 +198,8 @@ impl ShelluneView {
             Item::Import => control(self, "settings.import"),
             Item::ExportBackup => control(self, "settings.backup.export"),
             Item::ImportBackup => control(self, "settings.backup.import"),
+            Item::Modules => control(self, "settings.module.notes"),
+            Item::AiProviders => control(self, "settings.ai.add"),
             Item::Version => control(self, "status.version"),
             Item::Update => control(self, "settings.update.auto"),
         };

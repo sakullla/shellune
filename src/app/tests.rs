@@ -665,6 +665,17 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
             )],
         ),
         (
+            "settings.category.workspace",
+            &[
+                (
+                    "modules",
+                    "settings.row.module-notes",
+                    &["settings.module.notes", "settings.module.ai"][..],
+                ),
+                ("ai-providers", "settings.ai.add", &["settings.ai.add"][..]),
+            ],
+        ),
+        (
             "settings.category.about",
             &[
                 ("version", "settings.row.about", &["status.version"][..]),
@@ -701,7 +712,7 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
             checked += 1;
         }
     }
-    assert_eq!(checked, 18, "not every settings item was measured"); // The font stepper keeps a pointer target a finger can hit at the largest text too.
+    assert_eq!(checked, 20, "not every settings item was measured"); // The font stepper keeps a pointer target a finger can hit at the largest text too.
     click(cx, "settings.category.terminal");
     click(cx, "settings.item.font-size");
     for selector in ["settings.font.less", "settings.font.more"] {
@@ -757,6 +768,8 @@ fn item_selector(item: &'static str) -> &'static str {
         "backup-import" => "settings.item.backup-import",
         // The sync page is named like its category, so the category is its row.
         "sync" => "settings.category.sync",
+        "modules" => "settings.item.modules",
+        "ai-providers" => "settings.item.ai-providers",
         "update" => "settings.item.update",
         _ => "settings.item.version",
     }
@@ -781,6 +794,8 @@ fn card_selector(item: &'static str) -> &'static str {
         "backup-export" => "settings.card.backup-export",
         "backup-import" => "settings.card.backup-import",
         "sync" => "settings.card.sync",
+        "modules" => "settings.card.modules",
+        "ai-providers" => "settings.card.ai-providers",
         "keys" => "settings.keys",
         "update" => "settings.card.update",
         _ => "settings.card.version",
@@ -941,6 +956,8 @@ fn page_selector(item: &'static str) -> &'static str {
         "backup-export" => "settings.page.backup-export",
         "backup-import" => "settings.page.backup-import",
         "sync" => "settings.page.sync",
+        "modules" => "settings.page.modules",
+        "ai-providers" => "settings.page.ai-providers",
         "update" => "settings.page.update",
         _ => "settings.page.version",
     }
@@ -1214,6 +1231,10 @@ async fn the_narrow_window_reaches_every_settings_category_and_item_at_115_perce
         ("settings.category.keys", &["keys"][..]),
         ("settings.category.data", &["hosts-file", "import"][..]),
         ("settings.category.sync", &["sync"][..]),
+        (
+            "settings.category.workspace",
+            &["modules", "ai-providers"][..],
+        ),
         ("settings.category.about", &["version", "update"][..]),
     ] {
         assert_within_width(bounds_of(cx, category), viewport, category);
@@ -1229,7 +1250,7 @@ async fn the_narrow_window_reaches_every_settings_category_and_item_at_115_perce
             reached += 1;
         }
     }
-    assert_eq!(reached, 17, "not every settings item was reachable");
+    assert_eq!(reached, 19, "not every settings item was reachable");
 
     // The way out is on the page as it always was, so a person is never stranded here.
     assert_within_width(bounds_of(cx, "nav.hosts"), viewport, "the hosts entry");
@@ -41919,6 +41940,8 @@ fn bar_entry_selector(control: &'static str) -> &'static str {
         "files.close" | "session.files" => "session.more.files",
         "pane.split.right" => "session.more.split_right",
         "pane.split.down" => "session.more.split_down",
+        "session.notes" => "session.more.notes",
+        "session.ai" => "session.more.ai",
         other => panic!("no menu entry is known for {other}"),
     }
 }
@@ -60407,4 +60430,366 @@ fn sync_settings_enforces_separate_passphrase_and_non_loopback_http_confirmation
         "https://dav.example.com/dav/",
         "a new non-loopback http:// URL is refused after switching through https://"
     );
+}
+
+#[gpui::test]
+fn terminal_pane_exposes_read_helpers_and_enforces_always_confirm(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("line-1\r\nline-2\r\nline-3\r\n", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            assert!(pane.is_live(), "test pane starts live");
+            let tail = pane.tail_text(2, 1024);
+            assert_eq!(tail.lines_returned, 2);
+            assert!(tail.text.contains("line-3"), "{tail:?}");
+            assert!(pane.command_blocks().is_empty());
+
+            // Single-line Insert (execute = false, always_confirm = false) writes immediately without CR.
+            assert_eq!(
+                pane.stage_command_confirmed("uname -a\n", false, false, cx),
+                crate::app::terminal::SnippetOffer::Written
+            );
+            assert_eq!(pane.sent(), b"uname -a");
+
+            // Single-line Confirm & Run (execute = true, always_confirm = true) MUST wait for confirmation.
+            assert_eq!(
+                pane.stage_command_confirmed("systemctl status nginx", true, true, cx),
+                crate::app::terminal::SnippetOffer::Waiting
+            );
+            assert!(pane.awaits_paste_confirmation());
+            assert!(pane.pending_paste_runs());
+            assert_eq!(
+                pane.sent(),
+                b"uname -a",
+                "nothing written before confirmation"
+            );
+
+            // Confirming writes the command with a single CR submit.
+            assert!(pane.confirm_paste(cx));
+            assert_eq!(pane.sent(), b"uname -asystemctl status nginx\r");
+
+            // Multi-line Insert triggers confirmation too, and Cancel writes nothing.
+            assert_eq!(
+                pane.stage_command_confirmed("echo one\necho two", false, false, cx),
+                crate::app::terminal::SnippetOffer::Waiting
+            );
+            pane.cancel_paste(cx);
+            assert!(!pane.awaits_paste_confirmation());
+            assert_eq!(pane.sent(), b"uname -asystemctl status nginx\r");
+        });
+    });
+}
+
+#[gpui::test]
+fn r1_independent_toggles_hide_entries_and_preserve_data_across_restart(cx: &mut TestAppContext) {
+    let dir = TempDir::new("r1-module-toggles");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+
+    // Seed a Runbook note and an AI provider while both modules default to enabled.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(view.notes_enabled());
+            assert!(view.ai_enabled());
+            view.notes_create_for_test(
+                "Triage Checklist",
+                vec!["ops".to_owned()],
+                shellune_core::NoteScope::Global,
+                "```sh\ndf -h\n```",
+                cx,
+            )
+            .expect("note created");
+            view.set_ai_provider_form_for_test(
+                "Local Ollama",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5-coder",
+                "",
+                cx,
+            );
+            view.save_ai_provider_editor(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Command palette contains both Notes and AI commands while enabled.
+    let commands_on = cx.update(|_window, app| view.read(app).palette_commands());
+    assert!(commands_on.contains(&crate::app::palette::Command::OpenNotes));
+    assert!(commands_on.contains(&crate::app::palette::Command::OpenAiAssistant));
+
+    // Toggle Notes off in Settings -> Workspace -> Modules.
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.modules");
+    click(cx, "settings.module.notes");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).notes_enabled()));
+    assert!(cx.update(|_window, app| view.read(app).ai_enabled()));
+    let commands_notes_off = cx.update(|_window, app| view.read(app).palette_commands());
+    assert!(!commands_notes_off.contains(&crate::app::palette::Command::OpenNotes));
+    assert!(!commands_notes_off.contains(&crate::app::palette::Command::NewNote));
+    assert!(commands_notes_off.contains(&crate::app::palette::Command::OpenAiAssistant));
+
+    // Toggle AI off too.
+    click(cx, "settings.module.ai");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).ai_enabled()));
+    let commands_both_off = cx.update(|_window, app| view.read(app).palette_commands());
+    assert!(!commands_both_off.contains(&crate::app::palette::Command::OpenAiAssistant));
+    assert!(!commands_both_off.contains(&crate::app::palette::Command::AskAiWithSelection));
+
+    // Persist preferences to disk and reopen on the same data directory (under cfg(test),
+    // restore_preferences skips ~/.config/shellune so restart tests apply the saved document
+    // via PreferencesStore + use_saved_preferences_for_test, matching existing preference tests).
+    let written = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&written).expect("save preferences");
+    let reloaded_prefs = pref_store.load();
+    assert!(!reloaded_prefs.notes_enabled());
+    assert!(!reloaded_prefs.ai_enabled());
+
+    drop(view);
+    let (reopened, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.update(|_window, app| {
+        reopened.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&reloaded_prefs, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| reopened.read(app).notes_enabled()));
+    assert!(!cx.update(|_window, app| reopened.read(app).ai_enabled()));
+
+    // Re-enable both modules and confirm saved note and provider are preserved.
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.modules");
+    click(cx, "settings.module.notes");
+    click(cx, "settings.module.ai");
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        let view = reopened.read(app);
+        assert!(view.notes_enabled());
+        assert!(view.ai_enabled());
+        assert_eq!(view.notes_book_for_test().len(), 1);
+        assert_eq!(view.ai_providers_book_for_test().len(), 1);
+    });
+}
+
+#[gpui::test]
+fn runbook_notes_dangling_rebind_and_ai_handoff(cx: &mut TestAppContext) {
+    let dir = TempDir::new("runbook-notes-ui");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    let missing_host = shellune_core::HostId::new();
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Orphaned Host Runbook",
+                    vec!["nginx".to_owned()],
+                    shellune_core::NoteScope::Host {
+                        host_id: missing_host,
+                    },
+                    "Check upstream.\n```sh\nsystemctl reload nginx\n```",
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(id, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+
+    // Dangling notice is shown while body stays readable, and Rebind to Global resolves it.
+    assert!(
+        cx.debug_bounds("notes.dangling_notice").is_some(),
+        "deleted host note shows dangling notice"
+    );
+    assert!(
+        cx.debug_bounds("notes.detail.body").is_some(),
+        "dangling note body remains readable"
+    );
+    assert!(
+        cx.debug_bounds("notes.code.insert.0").is_some()
+            && cx.debug_bounds("notes.code.run.0").is_some(),
+        "fenced Markdown code block exposes Insert and Confirm & Run buttons"
+    );
+
+    click(cx, "notes.rebind.global");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| {
+            let view = view.read(app);
+            let note = view
+                .notes_book_for_test()
+                .get(note_id)
+                .expect("note exists");
+            assert!(
+                !note.is_dangling(|_| false, |_| false),
+                "rebound Global note is no longer dangling"
+            );
+            note.scope().clone()
+        }),
+        shellune_core::NoteScope::Global
+    );
+
+    // Explicit Attach-to-AI adds a visible Note context chip to the AI panel.
+    click(cx, "notes.detail.attach_ai");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().len()),
+        1,
+        "attaching a note adds one explicit Note context chip"
+    );
+    assert!(cx.debug_bounds("ai.chip.0").is_some());
+    click(cx, "ai.chip.remove.0");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().is_empty()),
+        "attached context chips can be individually removed before sending"
+    );
+
+    // Reopening the window on the same data directory confirms the rebound Global note
+    // persists and renders without any dangling notice.
+    drop(view);
+    let (reopened, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        reopened.update(app, |view, cx| {
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(note_id, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.dangling_notice").is_none(),
+        "rebound Global note renders with no dangling notice"
+    );
+}
+
+#[gpui::test]
+fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-stream-ui");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.run_until_parked();
+
+    // 1. Non-loopback plaintext http:// is refused until explicitly confirmed.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "LAN Gateway",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://10.0.0.5:8080/v1",
+                "llama3",
+                "sk-super-secret-do-not-write-plaintext",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.ai.insecure_http_confirm")
+            .is_some(),
+        "non-loopback http:// shows explicit risk confirmation checkbox"
+    );
+    click(cx, "settings.ai.editor.save");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_providers_book_for_test().is_empty()),
+        "unconfirmed non-loopback http:// must not save"
+    );
+
+    // 2. Start a real in-process loopback MockAiServer and configure a provider pointing at it.
+    let server = shellune_ai::testing::MockAiServer::start();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "gpt-4.1-mini",
+        &["Check nginx with:\n```sh\n", "nginx -t\n```"],
+    ));
+    let base_url = server.base_url("/v1");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Mock OpenAI",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                &base_url,
+                "gpt-4.1-mini",
+                "sk-mock-vault-key-999",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.editor.save");
+    cx.run_until_parked();
+
+    // Verify plaintext ai_providers.json NEVER contains the API key.
+    let raw_providers =
+        std::fs::read_to_string(shellune_storage::AiProviderStore::at(dir.path()).path())
+            .expect("ai_providers.json written");
+    assert!(
+        !raw_providers.contains("sk-mock-vault-key-999"),
+        "API key must never appear in ai_providers.json"
+    );
+
+    // 3. Open AI panel with empty context, send prompt, wait for streaming response.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("How do I validate nginx config?", cx);
+            view.ai_send_prompt(cx);
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if !cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()),
+        "streaming request completed"
+    );
+
+    // Verify recorded request carried the Vault API key and ZERO implicit terminal scrollback.
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].body.contains("How do I validate nginx config?"),
+        "{}",
+        recorded[0].body
+    );
+    assert!(
+        !recorded[0].body.contains("Selected Terminal Text"),
+        "empty explicit context must not inject terminal output"
+    );
+
+    // Verify assistant reply is persisted in local history and can be saved as a Runbook note.
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    assert_eq!(msgs.len(), 2);
+    assert!(msgs[1].content.contains("nginx -t"), "{:?}", msgs[1]);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.save_ai_reply_as_note("Validate Nginx".to_owned(), msgs[1].content.clone(), cx)
+                .expect("saved AI reply as note");
+        });
+    });
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
+        1
+    );
+
+    // Clearing local history empties the conversation.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_clear_all_history(cx));
+    });
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .ai_history_messages_for_test("global")
+            .is_empty()
+    }));
 }

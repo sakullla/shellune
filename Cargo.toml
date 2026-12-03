@@ -39,6 +39,7 @@ test = false
 
 [dependencies]
 gpui = "=0.2.2"
+shellune-ai = { path = "crates/ai" }
 shellune-core = { path = "crates/core" }
 shellune-ssh = { path = "crates/ssh" }
 shellune-storage = { path = "crates/storage" }
@@ -92,6 +93,8 @@ gpui = { version = "=0.2.2", features = ["test-support"] }
 portable-pty = { workspace = true }
 # The host-storage integration tests read the written document as JSON.
 serde_json = { workspace = true }
+# The window's AI tests run against the crate's loopback mock SSE server.
+shellune-ai = { path = "crates/ai", features = ["test-support"] }
 # The SSH tests drive a real OpenSSH server and scripted sessions, which the crate
 # only builds for tests.
 shellune-ssh = { path = "crates/ssh", features = ["test-support"] }

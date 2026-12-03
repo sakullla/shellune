@@ -1572,6 +1572,12 @@ impl ShelluneView {
         self.restore_trust();
         self.reload_forwards();
         self.snippets = SnippetLibrary::load(SnippetStore::at(self.store.root()));
+        self.notes = crate::app::notes::NoteLibrary::load(shellune_storage::NoteStore::at(
+            self.store.root(),
+        ));
+        self.ai_providers = crate::app::ai::AiProviderLibrary::load(
+            shellune_storage::AiProviderStore::at(self.store.root()),
+        );
         if preferences {
             let (saved, problem) =
                 shellune_storage::PreferencesStore::at(self.store.root()).load_reported();

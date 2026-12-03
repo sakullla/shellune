@@ -6527,6 +6527,7 @@ dependencies = [
  "portable-pty",
  "raw-window-handle",
  "serde_json",
+ "shellune-ai",
  "shellune-core",
  "shellune-desktop",
  "shellune-serial",

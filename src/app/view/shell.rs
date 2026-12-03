@@ -86,6 +86,10 @@ pub enum Tool {
     Transfers,
     /// The saved shortcut commands, with the editor for one of them (R6).
     Snippets,
+    /// Standalone Runbook notes manager (R1, R2, R3).
+    Notes,
+    /// Standalone Built-in AI Assistant dialog when no session is active (R1, R5).
+    Ai,
 }
 
 /// One of the session's controls on the bar under its terminal, besides its menu (R3).
@@ -103,6 +107,10 @@ pub enum BarControl {
     SplitRight,
     /// Split the active pane one above the other.
     SplitDown,
+    /// Toggle the Runbook notes session side panel (R1, R2).
+    Notes,
+    /// Toggle the Built-in AI Assistant session side panel (R1, R5).
+    Ai,
 }
 
 /// The session's half of the bar, before it is handed to the bar that draws it.
@@ -712,6 +720,32 @@ impl ShelluneView {
                     .map(IntoElement::into_any_element),
             );
         }
+        if self.notes_enabled {
+            let notes_active = self.session_side_panel == Some(super::SessionSidePanel::Notes);
+            let tooltip = copy::notes_for(self.workspace.locale()).title.to_owned();
+            right.push(
+                self.bar_icon("session.notes", Icon::File, tooltip, notes_active)
+                    .size(metrics.hit_target())
+                    .flex_none()
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        view.toggle_notes_side_panel(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if self.ai_enabled {
+            let ai_active = self.session_side_panel == Some(super::SessionSidePanel::Ai);
+            let tooltip = copy::ai_for(self.workspace.locale()).panel_title.to_owned();
+            right.push(
+                self.bar_icon("session.ai", Icon::Layers, tooltip, ai_active)
+                    .size(metrics.hit_target())
+                    .flex_none()
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        view.toggle_ai_side_panel(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         debug_assert_eq!(
             right.len(),
             kinds.len(),
@@ -794,6 +828,12 @@ impl ShelluneView {
         if has_terminal && self.workspace.layout().active_pane().is_some() {
             controls.extend([BarControl::SplitRight, BarControl::SplitDown]);
         }
+        if self.notes_enabled {
+            controls.push(BarControl::Notes);
+        }
+        if self.ai_enabled {
+            controls.push(BarControl::Ai);
+        }
         controls
     }
 
@@ -828,6 +868,8 @@ impl ShelluneView {
                 BarControl::Files => "session.files",
                 BarControl::SplitRight => "pane.split.right",
                 BarControl::SplitDown => "pane.split.down",
+                BarControl::Notes => "session.notes",
+                BarControl::Ai => "session.ai",
             })
             .collect()
     }
@@ -2262,6 +2304,10 @@ impl ShelluneView {
                 ))
             }
             Tool::Snippets => Some(self.snippet_tool(window, cx, close)),
+            Tool::Notes => self
+                .notes_enabled
+                .then(|| self.notes_tool(window, cx, close)),
+            Tool::Ai => self.ai_enabled.then(|| self.ai_tool(window, cx, close)),
         }
     }
 
@@ -2684,7 +2730,7 @@ impl ShelluneView {
     }
 
     /// Takes the "waiting for confirmation" note away, if one is up.
-    fn settle_snippet_note(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn settle_snippet_note(&mut self, cx: &mut Context<Self>) {
         if let Some(note) = self.snippet_note.take() {
             self.dismiss_toast(note.toast, cx);
         }

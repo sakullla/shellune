@@ -2357,7 +2357,43 @@ impl ShelluneView {
                                 this.open_global_forwards(window, cx);
                             },
                         )),
-                    );
+                    )
+                    .when(self.notes_enabled, |card| {
+                        card.child(
+                            components::menu_entry(
+                                copy::notes_for(self.workspace.locale()).title,
+                                "hosts.more.notes",
+                                Some(Icon::File),
+                                true,
+                                false,
+                                metrics,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.close_home_menu(cx);
+                                    this.open_notes_tool(cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(self.ai_enabled, |card| {
+                        card.child(
+                            components::menu_entry(
+                                copy::ai_for(self.workspace.locale()).panel_title,
+                                "hosts.more.ai",
+                                Some(Icon::Layers),
+                                true,
+                                false,
+                                metrics,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.close_home_menu(cx);
+                                    this.open_ai_panel(cx);
+                                },
+                            )),
+                        )
+                    });
                 // While a group is the place on screen, the same rename and delete the
                 // group's right-click menu offers are here too, so they have a visible
                 // button and not only a right press.

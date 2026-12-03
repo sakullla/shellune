@@ -81,6 +81,8 @@ pub(super) enum Category {
     Data,
     /// WebDAV sync: the server, automatic sync and the status (R7, R8).
     Sync,
+    /// Workspace modules (R1 toggles) and built-in AI model providers (R5).
+    Workspace,
     /// Name, tagline and version, and the updates (R2, R3).
     About,
 }
@@ -110,6 +112,8 @@ pub(crate) enum Item {
     ExportBackup,
     ImportBackup,
     Sync,
+    Modules,
+    AiProviders,
     Version,
     Update,
 }
@@ -139,11 +143,12 @@ const DATA: [Item; 4] = [
     Item::ImportBackup,
 ];
 const SYNC: [Item; 1] = [Item::Sync];
+const WORKSPACE: [Item; 2] = [Item::Modules, Item::AiProviders];
 const ABOUT: [Item; 2] = [Item::Version, Item::Update];
 
 impl Category {
     /// Every category, in the order the navigation lists them.
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Terminal,
         Self::Connection,
@@ -152,6 +157,7 @@ impl Category {
         Self::Keys,
         Self::Data,
         Self::Sync,
+        Self::Workspace,
         Self::About,
     ];
 
@@ -166,6 +172,7 @@ impl Category {
             Self::Keys => "keys",
             Self::Data => "data",
             Self::Sync => "sync",
+            Self::Workspace => "workspace",
             Self::About => "about",
         }
     }
@@ -181,6 +188,7 @@ impl Category {
             Self::Keys => Icon::Key,
             Self::Data => Icon::Folder,
             Self::Sync => Icon::Refresh,
+            Self::Workspace => Icon::Layers,
             Self::About => Icon::Download,
         }
     }
@@ -204,6 +212,7 @@ impl Category {
             Self::Keys => &KEYS,
             Self::Data => &DATA,
             Self::Sync => &SYNC,
+            Self::Workspace => &WORKSPACE,
             Self::About => &ABOUT,
         }
     }
@@ -220,6 +229,7 @@ impl Category {
             Self::Keys => ux.settings_keys,
             Self::Data => ux.settings_data,
             Self::Sync => copy::sync_for(locale).settings_title,
+            Self::Workspace => copy::ai_for(locale).settings_category,
             Self::About => copy::update_for(locale).settings_title,
         }
     }
@@ -243,6 +253,7 @@ impl Item {
                 Category::Data
             }
             Self::Sync => Category::Sync,
+            Self::Modules | Self::AiProviders => Category::Workspace,
             Self::Version | Self::Update => Category::About,
         }
     }
@@ -255,6 +266,8 @@ impl Item {
             Self::Shortcuts
                 | Self::Policy
                 | Self::Sync
+                | Self::Modules
+                | Self::AiProviders
                 | Self::Update
                 | Self::KeysAndPassword
                 | Self::HostTrust
@@ -287,6 +300,8 @@ impl Item {
             Self::ExportBackup => "backup-export",
             Self::ImportBackup => "backup-import",
             Self::Sync => "sync",
+            Self::Modules => "modules",
+            Self::AiProviders => "ai-providers",
             Self::Version => "version",
             Self::Update => "update",
         }
@@ -318,6 +333,8 @@ impl Item {
             Self::ExportBackup => copy::backup_for(locale).settings_export,
             Self::ImportBackup => copy::backup_for(locale).settings_import,
             Self::Sync => copy::sync_for(locale).settings_title,
+            Self::Modules => copy::ai_for(locale).settings_modules,
+            Self::AiProviders => copy::ai_for(locale).settings_providers,
             Self::Version => ux.settings_version,
             Self::Update => copy::update_for(locale).page_title,
         }
@@ -349,6 +366,8 @@ impl Item {
             Self::ExportBackup => copy::backup_for(locale).settings_export_hint,
             Self::ImportBackup => copy::backup_for(locale).settings_import_hint,
             Self::Sync => copy::sync_for(locale).settings_hint,
+            Self::Modules => copy::ai_for(locale).settings_modules_hint,
+            Self::AiProviders => copy::ai_for(locale).settings_providers_hint,
             Self::Version => "",
             Self::Update => copy::update_for(locale).page_hint,
         }
@@ -366,7 +385,7 @@ pub(super) struct SettingsNav {
     control_focus: Option<(&'static str, gpui::FocusHandle)>,
     consume_search_enter_release: bool,
     category: Category,
-    item: [usize; 9],
+    item: [usize; Category::ALL.len()],
     scope: Option<keymap::Context>,
     /// Whether the category column has the keyboard.
     ///
@@ -384,10 +403,22 @@ impl SettingsNav {
             control_focus: None,
             consume_search_enter_release: false,
             category: Category::Appearance,
-            item: [0; 9],
+            item: [0; Category::ALL.len()],
             scope: None,
             nav_focus: false,
         }
+    }
+
+    /// Selects a specific item and its owning category.
+    pub(super) fn select_item(&mut self, item: Item) {
+        let category = item.category();
+        let index = category
+            .items()
+            .iter()
+            .position(|candidate| *candidate == item)
+            .unwrap_or(0);
+        self.category = category;
+        self.set_item(category, index);
     }
 
     /// The item the category is on.
@@ -1023,6 +1054,8 @@ impl ShelluneView {
             Item::HostTrust => self.trust_page(cx),
             Item::Lock => self.biometrics_page(cx),
             Item::Sync => self.sync_settings_page(cx),
+            Item::Modules => self.settings_modules_page(cx),
+            Item::AiProviders => self.settings_ai_providers_page(cx),
             Item::Update => self.update_settings_page(cx),
             _ => self.settings_item_row(item, cx),
         }
@@ -1240,10 +1273,47 @@ impl ShelluneView {
             | Item::HostTrust
             | Item::Lock
             | Item::Sync
+            | Item::Modules
+            | Item::AiProviders
             | Item::Update
             | Item::HostsFile
             | Item::Version => div().flex().flex_col(),
         }
+    }
+
+    /// R1 independent module switches (Runbook Notes and Built-in AI Assistant).
+    fn settings_modules_page(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::ai_for(self.workspace.locale());
+        components::card(metrics)
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::SNUG))
+            .debug_selector(|| "settings.card.modules".to_owned())
+            .child(self.settings_row(
+                "module-notes",
+                strings.module_notes_label,
+                strings.module_notes_hint,
+                div().child(self.switch_control(
+                    "settings.module.notes",
+                    self.notes_enabled(),
+                    cx,
+                    |view, on, cx| view.set_notes_enabled(on, cx),
+                )),
+            ))
+            .child(self.settings_row(
+                "module-ai",
+                strings.module_ai_label,
+                strings.module_ai_hint,
+                div().child(self.switch_control(
+                    "settings.module.ai",
+                    self.ai_enabled(),
+                    cx,
+                    |view, on, cx| view.set_ai_enabled(on, cx),
+                )),
+            ))
     }
 
     /// The theme choice.

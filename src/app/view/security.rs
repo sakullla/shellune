@@ -27,8 +27,8 @@ use gpui::{
     Window, div, px,
 };
 use shellune_core::{
-    ConnectionRecord, CredentialId, CredentialMeta, HostConfig, HostId, KeyId, ManagedKeyMeta,
-    SecretString, VaultRecordVersion,
+    AiProviderId, ConnectionRecord, CredentialId, CredentialMeta, HostConfig, HostId, KeyId,
+    ManagedKeyMeta, SecretString, VaultRecordVersion,
 };
 use shellune_ssh::keys as keys_api;
 use shellune_storage::{
@@ -259,6 +259,8 @@ pub(crate) struct SecurityPage {
     /// save, a migration and a deletion each add theirs, and one job writes
     /// them all, so a few hundred changes are one save of the vault.
     pending_host_secrets: BTreeMap<HostId, PendingHostSecret>,
+    /// AI provider API keys waiting to be sealed into or tombstoned in the vault (R5).
+    pending_ai_secrets: BTreeMap<AiProviderId, PendingAiSecret>,
     /// The host form whose save waits for its password to be in the vault
     /// (R1): its record is written only once the vault holds the password.
     host_form_save: Option<HostFormSave>,
@@ -295,6 +297,15 @@ pub(crate) enum PendingHostSecret {
     /// deletion a sync brought in meanwhile is not overwritten by it.
     Migrate(SecretString),
     /// The vault deletes the host's password (a tombstone).
+    Remove,
+}
+
+/// One pending AI provider API key change waiting for the next vault job (R5).
+#[derive(Clone)]
+enum PendingAiSecret {
+    /// Save or replace the provider's encrypted API key in `vault.json` v4.
+    Set(SecretString),
+    /// Remove (tombstone) the provider's API key from the vault.
     Remove,
 }
 
@@ -405,6 +416,8 @@ pub(crate) enum SecurityPending {
     /// Write the remembered host passwords waiting for the vault, the form
     /// save among them (R1).
     HostSecrets,
+    /// Write pending AI provider API key changes once the vault unlocks (R5).
+    AiSecrets,
     /// Start the confirmed batch run whose hosts remember their passwords (R2).
     Batch,
 }
@@ -779,6 +792,7 @@ impl SecurityPage {
             #[cfg(test)]
             held_open: None,
             pending_host_secrets: BTreeMap::new(),
+            pending_ai_secrets: BTreeMap::new(),
             host_form_save: None,
             host_job: None,
             legacy_forget: BTreeSet::new(),
@@ -915,6 +929,8 @@ pub(crate) enum SecurityReport {
     /// Remembered host passwords were written (ADR-4). Quiet: the form or
     /// the connection that asked says what happened.
     HostSecretsSaved,
+    /// AI provider API key changes were sealed into the vault (R5).
+    AiSecretsSaved,
 }
 
 /// How one edit wants the vault written.
@@ -950,6 +966,7 @@ type SecurityEdit = Box<
 >;
 
 /// The whole outcome of one background vault job.
+#[allow(clippy::large_enum_variant)]
 enum SecurityResult {
     /// The vault was saved; the records are the book the job saved against.
     Applied {
@@ -5654,6 +5671,7 @@ impl ShelluneView {
                     | SecurityPending::ExportKey
                     | SecurityPending::OpenAction(_)
                     | SecurityPending::HostSecrets
+                    | SecurityPending::AiSecrets
                     | SecurityPending::Batch
                     | SecurityPending::BackupSecretsExport
             );
@@ -5760,6 +5778,9 @@ impl ShelluneView {
                 }
                 SecurityPending::HostSecrets => {
                     self.host_secrets_flush(cx);
+                }
+                SecurityPending::AiSecrets => {
+                    self.ai_secrets_flush(cx);
                 }
                 SecurityPending::Batch => {
                     self.confirm_batch(cx);
@@ -7085,6 +7106,92 @@ impl ShelluneView {
         self.host_secrets_flush(cx);
     }
 
+    /// Reads one AI provider's encrypted API key from the Vault (R5).
+    ///
+    /// Never returns any key while the Vault is locked or still opening.
+    pub(crate) fn ai_api_key(
+        &self,
+        provider_id: AiProviderId,
+    ) -> Result<Option<SecretString>, crate::app::ai::AiVaultKeyError> {
+        if self.security.lock.locked {
+            return Err(crate::app::ai::AiVaultKeyError::Locked);
+        }
+        if let Some(pending) = self.security.pending_ai_secrets.get(&provider_id) {
+            return Ok(match pending {
+                PendingAiSecret::Set(secret) => Some(secret.clone()),
+                PendingAiSecret::Remove => None,
+            });
+        }
+        if let Some(content) = self.security.content.as_ref() {
+            return Ok(content.ai_secret(provider_id).cloned());
+        }
+        if let Some(problem) = &self.security.open_problem {
+            return Err(crate::app::ai::AiVaultKeyError::Problem(problem.clone()));
+        }
+        if self.security.warming {
+            return Err(crate::app::ai::AiVaultKeyError::Opening);
+        }
+        // If a vault file exists on disk but has not been opened in memory yet,
+        // avoid claiming the key is absent.
+        if VaultStore::at(self.store.root()).exists() {
+            return Err(crate::app::ai::AiVaultKeyError::Opening);
+        }
+        Ok(None)
+    }
+
+    /// Queues an AI provider API key set or removal for the encrypted Vault (R5).
+    pub(crate) fn ai_secret_queue(
+        &mut self,
+        provider_id: AiProviderId,
+        secret: Option<SecretString>,
+        cx: &mut Context<Self>,
+    ) {
+        let change = match secret {
+            Some(secret) => PendingAiSecret::Set(secret),
+            None => PendingAiSecret::Remove,
+        };
+        self.security.pending_ai_secrets.insert(provider_id, change);
+        if self.security_wait_for_vault(SecurityPending::AiSecrets, cx) {
+            return;
+        }
+        self.ai_secrets_flush(cx);
+    }
+
+    /// Flushes queued AI provider API key changes into `vault.json` (v4).
+    pub(crate) fn ai_secrets_flush(&mut self, cx: &mut Context<Self>) {
+        if self.security.busy() || self.security.lock.locked {
+            return;
+        }
+        if self.security.pending_ai_secrets.is_empty() {
+            return;
+        }
+        let mut changes = std::mem::take(&mut self.security.pending_ai_secrets);
+        if !VaultStore::at(self.store.root()).exists() {
+            changes.retain(|_, change| matches!(change, PendingAiSecret::Set(_)));
+            if changes.is_empty() {
+                return;
+            }
+        }
+        let device = self.security.device.clone();
+        let edit: SecurityEdit = Box::new(move |content, _hosts, _connections| {
+            for (id, change) in changes {
+                match change {
+                    PendingAiSecret::Set(secret) => {
+                        content.set_ai_secret(id, secret, &device);
+                    }
+                    PendingAiSecret::Remove => {
+                        content.remove_ai_secret(id);
+                    }
+                }
+            }
+            Ok(SecurityChange::Save {
+                report: SecurityReport::AiSecretsSaved,
+                records: Vec::new(),
+            })
+        });
+        self.security_run_quietly(edit, cx);
+    }
+
     /// Starts the one job that writes every waiting host password change, when
     /// the vault is free and open. A busy vault takes them after its job, a
     /// locked one after its unlock.
@@ -7220,6 +7327,7 @@ impl ShelluneView {
             return;
         }
         self.host_secrets_flush(cx);
+        self.ai_secrets_flush(cx);
         if !self.security.busy {
             self.resume_sync_after_vault_job(cx);
         }
@@ -8228,9 +8336,9 @@ fn security_report_text(report: &SecurityReport, strings: &SecurityStrings) -> (
         ),
         // The mirror runs behind a connection; its own line never displaces
         // what the connection is saying, so it is drawn nowhere on its own.
-        SecurityReport::TrustMirrored | SecurityReport::HostSecretsSaved => {
-            (Tone::Neutral, String::new())
-        }
+        SecurityReport::TrustMirrored
+        | SecurityReport::HostSecretsSaved
+        | SecurityReport::AiSecretsSaved => (Tone::Neutral, String::new()),
     }
 }
 
