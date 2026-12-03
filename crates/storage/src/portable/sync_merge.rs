@@ -29,7 +29,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::rebase::{repair_ai_providers, repair_groups, repair_hosts};
+use super::rebase::{
+    is_tagged_enum_mismatch, normalize_note_tags, repair_ai_providers, repair_groups, repair_hosts,
+};
 use super::{Platform, PortableError, ShelluneData, merge_recent_connections};
 
 /// The part of the data a conflict is in.
@@ -200,7 +202,14 @@ pub fn merge_documents(
         repair_groups(groups);
     }
     if let Some(ai_providers) = merged.pointer_mut("/shared/ai_providers") {
-        repair_ai_providers(ai_providers);
+        let sources: Vec<&Value> = [
+            local_value.pointer("/shared/ai_providers"),
+            remote_value.pointer("/shared/ai_providers"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        repair_ai_providers(ai_providers, &sources);
     }
     let bytes = serde_json::to_vec(&merged).map_err(|error| PortableError::Encode {
         reason: error.to_string(),
@@ -238,12 +247,13 @@ fn without_recents(mut value: Value) -> Value {
 /// record-by-record instead of colliding on object presence.
 fn normalize_for_merge(mut value: Value) -> Value {
     if let Some(shared) = value.get_mut("shared").and_then(Value::as_object_mut) {
-        shared.entry("notes".to_owned()).or_insert_with(|| {
+        let notes = shared.entry("notes".to_owned()).or_insert_with(|| {
             serde_json::json!({
                 "version": shellune_core::NOTES_FORMAT_VERSION,
                 "notes": [],
             })
         });
+        normalize_note_tags(notes);
         shared.entry("ai_providers".to_owned()).or_insert_with(|| {
             serde_json::json!({
                 "version": shellune_core::AI_PROVIDERS_FORMAT_VERSION,
@@ -297,16 +307,32 @@ impl Merger<'_> {
         if remote == base {
             return local.cloned();
         }
+        // Note modification timestamps advance monotonically; concurrent edits
+        // to disjoint fields of one note keep max(local, remote) instead of
+        // raising a spurious conflict on updated_unix.
+        if is_note_updated_unix(path)
+            && let (Some(Value::Number(l)), Some(Value::Number(r))) = (local, remote)
+            && let (Some(l), Some(r)) = (l.as_u64(), r.as_u64())
+        {
+            return Some(Value::from(l.max(r)));
+        }
         match (local, remote) {
-            (Some(Value::Object(local)), Some(Value::Object(remote))) => {
+            (Some(Value::Object(local_map)), Some(Value::Object(remote_map))) => {
+                if is_tagged_enum_mismatch(local_map, remote_map) {
+                    return self.conflict(path, local, remote);
+                }
                 let base = match base {
                     Some(Value::Object(base)) => Some(base),
                     _ => None,
                 };
                 let mut out = Map::new();
-                let keys: Vec<String> = remote
+                let keys: Vec<String> = remote_map
                     .keys()
-                    .chain(local.keys().filter(|key| !remote.contains_key(*key)))
+                    .chain(
+                        local_map
+                            .keys()
+                            .filter(|key| !remote_map.contains_key(*key)),
+                    )
                     .cloned()
                     .collect();
                 for key in keys {
@@ -314,8 +340,8 @@ impl Merger<'_> {
                     let merged = self.merge(
                         path,
                         base.and_then(|base| base.get(&key)),
-                        local.get(&key),
-                        remote.get(&key),
+                        local_map.get(&key),
+                        remote_map.get(&key),
                     );
                     path.pop();
                     if let Some(value) = merged {
@@ -427,6 +453,23 @@ impl Merger<'_> {
             }
         }
     }
+}
+
+/// Whether `path` points at `Note::updated_unix` inside `/shared/notes/notes`.
+fn is_note_updated_unix(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(notes_book),
+            Segment::Key(notes_list),
+            Segment::Record { .. },
+            Segment::Key(field),
+        ] if shared == "shared"
+            && notes_book == "notes"
+            && notes_list == "notes"
+            && field == "updated_unix"
+    )
 }
 
 /// Whether a list item merges as a set member: a value without an `id`.
@@ -712,5 +755,281 @@ mod tests {
             .expect("merges");
         assert_eq!(first.conflicts, second.conflicts);
         assert!(first.conflicts[0].key.contains(&web.id().to_string()));
+    }
+
+    fn document_from_state(state: LocalState) -> ShelluneData {
+        ShelluneData::export_from_vault(&state, &ExportOptions::new(Platform::Linux), None, None)
+            .expect("the state exports")
+            .document
+    }
+
+    #[test]
+    fn note_scope_rebind_across_variants_conflicts_atomically_and_resolves_for_both_sides() {
+        use shellune_core::{GroupPath, HostId, NoteBook, NoteScope};
+
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+        let group_prod = GroupPath::parse("Prod/Web").expect("path");
+
+        // Case 1: Global -> Host(A) on local vs Global -> Group(Prod/Web) on remote.
+        let mut base_notes = NoteBook::new();
+        let note_id = base_notes
+            .create("Runbook", [], NoteScope::Global, "echo ok", 100)
+            .expect("created");
+        let mut local_notes = base_notes.clone();
+        local_notes
+            .rebind_scope(note_id, NoteScope::Host { host_id: host_a }, 200)
+            .expect("rebound");
+        let mut remote_notes = base_notes.clone();
+        remote_notes
+            .rebind_scope(
+                note_id,
+                NoteScope::Group {
+                    group_path: group_prod.clone(),
+                },
+                201,
+            )
+            .expect("rebound");
+
+        let base = document_from_state(LocalState {
+            notes: base_notes,
+            ..LocalState::default()
+        });
+        let local = document_from_state(LocalState {
+            notes: local_notes,
+            ..LocalState::default()
+        });
+        let remote = document_from_state(LocalState {
+            notes: remote_notes,
+            ..LocalState::default()
+        });
+
+        let open = merge_documents(&base, &local, &remote, Platform::Linux, &BTreeMap::new())
+            .expect("merges");
+        assert!(open.document.is_none());
+        assert_eq!(open.conflicts.len(), 1, "{:?}", open.conflicts);
+        assert_eq!(open.conflicts[0].section, ConflictSection::Note);
+        assert_eq!(open.conflicts[0].field, "scope");
+
+        for (side, expected) in [
+            (MergeSide::Local, NoteScope::Host { host_id: host_a }),
+            (
+                MergeSide::Remote,
+                NoteScope::Group {
+                    group_path: group_prod,
+                },
+            ),
+        ] {
+            let answers = BTreeMap::from([(open.conflicts[0].key.clone(), side)]);
+            let resolved = merge_documents(&base, &local, &remote, Platform::Linux, &answers)
+                .expect("resolves cleanly")
+                .document
+                .expect("answered");
+            let note = resolved.shared().notes().get(note_id).expect("note exists");
+            assert_eq!(note.scope(), &expected);
+            assert_eq!(note.updated_unix(), 201);
+        }
+
+        // Case 2: Host(A) -> Global on local vs Host(A) -> Host(B) on remote.
+        let mut base_notes2 = NoteBook::new();
+        let note_id2 = base_notes2
+            .create(
+                "Host Runbook",
+                [],
+                NoteScope::Host { host_id: host_a },
+                "echo ok",
+                100,
+            )
+            .expect("created");
+        let mut local_notes2 = base_notes2.clone();
+        local_notes2
+            .rebind_scope(note_id2, NoteScope::Global, 210)
+            .expect("rebound");
+        let mut remote_notes2 = base_notes2.clone();
+        remote_notes2
+            .rebind_scope(note_id2, NoteScope::Host { host_id: host_b }, 211)
+            .expect("rebound");
+
+        let base2 = document_from_state(LocalState {
+            notes: base_notes2,
+            ..LocalState::default()
+        });
+        let local2 = document_from_state(LocalState {
+            notes: local_notes2,
+            ..LocalState::default()
+        });
+        let remote2 = document_from_state(LocalState {
+            notes: remote_notes2,
+            ..LocalState::default()
+        });
+
+        let open2 = merge_documents(&base2, &local2, &remote2, Platform::Linux, &BTreeMap::new())
+            .expect("merges");
+        assert_eq!(open2.conflicts.len(), 1, "{:?}", open2.conflicts);
+        assert_eq!(open2.conflicts[0].field, "scope");
+        for (side, expected) in [
+            (MergeSide::Local, NoteScope::Global),
+            (MergeSide::Remote, NoteScope::Host { host_id: host_b }),
+        ] {
+            let answers = BTreeMap::from([(open2.conflicts[0].key.clone(), side)]);
+            let resolved = merge_documents(&base2, &local2, &remote2, Platform::Linux, &answers)
+                .expect("resolves cleanly")
+                .document
+                .expect("answered");
+            assert_eq!(
+                resolved
+                    .shared()
+                    .notes()
+                    .get(note_id2)
+                    .expect("note")
+                    .scope(),
+                &expected
+            );
+        }
+    }
+
+    #[test]
+    fn ai_provider_http_to_https_vs_http_update_resolves_cleanly_for_both_sides() {
+        use shellune_core::{AiProtocol, AiProviderBook};
+
+        let mut base_providers = AiProviderBook::new();
+        let id = base_providers
+            .create(
+                "LAN Gateway",
+                AiProtocol::OpenAiCompatible,
+                "http://10.0.0.1:8080/v1",
+                "llama3",
+                true,
+                false,
+            )
+            .expect("created");
+        let mut local_providers = base_providers.clone();
+        local_providers
+            .update(
+                id,
+                "LAN Gateway",
+                AiProtocol::OpenAiCompatible,
+                "https://api.example.com/v1",
+                "llama3",
+                false,
+                false,
+            )
+            .expect("switched to https");
+        let mut remote_providers = base_providers.clone();
+        remote_providers
+            .update(
+                id,
+                "LAN Gateway",
+                AiProtocol::OpenAiCompatible,
+                "http://10.0.0.2:8080/v1",
+                "llama3",
+                true,
+                false,
+            )
+            .expect("updated http url");
+
+        let base = document_from_state(LocalState {
+            ai_providers: base_providers,
+            ..LocalState::default()
+        });
+        let local = document_from_state(LocalState {
+            ai_providers: local_providers,
+            ..LocalState::default()
+        });
+        let remote = document_from_state(LocalState {
+            ai_providers: remote_providers,
+            ..LocalState::default()
+        });
+
+        let open = merge_documents(&base, &local, &remote, Platform::Linux, &BTreeMap::new())
+            .expect("merges");
+        assert!(open.document.is_none());
+        assert_eq!(open.conflicts.len(), 1, "{:?}", open.conflicts);
+        assert_eq!(open.conflicts[0].section, ConflictSection::AiProvider);
+        assert_eq!(open.conflicts[0].field, "base_url");
+
+        // Choosing the confirmed non-loopback http:// side preserves allow_insecure_http: true.
+        let pick_remote = BTreeMap::from([(open.conflicts[0].key.clone(), MergeSide::Remote)]);
+        let merged_remote = merge_documents(&base, &local, &remote, Platform::Linux, &pick_remote)
+            .expect("remote http choice validates")
+            .document
+            .expect("answered");
+        let provider = merged_remote
+            .shared()
+            .ai_providers()
+            .get(id)
+            .expect("provider");
+        assert_eq!(provider.base_url(), "http://10.0.0.2:8080/v1");
+        assert!(provider.allow_insecure_http());
+
+        // Choosing the https:// side clears allow_insecure_http.
+        let pick_local = BTreeMap::from([(open.conflicts[0].key.clone(), MergeSide::Local)]);
+        let merged_local = merge_documents(&base, &local, &remote, Platform::Linux, &pick_local)
+            .expect("local https choice validates")
+            .document
+            .expect("answered");
+        let provider = merged_local
+            .shared()
+            .ai_providers()
+            .get(id)
+            .expect("provider");
+        assert_eq!(provider.base_url(), "https://api.example.com/v1");
+        assert!(!provider.allow_insecure_http());
+    }
+
+    #[test]
+    fn disjoint_note_edits_with_different_timestamps_and_tag_removal_auto_merge() {
+        use shellune_core::{NoteBook, NoteScope};
+
+        let mut base_notes = NoteBook::new();
+        let id = base_notes
+            .create(
+                "Old Title",
+                ["ops".to_owned()],
+                NoteScope::Global,
+                "old body",
+                100,
+            )
+            .expect("created");
+
+        let mut local_notes = base_notes.clone();
+        local_notes
+            .update(id, "New Title", [], NoteScope::Global, "old body", 200)
+            .expect("local edit removes last tag and renames title");
+
+        let mut remote_notes = base_notes.clone();
+        remote_notes
+            .update(
+                id,
+                "Old Title",
+                ["ops".to_owned(), "linux".to_owned()],
+                NoteScope::Global,
+                "new body",
+                205,
+            )
+            .expect("remote edit changes body and adds linux tag");
+
+        let base = document_from_state(LocalState {
+            notes: base_notes,
+            ..LocalState::default()
+        });
+        let local = document_from_state(LocalState {
+            notes: local_notes,
+            ..LocalState::default()
+        });
+        let remote = document_from_state(LocalState {
+            notes: remote_notes,
+            ..LocalState::default()
+        });
+
+        let merge = merge_documents(&base, &local, &remote, Platform::Linux, &BTreeMap::new())
+            .expect("merges");
+        assert!(merge.conflicts.is_empty(), "{:?}", merge.conflicts);
+        let merged = merge.document.expect("auto-merged");
+        let note = merged.shared().notes().get(id).expect("note");
+        assert_eq!(note.title(), "New Title");
+        assert_eq!(note.body(), "new body");
+        assert_eq!(note.tags(), &["linux"]);
+        assert_eq!(note.updated_unix(), 205);
     }
 }

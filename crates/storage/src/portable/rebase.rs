@@ -257,21 +257,23 @@ pub fn rebase_state(
         take(PREFERENCES, merged, &mut state.preferences, &mut dropped);
     }
     if touched.notes {
-        let merged = rebase_document(
+        let merged = rebase_document_with(
             &base.notes,
             &ours.notes,
             &theirs.notes,
-            |_| {},
+            normalize_note_tags,
+            repair_note_timestamps,
             shellune_core::NoteBook::validate,
         );
         take(NOTES, merged, &mut state.notes, &mut dropped);
     }
     if touched.ai_providers {
-        let merged = rebase_document(
+        let merged = rebase_document_with(
             &base.ai_providers,
             &ours.ai_providers,
             &theirs.ai_providers,
-            repair_ai_providers,
+            |_| {},
+            |merged, ours, theirs| repair_ai_providers(merged, &[ours, theirs]),
             shellune_core::AiProviderBook::validate,
         );
         take(AI_PROVIDERS, merged, &mut state.ai_providers, &mut dropped);
@@ -298,17 +300,42 @@ fn rebase_document<T>(
 where
     T: Serialize + DeserializeOwned + PartialEq + Clone,
 {
+    rebase_document_with(
+        base,
+        ours,
+        theirs,
+        |_| {},
+        |merged, _, _| repair(merged),
+        check,
+    )
+}
+
+/// Three-way merge with optional pre-merge normalization and source-aware post-merge repair.
+fn rebase_document_with<T>(
+    base: &T,
+    ours: &T,
+    theirs: &T,
+    normalize: impl Fn(&mut Value),
+    repair: impl FnOnce(&mut Value, &Value, &Value),
+    check: impl FnOnce(&T) -> Result<(), String>,
+) -> Option<T>
+where
+    T: Serialize + DeserializeOwned + PartialEq + Clone,
+{
     if ours == base {
         return Some(theirs.clone());
     }
     if theirs == base || ours == theirs {
         return Some(ours.clone());
     }
-    let base = serde_json::to_value(base).ok()?;
-    let ours = serde_json::to_value(ours).ok()?;
-    let theirs = serde_json::to_value(theirs).ok()?;
+    let mut base = serde_json::to_value(base).ok()?;
+    let mut ours = serde_json::to_value(ours).ok()?;
+    let mut theirs = serde_json::to_value(theirs).ok()?;
+    normalize(&mut base);
+    normalize(&mut ours);
+    normalize(&mut theirs);
     let mut merged = merge(Some(&base), Some(&ours), Some(&theirs))?;
-    repair(&mut merged);
+    repair(&mut merged, &ours, &theirs);
     let document: T = serde_json::from_value(merged).ok()?;
     check(&document).ok()?;
     Some(document)
@@ -327,20 +354,23 @@ fn merge(base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> 
         return ours.cloned();
     }
     match (ours, theirs) {
-        (Some(Value::Object(ours)), Some(Value::Object(theirs))) => {
+        (Some(Value::Object(ours_map)), Some(Value::Object(theirs_map))) => {
+            if is_tagged_enum_mismatch(ours_map, theirs_map) {
+                return ours.cloned();
+            }
             let base = match base {
                 Some(Value::Object(base)) => Some(base),
                 _ => None,
             };
             let mut out = Map::new();
-            let keys = theirs
+            let keys = theirs_map
                 .keys()
-                .chain(ours.keys().filter(|key| !theirs.contains_key(*key)));
+                .chain(ours_map.keys().filter(|key| !theirs_map.contains_key(*key)));
             for key in keys {
                 let merged = merge(
                     base.and_then(|base| base.get(key)),
-                    ours.get(key),
-                    theirs.get(key),
+                    ours_map.get(key),
+                    theirs_map.get(key),
                 );
                 if let Some(value) = merged {
                     out.insert(key.clone(), value);
@@ -474,10 +504,79 @@ pub(super) fn repair_groups(book: &mut Value) {
     }
 }
 
-/// Keeps a merged AI provider book consistent: if `default_provider_id` points
-/// at a provider that was removed by one side, falls back to the first
-/// remaining provider (or removes the field when empty).
-pub(super) fn repair_ai_providers(book: &mut Value) {
+/// Whether two JSON objects carry different string `"kind"` discriminants
+/// (internally tagged enums such as `NoteScope`). Such objects must be treated
+/// atomically rather than merged field-by-field across incompatible variants.
+pub(super) fn is_tagged_enum_mismatch(
+    left: &Map<String, Value>,
+    right: &Map<String, Value>,
+) -> bool {
+    matches!(
+        (left.get("kind"), right.get("kind")),
+        (Some(Value::String(l)), Some(Value::String(r))) if l != r
+    )
+}
+
+/// Ensures every note inside a serialized `NoteBook` carries an explicit
+/// `"tags": []` array before three-way merging so removing the last tag on one
+/// side while adding a tag on the other set-merges cleanly.
+pub(super) fn normalize_note_tags(book: &mut Value) {
+    let Some(notes) = book.get_mut("notes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for note in notes {
+        if let Some(object) = note.as_object_mut() {
+            object
+                .entry("tags".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+        }
+    }
+}
+
+/// Keeps each merged note's `updated_unix` at `max(ours, theirs)` when both
+/// sides hold that note.
+fn repair_note_timestamps(book: &mut Value, ours: &Value, theirs: &Value) {
+    let timestamps = |doc: &Value| -> HashMap<String, u64> {
+        doc.get("notes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = record_id(item)?;
+                        let ts = item.get("updated_unix").and_then(Value::as_u64)?;
+                        Some((id, ts))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let our_ts = timestamps(ours);
+    let their_ts = timestamps(theirs);
+    let Some(notes) = book.get_mut("notes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for note in notes {
+        let Some(id) = record_id(note) else {
+            continue;
+        };
+        if let (Some(&o), Some(&t)) = (our_ts.get(&id), their_ts.get(&id))
+            && let Some(object) = note.as_object_mut()
+        {
+            object.insert("updated_unix".to_owned(), Value::from(o.max(t)));
+        }
+    }
+}
+
+/// Keeps a merged AI provider book consistent:
+/// 1. If `default_provider_id` points at a removed provider, falls back to the
+///    first remaining provider (or removes the field when empty).
+/// 2. Reconciles `allow_insecure_http` with the resolved `base_url`: clears it
+///    when the resolved URL does not require insecure-HTTP confirmation, and
+///    preserves `allow_insecure_http: true` when a source side explicitly
+///    confirmed that exact non-loopback `http://` URL (never synthesizing
+///    confirmation for an unconfirmed URL).
+pub(super) fn repair_ai_providers(book: &mut Value, sources: &[&Value]) {
     let Some(object) = book.as_object_mut() else {
         return;
     };
@@ -502,6 +601,47 @@ pub(super) fn repair_ai_providers(book: &mut Value) {
             None => {
                 object.remove("default_provider_id");
             }
+        }
+    }
+    let Some(providers) = object.get_mut("providers").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for provider in providers {
+        let Some(provider_obj) = provider.as_object_mut() else {
+            continue;
+        };
+        let Some(resolved_url) = provider_obj
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let needs_insecure =
+            shellune_core::ai_requires_insecure_http_confirmation(&resolved_url).is_some();
+        if !needs_insecure {
+            provider_obj.remove("allow_insecure_http");
+            continue;
+        }
+        let Some(id) = provider_obj.get("id").cloned() else {
+            continue;
+        };
+        let explicitly_confirmed = sources.iter().any(|source| {
+            source
+                .get("providers")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("id") == Some(&id)
+                            && item.get("base_url").and_then(Value::as_str)
+                                == Some(resolved_url.as_str())
+                            && item.get("allow_insecure_http").and_then(Value::as_bool)
+                                == Some(true)
+                    })
+                })
+        });
+        if explicitly_confirmed {
+            provider_obj.insert("allow_insecure_http".to_owned(), Value::Bool(true));
         }
     }
 }
@@ -718,5 +858,221 @@ mod tests {
         assert!(on_disk.is_favorite(alpha_id));
         assert_eq!(rebased.state.hosts, on_disk);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebasing_note_scope_rebinds_across_variants_keeps_ours_and_merges_tags() {
+        use shellune_core::{HostId, NoteBook, NoteScope};
+
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+        let prod = GroupPath::parse("Prod/Web").expect("path");
+        let touched = Touched {
+            notes: true,
+            ..Touched::default()
+        };
+
+        // Case 1: Global -> Host(A) (ours) vs Global -> Group(Prod/Web) (theirs),
+        // plus removing last tag (ours) vs adding tag (theirs).
+        let mut base = NoteBook::new();
+        let id = base
+            .create("Ops", ["ops".to_owned()], NoteScope::Global, "body", 100)
+            .expect("created");
+        let mut ours = base.clone();
+        ours.update(
+            id,
+            "Ops",
+            [],
+            NoteScope::Host { host_id: host_a },
+            "body",
+            200,
+        )
+        .expect("ours");
+        let mut theirs = base.clone();
+        theirs
+            .update(
+                id,
+                "Ops",
+                ["ops".to_owned(), "linux".to_owned()],
+                NoteScope::Group { group_path: prod },
+                "body updated",
+                205,
+            )
+            .expect("theirs");
+
+        let (merged, dropped) = rebase_state(
+            &LocalState {
+                notes: base,
+                ..LocalState::default()
+            },
+            &LocalState {
+                notes: ours,
+                ..LocalState::default()
+            },
+            &LocalState {
+                notes: theirs,
+                ..LocalState::default()
+            },
+            touched,
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let note = merged.notes.get(id).expect("note");
+        assert_eq!(note.scope(), &NoteScope::Host { host_id: host_a });
+        assert_eq!(note.body(), "body updated");
+        assert_eq!(note.tags(), &["linux"]);
+        assert_eq!(note.updated_unix(), 205);
+
+        // Case 2: Host(A) -> Global (ours) vs Host(A) -> Host(B) (theirs).
+        let mut base2 = NoteBook::new();
+        let id2 = base2
+            .create("Host", [], NoteScope::Host { host_id: host_a }, "body", 100)
+            .expect("created");
+        let mut ours2 = base2.clone();
+        ours2
+            .rebind_scope(id2, NoteScope::Global, 210)
+            .expect("ours2");
+        let mut theirs2 = base2.clone();
+        theirs2
+            .rebind_scope(id2, NoteScope::Host { host_id: host_b }, 211)
+            .expect("theirs2");
+
+        let (merged2, dropped2) = rebase_state(
+            &LocalState {
+                notes: base2,
+                ..LocalState::default()
+            },
+            &LocalState {
+                notes: ours2,
+                ..LocalState::default()
+            },
+            &LocalState {
+                notes: theirs2,
+                ..LocalState::default()
+            },
+            touched,
+        );
+        assert!(dropped2.is_empty(), "{dropped2:?}");
+        assert_eq!(
+            merged2.notes.get(id2).expect("note").scope(),
+            &NoteScope::Global
+        );
+    }
+
+    #[test]
+    fn rebasing_confirmed_http_provider_against_https_switch_preserves_edits_without_forging() {
+        use shellune_core::{AiProtocol, AiProviderBook};
+
+        let touched = Touched {
+            ai_providers: true,
+            ..Touched::default()
+        };
+        let mut base = AiProviderBook::new();
+        let id = base
+            .create(
+                "Gateway",
+                AiProtocol::OpenAiCompatible,
+                "http://10.0.0.1:8080/v1",
+                "llama3",
+                true,
+                false,
+            )
+            .expect("created");
+
+        // Ours updates confirmed non-loopback http://; theirs switches to https://.
+        let mut ours = base.clone();
+        ours.update(
+            id,
+            "Gateway",
+            AiProtocol::OpenAiCompatible,
+            "http://10.0.0.2:8080/v1",
+            "llama3",
+            true,
+            false,
+        )
+        .expect("ours");
+        let mut theirs = base.clone();
+        theirs
+            .update(
+                id,
+                "Gateway",
+                AiProtocol::OpenAiCompatible,
+                "https://api.example.com/v1",
+                "llama3-70b",
+                false,
+                false,
+            )
+            .expect("theirs");
+
+        let (merged, dropped) = rebase_state(
+            &LocalState {
+                ai_providers: base.clone(),
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: ours.clone(),
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: theirs.clone(),
+                ..LocalState::default()
+            },
+            touched,
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let provider = merged.ai_providers.get(id).expect("provider");
+        assert_eq!(provider.base_url(), "http://10.0.0.2:8080/v1");
+        assert!(provider.allow_insecure_http());
+        assert_eq!(provider.model(), "llama3-70b");
+
+        // Symmetric case: ours switches to https:// while theirs updated http:// -> clears flag.
+        let (merged_https, dropped_https) = rebase_state(
+            &LocalState {
+                ai_providers: base,
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: theirs,
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: ours,
+                ..LocalState::default()
+            },
+            touched,
+        );
+        assert!(dropped_https.is_empty(), "{dropped_https:?}");
+        let provider_https = merged_https.ai_providers.get(id).expect("provider");
+        assert_eq!(provider_https.base_url(), "https://api.example.com/v1");
+        assert!(!provider_https.allow_insecure_http());
+
+        // Never synthesizes allow_insecure_http: true for an unconfirmed URL.
+        let mut unconfirmed = json!({
+            "version": 1,
+            "providers": [{
+                "id": id.to_string(),
+                "name": "Bad",
+                "protocol": "openai_compatible",
+                "base_url": "http://10.0.0.99:8080/v1",
+                "model": "llama3"
+            }]
+        });
+        let source_with_different_url = json!({
+            "version": 1,
+            "providers": [{
+                "id": id.to_string(),
+                "name": "Old",
+                "protocol": "openai_compatible",
+                "base_url": "http://10.0.0.1:8080/v1",
+                "model": "llama3",
+                "allow_insecure_http": true
+            }]
+        });
+        repair_ai_providers(&mut unconfirmed, &[&source_with_different_url]);
+        assert!(
+            unconfirmed["providers"][0]
+                .get("allow_insecure_http")
+                .is_none(),
+            "must never synthesize confirmation for an unconfirmed URL"
+        );
     }
 }

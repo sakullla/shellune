@@ -3367,7 +3367,7 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
     b.edit(|state| {
         state
             .notes
-            .update(note_b_id, "Title B", [], NoteScope::Global, "echo hi", 300)
+            .update(note_b_id, "Title B", [], NoteScope::Global, "echo hi", 301)
             .expect("update b");
     });
     let mut vault_b2 = VaultStore::at(&b.root)
@@ -3414,10 +3414,9 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
         .expect("resolved")
     {
         SyncOutcome::Merged(report) => {
-            assert_eq!(
-                report.state.notes.get(note_b_id).expect("note").title(),
-                "Title B"
-            );
+            let note = report.state.notes.get(note_b_id).expect("note");
+            assert_eq!(note.title(), "Title B");
+            assert_eq!(note.updated_unix(), 301);
         }
         other => panic!("expected merged resolution, got {other:?}"),
     }
@@ -3430,4 +3429,131 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
             .map(SecretString::expose),
         Some("sk-key-from-a")
     );
+}
+
+#[test]
+fn webdav_v2_resolves_concurrent_note_scope_rebind_and_ai_http_provider_conflicts() {
+    use shellune_core::{AiProtocol, GroupPath, NoteScope};
+    use shellune_storage::{ConflictSection, MergeSide};
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("scope-http-a", Platform::Linux);
+    let b = Machine::new("scope-http-b", Platform::Macos);
+    a.connect(&server);
+    b.connect(&server);
+
+    let mut host_id = HostId::new();
+    let mut note_id = shellune_core::NoteId::new();
+    let mut provider_id = shellune_core::AiProviderId::new();
+    let prod = GroupPath::parse("Prod").expect("path");
+    a.edit(|state| {
+        host_id = add_host(state, "web");
+        state.groups.insert(&prod).expect("group");
+        note_id = state
+            .notes
+            .create("Ops", ["ops".to_owned()], NoteScope::Global, "body", 100)
+            .expect("note");
+        provider_id = state
+            .ai_providers
+            .create(
+                "LAN LLM",
+                AiProtocol::OpenAiCompatible,
+                "http://10.0.0.1:8080/v1",
+                "llama3",
+                true,
+                false,
+            )
+            .expect("provider");
+    });
+    expect_uploaded(a.service.sync());
+    expect_pulled(b.service.sync());
+
+    // Machine A rebinds note Global -> Group("Prod") and updates confirmed non-loopback HTTP URL.
+    a.edit(|state| {
+        state
+            .notes
+            .rebind_scope(
+                note_id,
+                NoteScope::Group {
+                    group_path: prod.clone(),
+                },
+                200,
+            )
+            .expect("rebound a");
+        state
+            .ai_providers
+            .update(
+                provider_id,
+                "LAN LLM",
+                AiProtocol::OpenAiCompatible,
+                "http://10.0.0.2:8080/v1",
+                "llama3",
+                true,
+                false,
+            )
+            .expect("updated a");
+    });
+    expect_uploaded(a.service.sync());
+
+    // Machine B rebinds note Global -> Host(host_id) and switches provider to HTTPS.
+    b.edit(|state| {
+        state
+            .notes
+            .rebind_scope(note_id, NoteScope::Host { host_id }, 201)
+            .expect("rebound b");
+        state
+            .ai_providers
+            .update(
+                provider_id,
+                "LAN LLM",
+                AiProtocol::OpenAiCompatible,
+                "https://llm.example.com/v1",
+                "llama3",
+                false,
+                false,
+            )
+            .expect("updated b");
+    });
+
+    let conflict = expect_conflict(b.service.sync());
+    assert!(conflict.per_record);
+    assert_eq!(conflict.document.len(), 2, "{:?}", conflict.document);
+    let note_conflict = conflict
+        .document
+        .iter()
+        .find(|c| c.section == ConflictSection::Note)
+        .expect("note scope conflict");
+    assert_eq!(note_conflict.field, "scope");
+    let ai_conflict = conflict
+        .document
+        .iter()
+        .find(|c| c.section == ConflictSection::AiProvider)
+        .expect("ai base_url conflict");
+    assert_eq!(ai_conflict.field, "base_url");
+
+    // Pick local Host scope for note and remote confirmed non-loopback HTTP URL for AI provider.
+    let answers = std::collections::BTreeMap::from([
+        (note_conflict.key.clone(), MergeSide::Local),
+        (ai_conflict.key.clone(), MergeSide::Remote),
+    ]);
+    match b
+        .service
+        .resolve_records(&[], &answers)
+        .expect("resolves without corrupt error")
+    {
+        SyncOutcome::Merged(report) => {
+            assert_eq!(
+                report.state.notes.get(note_id).expect("note").scope(),
+                &NoteScope::Host { host_id }
+            );
+            let provider = report
+                .state
+                .ai_providers
+                .get(provider_id)
+                .expect("provider");
+            assert_eq!(provider.base_url(), "http://10.0.0.2:8080/v1");
+            assert!(provider.allow_insecure_http());
+        }
+        other => panic!("expected clean merged outcome, got {other:?}"),
+    }
 }
