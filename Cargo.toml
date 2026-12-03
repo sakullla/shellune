@@ -115,6 +115,7 @@ members = [
     "crates/ai",
     "crates/core",
     "crates/desktop",
+    "crates/mcp",
     "crates/serial",
     "crates/ssh",
     "crates/storage",

@@ -1,0 +1,1170 @@
+//! Loopback-only (`127.0.0.1`) MCP Streamable HTTP server on `tokio` (R7, R8, R10).
+//!
+//! Enforces:
+//! * strict IPv4 loopback bind (`127.0.0.1` only; rejects `0.0.0.0` or LAN/IPv6 addresses);
+//! * anti-DNS-rebinding `Origin` and `Host` header validation (`403 Forbidden`);
+//! * constant-time `Authorization: Bearer <token>` verification (`401 Unauthorized`);
+//! * MCP Streamable HTTP (`POST`, `GET` SSE, `DELETE` on `/mcp` with `Mcp-Session-Id`);
+//! * live Bearer Token rotation (invalidates old token immediately and drops old SSE streams);
+//! * immediate shutdown that releases the port, drops SSE streams, and cancels pending approvals.
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use shellune_core::SecretString;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::approval::ApprovalGate;
+use crate::backend::McpBackend;
+use crate::error::McpServerError;
+use crate::protocol::{DispatchContext, PostOutcome, SessionStore, handle_post_jsonrpc};
+use crate::security::{
+    generate_token, is_allowed_host_header, is_allowed_origin, validate_loopback_bind,
+    verify_bearer_header,
+};
+use crate::tools::DEFAULT_APPROVAL_TIMEOUT;
+
+/// MCP Streamable HTTP endpoint path.
+pub const MCP_ENDPOINT_PATH: &str = "/mcp";
+
+/// Maximum HTTP request header block size (32 KiB).
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+
+/// Maximum number of HTTP headers accepted per request.
+const MAX_HTTP_HEADERS: usize = 64;
+
+/// Maximum HTTP request body size (1 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+/// Per-request HTTP header/body read timeout.
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Keep-alive idle timeout waiting for the next HTTP/1.1 request on a reused socket.
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Interval for SSE heartbeat comments on `GET /mcp`.
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Configuration for [`McpServer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerConfig {
+    /// Socket address to bind. Must be `127.0.0.1:<port>` (`0` selects a free port).
+    pub bind_addr: SocketAddr,
+    /// Timeout waiting for human approval in the Shellune window on write/exec tools.
+    pub approval_timeout: Duration,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self::localhost(0)
+    }
+}
+
+impl McpServerConfig {
+    /// Creates a loopback configuration bound to `127.0.0.1:<port>` (`0` for ephemeral).
+    #[must_use]
+    pub const fn localhost(port: u16) -> Self {
+        Self {
+            bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+        }
+    }
+
+    /// Creates a configuration with an explicit socket address (validated on start).
+    #[must_use]
+    pub const fn with_bind_addr(bind_addr: SocketAddr) -> Self {
+        Self {
+            bind_addr,
+            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+        }
+    }
+
+    /// Overrides the interactive approval wait timeout.
+    #[must_use]
+    pub const fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
+    }
+}
+
+struct ServerState {
+    token: RwLock<SecretString>,
+    token_epoch_tx: watch::Sender<u64>,
+    dispatch: DispatchContext,
+}
+
+impl ServerState {
+    fn verify_token(&self, header: Option<&str>) -> bool {
+        let guard = self
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        verify_bearer_header(header, &guard)
+    }
+
+    fn rotate_token(&self, new_token: SecretString) -> Result<(), McpServerError> {
+        if new_token.expose().trim().is_empty() {
+            return Err(McpServerError::EmptyToken);
+        }
+        {
+            let mut guard = self
+                .token
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = new_token;
+        }
+        let next = self.token_epoch_tx.borrow().wrapping_add(1);
+        let _ = self.token_epoch_tx.send(next);
+        Ok(())
+    }
+}
+
+/// Running local loopback MCP Streamable HTTP server (R7, R8).
+///
+/// Dropping [`McpServer`] immediately triggers shutdown; calling
+/// [`McpServer::shutdown`] additionally awaits listener teardown so the TCP
+/// port is guaranteed free upon return.
+pub struct McpServer {
+    local_addr: SocketAddr,
+    state: Arc<ServerState>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Option<JoinHandle<()>>,
+}
+
+impl McpServer {
+    /// Starts the local MCP Streamable HTTP server strictly on `127.0.0.1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpServerError::NonLoopbackBind`] for any non-`127.0.0.1`
+    /// address, [`McpServerError::EmptyToken`] if `token` is blank,
+    /// [`McpServerError::PortInUse`] if the chosen port is occupied, or
+    /// [`McpServerError::BindFailed`] on other bind failures.
+    pub async fn start(
+        config: McpServerConfig,
+        token: SecretString,
+        backend: Arc<dyn McpBackend>,
+        approval_gate: Arc<dyn ApprovalGate>,
+    ) -> Result<Self, McpServerError> {
+        let bind_addr = validate_loopback_bind(config.bind_addr)?;
+        if token.expose().trim().is_empty() {
+            return Err(McpServerError::EmptyToken);
+        }
+
+        let listener = TcpListener::bind(bind_addr).await.map_err(|error| {
+            if error.kind() == ErrorKind::AddrInUse {
+                McpServerError::PortInUse {
+                    port: bind_addr.port(),
+                }
+            } else {
+                McpServerError::BindFailed {
+                    addr: bind_addr,
+                    reason: error.to_string(),
+                }
+            }
+        })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|error| McpServerError::BindFailed {
+                addr: bind_addr,
+                reason: error.to_string(),
+            })?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (token_epoch_tx, _) = watch::channel(0u64);
+        let state = Arc::new(ServerState {
+            token: RwLock::new(token),
+            token_epoch_tx,
+            dispatch: DispatchContext {
+                sessions: Arc::new(SessionStore::default()),
+                backend,
+                approval_gate,
+                approval_timeout: config.approval_timeout,
+            },
+        });
+
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            run_accept_loop(listener, accept_state, shutdown_rx).await;
+        });
+
+        Ok(Self {
+            local_addr,
+            state,
+            shutdown_tx,
+            accept_task: Some(accept_task),
+        })
+    }
+
+    /// Actual bound loopback socket address (resolving ephemeral port `0`).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Bound TCP port on `127.0.0.1`.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    /// Full Streamable HTTP endpoint URL (`http://127.0.0.1:<port>/mcp`).
+    #[must_use]
+    pub fn endpoint_url(&self) -> String {
+        format!("http://{}{MCP_ENDPOINT_PATH}", self.local_addr)
+    }
+
+    /// Atomically replaces the active Bearer Token without restarting the listener (R7).
+    ///
+    /// Requests carrying the previous token fail with `401 Unauthorized`
+    /// immediately, and open `GET /mcp` SSE streams authenticated under the old
+    /// token are closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpServerError::EmptyToken`] if `new_token` is blank.
+    pub fn rotate_token(&self, new_token: SecretString) -> Result<(), McpServerError> {
+        self.state.rotate_token(new_token)
+    }
+
+    /// Generates a new cryptographically random Bearer Token, activates it live,
+    /// and returns it so the caller can persist it in [`AppSecret::McpToken`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpServerError::RandomUnavailable`] if OS entropy fails.
+    pub fn rotate_random_token(&self) -> Result<SecretString, McpServerError> {
+        let token = generate_token()?;
+        self.rotate_token(token.clone())?;
+        Ok(token)
+    }
+
+    /// Signals immediate shutdown without awaiting the accept task.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.state.dispatch.sessions.close_all();
+    }
+
+    /// Stops accepting connections, closes active SSE streams, cancels pending
+    /// approval waits, and awaits listener teardown so the port is released (R1, R7).
+    pub async fn shutdown(mut self) {
+        self.trigger_shutdown();
+        if let Some(handle) = self.accept_task.take() {
+            let _ = handle.await;
+        }
+    }
+
+    /// Starts the local MCP server on a dedicated background Tokio runtime owned
+    /// by the returned [`McpServerHandle`].
+    ///
+    /// Designed for callers without an ambient Tokio runtime (such as GPUI's
+    /// application shell). Dropping or calling [`McpServerHandle::stop`]
+    /// immediately stops listening, drops SSE streams, and cancels pending approvals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpServerError`] if validation, runtime creation, or loopback
+    /// TCP binding fails.
+    pub fn start_owned(
+        config: McpServerConfig,
+        token: SecretString,
+        backend: Arc<dyn McpBackend>,
+        approval_gate: Arc<dyn ApprovalGate>,
+    ) -> Result<McpServerHandle, McpServerError> {
+        let bind_addr = validate_loopback_bind(config.bind_addr)?;
+        if token.expose().trim().is_empty() {
+            return Err(McpServerError::EmptyToken);
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("shellune-mcp")
+            .enable_all()
+            .build()
+            .map_err(|error| McpServerError::BindFailed {
+                addr: bind_addr,
+                reason: format!("could not start background runtime: {error}"),
+            })?;
+
+        let server = match runtime.block_on(Self::start(config, token, backend, approval_gate)) {
+            Ok(server) => server,
+            Err(error) => {
+                runtime.shutdown_background();
+                return Err(error);
+            }
+        };
+
+        Ok(McpServerHandle {
+            server: Some(server),
+            runtime: Some(runtime),
+        })
+    }
+}
+
+/// Synchronous handle owning both a running [`McpServer`] and its dedicated
+/// background Tokio runtime (for GPUI / non-Tokio callers, R1, R7).
+pub struct McpServerHandle {
+    server: Option<McpServer>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl McpServerHandle {
+    /// Actual bound loopback socket address (`127.0.0.1:<port>`).
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .local_addr()
+    }
+
+    /// Bound TCP port on `127.0.0.1`.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.local_addr().port()
+    }
+
+    /// Full Streamable HTTP endpoint URL (`http://127.0.0.1:<port>/mcp`).
+    #[must_use]
+    pub fn endpoint_url(&self) -> String {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .endpoint_url()
+    }
+
+    /// Atomically rotates the active Bearer Token without restarting the server (R7).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpServerError::EmptyToken`] if `new_token` is blank.
+    pub fn rotate_token(&self, new_token: SecretString) -> Result<(), McpServerError> {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .rotate_token(new_token)
+    }
+
+    /// Generates and activates a fresh random Bearer Token live (R7).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpServerError::RandomUnavailable`] if OS entropy fails.
+    pub fn rotate_random_token(&self) -> Result<SecretString, McpServerError> {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .rotate_random_token()
+    }
+
+    /// Stops listening immediately, cancels pending approvals, releases the
+    /// loopback port, and tears down the background runtime (R1, R7).
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        let server = self.server.take();
+        let runtime = self.runtime.take();
+        match (server, runtime) {
+            (Some(server), Some(runtime)) => {
+                server.trigger_shutdown();
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    drop(server);
+                    runtime.shutdown_background();
+                } else {
+                    runtime.block_on(server.shutdown());
+                    runtime.shutdown_timeout(Duration::from_millis(250));
+                }
+            }
+            (Some(server), None) => {
+                server.trigger_shutdown();
+                drop(server);
+            }
+            (None, Some(runtime)) => {
+                runtime.shutdown_background();
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+impl Drop for McpServerHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+impl Drop for McpServer {
+    fn drop(&mut self) {
+        self.trigger_shutdown();
+        if let Some(handle) = self.accept_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    use std::future::Future as _;
+    use std::task::Poll;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        enum AcceptEvent {
+            Shutdown,
+            Accepted(std::io::Result<(TcpStream, SocketAddr)>),
+        }
+        let event = {
+            let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
+            let mut accept_fut = std::pin::pin!(listener.accept());
+            std::future::poll_fn(|cx| {
+                if shutdown_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(AcceptEvent::Shutdown);
+                }
+                if let Poll::Ready(res) = accept_fut.as_mut().poll(cx) {
+                    return Poll::Ready(AcceptEvent::Accepted(res));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match event {
+            AcceptEvent::Shutdown => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            AcceptEvent::Accepted(accepted) => {
+                let Ok((stream, _peer)) = accepted else {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                let _ = stream.set_nodelay(true);
+                let conn_state = Arc::clone(&state);
+                let conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    handle_connection(stream, conn_state, conn_shutdown).await;
+                });
+            }
+        }
+    }
+    drop(listener);
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    target: String,
+    http_1_0: bool,
+    headers: HashMap<String, String>,
+}
+
+impl ParsedHttpRequest {
+    fn header(&self, name_lower: &str) -> Option<&str> {
+        self.headers.get(name_lower).map(String::as_str)
+    }
+
+    fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or(&self.target)
+    }
+
+    fn wants_close(&self) -> bool {
+        self.http_1_0
+            || self
+                .header("connection")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+    }
+}
+
+enum ReadRequestError {
+    Eof,
+    BadRequest(&'static str),
+    HeadersTooLarge,
+    Timeout,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_connection(
+    stream: TcpStream,
+    state: Arc<ServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut is_first_request = true;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let timeout = if is_first_request {
+            HTTP_READ_TIMEOUT
+        } else {
+            KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        is_first_request = false;
+
+        let parsed = {
+            use std::future::Future as _;
+            use std::task::Poll;
+
+            let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
+            let mut head_fut = std::pin::pin!(read_http_head(&mut reader, timeout));
+            std::future::poll_fn(|cx| {
+                if shutdown_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                if let Poll::Ready(res) = head_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(res));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        let Some(parsed) = parsed else {
+            break;
+        };
+
+        let req = match parsed {
+            Ok(req) => req,
+            Err(ReadRequestError::Eof | ReadRequestError::Timeout) => break,
+            Err(ReadRequestError::HeadersTooLarge) => {
+                let _ = write_json_response(
+                    reader.get_mut(),
+                    431,
+                    "Request Header Fields Too Large",
+                    &[("Connection", "close")],
+                    br#"{"error":"request headers too large"}"#,
+                )
+                .await;
+                break;
+            }
+            Err(ReadRequestError::BadRequest(msg)) => {
+                let body = format!(r#"{{"error":"{msg}"}}"#);
+                let _ = write_json_response(
+                    reader.get_mut(),
+                    400,
+                    "Bad Request",
+                    &[("Connection", "close")],
+                    body.as_bytes(),
+                )
+                .await;
+                break;
+            }
+        };
+
+        // 1. Anti-DNS-rebinding Origin & Host validation (R7) -> 403 Forbidden.
+        if !is_allowed_origin(req.header("origin")) {
+            let _ = write_json_response(
+                reader.get_mut(),
+                403,
+                "Forbidden",
+                &[("Connection", "close")],
+                br#"{"error":"forbidden_origin","message":"Origin header is not an allowed loopback origin."}"#,
+            )
+            .await;
+            break;
+        }
+        if !is_allowed_host_header(req.header("host")) {
+            let _ = write_json_response(
+                reader.get_mut(),
+                403,
+                "Forbidden",
+                &[("Connection", "close")],
+                br#"{"error":"forbidden_host","message":"Host header is not an allowed loopback host."}"#,
+            )
+            .await;
+            break;
+        }
+
+        // 2. Constant-time Bearer Token authentication (R7) -> 401 Unauthorized.
+        if !state.verify_token(req.header("authorization")) {
+            let _ = write_json_response(
+                reader.get_mut(),
+                401,
+                "Unauthorized",
+                &[
+                    ("WWW-Authenticate", r#"Bearer realm="shellune-mcp""#),
+                    ("Connection", "close"),
+                ],
+                br#"{"error":"unauthorized","message":"Missing or invalid Bearer Token."}"#,
+            )
+            .await;
+            break;
+        }
+
+        // 3. Route path check (`/mcp`).
+        if req.path() != MCP_ENDPOINT_PATH && req.path() != "/mcp/" {
+            let close = req.wants_close();
+            let conn = if close { "close" } else { "keep-alive" };
+            let _ = write_json_response(
+                reader.get_mut(),
+                404,
+                "Not Found",
+                &[("Connection", conn)],
+                br#"{"error":"not_found","message":"MCP endpoint is served at /mcp."}"#,
+            )
+            .await;
+            if close {
+                break;
+            }
+            continue;
+        }
+
+        let should_close = req.wants_close();
+        let conn_header = if should_close { "close" } else { "keep-alive" };
+
+        match req.method.as_str() {
+            "POST" => {
+                let body = match read_http_body(&mut reader, &req).await {
+                    Ok(bytes) => bytes,
+                    Err(BodyReadError::TooLarge) => {
+                        let _ = write_json_response(
+                            reader.get_mut(),
+                            413,
+                            "Payload Too Large",
+                            &[("Connection", "close")],
+                            br#"{"error":"payload_too_large"}"#,
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(BodyReadError::BadRequest(msg)) => {
+                        let payload = format!(r#"{{"error":"{msg}"}}"#);
+                        let _ = write_json_response(
+                            reader.get_mut(),
+                            400,
+                            "Bad Request",
+                            &[("Connection", "close")],
+                            payload.as_bytes(),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(BodyReadError::Io) => break,
+                };
+
+                let session_header = req.header("mcp-session-id");
+                let outcome =
+                    handle_post_jsonrpc(&body, session_header, &state.dispatch, &mut shutdown_rx)
+                        .await;
+
+                let write_res = match outcome {
+                    PostOutcome::JsonResponse { body, session_id } => {
+                        let json_bytes = serde_json::to_vec(&body).unwrap_or_default();
+                        let mut extra: Vec<(&str, &str)> = vec![("Connection", conn_header)];
+                        if let Some(sid) = session_id.as_deref() {
+                            extra.push(("Mcp-Session-Id", sid));
+                        }
+                        if prefers_only_sse(req.header("accept")) {
+                            let mut sse = Vec::with_capacity(json_bytes.len() + 32);
+                            sse.extend_from_slice(b"event: message\ndata: ");
+                            sse.extend_from_slice(&json_bytes);
+                            sse.extend_from_slice(b"\n\n");
+                            write_raw_response(
+                                reader.get_mut(),
+                                200,
+                                "OK",
+                                "text/event-stream; charset=utf-8",
+                                &extra,
+                                &sse,
+                            )
+                            .await
+                        } else {
+                            write_json_response(
+                                reader.get_mut(),
+                                200,
+                                "OK",
+                                &extra,
+                                &json_bytes,
+                            )
+                            .await
+                        }
+                    }
+                    PostOutcome::Accepted { session_id } => {
+                        let mut extra: Vec<(&str, &str)> = vec![("Connection", conn_header)];
+                        if let Some(sid) = session_id.as_deref() {
+                            extra.push(("Mcp-Session-Id", sid));
+                        }
+                        write_empty_response(reader.get_mut(), 202, "Accepted", &extra).await
+                    }
+                    PostOutcome::BadJson(err_value) => {
+                        let json_bytes = serde_json::to_vec(&err_value).unwrap_or_default();
+                        write_json_response(
+                            reader.get_mut(),
+                            400,
+                            "Bad Request",
+                            &[("Connection", conn_header)],
+                            &json_bytes,
+                        )
+                        .await
+                    }
+                    PostOutcome::MissingSessionId => {
+                        write_json_response(
+                            reader.get_mut(),
+                            400,
+                            "Bad Request",
+                            &[("Connection", conn_header)],
+                            br#"{"error":"missing_session_id","message":"Mcp-Session-Id header is required after initialize."}"#,
+                        )
+                        .await
+                    }
+                    PostOutcome::UnknownSessionId => {
+                        write_json_response(
+                            reader.get_mut(),
+                            404,
+                            "Not Found",
+                            &[("Connection", conn_header)],
+                            br#"{"error":"unknown_session_id","message":"Unknown or terminated MCP session."}"#,
+                        )
+                        .await
+                    }
+                };
+
+                if write_res.is_err() || should_close {
+                    break;
+                }
+            }
+            "GET" => {
+                let Some(sid) = req
+                    .header("mcp-session-id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    let _ = write_json_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        &[("Connection", "close")],
+                        br#"{"error":"missing_session_id","message":"GET /mcp requires an active Mcp-Session-Id header."}"#,
+                    )
+                    .await;
+                    break;
+                };
+                if let Some(accept) = req.header("accept") {
+                    let lower = accept.to_ascii_lowercase();
+                    if !lower.contains("text/event-stream") && !lower.contains("*/*") {
+                        let _ = write_json_response(
+                            reader.get_mut(),
+                            406,
+                            "Not Acceptable",
+                            &[("Connection", "close")],
+                            br#"{"error":"not_acceptable","message":"GET /mcp serves text/event-stream."}"#,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+                let Some(mut session_closed_rx) = state.dispatch.sessions.subscribe_closed(sid)
+                else {
+                    let _ = write_json_response(
+                        reader.get_mut(),
+                        404,
+                        "Not Found",
+                        &[("Connection", "close")],
+                        br#"{"error":"unknown_session_id","message":"Unknown or terminated MCP session."}"#,
+                    )
+                    .await;
+                    break;
+                };
+
+                let mut token_epoch_rx = state.token_epoch_tx.subscribe();
+                serve_sse_stream(
+                    reader.get_mut(),
+                    sid,
+                    &mut shutdown_rx,
+                    &mut session_closed_rx,
+                    &mut token_epoch_rx,
+                )
+                .await;
+                // SSE stream always terminates the HTTP/1.1 connection upon closing.
+                break;
+            }
+            "DELETE" => {
+                let Some(sid) = req
+                    .header("mcp-session-id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    let _ = write_json_response(
+                        reader.get_mut(),
+                        400,
+                        "Bad Request",
+                        &[("Connection", conn_header)],
+                        br#"{"error":"missing_session_id","message":"DELETE /mcp requires Mcp-Session-Id."}"#,
+                    )
+                    .await;
+                    if should_close {
+                        break;
+                    }
+                    continue;
+                };
+
+                let write_res = if state.dispatch.sessions.remove(sid) {
+                    write_json_response(
+                        reader.get_mut(),
+                        200,
+                        "OK",
+                        &[("Connection", conn_header)],
+                        br#"{"closed":true}"#,
+                    )
+                    .await
+                } else {
+                    write_json_response(
+                        reader.get_mut(),
+                        404,
+                        "Not Found",
+                        &[("Connection", conn_header)],
+                        br#"{"error":"unknown_session_id","message":"Unknown or terminated MCP session."}"#,
+                    )
+                    .await
+                };
+                if write_res.is_err() || should_close {
+                    break;
+                }
+            }
+            _ => {
+                let _ = write_json_response(
+                    reader.get_mut(),
+                    405,
+                    "Method Not Allowed",
+                    &[("Allow", "POST, GET, DELETE"), ("Connection", conn_header)],
+                    br#"{"error":"method_not_allowed","message":"Only POST, GET, and DELETE are supported on /mcp."}"#,
+                )
+                .await;
+                if should_close {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn serve_sse_stream(
+    stream: &mut TcpStream,
+    session_id: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    session_closed_rx: &mut watch::Receiver<bool>,
+    token_epoch_rx: &mut watch::Receiver<u64>,
+) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Mcp-Session-Id: {session_id}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         : connected\n\n"
+    );
+    if stream.write_all(head.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        return;
+    }
+
+    let mut heartbeat = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+    heartbeat.tick().await; // consume immediate first tick
+
+    loop {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        enum SseEvent {
+            Stop,
+            Heartbeat,
+        }
+        let event = {
+            let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
+            let mut closed_fut = std::pin::pin!(session_closed_rx.changed());
+            let mut epoch_fut = std::pin::pin!(token_epoch_rx.changed());
+            let mut tick_fut = std::pin::pin!(heartbeat.tick());
+            std::future::poll_fn(|cx| {
+                if shutdown_fut.as_mut().poll(cx).is_ready()
+                    || closed_fut.as_mut().poll(cx).is_ready()
+                    || epoch_fut.as_mut().poll(cx).is_ready()
+                {
+                    return Poll::Ready(SseEvent::Stop);
+                }
+                if tick_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(SseEvent::Heartbeat);
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match event {
+            SseEvent::Stop => break,
+            SseEvent::Heartbeat => {
+                if stream.write_all(b": keepalive\n\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn read_http_head(
+    reader: &mut BufReader<TcpStream>,
+    timeout: Duration,
+) -> Result<ParsedHttpRequest, ReadRequestError> {
+    let mut total_bytes = 0usize;
+    let mut request_line = String::new();
+
+    let n = tokio::time::timeout(timeout, reader.read_line(&mut request_line))
+        .await
+        .map_err(|_| ReadRequestError::Timeout)?
+        .map_err(|_| ReadRequestError::Eof)?;
+    if n == 0 {
+        return Err(ReadRequestError::Eof);
+    }
+    total_bytes += n;
+    if total_bytes > MAX_HTTP_HEADER_BYTES {
+        return Err(ReadRequestError::HeadersTooLarge);
+    }
+
+    let trimmed = request_line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed.split_whitespace();
+    let Some(method) = parts.next() else {
+        return Err(ReadRequestError::BadRequest("missing HTTP method"));
+    };
+    let Some(target) = parts.next() else {
+        return Err(ReadRequestError::BadRequest("missing HTTP target"));
+    };
+    let Some(version) = parts.next() else {
+        return Err(ReadRequestError::BadRequest("missing HTTP version"));
+    };
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err(ReadRequestError::BadRequest(
+            "unsupported HTTP request line",
+        ));
+    }
+
+    let mut headers = HashMap::new();
+    let mut header_count = 0usize;
+    loop {
+        let mut line = String::new();
+        let bytes = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .map_err(|_| ReadRequestError::Timeout)?
+            .map_err(|_| ReadRequestError::Eof)?;
+        if bytes == 0 {
+            return Err(ReadRequestError::Eof);
+        }
+        total_bytes += bytes;
+        if total_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(ReadRequestError::HeadersTooLarge);
+        }
+        let clean = line.trim_end_matches(['\r', '\n']);
+        if clean.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(ReadRequestError::HeadersTooLarge);
+        }
+        let Some((name, value)) = clean.split_once(':') else {
+            return Err(ReadRequestError::BadRequest("malformed HTTP header"));
+        };
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(ReadRequestError::BadRequest("empty HTTP header name"));
+        }
+        let val = value.trim().to_owned();
+        headers
+            .entry(key)
+            .and_modify(|existing: &mut String| {
+                existing.push_str(", ");
+                existing.push_str(&val);
+            })
+            .or_insert(val);
+    }
+
+    Ok(ParsedHttpRequest {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        http_1_0: version == "HTTP/1.0",
+        headers,
+    })
+}
+
+enum BodyReadError {
+    TooLarge,
+    BadRequest(&'static str),
+    Io,
+}
+
+async fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    req: &ParsedHttpRequest,
+) -> Result<Vec<u8>, BodyReadError> {
+    if req
+        .header("transfer-encoding")
+        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
+    {
+        return read_chunked_body(reader).await;
+    }
+
+    let Some(cl_raw) = req.header("content-length") else {
+        return Ok(Vec::new());
+    };
+    let len: usize = cl_raw
+        .trim()
+        .parse()
+        .map_err(|_| BodyReadError::BadRequest("invalid Content-Length"))?;
+    if len > MAX_HTTP_BODY_BYTES {
+        return Err(BodyReadError::TooLarge);
+    }
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut buf))
+            .await
+            .map_err(|_| BodyReadError::Io)?
+            .map_err(|_| BodyReadError::Io)?;
+    }
+    Ok(buf)
+}
+
+async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, BodyReadError> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_line(&mut size_line))
+            .await
+            .map_err(|_| BodyReadError::Io)?
+            .map_err(|_| BodyReadError::Io)?;
+        if n == 0 {
+            return Err(BodyReadError::Io);
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| BodyReadError::BadRequest("invalid chunk size"))?;
+        if chunk_len == 0 {
+            // Drain trailing headers until empty line.
+            loop {
+                let mut trailer = String::new();
+                let m = tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_line(&mut trailer))
+                    .await
+                    .map_err(|_| BodyReadError::Io)?
+                    .map_err(|_| BodyReadError::Io)?;
+                if m == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(BodyReadError::TooLarge);
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut out[start..]))
+            .await
+            .map_err(|_| BodyReadError::Io)?
+            .map_err(|_| BodyReadError::Io)?;
+        let mut crlf = [0u8; 2];
+        tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| BodyReadError::Io)?
+            .map_err(|_| BodyReadError::Io)?;
+        if crlf != *b"\r\n" {
+            return Err(BodyReadError::BadRequest("missing CRLF after chunk"));
+        }
+    }
+    Ok(out)
+}
+
+fn prefers_only_sse(accept: Option<&str>) -> bool {
+    let Some(raw) = accept else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("text/event-stream")
+        && !lower.contains("application/json")
+        && !lower.contains("*/*")
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    write_raw_response(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        extra_headers,
+        body,
+    )
+    .await
+}
+
+async fn write_raw_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+async fn write_empty_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Length: 0\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n"
+    );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await
+}

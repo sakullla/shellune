@@ -1,0 +1,31 @@
+[package]
+name = "shellune-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Render-independent loopback MCP Streamable HTTP server, stdio bridge, desensitized tools, and approval gate for Shellune."
+publish = false
+
+[features]
+# In-memory mock backend and test helpers for this crate's and the app's tests.
+# Behind a feature so release builds carry none of it.
+test-support = []
+
+[dependencies]
+futures-channel = { workspace = true }
+getrandom = "0.4.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+shellune-core = { path = "../core" }
+shellune-terminal = { path = "../terminal" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+# Loopback HTTP client for the `shellune mcp-stdio` bridge subcommand.
+ureq = { version = "3.5.2", default-features = false, features = [
+    "rustls",
+    "platform-verifier",
+    "socks-proxy",
+] }
+uuid = { workspace = true }

@@ -1,0 +1,181 @@
+//! Structured error types for the local MCP server, backend, approval gate,
+//! and stdio bridge (R7, R8, R10).
+//!
+//! No error variant ever stores or formats a Bearer Token or host credential.
+
+use std::net::SocketAddr;
+
+use shellune_core::SecretString;
+
+/// Why the local MCP HTTP server could not start or update its configuration.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum McpServerError {
+    /// The requested bind address is not the IPv4 loopback address `127.0.0.1` (R7).
+    #[error("local MCP server can only bind to 127.0.0.1, refusing {addr}")]
+    NonLoopbackBind {
+        /// The rejected socket address.
+        addr: SocketAddr,
+    },
+    /// The supplied Bearer Token was empty or whitespace-only.
+    #[error("local MCP server requires a non-empty Bearer Token")]
+    EmptyToken,
+    /// Random bytes could not be obtained from the operating system CSPRNG.
+    #[error("could not generate a random MCP Bearer Token: {reason}")]
+    RandomUnavailable {
+        /// Underlying OS entropy failure description.
+        reason: String,
+    },
+    /// The requested loopback port is already in use by another process (R7).
+    #[error(
+        "loopback port {port} is already in use; choose another port or use 0 for automatic selection"
+    )]
+    PortInUse {
+        /// The colliding TCP port.
+        port: u16,
+    },
+    /// Binding the loopback TCP listener failed for another I/O reason.
+    #[error("failed to bind local MCP server on {addr}: {reason}")]
+    BindFailed {
+        /// Address attempted.
+        addr: SocketAddr,
+        /// Sanitized I/O error text.
+        reason: String,
+    },
+}
+
+/// Why an approval-gated MCP tool call did not receive user approval (R8).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ApprovalError {
+    /// The user explicitly rejected the operation in the Shellune window.
+    #[error("the operation was denied by the user")]
+    Denied {
+        /// Optional human-readable rejection reason.
+        reason: Option<String>,
+    },
+    /// The approval prompt was not answered before the timeout elapsed.
+    #[error("approval timed out after {timeout_secs} seconds without a decision")]
+    TimedOut {
+        /// Timeout that elapsed.
+        timeout_secs: u64,
+    },
+    /// The server stopped or the connection was cancelled while awaiting approval.
+    #[error("approval was cancelled because the local MCP server stopped")]
+    Cancelled,
+    /// No Shellune window approval receiver is attached to handle interactive approval.
+    #[error("interactive approval is currently unavailable in the Shellune window")]
+    Unavailable,
+}
+
+impl ApprovalError {
+    /// Stable machine-readable error code exposed in structured MCP tool errors.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Denied { .. } => "approval_denied",
+            Self::TimedOut { .. } => "approval_timed_out",
+            Self::Cancelled => "approval_cancelled",
+            Self::Unavailable => "approval_unavailable",
+        }
+    }
+}
+
+/// Domain or operational error returned by [`crate::McpBackend`] implementations (R8).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum McpBackendError {
+    /// The Runbook Notes module is disabled in Shellune settings (R1, R8).
+    #[error("Runbook notes are disabled in Shellune settings")]
+    NotesDisabled,
+    /// No open session matches `session_id`.
+    #[error("session '{session_id}' was not found")]
+    SessionNotFound {
+        /// Requested session identifier.
+        session_id: String,
+    },
+    /// The target session exists in history/tab state but is no longer live (R8).
+    #[error("session '{session_id}' is closed and no longer accepts terminal operations")]
+    SessionClosed {
+        /// Closed session identifier.
+        session_id: String,
+    },
+    /// The target session is a non-terminal pane (such as RDP or VNC).
+    #[error("session '{session_id}' does not support terminal text or command operations")]
+    SessionNotTerminal {
+        /// Non-terminal session identifier.
+        session_id: String,
+    },
+    /// No saved note matches `note_id`.
+    #[error("runbook note '{note_id}' was not found")]
+    NoteNotFound {
+        /// Requested note identifier.
+        note_id: String,
+    },
+    /// Domain validation failed (for example invalid title, tag, scope, or body limit).
+    #[error("invalid input: {reason}")]
+    InvalidInput {
+        /// Validation failure reason.
+        reason: String,
+    },
+    /// An internal or storage operation failed.
+    #[error("backend operation failed: {reason}")]
+    Internal {
+        /// Sanitized failure detail (never includes secrets).
+        reason: String,
+    },
+}
+
+impl McpBackendError {
+    /// Stable machine-readable error code exposed in structured MCP tool errors.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NotesDisabled => "notes_disabled",
+            Self::SessionNotFound { .. } => "session_not_found",
+            Self::SessionClosed { .. } => "session_closed",
+            Self::SessionNotTerminal { .. } => "session_not_terminal",
+            Self::NoteNotFound { .. } => "note_not_found",
+            Self::InvalidInput { .. } => "invalid_input",
+            Self::Internal { .. } => "internal_error",
+        }
+    }
+}
+
+/// Errors from parsing CLI arguments or running the `stdio` bridge (R7).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StdioBridgeError {
+    /// CLI argument parsing failed.
+    #[error("invalid mcp-stdio arguments: {reason}")]
+    InvalidArgs {
+        /// Actionable usage detail.
+        reason: String,
+    },
+    /// The bridge refused a non-loopback endpoint URL so the Bearer Token cannot leak.
+    #[error(
+        "mcp-stdio only connects to loopback URLs (127.0.0.1, localhost, or [::1]); refused '{url}'"
+    )]
+    NonLoopbackUrl {
+        /// The rejected URL.
+        url: String,
+    },
+    /// The required Bearer Token environment variable was unset or empty.
+    #[error("missing Bearer Token in environment variable '{env_var}'")]
+    MissingToken {
+        /// Name of the environment variable that was checked.
+        env_var: String,
+    },
+    /// Standard input/output failure while reading or writing JSON-RPC lines.
+    #[error("stdio transport I/O failed: {reason}")]
+    Io {
+        /// Sanitized I/O failure message.
+        reason: String,
+    },
+}
+
+/// Replaces any literal occurrence of `secret` inside `text` with `<redacted>`.
+#[must_use]
+pub(crate) fn redact_secret(text: &str, secret: &SecretString) -> String {
+    let raw = secret.expose();
+    if raw.is_empty() || !text.contains(raw) {
+        return text.to_owned();
+    }
+    text.replace(raw, "<redacted>")
+}

@@ -6580,6 +6580,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellune-mcp"
+version = "0.4.52"
+dependencies = [
+ "futures-channel",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shellune-core",
+ "shellune-terminal",
+ "thiserror 2.0.21",
+ "tokio",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "shellune-serial"
 version = "0.4.52"
 dependencies = [
