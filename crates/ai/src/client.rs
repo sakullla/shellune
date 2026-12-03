@@ -1,0 +1,817 @@
+//! Streaming OpenAI-compatible and Anthropic LLM client on `ureq 3.5.2` (R5, R6, R9).
+//!
+//! This client deliberately implements only chat completion / messages streaming
+//! with explicitly provided context chips. It contains zero external MCP Client
+//! functionality (R9).
+
+use std::io::BufReader;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use shellune_core::{AiProtocol, AiProviderConfig, SecretString};
+
+use crate::context::{ChatMessage, ChatRole, ExplicitContext, assemble_user_prompt};
+use crate::error::{AiError, redact_secret};
+use crate::http::{
+    ANTHROPIC_API_VERSION, AiTimeouts, agent_for, classify_transport_error, resolve_endpoint_url,
+};
+use crate::sse::SseReader;
+
+/// Default system prompt used when [`ChatRequest::system_prompt`] is `None`.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are the built-in AI assistant inside Shellune, a terminal and operations client. \
+Answer clearly and concisely based only on the user's request and any explicitly attached context. \
+When suggesting shell commands, place them inside fenced Markdown code blocks (e.g. ```sh) \
+so the user can review and insert or confirm-run them safely. \
+Never ask the user to paste passwords, private keys, or API tokens.";
+
+/// Default `max_tokens` sent to Anthropic when [`ChatRequest::max_tokens`] is `None`.
+pub const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 4096;
+
+/// Maximum error response body size read from a failing HTTP response (64 KiB).
+const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+
+/// Maximum non-streaming JSON fallback body size (4 MiB).
+const MAX_JSON_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Poll interval used by the background cancellation watcher to interrupt a
+/// blocked socket via `ureq::Agent::shutdown()`.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Why the model stopped generating tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    /// Natural stop / end of turn.
+    Stop,
+    /// Output token limit reached.
+    Length,
+    /// Filtered by provider safety policy.
+    ContentFilter,
+    /// Any other provider-specific stop reason.
+    Other(String),
+}
+
+impl FinishReason {
+    fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "stop" | "end_turn" | "stop_sequence" => Self::Stop,
+            "length" | "max_tokens" => Self::Length,
+            "content_filter" => Self::ContentFilter,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// Incremental event delivered while streaming a response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// One incremental text delta from the assistant.
+    TextDelta(String),
+    /// The stream finished cleanly.
+    Done {
+        /// Optional finish reason reported by the provider.
+        finish_reason: Option<FinishReason>,
+    },
+}
+
+/// Complete result of a finished streaming request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamResponse {
+    /// Full concatenated assistant reply text.
+    pub content: String,
+    /// Finish reason reported by the provider, if any.
+    pub finish_reason: Option<FinishReason>,
+    /// Model identifier echoed by the provider, if any.
+    pub model: Option<String>,
+}
+
+/// Parameters for one streaming chat completion turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatRequest {
+    /// Optional system instructions (`None` uses [`DEFAULT_SYSTEM_PROMPT`];
+    /// `Some("")` omits the system prompt).
+    pub system_prompt: Option<String>,
+    /// Prior conversation turns (oldest first).
+    pub history: Vec<ChatMessage>,
+    /// Current user prompt text.
+    pub prompt: String,
+    /// User-attached explicit context chips for this turn (default: empty).
+    pub context: ExplicitContext,
+    /// Optional output token cap.
+    pub max_tokens: Option<u32>,
+    /// Optional sampling temperature.
+    pub temperature: Option<f32>,
+}
+
+impl ChatRequest {
+    /// Creates a new chat request with an empty [`ExplicitContext`].
+    #[must_use]
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            system_prompt: None,
+            history: Vec::new(),
+            prompt: prompt.into(),
+            context: ExplicitContext::new(),
+            max_tokens: None,
+            temperature: None,
+        }
+    }
+
+    /// Overrides the system prompt.
+    #[must_use]
+    pub fn with_system_prompt(mut self, system_prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(system_prompt.into());
+        self
+    }
+
+    /// Sets prior conversation turns.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<ChatMessage>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Sets the explicit context chips attached to this turn.
+    #[must_use]
+    pub fn with_context(mut self, context: ExplicitContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Sets the maximum output tokens.
+    #[must_use]
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Sets the sampling temperature.
+    #[must_use]
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+}
+
+/// Blocking, render-independent streaming AI client (R5, R6, R9).
+#[derive(Clone, Debug, Default)]
+pub struct AiClient {
+    timeouts: AiTimeouts,
+}
+
+impl AiClient {
+    /// Creates a client with default timeouts.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a client with custom timeouts.
+    #[must_use]
+    pub const fn with_timeouts(timeouts: AiTimeouts) -> Self {
+        Self { timeouts }
+    }
+
+    /// Builds and validates the protocol-specific JSON request payload without
+    /// opening a network connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AiError::InsecureHttpNotConfirmed`] when the provider targets a
+    /// non-loopback `http://` URL without confirmation, [`AiError::InvalidConfig`]
+    /// on invalid provider fields, or [`AiError::EmptyRequest`] when no user or
+    /// assistant messages are present.
+    pub fn build_payload(
+        provider: &AiProviderConfig,
+        request: &ChatRequest,
+    ) -> Result<Value, AiError> {
+        // Validate provider URL + insecure HTTP guard before building payload.
+        let _ = resolve_endpoint_url(provider)?;
+
+        let system_text = match request.system_prompt.as_deref() {
+            Some(custom) => custom.trim(),
+            None => DEFAULT_SYSTEM_PROMPT,
+        };
+
+        let mut conversation: Vec<ChatMessage> = request
+            .history
+            .iter()
+            .filter(|msg| msg.role != ChatRole::System && !msg.content.trim().is_empty())
+            .cloned()
+            .collect();
+
+        let current_user = assemble_user_prompt(&request.prompt, &request.context);
+        if !current_user.is_empty() {
+            conversation.push(ChatMessage::user(current_user));
+        }
+
+        if conversation.is_empty() {
+            return Err(AiError::EmptyRequest);
+        }
+
+        match provider.protocol() {
+            AiProtocol::OpenAiCompatible => {
+                let mut messages = Vec::with_capacity(conversation.len() + 1);
+                if !system_text.is_empty() {
+                    messages.push(json!({
+                        "role": ChatRole::System.as_str(),
+                        "content": system_text,
+                    }));
+                }
+                for msg in conversation {
+                    messages.push(json!({
+                        "role": msg.role.as_str(),
+                        "content": msg.content,
+                    }));
+                }
+                let mut body = Map::new();
+                body.insert(
+                    "model".to_owned(),
+                    Value::String(provider.model().to_owned()),
+                );
+                body.insert("stream".to_owned(), Value::Bool(true));
+                body.insert("messages".to_owned(), Value::Array(messages));
+                if let Some(max_tokens) = request.max_tokens {
+                    body.insert("max_tokens".to_owned(), json!(max_tokens));
+                }
+                if let Some(temperature) = request.temperature {
+                    body.insert("temperature".to_owned(), json!(temperature));
+                }
+                Ok(Value::Object(body))
+            }
+            AiProtocol::Anthropic => {
+                let messages: Vec<Value> = conversation
+                    .into_iter()
+                    .map(|msg| {
+                        json!({
+                            "role": msg.role.as_str(),
+                            "content": msg.content,
+                        })
+                    })
+                    .collect();
+                let mut body = Map::new();
+                body.insert(
+                    "model".to_owned(),
+                    Value::String(provider.model().to_owned()),
+                );
+                body.insert(
+                    "max_tokens".to_owned(),
+                    json!(request.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS)),
+                );
+                body.insert("stream".to_owned(), Value::Bool(true));
+                if !system_text.is_empty() {
+                    body.insert("system".to_owned(), Value::String(system_text.to_owned()));
+                }
+                body.insert("messages".to_owned(), Value::Array(messages));
+                if let Some(temperature) = request.temperature {
+                    body.insert("temperature".to_owned(), json!(temperature));
+                }
+                Ok(Value::Object(body))
+            }
+        }
+    }
+
+    /// Sends a streaming chat request and invokes `on_event` for each text delta
+    /// and final completion.
+    ///
+    /// Setting `cancel` to `true` from another thread aborts the active socket
+    /// and returns [`AiError::Cancelled`] promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns a secret-safe [`AiError`] on validation failure, unconfirmed
+    /// non-loopback `http://`, cancellation, authentication/rate-limit/provider
+    /// error, timeout, network error, or malformed response.
+    pub fn stream_chat<F>(
+        &self,
+        provider: &AiProviderConfig,
+        api_key: Option<&SecretString>,
+        request: &ChatRequest,
+        cancel: Arc<AtomicBool>,
+        mut on_event: F,
+    ) -> Result<StreamResponse, AiError>
+    where
+        F: FnMut(StreamEvent),
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled);
+        }
+
+        let url = resolve_endpoint_url(provider)?;
+        let payload = Self::build_payload(provider, request)?;
+        let body_bytes = serde_json::to_vec(&payload).map_err(|error| AiError::InvalidConfig {
+            reason: format!("could not serialize request body: {error}"),
+        })?;
+
+        let agent = agent_for(&url, self.timeouts)?;
+        let _cancel_guard = CancelGuard::start(agent.clone(), Arc::clone(&cancel));
+
+        let mut req = agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream");
+
+        let non_empty_key = api_key
+            .map(|secret| secret.expose().trim())
+            .filter(|value| !value.is_empty());
+
+        match provider.protocol() {
+            AiProtocol::OpenAiCompatible => {
+                if let Some(key) = non_empty_key {
+                    req = req.header("Authorization", &format!("Bearer {key}"));
+                }
+            }
+            AiProtocol::Anthropic => {
+                req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
+                if let Some(key) = non_empty_key {
+                    req = req.header("x-api-key", key);
+                }
+            }
+        }
+
+        let response = match req.send(&body_bytes[..]) {
+            Ok(response) => response,
+            Err(error) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(AiError::Cancelled);
+                }
+                return Err(classify_transport_error(error, api_key));
+            }
+        };
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled);
+        }
+
+        let status = response.status().as_u16();
+        let retry_after_secs = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+
+        if !(200..300).contains(&status) {
+            return Err(read_http_error(
+                status,
+                retry_after_secs,
+                response,
+                api_key,
+                &cancel,
+            ));
+        }
+
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if content_type.starts_with("application/json") {
+            return parse_non_streaming_json(
+                provider.protocol(),
+                response,
+                api_key,
+                &cancel,
+                &mut on_event,
+            );
+        }
+
+        let reader = BufReader::new(response.into_body().into_reader());
+        let mut sse = SseReader::new(reader);
+        let mut full_content = String::new();
+        let mut finish_reason: Option<FinishReason> = None;
+        let mut model: Option<String> = None;
+
+        while let Some(event) = sse
+            .next_event(&cancel)
+            .map_err(|err| scrub_error(err, api_key))?
+        {
+            if cancel.load(Ordering::Acquire) {
+                return Err(AiError::Cancelled);
+            }
+            let data = event.data.trim();
+            if data.is_empty() {
+                continue;
+            }
+
+            let done = match provider.protocol() {
+                AiProtocol::OpenAiCompatible => handle_openai_event(
+                    data,
+                    api_key,
+                    &mut full_content,
+                    &mut finish_reason,
+                    &mut model,
+                    &mut on_event,
+                )?,
+                AiProtocol::Anthropic => handle_anthropic_event(
+                    event.event.as_deref(),
+                    data,
+                    api_key,
+                    &mut full_content,
+                    &mut finish_reason,
+                    &mut model,
+                    &mut on_event,
+                )?,
+            };
+
+            if done {
+                break;
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled);
+        }
+
+        on_event(StreamEvent::Done {
+            finish_reason: finish_reason.clone(),
+        });
+
+        Ok(StreamResponse {
+            content: full_content,
+            finish_reason,
+            model,
+        })
+    }
+}
+
+fn handle_openai_event<F>(
+    data: &str,
+    api_key: Option<&SecretString>,
+    full_content: &mut String,
+    finish_reason: &mut Option<FinishReason>,
+    model: &mut Option<String>,
+    on_event: &mut F,
+) -> Result<bool, AiError>
+where
+    F: FnMut(StreamEvent),
+{
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+
+    let value: Value = serde_json::from_str(data).map_err(|error| AiError::InvalidResponse {
+        reason: redact_secret(&format!("invalid OpenAI SSE JSON: {error}"), api_key),
+    })?;
+
+    if let Some(error_obj) = value.get("error") {
+        return Err(classify_inline_error(error_obj, api_key));
+    }
+
+    if model.is_none()
+        && let Some(m) = value.get("model").and_then(Value::as_str)
+    {
+        *model = Some(m.to_owned());
+    }
+
+    if let Some(choices) = value.get("choices").and_then(Value::as_array)
+        && let Some(choice) = choices.first()
+    {
+        if let Some(delta_text) = choice
+            .get("delta")
+            .and_then(|delta| delta.get("content"))
+            .and_then(Value::as_str)
+            && !delta_text.is_empty()
+        {
+            full_content.push_str(delta_text);
+            on_event(StreamEvent::TextDelta(delta_text.to_owned()));
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            *finish_reason = Some(FinishReason::parse(reason));
+        }
+    }
+
+    Ok(false)
+}
+
+fn handle_anthropic_event<F>(
+    event_name: Option<&str>,
+    data: &str,
+    api_key: Option<&SecretString>,
+    full_content: &mut String,
+    finish_reason: &mut Option<FinishReason>,
+    model: &mut Option<String>,
+    on_event: &mut F,
+) -> Result<bool, AiError>
+where
+    F: FnMut(StreamEvent),
+{
+    let value: Value = serde_json::from_str(data).map_err(|error| AiError::InvalidResponse {
+        reason: redact_secret(&format!("invalid Anthropic SSE JSON: {error}"), api_key),
+    })?;
+
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or(event_name)
+        .unwrap_or("");
+
+    match kind {
+        "message_start" => {
+            if model.is_none()
+                && let Some(m) = value
+                    .get("message")
+                    .and_then(|msg| msg.get("model"))
+                    .and_then(Value::as_str)
+            {
+                *model = Some(m.to_owned());
+            }
+        }
+        "content_block_start" => {
+            if let Some(block) = value.get("content_block")
+                && block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                full_content.push_str(text);
+                on_event(StreamEvent::TextDelta(text.to_owned()));
+            }
+        }
+        "content_block_delta" => {
+            if let Some(delta) = value.get("delta")
+                && delta.get("type").and_then(Value::as_str) == Some("text_delta")
+                && let Some(text) = delta.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                full_content.push_str(text);
+                on_event(StreamEvent::TextDelta(text.to_owned()));
+            }
+        }
+        "message_delta" => {
+            if let Some(reason) = value
+                .get("delta")
+                .and_then(|delta| delta.get("stop_reason"))
+                .and_then(Value::as_str)
+            {
+                *finish_reason = Some(FinishReason::parse(reason));
+            }
+        }
+        "message_stop" => {
+            return Ok(true);
+        }
+        "error" => {
+            let error_obj = value.get("error").unwrap_or(&value);
+            return Err(classify_inline_error(error_obj, api_key));
+        }
+        // ping, content_block_stop, and any future informational events.
+        _ => {}
+    }
+
+    Ok(false)
+}
+
+fn parse_non_streaming_json<F>(
+    protocol: AiProtocol,
+    mut response: ureq::http::Response<ureq::Body>,
+    api_key: Option<&SecretString>,
+    cancel: &AtomicBool,
+    on_event: &mut F,
+) -> Result<StreamResponse, AiError>
+where
+    F: FnMut(StreamEvent),
+{
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_JSON_BODY_BYTES)
+        .read_to_vec()
+        .map_err(|error| {
+            if cancel.load(Ordering::Acquire) {
+                AiError::Cancelled
+            } else {
+                classify_transport_error(error, api_key)
+            }
+        })?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(AiError::Cancelled);
+    }
+
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|error| AiError::InvalidResponse {
+            reason: redact_secret(&format!("invalid JSON response: {error}"), api_key),
+        })?;
+
+    if let Some(error_obj) = value.get("error") {
+        return Err(classify_inline_error(error_obj, api_key));
+    }
+
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let (content, finish_reason) = match protocol {
+        AiProtocol::OpenAiCompatible => {
+            let choice = value
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| AiError::InvalidResponse {
+                    reason: "OpenAI response did not contain choices".to_owned(),
+                })?;
+            let text = choice
+                .get("message")
+                .and_then(|msg| msg.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let reason = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .map(FinishReason::parse);
+            (text, reason)
+        }
+        AiProtocol::Anthropic => {
+            let mut text = String::new();
+            if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(piece) = block.get("text").and_then(Value::as_str)
+                    {
+                        text.push_str(piece);
+                    }
+                }
+            }
+            let reason = value
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .map(FinishReason::parse);
+            (text, reason)
+        }
+    };
+
+    if !content.is_empty() {
+        on_event(StreamEvent::TextDelta(content.clone()));
+    }
+    on_event(StreamEvent::Done {
+        finish_reason: finish_reason.clone(),
+    });
+
+    Ok(StreamResponse {
+        content,
+        finish_reason,
+        model,
+    })
+}
+
+fn read_http_error(
+    status: u16,
+    retry_after_secs: Option<u64>,
+    mut response: ureq::http::Response<ureq::Body>,
+    api_key: Option<&SecretString>,
+    cancel: &AtomicBool,
+) -> AiError {
+    let raw_bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_ERROR_BODY_BYTES)
+        .read_to_vec()
+        .unwrap_or_default();
+
+    if cancel.load(Ordering::Acquire) {
+        return AiError::Cancelled;
+    }
+
+    let raw_text =
+        extract_error_message(&raw_bytes).unwrap_or_else(|| format!("HTTP status {status}"));
+    let message = redact_secret(&raw_text, api_key);
+    let message = if message.is_empty() {
+        format!("HTTP status {status}")
+    } else {
+        message
+    };
+
+    match status {
+        401 | 403 => AiError::Authentication { status, message },
+        429 | 529 => AiError::RateLimited {
+            status,
+            retry_after_secs,
+            message,
+        },
+        _ => AiError::Provider { status, message },
+    }
+}
+
+fn extract_error_message(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+        if let Some(msg) = value
+            .get("error")
+            .and_then(|err| err.get("message").or(Some(err)))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(msg.to_owned());
+        }
+        if let Some(msg) = value
+            .get("message")
+            .or_else(|| value.get("detail"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(msg.to_owned());
+        }
+    }
+    let text = String::from_utf8_lossy(bytes).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn classify_inline_error(error_obj: &Value, api_key: Option<&SecretString>) -> AiError {
+    let kind = error_obj
+        .get("type")
+        .or_else(|| error_obj.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_msg = error_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error_obj.as_str())
+        .unwrap_or("provider stream error");
+    let message = redact_secret(raw_msg, api_key);
+
+    match kind {
+        "authentication_error" | "permission_error" | "invalid_api_key" => {
+            AiError::Authentication {
+                status: 401,
+                message,
+            }
+        }
+        "rate_limit_error" | "overloaded_error" | "rate_limit_exceeded" | "insufficient_quota" => {
+            AiError::RateLimited {
+                status: 429,
+                retry_after_secs: None,
+                message,
+            }
+        }
+        _ => AiError::Provider { status: 0, message },
+    }
+}
+
+fn scrub_error(error: AiError, api_key: Option<&SecretString>) -> AiError {
+    match error {
+        AiError::Network { reason } => AiError::Network {
+            reason: redact_secret(&reason, api_key),
+        },
+        AiError::InvalidResponse { reason } => AiError::InvalidResponse {
+            reason: redact_secret(&reason, api_key),
+        },
+        other => other,
+    }
+}
+
+/// Watches an [`AtomicBool`] cancellation flag while a request is in flight and
+/// calls [`ureq::Agent::shutdown`] immediately when set so blocking connect,
+/// header, and streaming body reads wake up without waiting for idle timeouts.
+struct CancelGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CancelGuard {
+    fn start(agent: ureq::Agent, cancel: Arc<AtomicBool>) -> Self {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let thread = std::thread::Builder::new()
+            .name("shellune-ai-cancel".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*done_bg;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*finished {
+                    if cancel.load(Ordering::Acquire) {
+                        drop(finished);
+                        agent.shutdown();
+                        return;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(finished, CANCEL_POLL_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = next;
+                }
+            })
+            .ok();
+        Self { done, thread }
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *finished = true;
+        cvar.notify_all();
+        drop(finished);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}

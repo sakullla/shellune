@@ -1,0 +1,26 @@
+[package]
+name = "shellune-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Render-independent streaming LLM client (OpenAI-compatible and Anthropic SSE) and explicit context builder for Shellune."
+publish = false
+
+[features]
+# In-process loopback mock SSE server for this crate's and the app's tests.
+# Behind a feature so release builds carry none of it.
+test-support = []
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+shellune-core = { path = "../core" }
+thiserror = { workspace = true }
+# Same blocking HTTP stack as shellune-update and shellune-sync: rustls on ring,
+# system certificate verifier, and SOCKS proxy support.
+ureq = { version = "3.5.2", default-features = false, features = [
+    "rustls",
+    "platform-verifier",
+    "socks-proxy",
+] }

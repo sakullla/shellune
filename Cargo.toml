@@ -112,6 +112,7 @@ embed-resource = "3.0.12"
 
 [workspace]
 members = [
+    "crates/ai",
     "crates/core",
     "crates/desktop",
     "crates/serial",

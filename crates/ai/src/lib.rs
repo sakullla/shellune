@@ -1,0 +1,39 @@
+//! Render-independent streaming LLM client and explicit context builder for Shellune (R5, R6, R9).
+//!
+//! This crate has zero GPUI dependency and zero external MCP Client functionality (R9):
+//!
+//! * [`AiClient`] streams OpenAI-compatible (`/chat/completions`) and Anthropic
+//!   (`/v1/messages`) SSE responses over `ureq 3.5.2` (rustls + platform-verifier
+//!   + socks-proxy), honoring real-time [`std::sync::atomic::AtomicBool`] cancellation;
+//! * [`ExplicitContext`] and [`ContextChip`] assemble only user-selected chips
+//!   (selected terminal text, OSC 133/633 command blocks, desensitized host metadata,
+//!   and Runbook notes) — empty context emits zero terminal scrollback or secret fields;
+//! * [`resolve_endpoint_url`] enforces the non-loopback plaintext `http://` risk guard
+//!   before opening any connection;
+//! * [`AiError`] keeps every error structured and redacts API keys.
+
+mod client;
+mod context;
+mod error;
+mod http;
+mod sse;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
+
+#[cfg(test)]
+mod tests;
+
+pub use client::{
+    AiClient, ChatRequest, DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_SYSTEM_PROMPT, FinishReason,
+    StreamEvent, StreamResponse,
+};
+pub use context::{
+    ChatMessage, ChatRole, CommandBlockContext, ContextChip, ExplicitContext, HostMetadataContext,
+    MAX_CONTEXT_CHIP_CHARS, NoteContext, assemble_user_prompt,
+};
+pub use error::AiError;
+pub use http::{
+    ANTHROPIC_API_VERSION, AiTimeouts, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT,
+    DEFAULT_RESPONSE_TIMEOUT, resolve_endpoint_url,
+};

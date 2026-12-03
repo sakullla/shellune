@@ -6539,6 +6539,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellune-ai"
+version = "0.4.52"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shellune-core",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "shellune-core"
 version = "0.4.52"
 dependencies = [

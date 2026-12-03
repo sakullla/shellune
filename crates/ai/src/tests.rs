@@ -1,0 +1,812 @@
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use shellune_core::{
+    AiProtocol, AiProviderConfig, ConnectionRecord, HostConfig, NoteBook, NoteScope, RdpConfig,
+    SecretString, SerialConfig, VncConfig,
+};
+
+use crate::testing::{MockAiServer, MockResponse, SseFrame};
+use crate::{
+    ANTHROPIC_API_VERSION, AiClient, AiError, AiTimeouts, ChatMessage, ChatRequest,
+    CommandBlockContext, ContextChip, ExplicitContext, FinishReason, HostMetadataContext,
+    NoteContext, StreamEvent, resolve_endpoint_url,
+};
+
+fn openai_provider(base_url: String) -> AiProviderConfig {
+    AiProviderConfig::new(
+        "Mock OpenAI",
+        AiProtocol::OpenAiCompatible,
+        base_url,
+        "gpt-4.1-mini",
+        false,
+        true,
+    )
+    .expect("valid loopback provider")
+}
+
+fn anthropic_provider(base_url: String) -> AiProviderConfig {
+    AiProviderConfig::new(
+        "Mock Anthropic",
+        AiProtocol::Anthropic,
+        base_url,
+        "claude-sonnet-4-20250514",
+        false,
+        true,
+    )
+    .expect("valid loopback provider")
+}
+
+#[test]
+fn openai_compatible_streams_deltas_utf8_headers_and_history() {
+    let server = MockAiServer::start();
+    server.enqueue(MockResponse::openai_sse(
+        "gpt-4.1-mini",
+        &["请运行 ", "`ss -tlnp`", " 查看监听端口。"],
+    ));
+
+    let client = AiClient::new();
+    let provider = openai_provider(server.base_url("v1"));
+    let api_key = SecretString::new("sk-openai-live-secret-999");
+    let request = ChatRequest::new("Check listening ports")
+        .with_history(vec![
+            ChatMessage::user("Earlier question"),
+            ChatMessage::assistant("Earlier answer"),
+        ])
+        .with_max_tokens(512)
+        .with_temperature(0.2);
+
+    let mut events = Vec::new();
+    let response = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            |event| events.push(event),
+        )
+        .expect("stream succeeds");
+
+    assert_eq!(response.content, "请运行 `ss -tlnp` 查看监听端口。");
+    assert_eq!(response.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(response.model.as_deref(), Some("gpt-4.1-mini"));
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::TextDelta("请运行 ".to_owned()),
+            StreamEvent::TextDelta("`ss -tlnp`".to_owned()),
+            StreamEvent::TextDelta(" 查看监听端口。".to_owned()),
+            StreamEvent::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]
+    );
+
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    let req = &recorded[0];
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.path, "/v1/chat/completions");
+    assert_eq!(
+        req.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-live-secret-999")
+    );
+    let payload = req.json.as_ref().expect("valid json body");
+    assert_eq!(payload["model"], "gpt-4.1-mini");
+    assert_eq!(payload["stream"], true);
+    assert_eq!(payload["max_tokens"], 512);
+    // R9: no external MCP client or tool definitions are ever sent.
+    assert!(payload.get("tools").is_none());
+    assert!(payload.get("mcp_servers").is_none());
+    let messages = payload["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "Earlier question");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "Earlier answer");
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(messages[3]["content"], "Check listening ports");
+}
+
+#[test]
+fn anthropic_streams_sse_deltas_ignores_non_text_deltas_and_sets_headers() {
+    let server = MockAiServer::start();
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": { "id": "msg-1", "model": "claude-sonnet-4-20250514" }
+                })
+            )),
+            SseFrame::immediate(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"internal\"}}\n\n",
+            ),
+            SseFrame::immediate(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Check \"}}\n\n",
+            ),
+            SseFrame::immediate("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+            SseFrame::immediate(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"nginx error.log.\"}}\n\n",
+            ),
+            SseFrame::immediate(
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            ),
+            SseFrame::immediate("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let client = AiClient::new();
+    let provider = anthropic_provider(server.base_url(""));
+    let api_key = SecretString::new("sk-ant-api03-secret-abc");
+    let request = ChatRequest::new("Why 502?").with_system_prompt("Be terse.");
+
+    let mut deltas = Vec::new();
+    let response = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            |event| {
+                if let StreamEvent::TextDelta(chunk) = event {
+                    deltas.push(chunk);
+                }
+            },
+        )
+        .expect("anthropic stream succeeds");
+
+    assert_eq!(deltas, vec!["Check ", "nginx error.log."]);
+    assert_eq!(response.content, "Check nginx error.log.");
+    assert_eq!(response.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(response.model.as_deref(), Some("claude-sonnet-4-20250514"));
+
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    let req = &recorded[0];
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.path, "/v1/messages");
+    assert_eq!(
+        req.headers.get("x-api-key").map(String::as_str),
+        Some("sk-ant-api03-secret-abc")
+    );
+    assert_eq!(
+        req.headers.get("anthropic-version").map(String::as_str),
+        Some(ANTHROPIC_API_VERSION)
+    );
+    assert!(!req.headers.contains_key("authorization"));
+
+    let payload = req.json.as_ref().expect("json");
+    assert_eq!(payload["model"], "claude-sonnet-4-20250514");
+    assert_eq!(payload["system"], "Be terse.");
+    assert_eq!(payload["stream"], true);
+    assert_eq!(payload["max_tokens"], 4096);
+    assert!(payload.get("tools").is_none());
+    let messages = payload["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "Why 502?");
+}
+
+#[test]
+fn local_loopback_provider_works_without_api_key_or_insecure_flag() {
+    let server = MockAiServer::start();
+    server.enqueue(MockResponse::openai_sse("qwen2.5-coder", &["ok"]));
+
+    let provider = AiProviderConfig::new(
+        "Local Ollama",
+        AiProtocol::OpenAiCompatible,
+        server.base_url("v1"),
+        "qwen2.5-coder",
+        false,
+        false,
+    )
+    .expect("loopback http allowed");
+
+    let response = AiClient::new()
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("hello"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("succeeds without api key");
+
+    assert_eq!(response.content, "ok");
+    let req = &server.recorded_requests()[0];
+    assert!(!req.headers.contains_key("authorization"));
+}
+
+#[test]
+fn empty_request_is_rejected_without_network_io() {
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let err = AiClient::new()
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("   "),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("empty request rejected");
+    assert_eq!(err, AiError::EmptyRequest);
+    assert!(server.recorded_requests().is_empty());
+}
+
+#[test]
+fn cancellation_before_request_mid_stream_and_while_waiting_for_headers() {
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    // 1. Pre-cancelled flag sends zero HTTP requests.
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let err = client
+        .stream_chat(&provider, None, &ChatRequest::new("hi"), pre_cancel, |_| {})
+        .expect_err("cancelled before start");
+    assert_eq!(err, AiError::Cancelled);
+    assert!(err.is_cancelled());
+    assert!(server.recorded_requests().is_empty());
+
+    // 2. Mid-stream cancellation aborts a stalled stream promptly while keeping received deltas.
+    let first_chunk = format!(
+        "data: {}\n\n",
+        json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{ "index": 0, "delta": { "content": "partial-1 " }, "finish_reason": null }]
+        })
+    );
+    let stalled_chunk = format!(
+        "data: {}\n\n",
+        json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{ "index": 0, "delta": { "content": "never-arrives" }, "finish_reason": null }]
+        })
+    );
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(first_chunk),
+            SseFrame::delayed(Duration::from_secs(10), stalled_chunk),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+
+    let cancel_mid = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_mid);
+    let mut received = Vec::new();
+    let started = Instant::now();
+    let err = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("stream slowly"),
+            cancel_mid,
+            |event| {
+                if let StreamEvent::TextDelta(text) = event {
+                    received.push(text);
+                    let flag = Arc::clone(&cancel_trigger);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                }
+            },
+        )
+        .expect_err("cancelled mid-stream");
+    assert_eq!(err, AiError::Cancelled);
+    assert_eq!(received, vec!["partial-1 "]);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "mid-stream cancel took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Cancellation while awaiting response headers aborts promptly.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::from_secs(10),
+        frames: vec![SseFrame::immediate("data: [DONE]\n\n")],
+        tail_delay: Duration::ZERO,
+    });
+    let cancel_headers = Arc::new(AtomicBool::new(false));
+    let cancel_headers_bg = Arc::clone(&cancel_headers);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        cancel_headers_bg.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let err = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("stalled headers"),
+            cancel_headers,
+            |_| {},
+        )
+        .expect_err("cancelled awaiting headers");
+    stopper.join().expect("join");
+    assert_eq!(err, AiError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "header cancel took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn auth_rate_limit_provider_redirect_network_timeout_errors_never_leak_api_key() {
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let secret_raw = "sk-super-secret-value-do-not-leak-777";
+    let api_key = SecretString::new(secret_raw);
+    let client = AiClient::new();
+
+    // 401 with echoed API key in response body -> scrubbed.
+    server.enqueue(MockResponse::Json {
+        status: 401,
+        headers: Vec::new(),
+        body: json!({
+            "error": {
+                "message": format!("Incorrect API key provided: {secret_raw}")
+            }
+        })
+        .to_string(),
+    });
+    let err = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("401");
+    assert!(
+        matches!(err, AiError::Authentication { status: 401, .. }),
+        "{err:?}"
+    );
+    let rendered = format!("{err} | {err:?}");
+    assert!(!rendered.contains(secret_raw), "API key leaked: {rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+    // 429 with Retry-After header.
+    server.enqueue(MockResponse::Json {
+        status: 429,
+        headers: vec![("Retry-After".to_owned(), "42".to_owned())],
+        body: json!({ "error": { "message": "Rate limit exceeded" } }).to_string(),
+    });
+    let err = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("429");
+    assert_eq!(
+        err,
+        AiError::RateLimited {
+            status: 429,
+            retry_after_secs: Some(42),
+            message: "Rate limit exceeded".to_owned(),
+        }
+    );
+
+    // 302 redirect is NOT followed (prevents leaking credentials or downgrading HTTPS).
+    server.enqueue(MockResponse::Json {
+        status: 302,
+        headers: vec![(
+            "Location".to_owned(),
+            "http://10.0.0.99/steal-credentials".to_owned(),
+        )],
+        body: json!({ "message": "Moved" }).to_string(),
+    });
+    let err = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("302 not followed");
+    assert_eq!(
+        err,
+        AiError::Provider {
+            status: 302,
+            message: "Moved".to_owned(),
+        }
+    );
+
+    // 500 server error.
+    server.enqueue(MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: json!({ "error": { "message": "Upstream crashed" } }).to_string(),
+    });
+    let err = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("500");
+    assert_eq!(
+        err,
+        AiError::Provider {
+            status: 500,
+            message: "Upstream crashed".to_owned(),
+        }
+    );
+
+    // Anthropic in-stream error event echoing key -> scrubbed.
+    let anthropic = anthropic_provider(server.base_url(""));
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![SseFrame::immediate(format!(
+            "event: error\ndata: {}\n\n",
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "authentication_error",
+                    "message": format!("Invalid x-api-key {secret_raw}")
+                }
+            })
+        ))],
+        tail_delay: Duration::ZERO,
+    });
+    let err = client
+        .stream_chat(
+            &anthropic,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("inline auth error");
+    assert!(
+        matches!(err, AiError::Authentication { status: 401, .. }),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains(secret_raw), "{err}");
+
+    // Dropped connection -> Network error.
+    server.enqueue(MockResponse::DropConnection);
+    let err = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("dropped");
+    assert!(matches!(err, AiError::Network { .. }), "{err:?}");
+    assert!(!err.to_string().contains(secret_raw), "{err}");
+
+    // Malformed SSE JSON -> InvalidResponse.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![SseFrame::immediate("data: {not-valid-json\n\n")],
+        tail_delay: Duration::ZERO,
+    });
+    let err = client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("test"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("malformed json");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+
+    // Timeout with short client timeout.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::from_millis(400),
+        frames: vec![SseFrame::immediate("data: [DONE]\n\n")],
+        tail_delay: Duration::ZERO,
+    });
+    let fast_client = AiClient::with_timeouts(AiTimeouts {
+        connect: Duration::from_secs(2),
+        response_headers: Duration::from_millis(80),
+        idle_read: Duration::from_millis(80),
+    });
+    let err = fast_client
+        .stream_chat(
+            &provider,
+            Some(&api_key),
+            &ChatRequest::new("slow"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("timeout");
+    assert_eq!(err, AiError::Timeout);
+
+    // Unreachable closed loopback port -> Network error.
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral");
+        listener.local_addr().expect("addr").port()
+    };
+    let unreachable = openai_provider(format!("http://127.0.0.1:{closed_port}/v1"));
+    let err = client
+        .stream_chat(
+            &unreachable,
+            Some(&api_key),
+            &ChatRequest::new("unreachable"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("unreachable");
+    assert!(matches!(err, AiError::Network { .. }), "{err:?}");
+    assert!(!err.to_string().contains(secret_raw), "{err}");
+}
+
+#[test]
+fn non_loopback_http_guard_rejects_unconfirmed_and_allows_confirmed_or_loopback() {
+    let raw_unconfirmed = r#"{
+        "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+        "name": "LAN Proxy",
+        "protocol": "openai_compatible",
+        "base_url": "http://10.0.0.15:8080/v1",
+        "model": "llama3",
+        "allow_insecure_http": false
+    }"#;
+    let unconfirmed: AiProviderConfig = serde_json::from_str(raw_unconfirmed).expect("decodes");
+    let client = AiClient::new();
+    let err = client
+        .stream_chat(
+            &unconfirmed,
+            None,
+            &ChatRequest::new("ping"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("must refuse unconfirmed non-loopback http");
+    assert_eq!(
+        err,
+        AiError::InsecureHttpNotConfirmed {
+            host: "10.0.0.15".to_owned(),
+        }
+    );
+
+    let confirmed = AiProviderConfig::new(
+        "LAN Proxy Confirmed",
+        AiProtocol::OpenAiCompatible,
+        "http://10.0.0.15:8080/v1",
+        "llama3",
+        true,
+        false,
+    )
+    .expect("confirmed allowed");
+    assert_eq!(
+        resolve_endpoint_url(&confirmed).expect("url"),
+        "http://10.0.0.15:8080/v1/chat/completions"
+    );
+    assert!(AiClient::build_payload(&confirmed, &ChatRequest::new("ping")).is_ok());
+
+    let loopback_v6 = AiProviderConfig::new(
+        "Loopback v6",
+        AiProtocol::Anthropic,
+        "http://[::1]:8080",
+        "claude-sonnet-4-20250514",
+        false,
+        false,
+    )
+    .expect("loopback ipv6 allowed without insecure flag");
+    assert_eq!(
+        resolve_endpoint_url(&loopback_v6).expect("url"),
+        "http://[::1]:8080/v1/messages"
+    );
+}
+
+#[test]
+fn explicit_context_payload_sends_zero_scrollback_when_empty_and_only_attached_chips_when_present()
+{
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    // 1. Empty ExplicitContext: wire payload contains ONLY the user prompt.
+    server.enqueue(MockResponse::openai_sse("gpt-4.1-mini", &["clean"]));
+    client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("Explain systemd restart policies"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("empty context request");
+
+    let first_payload = server.recorded_requests()[0].json.clone().expect("json");
+    let first_user_content = first_payload["messages"][1]["content"]
+        .as_str()
+        .expect("user message string");
+    assert_eq!(first_user_content, "Explain systemd restart policies");
+    for forbidden in [
+        "Selected Terminal Text",
+        "Command Block",
+        "Host Metadata",
+        "Runbook Note",
+        "password",
+        "private_key",
+        "passphrase",
+        "scrollback",
+    ] {
+        assert!(
+            !first_user_content.contains(forbidden),
+            "unexpected {forbidden} in empty-context user payload: {first_user_content}"
+        );
+    }
+    let payload_obj = first_payload.as_object().expect("top-level json object");
+    for forbidden_key in [
+        "password",
+        "private_key",
+        "passphrase",
+        "token",
+        "api_key",
+        "secret",
+        "terminal_output",
+        "scrollback",
+        "tools",
+        "mcp_servers",
+    ] {
+        assert!(
+            !payload_obj.contains_key(forbidden_key),
+            "unexpected key {forbidden_key} in payload: {first_payload}"
+        );
+    }
+
+    // 2. Explicit chips attached: wire payload includes ONLY attached chips & desensitized host metadata.
+    let mut host = HostConfig::new("db-primary", "10.50.0.10", 2222, "dba-root").expect("host");
+    host.set_identity_file(Some("/home/ops/.ssh/id_dba_secret"));
+    host.set_group(Some("Prod/Database"));
+
+    let mut notes = NoteBook::new();
+    let note_id = notes
+        .create(
+            "Postgres Failover",
+            vec!["pg".to_owned()],
+            NoteScope::Global,
+            "Run `pg_ctl status` before promoting.",
+            1_700_000_001,
+        )
+        .expect("note");
+
+    let context = ExplicitContext::new()
+        .with_chip(ContextChip::SelectedTerminalText {
+            label: Some("db-primary".to_owned()),
+            text: "FATAL: remaining connection slots are reserved".to_owned(),
+        })
+        .with_chip(ContextChip::CommandBlock(CommandBlockContext {
+            command: "systemctl status postgresql".to_owned(),
+            output: "Active: active (running)".to_owned(),
+            exit_code: Some(0),
+            cwd: Some("/var/log/postgresql".to_owned()),
+        }))
+        .with_chip(ContextChip::HostMetadata(
+            HostMetadataContext::from_connection(&ConnectionRecord::Ssh(host)),
+        ))
+        .with_chip(ContextChip::Note(NoteContext::from_note(
+            notes.get(note_id).expect("note"),
+        )));
+
+    server.enqueue(MockResponse::openai_sse("gpt-4.1-mini", &["diagnosed"]));
+    client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("What is wrong?").with_context(context),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("context request");
+
+    let second_payload = server.recorded_requests()[1].json.clone().expect("json");
+    let second_user_content = second_payload["messages"][1]["content"]
+        .as_str()
+        .expect("user content");
+    assert!(second_user_content.contains("FATAL: remaining connection slots are reserved"));
+    assert!(second_user_content.contains("systemctl status postgresql"));
+    assert!(second_user_content.contains("db-primary"));
+    assert!(second_user_content.contains("10.50.0.10"));
+    assert!(second_user_content.contains("2222"));
+    assert!(second_user_content.contains("Prod/Database"));
+    assert!(second_user_content.contains("Postgres Failover"));
+    assert!(second_user_content.contains("pg_ctl status"));
+    assert!(second_user_content.contains("What is wrong?"));
+    // Sensitive host fields must never appear.
+    assert!(!second_user_content.contains("dba-root"));
+    assert!(!second_user_content.contains("id_dba_secret"));
+}
+
+#[test]
+fn host_metadata_covers_rdp_vnc_and_serial_connections_without_secrets() {
+    let rdp = RdpConfig::new("win-jump", "10.0.1.5", Some("Administrator")).expect("rdp");
+    let rdp_meta = HostMetadataContext::from_connection(&ConnectionRecord::Rdp(rdp));
+    assert_eq!(rdp_meta.protocol, "rdp");
+    assert_eq!(rdp_meta.address.as_deref(), Some("10.0.1.5"));
+    assert_eq!(rdp_meta.port, Some(3389));
+    assert!(
+        !ContextChip::HostMetadata(rdp_meta)
+            .render_block()
+            .contains("Administrator")
+    );
+
+    let vnc = VncConfig::new("kiosk", "10.0.1.6").expect("vnc");
+    let vnc_meta = HostMetadataContext::from_connection(&ConnectionRecord::Vnc(vnc));
+    assert_eq!(vnc_meta.protocol, "vnc");
+    assert_eq!(vnc_meta.port, Some(5900));
+
+    let serial = SerialConfig::new("switch-console", "/dev/ttyUSB0").expect("serial");
+    let serial_meta = HostMetadataContext::from_connection(&ConnectionRecord::Serial(serial));
+    assert_eq!(serial_meta.protocol, "serial");
+    assert_eq!(serial_meta.address.as_deref(), Some("/dev/ttyUSB0"));
+    assert_eq!(serial_meta.port, None);
+}
+
+#[test]
+fn non_streaming_json_fallback_works_for_both_protocols() {
+    let server = MockAiServer::start();
+    let client = AiClient::new();
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "local-openai",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Fallback OpenAI reply" },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string(),
+    });
+    let openai_res = client
+        .stream_chat(
+            &openai_provider(server.base_url("v1")),
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("openai fallback");
+    assert_eq!(openai_res.content, "Fallback OpenAI reply");
+    assert_eq!(openai_res.finish_reason, Some(FinishReason::Stop));
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "claude-fallback",
+            "content": [{ "type": "text", "text": "Fallback Anthropic reply" }],
+            "stop_reason": "end_turn"
+        })
+        .to_string(),
+    });
+    let anthropic_res = client
+        .stream_chat(
+            &anthropic_provider(server.base_url("")),
+            None,
+            &ChatRequest::new("hi"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("anthropic fallback");
+    assert_eq!(anthropic_res.content, "Fallback Anthropic reply");
+    assert_eq!(anthropic_res.finish_reason, Some(FinishReason::Stop));
+}
