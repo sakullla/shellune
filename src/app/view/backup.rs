@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, FontWeight, SharedString, Stateful, Window, div};
-use shellune_core::{HostId, SecretString};
+use shellune_core::{AiProviderConfig, AiProviderId, HostId, SecretString};
 use shellune_storage::{
     ApplyMode, ApplyOutcome, ApplyPlan, Change, ExportOptions, ExportOutcome, HostReference,
     KdfParams, KeySource, LocalData, LocalState, PassphrasePurpose, Platform as DataPlatform,
@@ -153,6 +153,10 @@ struct BackupPreview {
     /// The names of the records on this machine when the plan was made, for the
     /// passwords a plan forgets: those records may be gone from the result.
     local_names: HashMap<HostId, String>,
+    /// AI providers that held an API key on this machine when the plan was made
+    /// and are removed or no longer marked as having a key in the result, so a
+    /// plain backup import can tombstone their secrets in the vault (R4, R5).
+    ai_secrets_to_forget: Vec<AiProviderId>,
     /// A replace was asked for once and waits for its confirmation.
     confirm_replace: bool,
     /// Why the last apply did not happen.
@@ -208,12 +212,14 @@ fn apply_into_vault(
     };
     let previous = content.clone();
     let records = preview.plan.result().hosts.records();
+    let providers = preview.plan.result().ai_providers.providers();
     let sources = super::security::vault_unseal_sources(&store, secrets);
     let mut commit = |written: &VaultContent| {
         let mut written = written.clone();
         let mirror = super::security::records_for_vault_mirror(&previous, &written, &records);
         written.set_references(&HostReference::snapshot_records(&mirror));
         written.prune_host_secrets(&records);
+        written.prune_ai_secrets(providers);
         store
             .save_records(&written, &mirror, &sources, KdfParams::default(), secrets)
             .map_err(|error| error.to_string())
@@ -247,10 +253,11 @@ fn restore_into_vault(
 ) -> (Result<ApplyOutcome, PortableError>, BackupVaultOutcome) {
     let store = VaultStore::at(root);
     let records = preview.plan.result().hosts.records();
+    let providers = preview.plan.result().ai_providers.providers();
     // This machine's vault as it stands: the window's open copy, else the
     // file. One that exists but cannot be read fails the restore before any
     // file is written: treating it as absent would drop the host passwords
-    // only this machine holds (R4).
+    // and AI API keys only this machine holds (R4, R5).
     let local = match local_vault {
         Some(content) => Some(content),
         None => match store.open(&UnsealSource::LocalMachine, secrets) {
@@ -267,7 +274,7 @@ fn restore_into_vault(
             }
         },
     };
-    let mut content = restored_vault(&vault.content, local.as_ref(), &records);
+    let mut content = restored_vault(&vault.content, local.as_ref(), &records, providers);
     let sources = [
         UnsealSource::LocalMachine,
         UnsealSource::SyncPassphrase(vault.passphrase.clone()),
@@ -278,6 +285,7 @@ fn restore_into_vault(
             let mut written = written.clone();
             written.set_references(&HostReference::snapshot_records(&records));
             written.prune_host_secrets(&records);
+            written.prune_ai_secrets(providers);
             saved = Some(
                 store
                     .save_records(&written, &records, &sources, backup_kdf(), secrets)
@@ -301,22 +309,24 @@ fn restore_into_vault(
     (outcome, vault_outcome)
 }
 
-/// The vault a version 2 backup restores, against the book the apply ends
-/// with: the backup's vault whole, plus every host password record of this
-/// machine's vault the backup holds no record of, live or deleted (R4).
+/// The vault a version 2 backup restores, against the book and AI provider
+/// catalog the apply ends with: the backup's vault whole, plus every host
+/// password and AI provider API key record of this machine's vault the backup
+/// holds no record of, live or deleted (R4, R5).
 ///
-/// A backup made where a host was not migrated yet says nothing about that
-/// host's password; that is not a deletion. Merging keeps the passwords of
-/// hosts only this machine has, and replacing keeps those of hosts the result
-/// still remembers - otherwise a host would stay marked "remembered" with its
-/// password nowhere, its old entry already deleted by the migration. What the
-/// result no longer remembers becomes a tombstone, so a sync sees a deletion
-/// and not an absence. Where both sides hold a record the backup's wins, the
-/// same rule the merge applies to the host records themselves.
+/// A backup made where a host was not migrated yet — or before AI providers
+/// existed — says nothing about those secrets; that is not a deletion. Merging
+/// keeps the secrets of hosts and AI providers only this machine has, and
+/// replacing keeps those of hosts and AI providers the result still remembers -
+/// otherwise a host or AI provider would stay marked as holding a secret with
+/// its secret nowhere. What the result no longer remembers becomes a tombstone,
+/// so a sync sees a deletion and not an absence. Where both sides hold a record
+/// the backup's wins, the same rule the merge applies to the records themselves.
 fn restored_vault(
     backup: &VaultContent,
     local: Option<&VaultContent>,
     records: &[shellune_core::ConnectionRecord],
+    providers: &[AiProviderConfig],
 ) -> VaultContent {
     let mut content = backup.clone();
     if let Some(local) = local {
@@ -326,9 +336,16 @@ fn restored_vault(
                 let _ = content.insert_host_secret(record.clone());
             }
         }
+        for record in local.ai_secret_records() {
+            if content.ai_secret_record(record.meta().provider()).is_none() {
+                // Absent from the backup, so the insertion cannot collide.
+                let _ = content.insert_ai_secret(record.clone());
+            }
+        }
     }
     content.set_references(&HostReference::snapshot_records(records));
     content.prune_host_secrets(records);
+    content.prune_ai_secrets(providers);
     content
 }
 
@@ -1014,22 +1031,41 @@ impl ShelluneView {
             Secrets::NotInFile | Secrets::Skipped => from_vault.as_ref(),
         };
         match document.plan(&local, DataPlatform::current(), mode, bundle) {
-            Ok(plan) => ImportStage::Preview(Box::new(BackupPreview {
-                missing_keys: missing_keys(&document, &plan),
-                local_names: local
-                    .hosts
-                    .records()
-                    .into_iter()
-                    .map(|record| (record.id(), record.name().to_owned()))
-                    .collect(),
-                document,
-                secrets,
-                mode,
-                plan,
-                vault,
-                confirm_replace: false,
-                problem: None,
-            })),
+            Ok(plan) => {
+                let wanted_ai: HashSet<AiProviderId> = plan
+                    .result()
+                    .ai_providers
+                    .providers()
+                    .iter()
+                    .filter(|provider| provider.has_api_key())
+                    .map(AiProviderConfig::id)
+                    .collect();
+                let ai_secrets_to_forget: Vec<AiProviderId> = local
+                    .ai_providers
+                    .providers()
+                    .iter()
+                    .filter(|provider| provider.has_api_key())
+                    .map(AiProviderConfig::id)
+                    .filter(|id| !wanted_ai.contains(id))
+                    .collect();
+                ImportStage::Preview(Box::new(BackupPreview {
+                    missing_keys: missing_keys(&document, &plan),
+                    local_names: local
+                        .hosts
+                        .records()
+                        .into_iter()
+                        .map(|record| (record.id(), record.name().to_owned()))
+                        .collect(),
+                    ai_secrets_to_forget,
+                    document,
+                    secrets,
+                    mode,
+                    plan,
+                    vault,
+                    confirm_replace: false,
+                    problem: None,
+                }))
+            }
             Err(error) => ImportStage::Refused(backup_error_text(&error, strings)),
         }
     }
@@ -1478,19 +1514,7 @@ impl ShelluneView {
             // The dialog was closed meanwhile; what was written is on disk, so the
             // lists follow it all the same.
             if outcome.is_ok() {
-                self.adopt_imported_data(preview.plan.preferences_changed(), cx);
-                let forgotten = preview.plan.secrets_to_forget().to_vec();
-                if !forgotten.is_empty() {
-                    // Records the import stopped remembering take their passwords
-                    // out of the vault, and any old entry with them (R1).
-                    self.host_secrets_forget(&forgotten, cx);
-                }
-                if matches!(
-                    vault_outcome,
-                    BackupVaultOutcome::Restored | BackupVaultOutcome::PasswordsSaved
-                ) {
-                    self.vault_reread(cx);
-                }
+                self.adopt_backup_apply_result(&preview, &vault_outcome, cx);
             }
             return;
         }
@@ -1502,20 +1526,8 @@ impl ShelluneView {
                     .iter()
                     .map(|id| preview.name_of(*id))
                     .collect();
-                self.adopt_imported_data(preview.plan.preferences_changed(), cx);
-                let forgotten = preview.plan.secrets_to_forget().to_vec();
-                if !forgotten.is_empty() {
-                    // Records the import stopped remembering take their passwords
-                    // out of the vault, and any old entry with them (R1).
-                    self.host_secrets_forget(&forgotten, cx);
-                }
+                self.adopt_backup_apply_result(&preview, &vault_outcome, cx);
                 let restored = matches!(vault_outcome, BackupVaultOutcome::Restored);
-                if restored || matches!(vault_outcome, BackupVaultOutcome::PasswordsSaved) {
-                    // The window's copy of the vault is the file that was just
-                    // written; the secrets, references and trust it holds are
-                    // what the connections read from now on (R9).
-                    self.vault_reread(cx);
-                }
                 self.put_backup_stage(ImportStage::Applied {
                     snapshot: outcome.snapshot,
                     changed,
@@ -1561,6 +1573,57 @@ impl ShelluneView {
             }
         }
         cx.notify();
+    }
+
+    /// Reloads local stores and synchronizes the vault with the applied backup,
+    /// forgetting removed host passwords and tombstoning orphaned AI provider
+    /// API keys when the backup did not carry a vault (R4, R5).
+    fn adopt_backup_apply_result(
+        &mut self,
+        preview: &BackupPreview,
+        vault_outcome: &BackupVaultOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.adopt_imported_data(preview.plan.preferences_changed(), cx);
+        let forgotten = preview.plan.secrets_to_forget().to_vec();
+        if !forgotten.is_empty() {
+            // Records the import stopped remembering take their passwords
+            // out of the vault, and any old entry with them (R1).
+            self.host_secrets_forget(&forgotten, cx);
+        }
+        match vault_outcome {
+            BackupVaultOutcome::Restored | BackupVaultOutcome::PasswordsSaved => {
+                // The window's copy of the vault is the file that was just
+                // written; the secrets, references and trust it holds are
+                // what the connections and AI providers read from now on (R5, R9).
+                self.vault_reread(cx);
+            }
+            BackupVaultOutcome::NotInFile => {
+                let mut forgotten_ai = preview.ai_secrets_to_forget.clone();
+                let wanted_ai: HashSet<AiProviderId> = self
+                    .ai_providers
+                    .providers()
+                    .iter()
+                    .filter(|provider| provider.has_api_key())
+                    .map(AiProviderConfig::id)
+                    .collect();
+                if let Some(content) = self.security.content() {
+                    for record in content.ai_secret_records() {
+                        let id = record.meta().provider();
+                        if record.meta().is_live()
+                            && !wanted_ai.contains(&id)
+                            && !forgotten_ai.contains(&id)
+                        {
+                            forgotten_ai.push(id);
+                        }
+                    }
+                }
+                if !forgotten_ai.is_empty() {
+                    self.ai_secrets_forget(&forgotten_ai, cx);
+                }
+            }
+            BackupVaultOutcome::Failed(_) => {}
+        }
     }
 
     /// Reads every store again after an import, so the lists, the trust decisions and

@@ -32,10 +32,11 @@ use shellune_core::{
 };
 use shellune_ssh::keys as keys_api;
 use shellune_storage::{
-    AppSecret, BiometricAuthenticator, BiometricCapability, BiometricError, HostKey, HostReference,
-    HostSecretState, KdfParams, LocalOnlyFallback, LockPolicy, PassphrasePurpose, SecretStore,
-    SecuritySettings, SecurityStore, SystemAuthenticator, TrustEntry, UnsealSource, VaultContent,
-    VaultCredentialRecord, VaultKeyRecord, VaultStore, VaultStoreError, VerificationPrompt,
+    AiSecretState, AppSecret, BiometricAuthenticator, BiometricCapability, BiometricError, HostKey,
+    HostReference, HostSecretState, KdfParams, LocalOnlyFallback, LockPolicy, PassphrasePurpose,
+    SecretStore, SecuritySettings, SecurityStore, SystemAuthenticator, TrustEntry, UnsealSource,
+    VaultContent, VaultCredentialRecord, VaultKeyRecord, VaultStore, VaultStoreError,
+    VerificationPrompt,
 };
 
 use super::ShelluneView;
@@ -7245,6 +7246,46 @@ impl ShelluneView {
         self.security.pending_ai_secrets.insert(provider_id, change);
         if self.security_wait_for_vault(SecurityPending::AiSecrets, cx) {
             return;
+        }
+        self.ai_secrets_flush(cx);
+    }
+
+    /// Tombstones the API keys of AI providers the catalog no longer wants —
+    /// deleted, or no longer marked as holding a key — in a single Vault write
+    /// without prompting unlock when no vault exists or the vault is locked
+    /// (R4, R5).
+    pub(crate) fn ai_secrets_forget(&mut self, ids: &[AiProviderId], cx: &mut Context<Self>) {
+        let vault_known = self.security.content.is_some()
+            || self.security.lock.locked
+            || self.security.warming
+            || VaultStore::at(self.store.root()).exists();
+        for id in ids {
+            if self
+                .security
+                .ai_form_save
+                .as_ref()
+                .is_some_and(|form| form.id == *id)
+            {
+                continue;
+            }
+            let state = self
+                .security
+                .content
+                .as_ref()
+                .map(|content| content.ai_secret_state(*id));
+            let pending = self.security.pending_ai_secrets.contains_key(id)
+                || self
+                    .security
+                    .ai_job
+                    .as_ref()
+                    .is_some_and(|job| job.changes.contains_key(id));
+            let recorded =
+                matches!(state, Some(AiSecretState::Live)) || (state.is_none() && vault_known);
+            if recorded || pending {
+                self.security
+                    .pending_ai_secrets
+                    .insert(*id, PendingAiSecret::Remove);
+            }
         }
         self.ai_secrets_flush(cx);
     }

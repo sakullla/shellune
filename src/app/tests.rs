@@ -62813,3 +62813,502 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
         "loopback port must be closed even when mcp.json persistence failed"
     );
 }
+
+/// Seeds `ai_providers.json` and a Vault v4 file holding the given AI provider
+/// API keys under the local machine unseal secret.
+fn seed_ai_providers_and_vault(
+    dir: &TempDir,
+    secrets: &dyn shellune_storage::SecretStore,
+    providers: &shellune_core::AiProviderBook,
+    keys: &[(shellune_core::AiProviderId, &str)],
+) {
+    shellune_storage::AiProviderStore::at(dir.path())
+        .save(providers)
+        .expect("ai_providers.json saved");
+    let store = shellune_storage::VaultStore::at(dir.path());
+    let mut content = match store.open(&shellune_storage::UnsealSource::LocalMachine, secrets) {
+        Ok(content) => content,
+        Err(shellune_storage::VaultStoreError::Missing { .. }) => {
+            shellune_storage::VaultContent::new()
+        }
+        Err(error) => panic!("failed to open local vault: {error}"),
+    };
+    for (id, key) in keys {
+        content.set_ai_secret(*id, shellune_core::SecretString::new(*key), "local-device");
+    }
+    let kdf = shellune_storage::KdfParams::new(8, 1, 1).expect("cheap test KDF");
+    store
+        .save(
+            &content,
+            &[],
+            &[shellune_storage::UnsealSource::LocalMachine],
+            kdf,
+            secrets,
+        )
+        .expect("local vault saved");
+}
+
+/// Writes a version 2 backup carrying `hosts`, `ai_providers`, and sealed `vault`.
+fn write_vault_backup_with_ai(
+    path: &std::path::Path,
+    hosts: Vec<HostConfig>,
+    ai_providers: shellune_core::AiProviderBook,
+    vault: &shellune_storage::VaultContent,
+    passphrase: &str,
+) {
+    let mut local = shellune_storage::LocalState::default();
+    for host in hosts {
+        local
+            .hosts
+            .apply(&HostEdit::create(host))
+            .expect("host inserted");
+    }
+    local.ai_providers = ai_providers;
+    let kdf = shellune_storage::KdfParams::new(8, 1, 1).expect("cheap test KDF");
+    let cipher = shellune_storage::VaultCipher::export_copy(
+        vault,
+        &shellune_core::SecretString::new(passphrase),
+        kdf,
+    )
+    .expect("vault sealed");
+    let mut options = shellune_storage::ExportOptions::new(shellune_storage::Platform::current());
+    options.kdf = kdf;
+    options = options.with_vault(cipher);
+    shellune_storage::ShelluneData::export_from_vault(&local, &options, None, None)
+        .expect("backup made")
+        .document
+        .write_to(path)
+        .expect("backup written");
+}
+
+/// Writes a plain (no vault, no sealed passwords) portable backup carrying `ai_providers`.
+fn write_plain_ai_backup(path: &std::path::Path, ai_providers: shellune_core::AiProviderBook) {
+    let local = shellune_storage::LocalState {
+        ai_providers,
+        ..Default::default()
+    };
+    let options = shellune_storage::ExportOptions::new(shellune_storage::Platform::current());
+    shellune_storage::ShelluneData::export_from_vault(&local, &options, None, None)
+        .expect("plain backup made")
+        .document
+        .write_to(path)
+        .expect("plain backup written");
+}
+
+/// Merging a version 2 vault backup — whether pre-AI or carrying its own AI
+/// providers — must keep local AI provider API keys absent from the backup
+/// vault while importing the backup's AI API keys (R4, R5).
+#[gpui::test]
+async fn merging_a_vault_backup_keeps_local_ai_api_keys_and_imports_backup_ai_keys(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("vault-backup-merge-ai");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    let mut local_book = shellune_core::AiProviderBook::new();
+    let local_id = local_book
+        .create(
+            "Local OpenAI",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://local.example.com/v1",
+            "gpt-4o-mini",
+            false,
+            true,
+        )
+        .expect("local provider");
+    seed_ai_providers_and_vault(
+        &dir,
+        secrets.as_ref(),
+        &local_book,
+        &[(local_id, "sk-local-only-key")],
+    );
+
+    // 1. Pre-AI v2 vault backup (no AI providers, no ai_secrets in backup vault).
+    let pre_ai_host = password_host("pre-ai", "10.0.1.1");
+    let pre_ai_host_id = pre_ai_host.id();
+    let mut pre_ai_vault = shellune_storage::VaultContent::new();
+    pre_ai_vault.set_host_secret(
+        pre_ai_host_id,
+        shellune_core::SecretString::new("host-pw"),
+        "pre-ai-exporter",
+    );
+    let pre_ai_backup = dir.path().join("pre-ai-v2.json");
+    write_vault_backup_with_ai(
+        &pre_ai_backup,
+        vec![pre_ai_host],
+        shellune_core::AiProviderBook::new(),
+        &pre_ai_vault,
+        "correct horse",
+    );
+
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+    open_vault_backup(&view, cx, &pre_ai_backup, "correct horse");
+    click(cx, "backup.import.apply");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.applied"));
+
+    let vault = open_vault(&dir, &secrets);
+    assert_eq!(
+        vault
+            .ai_secret(local_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-local-only-key"),
+        "pre-AI v2 vault backup merge must not drop local AI API keys"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_api_key(local_id)
+            .expect("unlocked")
+            .map(|s| s.expose().to_owned())),
+        Some("sk-local-only-key".to_owned()),
+        "re-read window vault still serves the local AI API key"
+    );
+
+    // 2. v2 vault backup carrying a second AI provider and its encrypted API key.
+    let mut backup_book = shellune_core::AiProviderBook::new();
+    let backup_id = backup_book
+        .create(
+            "Backup Anthropic",
+            shellune_core::AiProtocol::Anthropic,
+            "https://api.anthropic.com",
+            "claude-sonnet-4-20250514",
+            false,
+            true,
+        )
+        .expect("backup provider");
+    let mut ai_backup_vault = shellune_storage::VaultContent::new();
+    ai_backup_vault.set_ai_secret(
+        backup_id,
+        shellune_core::SecretString::new("sk-ant-backup-key"),
+        "ai-exporter",
+    );
+    let ai_backup = dir.path().join("with-ai-v2.json");
+    write_vault_backup_with_ai(
+        &ai_backup,
+        Vec::new(),
+        backup_book,
+        &ai_backup_vault,
+        "correct horse",
+    );
+
+    open_vault_backup(&view, cx, &ai_backup, "correct horse");
+    click(cx, "backup.import.apply");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.applied"));
+
+    let vault = open_vault(&dir, &secrets);
+    assert_eq!(
+        vault
+            .ai_secret(local_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-local-only-key"),
+        "local AI provider API key survives merge with another v2 vault backup"
+    );
+    assert_eq!(
+        vault
+            .ai_secret(backup_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-ant-backup-key"),
+        "backup AI provider API key is imported into the local vault"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .ai_api_key(backup_id)
+            .expect("unlocked")
+            .map(|s| s.expose().to_owned())),
+        Some("sk-ant-backup-key".to_owned()),
+        "window vault reread exposes imported AI API key"
+    );
+}
+
+/// Replacing with a version 2 vault backup tombstones local AI provider API
+/// keys removed or cleared (`has_api_key == false`) by the backup, while
+/// keeping arriving keys and shared providers whose backup vault omitted them
+/// (R4, R5).
+#[gpui::test]
+async fn replacing_with_a_vault_backup_tombstones_removed_and_cleared_ai_api_keys(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("vault-backup-replace-ai");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    let mut local_book = shellune_core::AiProviderBook::new();
+    let shared_id = local_book
+        .create(
+            "Shared Provider",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://shared.example.com/v1",
+            "gpt-4o",
+            false,
+            true,
+        )
+        .expect("shared");
+    let dropped_id = local_book
+        .create(
+            "Dropped Provider",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://dropped.example.com/v1",
+            "gpt-4o-mini",
+            false,
+            true,
+        )
+        .expect("dropped");
+    let cleared_id = local_book
+        .create(
+            "Cleared Provider",
+            shellune_core::AiProtocol::Anthropic,
+            "https://api.anthropic.com",
+            "claude-sonnet-4-20250514",
+            false,
+            true,
+        )
+        .expect("cleared");
+    seed_ai_providers_and_vault(
+        &dir,
+        secrets.as_ref(),
+        &local_book,
+        &[
+            (shared_id, "sk-shared-local"),
+            (dropped_id, "sk-dropped-local"),
+            (cleared_id, "sk-cleared-local"),
+        ],
+    );
+
+    // Backup keeps `shared_id` (has_api_key=true, no secret record in backup vault),
+    // drops `dropped_id`, clears `has_api_key` on `cleared_id`, and adds `arriving_id`.
+    let mut backup_book = local_book.clone();
+    backup_book.remove(dropped_id);
+    backup_book
+        .set_has_api_key(cleared_id, false)
+        .expect("clear has_api_key");
+    let arriving_id = backup_book
+        .create(
+            "Arriving Provider",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://arriving.example.com/v1",
+            "gpt-4.1",
+            false,
+            true,
+        )
+        .expect("arriving");
+
+    let mut backup_vault = shellune_storage::VaultContent::new();
+    backup_vault.set_ai_secret(
+        arriving_id,
+        shellune_core::SecretString::new("sk-arriving-backup"),
+        "exporter",
+    );
+    let backup = dir.path().join("replace-ai-v2.json");
+    write_vault_backup_with_ai(
+        &backup,
+        Vec::new(),
+        backup_book,
+        &backup_vault,
+        "correct horse",
+    );
+
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+    open_vault_backup(&view, cx, &backup, "correct horse");
+    click(cx, "backup.mode.1");
+    click(cx, "backup.import.apply");
+    click(cx, "backup.import.apply");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.applied"));
+
+    let vault = open_vault(&dir, &secrets);
+    assert_eq!(
+        vault
+            .ai_secret(shared_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-shared-local"),
+        "shared provider still marked has_api_key keeps its local secret when backup omits it"
+    );
+    assert_eq!(
+        vault
+            .ai_secret(arriving_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-arriving-backup"),
+        "arriving provider gets its key from the backup vault"
+    );
+    assert_eq!(
+        vault.ai_secret_state(dropped_id),
+        shellune_storage::AiSecretState::Tombstoned,
+        "removed AI provider API key is tombstoned rather than left live or absent"
+    );
+    assert_eq!(
+        vault.ai_secret_state(cleared_id),
+        shellune_storage::AiSecretState::Tombstoned,
+        "AI provider with has_api_key=false has its stale live API key tombstoned"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_api_key(dropped_id).expect("unlocked"))
+            .is_none()
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_api_key(cleared_id).expect("unlocked"))
+            .is_none()
+    );
+}
+
+/// Plain backup imports without a vault (`BackupVaultOutcome::NotInFile`) and
+/// version 1 password backup imports (`apply_into_vault`) both tombstone AI
+/// provider API keys removed or cleared by the import while preserving kept
+/// providers' keys (R4, R5).
+#[gpui::test]
+async fn plain_and_v1_password_backup_imports_prune_and_preserve_ai_api_keys(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("backup-plain-and-v1-ai-prune");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    let mut local_book = shellune_core::AiProviderBook::new();
+    let kept_id = local_book
+        .create(
+            "Kept Provider",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://kept.example.com/v1",
+            "gpt-4o",
+            false,
+            true,
+        )
+        .expect("kept");
+    let cleared_id = local_book
+        .create(
+            "Cleared Provider",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "https://cleared.example.com/v1",
+            "gpt-4o-mini",
+            false,
+            true,
+        )
+        .expect("cleared");
+    let dropped_id = local_book
+        .create(
+            "Dropped Provider",
+            shellune_core::AiProtocol::Anthropic,
+            "https://api.anthropic.com",
+            "claude-sonnet-4-20250514",
+            false,
+            true,
+        )
+        .expect("dropped");
+    seed_ai_providers_and_vault(
+        &dir,
+        secrets.as_ref(),
+        &local_book,
+        &[
+            (kept_id, "sk-kept"),
+            (cleared_id, "sk-cleared"),
+            (dropped_id, "sk-dropped"),
+        ],
+    );
+
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+
+    // 1. Plain backup Merge clearing `has_api_key` on `cleared_id` only.
+    let mut merge_book = local_book.clone();
+    merge_book.remove(kept_id);
+    merge_book.remove(dropped_id);
+    merge_book
+        .set_has_api_key(cleared_id, false)
+        .expect("clear has_api_key");
+    let merge_plain = dir.path().join("merge-plain.json");
+    write_plain_ai_backup(&merge_plain, merge_book);
+
+    read_backup(&view, cx, &merge_plain);
+    assert_eq!(backup_stage(&view, cx), Some("import.preview"));
+    click(cx, "backup.import.apply");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.applied"));
+
+    let vault = open_vault(&dir, &secrets);
+    assert_eq!(
+        vault.ai_secret_state(cleared_id),
+        shellune_storage::AiSecretState::Tombstoned,
+        "plain Merge clearing has_api_key tombstones that provider's API key"
+    );
+    assert_eq!(
+        vault
+            .ai_secret(kept_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-kept"),
+        "untouched provider keeps its API key on plain Merge"
+    );
+    assert_eq!(
+        vault
+            .ai_secret(dropped_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-dropped"),
+        "untouched provider keeps its API key on plain Merge"
+    );
+
+    // 2. Plain backup Replace keeping only `kept_id` drops `dropped_id`.
+    let mut replace_book = local_book.clone();
+    replace_book.remove(cleared_id);
+    replace_book.remove(dropped_id);
+    let replace_plain = dir.path().join("replace-plain.json");
+    write_plain_ai_backup(&replace_plain, replace_book);
+
+    read_backup(&view, cx, &replace_plain);
+    assert_eq!(backup_stage(&view, cx), Some("import.preview"));
+    click(cx, "backup.mode.1");
+    click(cx, "backup.import.apply");
+    click(cx, "backup.import.apply");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.applied"));
+
+    let vault = open_vault(&dir, &secrets);
+    assert_eq!(
+        vault.ai_secret_state(dropped_id),
+        shellune_storage::AiSecretState::Tombstoned,
+        "plain Replace tombstones removed AI provider's API key"
+    );
+    assert_eq!(
+        vault
+            .ai_secret(kept_id)
+            .map(shellune_core::SecretString::expose),
+        Some("sk-kept"),
+        "kept provider retains its API key on plain Replace"
+    );
+
+    // 3. v1 backup with sealed host password (`apply_into_vault`) in Replace
+    //    mode drops `kept_id` and tombstones its AI API key while importing the
+    //    host password.
+    let v1_host = password_host("v1-host", "10.0.2.1");
+    let v1_host_id = v1_host.id();
+    let v1_backup = dir.path().join("v1-replace.json");
+    write_backup(
+        &v1_backup,
+        vec![v1_host],
+        Some("right horse"),
+        &[(v1_host_id, "v1-host-pw")],
+    );
+
+    read_backup(&view, cx, &v1_backup);
+    assert_eq!(backup_stage(&view, cx), Some("import.locked"));
+    type_into(cx, "backup.import.passphrase", "right horse");
+    click(cx, "backup.import.unlock");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.preview"));
+    click(cx, "backup.mode.1");
+    click(cx, "backup.import.apply");
+    click(cx, "backup.import.apply");
+    cx.run_until_parked();
+    assert_eq!(backup_stage(&view, cx), Some("import.applied"));
+
+    let vault = open_vault(&dir, &secrets);
+    assert_eq!(
+        vault
+            .host_secret(v1_host_id)
+            .map(shellune_core::SecretString::expose),
+        Some("v1-host-pw"),
+        "v1 backup host password landed in the vault"
+    );
+    assert_eq!(
+        vault.ai_secret_state(kept_id),
+        shellune_storage::AiSecretState::Tombstoned,
+        "v1 password backup Replace tombstones removed AI provider's API key"
+    );
+}
