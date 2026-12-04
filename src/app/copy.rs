@@ -7281,8 +7281,8 @@ notes_strings! {
     subtitle: "Markdown runbooks scoped globally or to saved hosts and groups",
         "支持全局或关联主机/分组的 Markdown 运维笔记";
     /// Plaintext warning in editor (R2)
-    plaintext_warning: "Plaintext notes — never store passwords, private keys, or API tokens here.",
-        "笔记以普通文本保存，请勿在此存放密码、私钥或 API 令牌。";
+    plaintext_warning: "Saved as plain text: keep passwords, keys and tokens out.",
+        "笔记以明文保存，请勿存放密码、私钥或令牌。";
     /// Search placeholder
     search_placeholder: "Search notes by title, tag, or body", "按标题、标签或正文搜索笔记";
     /// Empty list
@@ -7345,12 +7345,6 @@ notes_strings! {
     rebind_current_host: "Link to {name}", "关联到 {name}";
     /// Rebind to group
     rebind_group: "Link to group {path}", "关联到分组 {path}";
-    /// Code blocks section heading
-    code_blocks_heading: "Command blocks", "命令代码块";
-    /// Insert code block button (R3)
-    insert_code: "Insert", "插入到终端";
-    /// Confirm and run code block button (R3)
-    run_code: "Confirm & Run", "确认后运行";
     /// Attach note to AI button (R3)
     attach_to_ai: "Attach to AI", "附带到 AI";
     /// Read error banner title (R4)
@@ -7398,6 +7392,29 @@ notes_strings! {
     problem_unknown: "This note is no longer in the library.", "该笔记已不在列表中。";
     /// Save failed
     save_failed: "Could not save notes: {reason}", "保存笔记失败：{reason}";
+    /// Trigger of the tag filter while no tag is chosen
+    filter_tag: "Tag", "标签";
+    /// Tooltip of the button that clears a group, host or tag filter
+    filter_clear: "Clear filter", "清除筛选";
+    /// Line under the empty notes list
+    empty_body: "Write a runbook once and run its commands from any session.",
+        "把排障步骤写成笔记，之后可在任意会话中直接运行其中的命令。";
+    /// Line under an empty filtered list
+    empty_search_body: "Try another search, or clear the filters.", "换个关键字试试，或清除筛选条件。";
+    /// When a note was last changed, in its detail header
+    updated: "Updated {time}", "更新于 {time}";
+    /// A note without body text in the list
+    no_body: "No body yet", "暂无正文";
+    /// Tooltip of the detail's delete button
+    delete_hint: "Delete this note", "删除此笔记";
+    /// Inline question before an edited note is left
+    discard_prompt: "Discard your unsaved changes?", "放弃未保存的修改？";
+    /// Button that leaves the editor and drops its changes
+    discard_confirm: "Discard", "放弃";
+    /// Button that stays in the editor
+    keep_editing: "Keep editing", "继续编辑";
+    /// What the save shortcut beside the editor's buttons does
+    save_hint: "save", "保存";
 }
 
 /// The notes strings of one language.

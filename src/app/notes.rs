@@ -9,7 +9,7 @@
 //!   and never overwritten while `read_problem` is set;
 //! * writes can be held during backup import / WebDAV sync and rebased cleanly.
 
-use gpui::{Entity, ScrollHandle};
+use gpui::{App, Entity, FocusHandle, ScrollHandle};
 
 use shellune_core::{GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope};
 use shellune_storage::NoteStore;
@@ -274,6 +274,32 @@ pub enum NotesFilter {
     Dangling,
 }
 
+/// What an editor held when it opened: a draft that still matches it has nothing to
+/// lose (ADR-5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorSnapshot {
+    /// The title.
+    pub title: String,
+    /// The tags, as they would be saved.
+    pub tags: Vec<String>,
+    /// The scope.
+    pub scope: NoteScope,
+    /// The Markdown body.
+    pub body: String,
+}
+
+/// Where the note editor is being left for. While its draft holds unsaved changes the
+/// way out waits behind an inline question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaveEditor {
+    /// Back to the notes list and the note's detail.
+    ToList,
+    /// Close the notes dialog.
+    CloseTool,
+    /// Close the session's notes side panel.
+    CloseSidePanel,
+}
+
 /// Draft editor state for creating or editing a Runbook note.
 pub struct NoteEditor {
     /// Note being edited, or `None` when creating a new note.
@@ -288,6 +314,31 @@ pub struct NoteEditor {
     pub body: Entity<TextArea>,
     /// Inline validation or write error.
     pub problem: Option<String>,
+    /// What the draft held when the editor opened.
+    pub original: EditorSnapshot,
+    /// A save was refused because the title is blank; the title field says so.
+    pub title_missing: bool,
+    /// The way out that waits for "Discard" while the draft has unsaved changes.
+    pub confirm_leave: Option<LeaveEditor>,
+}
+
+impl NoteEditor {
+    /// What the draft holds now.
+    #[must_use]
+    pub fn snapshot(&self, cx: &App) -> EditorSnapshot {
+        EditorSnapshot {
+            title: self.title.read(cx).text().to_owned(),
+            tags: parse_tags_input(self.tags.read(cx).text()),
+            scope: self.scope.clone(),
+            body: self.body.read(cx).text().to_owned(),
+        }
+    }
+
+    /// Whether the draft differs from what the editor opened with.
+    #[must_use]
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.snapshot(cx) != self.original
+    }
 }
 
 /// Interactive UI state for both the Runbook notes modal tool and session side panel.
@@ -307,8 +358,8 @@ pub struct NotesPanelState {
     pub editor: Option<NoteEditor>,
     /// Note awaiting delete confirmation.
     pub pending_delete: Option<NoteId>,
-    /// Note whose rebind scope picker is currently expanded.
-    pub rebind_for: Option<NoteId>,
+    /// Holds the keyboard for the list's Up and Down when no field inside has it.
+    pub focus: Option<FocusHandle>,
     /// List scroll handle.
     pub list_scroll: ScrollHandle,
     /// Reader scroll handle.
@@ -322,10 +373,9 @@ impl NotesPanelState {
         Self::default()
     }
 
-    /// Cancels any in-progress edit, delete confirmation, or rebind menu.
+    /// Cancels any in-progress edit or delete confirmation.
     pub fn reset_transient(&mut self) {
         self.editor = None;
         self.pending_delete = None;
-        self.rebind_for = None;
     }
 }

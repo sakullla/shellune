@@ -16938,9 +16938,9 @@ impl ShelluneView {
         {
             return true;
         }
+        // An edited note asks before its draft is dropped (ADR-5).
         if self.tool == Some(shell::Tool::Notes) && self.notes_panel.editor.is_some() {
-            self.notes_panel.editor = None;
-            cx.notify();
+            self.notes_escape_editor(cx);
             return true;
         }
         if self.tool.is_some() {

@@ -7,16 +7,24 @@
 use std::collections::BTreeSet;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, px};
+use gpui::{
+    Context, Div, FontWeight, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, px,
+};
 
-use shellune_core::{GroupPath, HostId, Note, NoteCodeBlock, NoteId, NoteScope, SessionKind};
+use shellune_core::{
+    GroupPath, HostId, MdBlock, MdInline, Note, NoteId, NoteScope, SessionKind, parse_markdown,
+};
 
 use super::ShelluneView;
-use super::shell::{ModalBehaviour, ModalContent, Tool};
+use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
-use crate::app::notes::{NoteEditor, NotesFilter, format_tags_input, parse_tags_input};
+use crate::app::markdown::{MarkdownOptions, render_markdown};
+use crate::app::notes::{
+    EditorSnapshot, LeaveEditor, NoteEditor, NotesFilter, format_tags_input, now_unix,
+    parse_tags_input,
+};
 use crate::app::terminal::SnippetOffer;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
@@ -25,23 +33,46 @@ use crate::app::theme::{self, Tone, palette, radius, spacing};
 /// Maximum height of the Markdown body editor before scrolling, before zoom.
 const NOTE_BODY_MAX_HEIGHT: f32 = 200.0;
 
-/// Maximum height of the notes list in the modal dialog, before zoom.
-const NOTE_LIST_MAX_HEIGHT: f32 = 220.0;
+/// Maximum height of the notes list when it sits above the detail, before zoom.
+const NOTE_LIST_MAX_HEIGHT: f32 = 240.0;
 
-/// Maximum height of the note reader pane in the modal dialog, before zoom.
-const NOTE_DETAIL_MAX_HEIGHT: f32 = 280.0;
+/// Maximum height of the note reader pane when it sits under the list, before zoom.
+const NOTE_DETAIL_MAX_HEIGHT: f32 = 320.0;
 
-/// Maximum height of a rendered code block preview before scrolling, before zoom.
-const CODE_BLOCK_MAX_HEIGHT: f32 = 160.0;
+/// Width of the list column when the dialog shows the list beside the detail, before zoom.
+const NOTES_LIST_WIDTH: f32 = 300.0;
 
-/// Maximum height of scrollable host/group scope pickers before scrolling, before zoom.
-const NOTE_PICKER_MAX_HEIGHT: f32 = 112.0;
+/// The narrowest the detail column may be beside the list, before zoom. A dialog
+/// narrower than both stacks them instead.
+const NOTES_DETAIL_MIN_WIDTH: f32 = 320.0;
+
+/// Height of the list and detail columns side by side, before zoom.
+const NOTES_SPLIT_HEIGHT: f32 = 440.0;
+
+/// What the notes dialog draws above and around the side-by-side columns - its
+/// header, search and filters, margins - before zoom: a short window shortens the
+/// columns by what it lacks.
+const NOTES_SPLIT_CHROME: f32 = 320.0;
+
+/// The shortest the side-by-side columns get, before zoom; below it the dialog's
+/// body scrolls instead.
+const NOTES_SPLIT_MIN_HEIGHT: f32 = 240.0;
+
+/// The narrowest a note's title column gets before its actions wrap under it,
+/// before zoom.
+const NOTE_HEADING_MIN_WIDTH: f32 = 160.0;
+
+/// How many tags a list row shows before it says how many more there are.
+const ROW_TAGS: usize = 3;
+
+/// The longest excerpt of a note's body a list row keeps, in characters.
+const EXCERPT_CHARS: usize = 140;
 
 /// Width of the docked session side panel for notes / AI, before zoom.
 pub(super) const SIDE_PANEL_WIDTH: f32 = 360.0;
 
 /// Modal width for the standalone Runbook notes manager, before zoom.
-const NOTES_MODAL_WIDTH: f32 = 640.0;
+const NOTES_MODAL_WIDTH: f32 = 900.0;
 
 /// Modal width for the standalone AI assistant dialog, before zoom.
 pub(super) const AI_MODAL_WIDTH: f32 = 580.0;
@@ -124,8 +155,8 @@ impl ShelluneView {
             return;
         }
         if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
-            self.session_side_panel = None;
-            self.notes_panel.reset_transient();
+            self.notes_close_side_panel(cx);
+            return;
         } else {
             if let Some(session_id) = self.active
                 && self.files.is_open(session_id)
@@ -333,6 +364,9 @@ impl ShelluneView {
             field.set_clearable(true, cx);
             field
         });
+        if self.notes_panel.focus.is_none() {
+            self.notes_panel.focus = Some(cx.focus_handle());
+        }
         cx.observe(&field, |this, field, cx| {
             let next = field.read(cx).text().to_owned();
             if this.notes_panel.query != next {
@@ -397,8 +431,26 @@ impl ShelluneView {
             area.set_placeholder(strings.field_body_placeholder, cx);
             area
         });
+        // A title typed after a refused save takes the refusal back.
+        cx.observe(&title_field, |this, field, cx| {
+            let filled = !field.read(cx).text().trim().is_empty();
+            let Some(editor) = this.notes_panel.editor.as_mut() else {
+                return;
+            };
+            if editor.title == field && editor.title_missing && filled {
+                editor.title_missing = false;
+                field.update(cx, |field, cx| field.set_invalid(false, cx));
+                cx.notify();
+            }
+        })
+        .detach();
+        let original = EditorSnapshot {
+            title: title.to_owned(),
+            tags: parse_tags_input(tags),
+            scope: scope.clone(),
+            body: body.to_owned(),
+        };
         self.notes_panel.pending_delete = None;
-        self.notes_panel.rebind_for = None;
         self.notes_panel.editor = Some(NoteEditor {
             id,
             title: title_field,
@@ -406,8 +458,70 @@ impl ShelluneView {
             scope,
             body: body_area,
             problem: None,
+            original,
+            title_missing: false,
+            confirm_leave: None,
         });
         cx.notify();
+    }
+
+    /// Leaves the note editor for `to`. A draft with unsaved changes asks first:
+    /// the way out waits behind "Discard" in an inline question (ADR-5).
+    pub(super) fn notes_leave_editor(&mut self, to: LeaveEditor, cx: &mut Context<Self>) {
+        let Some(editor) = self.notes_panel.editor.as_mut() else {
+            self.notes_leave_editor_now(to, cx);
+            return;
+        };
+        if editor.is_dirty(cx) {
+            editor.confirm_leave = Some(to);
+            cx.notify();
+            return;
+        }
+        self.notes_leave_editor_now(to, cx);
+    }
+
+    /// Escape on the note editor: a pending question is answered "Keep editing";
+    /// otherwise the editor is left for the list, asking first when it has changes.
+    pub(super) fn notes_escape_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.notes_panel.editor.as_mut()
+            && editor.confirm_leave.take().is_some()
+        {
+            cx.notify();
+            return;
+        }
+        self.notes_leave_editor(LeaveEditor::ToList, cx);
+    }
+
+    /// Leaves the editor for `to` without asking, dropping the draft.
+    fn notes_leave_editor_now(&mut self, to: LeaveEditor, cx: &mut Context<Self>) {
+        self.notes_panel.editor = None;
+        if self.picker_is_open(PickerKind::NotesEditorScope) {
+            self.open_picker = None;
+        }
+        match to {
+            LeaveEditor::ToList => {}
+            LeaveEditor::CloseTool => {
+                if self.tool == Some(Tool::Notes) {
+                    self.tool = None;
+                    self.remember_tool_focus_pending = false;
+                    self.restore_focus_pending = true;
+                }
+                self.notes_panel.reset_transient();
+            }
+            LeaveEditor::CloseSidePanel => {
+                if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
+                    self.session_side_panel = None;
+                }
+                self.notes_panel.reset_transient();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Closes the session's notes side panel, asking first when an edited draft
+    /// would be lost.
+    fn notes_close_side_panel(&mut self, cx: &mut Context<Self>) {
+        self.notes_leave_editor(LeaveEditor::CloseSidePanel, cx);
     }
 
     fn open_edit_note(&mut self, id: NoteId, cx: &mut Context<Self>) {
@@ -426,9 +540,19 @@ impl ShelluneView {
     }
 
     fn save_note_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.notes_panel.editor.as_ref() else {
+        let Some(editor) = self.notes_panel.editor.as_mut() else {
             return;
         };
+        // A blank title is said at the title field, before anything is written.
+        if editor.title.read(cx).text().trim().is_empty() {
+            editor.title_missing = true;
+            editor.confirm_leave = None;
+            editor
+                .title
+                .update(cx, |field, cx| field.set_invalid(true, cx));
+            cx.notify();
+            return;
+        }
         let id = editor.id;
         let title = editor.title.read(cx).text().to_owned();
         let tags = parse_tags_input(editor.tags.read(cx).text());
@@ -496,7 +620,6 @@ impl ShelluneView {
         match self.notes.rebind_scope(id, scope) {
             Ok(()) => {
                 self.note_data_changed(cx);
-                self.notes_panel.rebind_for = None;
                 self.toast(
                     Tone::Positive,
                     copy::notes_for(locale).toast_rebound,
@@ -612,6 +735,9 @@ impl ShelluneView {
     }
 
     /// Renders the standalone Runbook notes modal tool (`Tool::Notes`).
+    ///
+    /// A dialog wide enough shows the list and the open note side by side; a narrow
+    /// one (a small window, large text) stacks them (ADR-5).
     pub(super) fn notes_tool(
         &self,
         window: &Window,
@@ -620,16 +746,24 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
+        // Closing with an edited draft asks first, whichever way the dialog is closed.
+        let guarded = move |this: &mut Self, cx: &mut Context<Self>| {
+            if this.notes_panel.editor.is_some() {
+                this.notes_leave_editor(LeaveEditor::CloseTool, cx);
+            } else {
+                close(this, cx);
+            }
+        };
         let (header, subtitle) = self.modal_header(
             Some(Icon::File),
             strings.title.to_owned(),
             Some(strings.subtitle.to_owned()),
             "notes.close",
             cx,
-            close,
+            guarded,
         );
-        let content = self.notes_body(false, cx);
-        let dismiss = cx.listener(move |this, _event, _window, cx| close(this, cx));
+        let content = self.notes_body(false, self.notes_split_height(window), cx);
+        let dismiss = cx.listener(move |this, _event, _window, cx| guarded(this, cx));
         self.modal_with(
             window,
             "tool.notes",
@@ -651,6 +785,26 @@ impl ShelluneView {
                 ..ModalBehaviour::default()
             },
         )
+    }
+
+    /// The height of the list and detail columns when the notes dialog has room for
+    /// both side by side, or `None` when they stack.
+    fn notes_split_height(&self, window: &Window) -> Option<Pixels> {
+        let metrics = self.metrics();
+        let viewport = window.viewport_size();
+        // The dialog's width as `modal_with` sizes it, less the body's padding.
+        let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
+        let dialog = metrics
+            .scale(NOTES_MODAL_WIDTH)
+            .min(viewport.width - margin * 2.0);
+        let inner = dialog - metrics.scale(spacing::LOOSE) * 2.0;
+        let needed = metrics.scale(NOTES_LIST_WIDTH + NOTES_DETAIL_MIN_WIDTH + spacing::SNUG);
+        (inner >= needed).then(|| {
+            metrics.scale(NOTES_SPLIT_HEIGHT).min(
+                (viewport.height - metrics.scale(NOTES_SPLIT_CHROME))
+                    .max(metrics.scale(NOTES_SPLIT_MIN_HEIGHT)),
+            )
+        })
     }
 
     /// Renders the Runbook notes session right-side docked panel (`SessionSidePanel::Notes`).
@@ -700,9 +854,7 @@ impl ShelluneView {
                     .id("notes.side.close")
                     .debug_selector(|| "notes.side.close".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.session_side_panel = None;
-                        this.notes_panel.reset_transient();
-                        cx.notify();
+                        this.notes_close_side_panel(cx);
                     })),
             );
 
@@ -722,11 +874,18 @@ impl ShelluneView {
                     .min_h_0()
                     .overflow_hidden()
                     .p(metrics.scale(spacing::SNUG))
-                    .child(self.notes_body(true, cx)),
+                    .child(self.notes_body(true, None, cx)),
             )
     }
 
-    fn notes_body(&self, in_side_panel: bool, cx: &mut Context<Self>) -> Div {
+    /// The notes page: banners, the search and the filters, then the list and the
+    /// open note - beside each other at `split` height, or stacked - or the editor.
+    fn notes_body(
+        &self,
+        in_side_panel: bool,
+        split: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
 
@@ -788,6 +947,15 @@ impl ShelluneView {
             return root.child(self.notes_editor_view(editor, cx));
         }
 
+        // Up and Down walk the list whether the search or the list has the keyboard.
+        if let Some(focus) = self.notes_panel.focus.as_ref() {
+            root = root.track_focus(focus).on_key_down(cx.listener(
+                |this, event: &KeyDownEvent, _window, cx| {
+                    this.notes_list_key(event, cx);
+                },
+            ));
+        }
+
         // Toolbar: Search + New note button.
         let mut toolbar = div()
             .flex()
@@ -813,210 +981,391 @@ impl ShelluneView {
             .id("notes.new")
             .debug_selector(|| "notes.new".to_owned())
             .on_click(cx.listener(|this, _event, _window, cx| {
-                if !this.notes.can_write() {
-                    return;
-                }
-                let scope = this.default_scope_for_active_session();
-                this.start_note_editor(None, scope, "", "", "", cx);
+                this.notes_start_new(cx);
             })),
         );
-        root = root.child(toolbar);
+        root = root.child(toolbar).child(self.notes_filter_bar(cx));
 
-        // Scope filter pills.
+        let visible = self.filtered_notes();
+        if visible.is_empty() {
+            return root.child(self.notes_empty_state(cx));
+        }
+        let fit = match (split, in_side_panel) {
+            (Some(_), _) => NotesFit::Columns,
+            (None, true) => NotesFit::SidePanel,
+            (None, false) => NotesFit::Stacked,
+        };
+        let list = self.notes_list(&visible, fit, cx);
+        // Resolved strictly against the visible notes.
+        let detail = self
+            .active_note_in(&visible)
+            .map(|note| self.note_detail_view(note, fit, cx));
+        match split {
+            Some(height) => root.child(
+                div()
+                    .debug_selector(|| "notes.split".to_owned())
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .min_w_0()
+                    .h(height)
+                    .gap(metrics.scale(spacing::SNUG))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(metrics.scale(NOTES_LIST_WIDTH))
+                            .h_full()
+                            .min_h_0()
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .min_h_0()
+                            .children(detail),
+                    ),
+            ),
+            None => root.child(list).children(detail),
+        }
+    }
+
+    /// Opens a blank editor scoped to the active session's host.
+    fn notes_start_new(&mut self, cx: &mut Context<Self>) {
+        if !self.notes.can_write() {
+            return;
+        }
+        let scope = self.default_scope_for_active_session();
+        self.start_note_editor(None, scope, "", "", "", cx);
+    }
+
+    /// Up and Down move the selection through the visible notes and bring the
+    /// selected row into view.
+    fn notes_list_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.number_of_modifiers() != 0 {
+            return;
+        }
+        let down = match event.keystroke.key.as_str() {
+            "down" => true,
+            "up" => false,
+            _ => return,
+        };
+        let ids: Vec<NoteId> = self.filtered_notes().iter().map(|note| note.id()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .notes_panel
+            .selected
+            .and_then(|id| ids.iter().position(|visible| *visible == id));
+        let next = match current {
+            None => 0,
+            Some(at) if down => (at + 1).min(ids.len() - 1),
+            Some(at) => at.saturating_sub(1),
+        };
+        self.notes_panel.selected = Some(ids[next]);
+        self.notes_panel.pending_delete = None;
+        self.notes_panel.list_scroll.scroll_to_item(next);
+        self.notes_panel
+            .detail_scroll
+            .set_offset(gpui::Point::default());
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Clears the search, the tag and the scope, so every note is listed again.
+    fn notes_clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.notes_panel.scope_filter = NotesFilter::All;
+        self.notes_panel.tag_filter = None;
+        self.notes_panel.query.clear();
+        if let Some(field) = self.notes_panel.search.clone() {
+            field.update(cx, |field, cx| {
+                if !field.text().is_empty() {
+                    field.set_text(String::new(), cx);
+                }
+            });
+        }
+        self.ensure_selected_note();
+        cx.notify();
+    }
+
+    /// Sets the scope filter and keeps a visible note selected.
+    fn notes_set_filter(&mut self, filter: NotesFilter, cx: &mut Context<Self>) {
+        self.notes_panel.scope_filter = filter;
+        self.ensure_selected_note();
+        cx.notify();
+    }
+
+    /// One scope segment of the filter bar.
+    fn notes_segment(
+        &self,
+        label: &'static str,
+        selector: &'static str,
+        filter: NotesFilter,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.notes_panel.scope_filter == filter;
+        components::segment(label, selected, self.metrics())
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.notes_set_filter(filter.clone(), cx);
+            }))
+    }
+
+    /// A small button that clears one filter.
+    fn notes_clear_filter_button(
+        &self,
+        selector: &'static str,
+        clear: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        components::icon_only_button(Icon::Close, metrics)
+            .flex_none()
+            .size(metrics.compact_control_height())
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .tooltip(components::tooltip(
+                copy::notes_for(self.workspace.locale()).filter_clear,
+            ))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                clear(this, cx);
+                this.ensure_selected_note();
+                cx.notify();
+            }))
+    }
+
+    /// The filters: the scope as one row of segments, then the group and the tag as
+    /// drop-downs that keep one control however many groups and tags there are.
+    fn notes_filter_bar(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let filter = self.notes_panel.scope_filter.clone();
+
+        let mut segments = components::segmented(metrics);
+        if self.active.is_some() {
+            segments = segments.child(self.notes_segment(
+                strings.scope_session,
+                "notes.filter.session",
+                NotesFilter::Session,
+                cx,
+            ));
+        }
+        segments = segments
+            .child(self.notes_segment(strings.scope_all, "notes.filter.all", NotesFilter::All, cx))
+            .child(self.notes_segment(
+                strings.scope_global,
+                "notes.filter.global",
+                NotesFilter::Global,
+                cx,
+            ));
         let has_dangling = self.notes.notes().iter().any(|n| self.note_is_dangling(n));
-        let mut filters = div()
+        if has_dangling || filter == NotesFilter::Dangling {
+            segments = segments.child(self.notes_segment(
+                strings.scope_dangling,
+                "notes.filter.dangling",
+                NotesFilter::Dangling,
+                cx,
+            ));
+        }
+
+        let mut bar = div()
             .flex()
             .flex_none()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.scale(spacing::TIGHT))
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "notes.filters".to_owned())
+            .child(segments);
 
-        if self.active.is_some() {
-            let active = self.notes_panel.scope_filter == NotesFilter::Session;
-            filters = filters.child(
-                components::compact_button(
-                    strings.scope_session,
-                    if active {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("notes.filter.session")
-                .debug_selector(|| "notes.filter.session".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.notes_panel.scope_filter = NotesFilter::Session;
-                    this.ensure_selected_note();
-                    cx.notify();
-                })),
+        // A host filter has no control of its own (it is opened from a host); it is
+        // shown, and can be cleared, here.
+        if let NotesFilter::Host(host_id) = &filter {
+            let name = self.book.connection(*host_id).map_or_else(
+                || strings.dangling_host.to_owned(),
+                |record| format!("{}: {}", strings.scope_host, record.name()),
+            );
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(components::chip_within(name, Tone::Info, metrics))
+                    .child(self.notes_clear_filter_button(
+                        "notes.filter.host.clear",
+                        |this, _cx| this.notes_panel.scope_filter = NotesFilter::All,
+                        cx,
+                    )),
             );
         }
-        let all_active = self.notes_panel.scope_filter == NotesFilter::All;
-        filters = filters.child(
-            components::compact_button(
-                strings.scope_all,
-                if all_active {
-                    Variant::Primary
-                } else {
-                    Variant::Ghost
-                },
-                metrics,
-            )
-            .id("notes.filter.all")
-            .debug_selector(|| "notes.filter.all".to_owned())
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.notes_panel.scope_filter = NotesFilter::All;
-                this.ensure_selected_note();
-                cx.notify();
-            })),
-        );
-        let global_active = self.notes_panel.scope_filter == NotesFilter::Global;
-        filters = filters.child(
-            components::compact_button(
-                strings.scope_global,
-                if global_active {
-                    Variant::Primary
-                } else {
-                    Variant::Ghost
-                },
-                metrics,
-            )
-            .id("notes.filter.global")
-            .debug_selector(|| "notes.filter.global".to_owned())
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.notes_panel.scope_filter = NotesFilter::Global;
-                this.ensure_selected_note();
-                cx.notify();
-            })),
-        );
-        if has_dangling {
-            let dangling_active = self.notes_panel.scope_filter == NotesFilter::Dangling;
-            filters = filters.child(
-                components::compact_button(
-                    strings.scope_dangling,
-                    if dangling_active {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("notes.filter.dangling")
-                .debug_selector(|| "notes.filter.dangling".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.notes_panel.scope_filter = NotesFilter::Dangling;
-                    this.ensure_selected_note();
-                    cx.notify();
-                })),
-            );
-        }
-        // Offer group scope filters for all existing explicit and host-derived groups.
-        for (g_idx, group) in self.all_group_paths().into_iter().enumerate() {
-            let group_path = group;
-            let active = self.notes_panel.scope_filter == NotesFilter::Group(group_path.clone());
-            filters = filters.child(
-                components::compact_button(
-                    group_path.to_canonical(),
-                    if active {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id(("notes.filter.group", g_idx))
-                .debug_selector(move || format!("notes.filter.group.{g_idx}"))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.notes_panel.scope_filter = NotesFilter::Group(group_path.clone());
-                    this.ensure_selected_note();
-                    cx.notify();
-                })),
-            );
-        }
-        root = root.child(
-            div()
-                .id("notes.filter.scroll")
-                .w_full()
-                .min_w_0()
-                .max_h(metrics.scale(NOTE_PICKER_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .child(filters),
-        );
 
-        // Tag filter row (when tags exist).
+        let groups = self.all_group_paths();
+        let active_group = match &filter {
+            NotesFilter::Group(path) => Some(path.clone()),
+            _ => None,
+        };
+        if !groups.is_empty() || active_group.is_some() {
+            let label = active_group
+                .as_ref()
+                .map_or_else(|| strings.scope_group.to_owned(), GroupPath::to_canonical);
+            let items = groups
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    PickerItem::new(format!("notes.filter.group.{index}"), path.to_canonical())
+                        .icon(Icon::Folder)
+                        .chosen(active_group.as_ref() == Some(path))
+                })
+                .collect();
+            let picks = groups.clone();
+            let control = self.select_control(
+                PickerKind::NotesGroupFilter,
+                "notes.filter.group.trigger",
+                label,
+                None,
+                true,
+                items,
+                move |this, index, _window, cx| {
+                    if let Some(path) = picks.get(index).cloned() {
+                        this.notes_set_filter(NotesFilter::Group(path), cx);
+                    }
+                },
+                cx,
+            );
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(control)
+                    .when(active_group.is_some(), |slot| {
+                        slot.child(self.notes_clear_filter_button(
+                            "notes.filter.group.clear",
+                            |this, _cx| this.notes_panel.scope_filter = NotesFilter::All,
+                            cx,
+                        ))
+                    }),
+            );
+        }
+
         let tags = self.all_note_tags();
-        if !tags.is_empty() {
-            let mut tag_row = div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE));
-            let all_tags = self.notes_panel.tag_filter.is_none();
-            tag_row = tag_row.child(
-                components::compact_button(
-                    strings.all_tags,
-                    if all_tags {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("notes.tag.all")
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.notes_panel.tag_filter = None;
-                    this.ensure_selected_note();
-                    cx.notify();
-                })),
-            );
-            for (idx, tag) in tags.into_iter().enumerate() {
-                let is_active = self
-                    .notes_panel
-                    .tag_filter
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case(&tag));
-                let tag_clone = tag.clone();
-                tag_row = tag_row.child(
-                    components::compact_button(
-                        format!("#{tag}"),
-                        if is_active {
-                            Variant::Secondary
-                        } else {
-                            Variant::Ghost
-                        },
-                        metrics,
+        let active_tag = self.notes_panel.tag_filter.clone();
+        if !tags.is_empty() || active_tag.is_some() {
+            let label = active_tag
+                .as_ref()
+                .map_or_else(|| strings.filter_tag.to_owned(), |tag| format!("#{tag}"));
+            let items = tags
+                .iter()
+                .enumerate()
+                .map(|(index, tag)| {
+                    PickerItem::new(format!("notes.tag.{index}"), format!("#{tag}")).chosen(
+                        active_tag
+                            .as_deref()
+                            .is_some_and(|active| active.eq_ignore_ascii_case(tag)),
                     )
-                    .id(("notes.tag", idx))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.notes_panel.tag_filter = Some(tag_clone.clone());
+                })
+                .collect();
+            let picks = tags.clone();
+            let control = self.select_control(
+                PickerKind::NotesTagFilter,
+                "notes.filter.tag.trigger",
+                label,
+                None,
+                true,
+                items,
+                move |this, index, _window, cx| {
+                    if let Some(tag) = picks.get(index).cloned() {
+                        this.notes_panel.tag_filter = Some(tag);
                         this.ensure_selected_note();
                         cx.notify();
-                    })),
-                );
-            }
-            root = root.child(tag_row);
-        }
-
-        // Filtered notes list.
-        let visible = self.filtered_notes();
-        if visible.is_empty() {
-            let msg = if self.notes.notes().is_empty() {
-                strings.empty
-            } else {
-                strings.empty_search
-            };
-            return root.child(
+                    }
+                },
+                cx,
+            );
+            bar = bar.child(
                 div()
-                    .py(metrics.scale(spacing::LOOSE))
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "notes.empty".to_owned())
-                    .child(msg),
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(control)
+                    .when(active_tag.is_some(), |slot| {
+                        slot.child(self.notes_clear_filter_button(
+                            "notes.filter.tag.clear",
+                            |this, _cx| this.notes_panel.tag_filter = None,
+                            cx,
+                        ))
+                    }),
             );
         }
+        bar
+    }
 
+    /// What an empty list says: how to start when there are no notes, how to get
+    /// the notes back when the filters hide them all.
+    fn notes_empty_state(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let state = if self.notes.notes().is_empty() {
+            let action = self.notes.can_write().then(|| {
+                components::button(strings.new_note, Variant::Primary, metrics)
+                    .id("notes.empty.new")
+                    .debug_selector(|| "notes.empty.new".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_start_new(cx);
+                    }))
+                    .into_any_element()
+            });
+            components::empty_state(
+                Icon::File,
+                strings.empty,
+                Some(SharedString::from(strings.empty_body)),
+                action,
+                metrics,
+            )
+        } else {
+            let action = components::button(strings.filter_clear, Variant::Secondary, metrics)
+                .id("notes.empty.clear")
+                .debug_selector(|| "notes.empty.clear".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.notes_clear_filters(cx);
+                }))
+                .into_any_element();
+            components::empty_state(
+                Icon::Search,
+                strings.empty_search,
+                Some(SharedString::from(strings.empty_search_body)),
+                Some(action),
+                metrics,
+            )
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "notes.empty".to_owned())
+            .child(state)
+    }
+
+    /// The visible notes as rows.
+    fn notes_list(
+        &self,
+        visible: &[&Note],
+        fit: NotesFit,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let now = now_unix();
         let mut list = div()
             .id("notes.list")
             .debug_selector(|| "notes.list".to_owned())
@@ -1025,65 +1374,119 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .max_h(metrics.scale(NOTE_LIST_MAX_HEIGHT))
+            .when(fit == NotesFit::Columns, |list| list.h_full().min_h_0())
+            .when(fit != NotesFit::Columns, |list| {
+                list.flex_none().max_h(metrics.scale(NOTE_LIST_MAX_HEIGHT))
+            })
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.list_scroll);
-
         for (idx, note) in visible.iter().enumerate() {
-            let id = note.id();
-            let selected = self.notes_panel.selected == Some(id);
-            let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
-            list = list.child(
+            list = list.child(self.note_row(idx, note, now, cx));
+        }
+        list
+    }
+
+    /// One row of the list: the title and when it changed, an excerpt of the body,
+    /// then the scope and the first tags.
+    fn note_row(&self, idx: usize, note: &Note, now: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::notes_for(locale);
+        let id = note.id();
+        let selected = self.notes_panel.selected == Some(id);
+        let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
+        let excerpt = note_excerpt(note.body()).unwrap_or_else(|| strings.no_body.to_owned());
+        let updated = copy::relative_time(note.updated_unix(), now, locale);
+
+        let mut marks = div()
+            .flex()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(components::chip_within(scope_label, scope_tone, metrics));
+        for tag in note.tags().iter().take(ROW_TAGS) {
+            marks = marks.child(components::tag(format!("#{tag}"), metrics).flex_none());
+        }
+        let more = note.tags().len().saturating_sub(ROW_TAGS);
+        if more > 0 {
+            marks = marks.child(
+                components::tag(format!("+{more}"), metrics)
+                    .flex_none()
+                    .debug_selector(move || format!("notes.row.{idx}.more_tags")),
+            );
+        }
+
+        div()
+            .id(("notes.row", idx))
+            .debug_selector(move || format!("notes.row.{idx}"))
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(metrics.scale(spacing::HALF))
+            .w_full()
+            .min_w_0()
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::NARROW))
+            .rounded(px(radius::MEDIUM))
+            .cursor_pointer()
+            .bg(theme::swatch(if selected {
+                palette::ACCENT_TINT
+            } else {
+                palette::RAISED
+            }))
+            .border_1()
+            .border_color(theme::swatch(if selected {
+                palette::ACCENT
+            } else {
+                palette::BORDER
+            }))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.notes_panel.selected = Some(id);
+                this.notes_panel.pending_delete = None;
+                if let Some(focus) = this.notes_panel.focus.clone() {
+                    window.focus(&focus);
+                }
+                cx.notify();
+            }))
+            .child(
                 div()
-                    .id(("notes.row", idx))
-                    .debug_selector(move || format!("notes.row.{idx}"))
                     .flex()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::NARROW))
-                    .rounded(px(radius::MEDIUM))
-                    .cursor_pointer()
-                    .bg(theme::swatch(if selected {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::RAISED
-                    }))
-                    .border_1()
-                    .border_color(theme::swatch(if selected {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.notes_panel.selected = Some(id);
-                        this.notes_panel.pending_delete = None;
-                        this.notes_panel.rebind_for = None;
-                        cx.notify();
-                    }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(metrics.label_size())
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(SharedString::from(note.title().to_owned())),
                     )
-                    .child(components::chip(scope_label, scope_tone, metrics)),
-            );
-        }
-        root = root.child(list);
-
-        // Selected note detail / reader pane (resolved strictly against visible notes).
-        if let Some(note) = self.active_note_in(&visible) {
-            root = root.child(self.note_detail_view(note, in_side_panel, cx));
-        }
-
-        root
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(move || format!("notes.row.{idx}.updated"))
+                            .child(SharedString::from(updated)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .debug_selector(move || format!("notes.row.{idx}.excerpt"))
+                    .child(SharedString::from(excerpt)),
+            )
+            .child(marks)
     }
 
     /// The note the detail pane draws: the selected one when the list shows it,
@@ -1098,17 +1501,23 @@ impl ShelluneView {
     fn note_detail_view(
         &self,
         note: &Note,
-        in_side_panel: bool,
+        fit: NotesFit,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
-        let strings = copy::notes_for(self.workspace.locale());
+        let locale = self.workspace.locale();
+        let strings = copy::notes_for(locale);
         let id = note.id();
         let dangling = self.note_is_dangling(note);
         let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
-        let code_blocks = note.code_blocks();
         let note_title = note.title().to_owned();
-        let note_body = note.body().to_owned();
+        let updated = copy::fill(
+            strings.updated,
+            &[(
+                "time",
+                copy::relative_time(note.updated_unix(), now_unix(), locale).as_str(),
+            )],
+        );
 
         let mut detail = div()
             .id("notes.detail")
@@ -1123,34 +1532,57 @@ impl ShelluneView {
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
             .bg(theme::swatch(palette::CANVAS))
-            .when(in_side_panel, |d| d.flex_1().min_h_0().overflow_y_scroll())
-            .when(!in_side_panel, |d| {
-                d.max_h(metrics.scale(NOTE_DETAIL_MAX_HEIGHT))
-                    .overflow_y_scroll()
+            .map(|detail| match fit {
+                NotesFit::Columns => detail.h_full().min_h_0(),
+                NotesFit::SidePanel => detail.flex_1().min_h_0(),
+                NotesFit::Stacked => detail.max_h(metrics.scale(NOTE_DETAIL_MAX_HEIGHT)),
             })
+            .overflow_y_scroll()
             .track_scroll(&self.notes_panel.detail_scroll);
 
-        // Title + action buttons.
-        let mut header_row = div()
+        // The title, where it belongs and when it changed; the main actions beside it
+        // and Delete, quieter, at the end.
+        let heading = div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .w_full()
-            .min_w_0()
+            .flex_col()
+            .flex_1()
+            .min_w(metrics.scale(NOTE_HEADING_MIN_WIDTH))
+            .gap(metrics.scale(spacing::HALF))
             .child(
                 div()
-                    .flex_1()
+                    .w_full()
                     .min_w_0()
-                    .text_size(metrics.label_size())
+                    .whitespace_normal()
+                    .text_size(metrics.emphasis_size())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "notes.detail.title".to_owned())
                     .child(SharedString::from(note_title.clone())),
             )
-            .child(components::chip(scope_label, scope_tone, metrics));
-
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .min_w_0()
+                    .child(components::chip_within(scope_label, scope_tone, metrics))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(|| "notes.detail.updated".to_owned())
+                            .child(SharedString::from(updated)),
+                    ),
+            );
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE));
         if self.ai_enabled {
-            header_row = header_row.child(
+            actions = actions.child(
                 components::compact_button(strings.attach_to_ai, Variant::Secondary, metrics)
                     .id("notes.detail.attach_ai")
                     .debug_selector(|| "notes.detail.attach_ai".to_owned())
@@ -1159,10 +1591,9 @@ impl ShelluneView {
                     })),
             );
         }
-
-        header_row = header_row
+        actions = actions
             .child(
-                components::compact_button(strings.edit, Variant::Ghost, metrics)
+                components::compact_button(strings.edit, Variant::Primary, metrics)
                     .id("notes.detail.edit")
                     .debug_selector(|| "notes.detail.edit".to_owned())
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1170,15 +1601,27 @@ impl ShelluneView {
                     })),
             )
             .child(
-                components::compact_button(strings.delete, Variant::Danger, metrics)
+                components::danger_icon_button(Icon::Trash, metrics)
                     .id("notes.detail.delete")
                     .debug_selector(|| "notes.detail.delete".to_owned())
+                    .tooltip(components::tooltip(strings.delete_hint))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.notes_panel.pending_delete = Some(id);
                         cx.notify();
                     })),
             );
-        detail = detail.child(header_row);
+        detail = detail.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap(metrics.scale(spacing::TIGHT))
+                .w_full()
+                .min_w_0()
+                .debug_selector(|| "notes.detail.header".to_owned())
+                .child(heading)
+                .child(actions),
+        );
 
         // Delete confirmation bar.
         if self.notes_panel.pending_delete == Some(id) {
@@ -1215,6 +1658,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(strings.cancel, Variant::Ghost, metrics)
                             .id("notes.delete.cancel")
+                            .debug_selector(|| "notes.delete.cancel".to_owned())
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.notes_panel.pending_delete = None;
                                 cx.notify();
@@ -1223,73 +1667,22 @@ impl ShelluneView {
             );
         }
 
-        // Dangling scope notice + one-click Rebind controls (R2).
+        // Dangling scope notice with a searchable rebind drop-down (R2).
         if dangling {
-            let mut rebind_box = components::banner(Tone::Warning, metrics)
-                .debug_selector(|| "notes.dangling_notice".to_owned())
-                .flex_col()
-                .items_start()
-                .gap(metrics.scale(spacing::TIGHT))
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .whitespace_normal()
-                        .child(strings.dangling_notice),
-                );
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .child(
-                    components::compact_button(strings.rebind_global, Variant::Secondary, metrics)
-                        .id("notes.rebind.global")
-                        .debug_selector(|| "notes.rebind.global".to_owned())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.rebind_note_scope(id, NoteScope::Global, cx);
-                        })),
-                );
-            // Offer quick rebind to all saved SSH/desktop/serial records and all groups.
-            for (h_idx, record) in self.book.records().into_iter().enumerate() {
-                let host_id = record.id();
-                let label = copy::fill(strings.rebind_current_host, &[("name", record.name())]);
-                actions = actions.child(
-                    components::compact_button(label, Variant::Ghost, metrics)
-                        .id(("notes.rebind.host", h_idx))
-                        .debug_selector(move || format!("notes.rebind.host.{h_idx}"))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.rebind_note_scope(id, NoteScope::Host { host_id }, cx);
-                        })),
-                );
-            }
-            for (g_idx, group_path) in self.all_group_paths().into_iter().enumerate() {
-                let canonical = group_path.to_canonical();
-                let label = copy::fill(strings.rebind_group, &[("path", canonical.as_str())]);
-                actions = actions.child(
-                    components::compact_button(label, Variant::Ghost, metrics)
-                        .id(("notes.rebind.group", g_idx))
-                        .debug_selector(move || format!("notes.rebind.group.{g_idx}"))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.rebind_note_scope(
-                                id,
-                                NoteScope::Group {
-                                    group_path: group_path.clone(),
-                                },
-                                cx,
-                            );
-                        })),
-                );
-            }
-            rebind_box = rebind_box.child(
-                div()
-                    .id("notes.rebind.scroll")
-                    .w_full()
-                    .min_w_0()
-                    .max_h(metrics.scale(NOTE_PICKER_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .child(actions),
+            detail = detail.child(
+                components::banner(Tone::Warning, metrics)
+                    .debug_selector(|| "notes.dangling_notice".to_owned())
+                    .flex_col()
+                    .items_start()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .whitespace_normal()
+                            .child(strings.dangling_notice),
+                    )
+                    .child(self.notes_rebind_control(id, cx)),
             );
-            detail = detail.child(rebind_box);
         }
 
         // Tags row.
@@ -1304,212 +1697,209 @@ impl ShelluneView {
             detail = detail.child(tag_pills);
         }
 
-        // Markdown body text.
-        if !note_body.trim().is_empty() {
+        // The body as Markdown: each fenced block once, where it was written, with
+        // Copy, Insert and Run (Run always behind the terminal's confirmation, R3).
+        if !note.body().trim().is_empty() {
+            let blocks = parse_markdown(note.body());
+            let options =
+                MarkdownOptions::new("notes", locale).with_actions(self.markdown_code_actions(cx));
             detail = detail.child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.body_size())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "notes.detail.body".to_owned())
-                    .child(SharedString::from(note_body)),
+                    .child(render_markdown(&blocks, &options, metrics)),
             );
-        }
-
-        // Extracted fenced command/code blocks with Insert & Confirm & Run actions (R3).
-        if !code_blocks.is_empty() {
-            detail = detail.child(
-                div()
-                    .pt(metrics.scale(spacing::HAIRLINE))
-                    .text_size(metrics.caption_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(strings.code_blocks_heading),
-            );
-            for block in code_blocks {
-                detail = detail.child(self.render_note_code_block(block, cx));
-            }
         }
 
         detail
     }
 
-    fn render_note_code_block(&self, block: NoteCodeBlock, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
+    /// The scopes a note can be bound to, in the order the pickers list them: Global,
+    /// every saved connection, every group; with the picker rows that name them.
+    fn notes_scope_choices(
+        &self,
+        prefix: &str,
+        global_label: &'static str,
+        chosen: Option<&NoteScope>,
+    ) -> (Vec<PickerItem>, Vec<NoteScope>) {
         let strings = copy::notes_for(self.workspace.locale());
-        let idx = block.index;
-        let code_for_insert = block.code.clone();
-        let code_for_run = block.code.clone();
-        let lang = block.language.clone().unwrap_or_else(|| "sh".to_owned());
+        let mut items = vec![
+            PickerItem::new(format!("{prefix}.global"), global_label)
+                .icon(Icon::Globe)
+                .chosen(chosen.is_some_and(NoteScope::is_global)),
+        ];
+        let mut scopes = vec![NoteScope::Global];
+        for (index, record) in self.book.records().into_iter().enumerate() {
+            let host_id = record.id();
+            items.push(
+                PickerItem::new(format!("{prefix}.host.{index}"), record.name().to_owned())
+                    .detail(strings.scope_host)
+                    .icon(Icon::Server)
+                    .chosen(chosen.and_then(NoteScope::host_id) == Some(host_id)),
+            );
+            scopes.push(NoteScope::Host { host_id });
+        }
+        for (index, group_path) in self.all_group_paths().into_iter().enumerate() {
+            items.push(
+                PickerItem::new(format!("{prefix}.group.{index}"), group_path.to_canonical())
+                    .detail(strings.scope_group)
+                    .icon(Icon::Folder)
+                    .chosen(chosen.and_then(NoteScope::group_path) == Some(&group_path)),
+            );
+            scopes.push(NoteScope::Group { group_path });
+        }
+        (items, scopes)
+    }
 
-        let has_live_terminal = self
-            .shows_terminal(self.workspace.destination())
-            .then(|| self.active_pane())
-            .flatten()
-            .is_some_and(|pane| pane.read(cx).is_live());
-
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::RAISED))
-            .debug_selector(move || format!("notes.code_block.{idx}"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(components::tag(lang, metrics))
-                    .child(div().flex_1())
-                    .child(
-                        components::compact_button_with_state(
-                            strings.insert_code,
-                            Variant::Secondary,
-                            if has_live_terminal {
-                                ControlState::Resting
-                            } else {
-                                ControlState::Disabled
-                            },
-                            metrics,
-                        )
-                        .id(("notes.code.insert", idx))
-                        .debug_selector(move || format!("notes.code.insert.{idx}"))
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                this.stage_terminal_command(&code_for_insert, false, false, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        components::compact_button_with_state(
-                            strings.run_code,
-                            Variant::Primary,
-                            if has_live_terminal {
-                                ControlState::Resting
-                            } else {
-                                ControlState::Disabled
-                            },
-                            metrics,
-                        )
-                        .id(("notes.code.run", idx))
-                        .debug_selector(move || format!("notes.code.run.{idx}"))
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                // R3: Runbook direct run ALWAYS requires explicit confirmation.
-                                this.stage_terminal_command(&code_for_run, true, true, cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .max_h(metrics.scale(CODE_BLOCK_MAX_HEIGHT))
-                    .overflow_hidden()
-                    .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .whitespace_normal()
-                    .child(SharedString::from(block.code)),
-            )
+    /// The drop-down that binds a dangling note to a scope that exists.
+    fn notes_rebind_control(&self, id: NoteId, cx: &mut Context<Self>) -> Div {
+        let strings = copy::notes_for(self.workspace.locale());
+        let (items, scopes) = self.notes_scope_choices("notes.rebind", strings.rebind_global, None);
+        self.select_control(
+            PickerKind::NotesRebind(id),
+            "notes.rebind.trigger",
+            strings.rebind,
+            None,
+            self.notes.can_write(),
+            items,
+            move |this, index, _window, cx| {
+                if let Some(scope) = scopes.get(index).cloned() {
+                    this.rebind_note_scope(id, scope, cx);
+                }
+            },
+            cx,
+        )
     }
 
     fn notes_editor_view(&self, editor: &NoteEditor, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
 
-        // Scope picker buttons: Global, active/saved hosts, saved groups.
-        let mut scope_row = div()
+        let (items, scopes) = self.notes_scope_choices(
+            "notes.editor.scope",
+            strings.scope_global,
+            Some(&editor.scope),
+        );
+        let scope_label = self.scope_badge_label(&editor.scope).0;
+        let scope_control = self.select_control(
+            PickerKind::NotesEditorScope,
+            "notes.editor.scope.trigger",
+            scope_label,
+            None,
+            true,
+            items,
+            move |this, index, _window, cx| {
+                if let Some(scope) = scopes.get(index).cloned()
+                    && let Some(editor) = this.notes_panel.editor.as_mut()
+                {
+                    editor.scope = scope;
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+
+        let title_cell = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .child(editor.title.clone())
+            .when(editor.title_missing, |cell| {
+                cell.child(
+                    div()
+                        .debug_selector(|| "notes.editor.title_problem".to_owned())
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::DANGER))
+                        .child(strings.problem_empty_title),
+                )
+            });
+
+        let save_keys = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
+        let footer = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .child(
-                components::compact_button(
-                    strings.scope_global,
-                    if editor.scope.is_global() {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("notes.editor.scope.global")
-                .debug_selector(|| "notes.editor.scope.global".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                        editor.scope = NoteScope::Global;
-                        cx.notify();
-                    }
-                })),
-            );
-
-        for (idx, record) in self.book.records().into_iter().enumerate() {
-            let host_id = record.id();
-            let selected = editor.scope.host_id() == Some(host_id);
-            scope_row = scope_row.child(
-                components::compact_button(
-                    format!("{}: {}", strings.scope_host, record.name()),
-                    if selected {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id(("notes.editor.scope.host", idx))
-                .debug_selector(move || format!("notes.editor.scope.host.{idx}"))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                        editor.scope = NoteScope::Host { host_id };
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-
-        for (idx, group_path) in self.all_group_paths().into_iter().enumerate() {
-            let selected = editor.scope.group_path() == Some(&group_path);
-            scope_row = scope_row.child(
-                components::compact_button(
-                    format!("{}: {}", strings.scope_group, group_path.to_canonical()),
-                    if selected {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id(("notes.editor.scope.group", idx))
-                .debug_selector(move || format!("notes.editor.scope.group.{idx}"))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_mut() {
-                        editor.scope = NoteScope::Group {
-                            group_path: group_path.clone(),
-                        };
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-
-        let scope_picker = div()
-            .id("notes.editor.scope.scroll")
+            .gap(metrics.scale(spacing::TIGHT))
             .w_full()
             .min_w_0()
-            .max_h(metrics.scale(NOTE_PICKER_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .child(scope_row);
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .debug_selector(|| "notes.editor.save_hint".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(components::kbd(save_keys, metrics))
+                    .child(strings.save_hint),
+            )
+            .child(div().flex_1())
+            .child(
+                components::button(strings.cancel, Variant::Ghost, metrics)
+                    .id("notes.editor.cancel")
+                    .debug_selector(|| "notes.editor.cancel".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_leave_editor(LeaveEditor::ToList, cx);
+                    })),
+            )
+            .child(
+                components::button(strings.save, Variant::Primary, metrics)
+                    .id("notes.editor.save")
+                    .debug_selector(|| "notes.editor.save".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.save_note_editor(cx);
+                    })),
+            );
+
+        let leave_question = editor.confirm_leave.map(|_| {
+            components::banner(Tone::Warning, metrics)
+                .debug_selector(|| "notes.discard_confirm_bar".to_owned())
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics.caption_size())
+                        .whitespace_normal()
+                        .child(strings.discard_prompt),
+                )
+                .child(
+                    components::compact_button(strings.discard_confirm, Variant::Danger, metrics)
+                        .id("notes.discard.confirm")
+                        .debug_selector(|| "notes.discard.confirm".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            let to = this
+                                .notes_panel
+                                .editor
+                                .as_mut()
+                                .and_then(|editor| editor.confirm_leave.take());
+                            if let Some(to) = to {
+                                this.notes_leave_editor_now(to, cx);
+                            }
+                        })),
+                )
+                .child(
+                    components::compact_button(strings.keep_editing, Variant::Ghost, metrics)
+                        .id("notes.discard.keep")
+                        .debug_selector(|| "notes.discard.keep".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            if let Some(editor) = this.notes_panel.editor.as_mut() {
+                                editor.confirm_leave = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
 
         div()
             .flex()
@@ -1518,22 +1908,48 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "notes.editor".to_owned())
-            // R2: Explicit plaintext non-secret warning banner.
+            // Cmd/Ctrl+S and Cmd/Ctrl+Enter save from any field of the editor.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let modifiers = &event.keystroke.modifiers;
+                let key = event.keystroke.key.as_str();
+                if (key == "s" || key == "enter")
+                    && modifiers.number_of_modifiers() == 1
+                    && modifiers.secondary()
+                {
+                    cx.stop_propagation();
+                    this.save_note_editor(cx);
+                }
+            }))
+            // R2: the notes are plain text; one line says so while the editor is open.
             .child(
-                components::banner(Tone::Warning, metrics)
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
+                    .w_full()
+                    .min_w_0()
                     .debug_selector(|| "notes.plaintext_warning".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(icons::icon(
+                        Icon::Info,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(metrics.caption_size())
                             .whitespace_normal()
                             .child(strings.plaintext_warning),
                     ),
             )
-            .child(components::field_row(strings.field_title, metrics).child(editor.title.clone()))
+            .child(components::field_row(strings.field_title, metrics).child(title_cell))
             .child(components::field_row(strings.field_tags, metrics).child(editor.tags.clone()))
-            .child(components::field_row(strings.field_scope, metrics).child(scope_picker))
+            .child(
+                components::field_row(strings.field_scope, metrics)
+                    .child(div().flex_1().min_w_0().child(scope_control)),
+            )
             .child(components::field_row(strings.field_body, metrics).child(editor.body.clone()))
             .when_some(editor.problem.as_ref(), |col, problem| {
                 col.child(
@@ -1549,30 +1965,8 @@ impl ShelluneView {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        components::button(strings.cancel, Variant::Ghost, metrics)
-                            .id("notes.editor.cancel")
-                            .debug_selector(|| "notes.editor.cancel".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.notes_panel.editor = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        components::button(strings.save, Variant::Primary, metrics)
-                            .id("notes.editor.save")
-                            .debug_selector(|| "notes.editor.save".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.save_note_editor(cx);
-                            })),
-                    ),
-            )
+            .children(leave_question)
+            .child(footer)
     }
 
     #[cfg(test)]
@@ -1644,5 +2038,117 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn open_notes_editor_for_test(&mut self, cx: &mut Context<Self>) {
         self.open_new_note_tool(cx);
+    }
+
+    /// Whether the session's notes side panel is open, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_side_panel_open_for_test(&self) -> bool {
+        self.session_side_panel == Some(super::SessionSidePanel::Notes)
+    }
+
+    /// Whether the note editor is open, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_open_for_test(&self) -> bool {
+        self.notes_panel.editor.is_some()
+    }
+
+    /// Whether the editor asks before its unsaved changes are dropped, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_leave_question_for_test(&self) -> Option<LeaveEditor> {
+        self.notes_panel
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.confirm_leave)
+    }
+
+    /// The editor's body text, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_body_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.notes_panel
+            .editor
+            .as_ref()
+            .map(|editor| editor.body.read(cx).text().to_owned())
+    }
+
+    /// Gives the keyboard to the editor's body, for a test.
+    #[cfg(test)]
+    pub(crate) fn focus_notes_editor_body_for_test(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            window.focus(editor.body.read(cx).focus_handle());
+        }
+    }
+}
+
+/// How the list and the open note share the space they are drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotesFit {
+    /// Side by side in the notes dialog: each column fills the height it is given.
+    Columns,
+    /// Stacked in a narrow notes dialog: each is capped and scrolls.
+    Stacked,
+    /// Stacked in the session side panel: the note takes the height the list leaves.
+    SidePanel,
+}
+
+/// The words a list row shows for a note's body: the first text of it without the
+/// Markdown marks, or the first line of its first code block when it has no text.
+fn note_excerpt(body: &str) -> Option<String> {
+    let blocks = parse_markdown(body);
+    let text = blocks
+        .iter()
+        .find_map(|block| {
+            let inlines = match block {
+                MdBlock::Heading { inlines, .. }
+                | MdBlock::Paragraph(inlines)
+                | MdBlock::Quote(inlines)
+                | MdBlock::ListItem { inlines, .. } => inlines,
+                _ => return None,
+            };
+            let words: String = inlines.iter().map(MdInline::text).collect();
+            let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!line.is_empty()).then_some(line)
+        })
+        .or_else(|| {
+            blocks.iter().find_map(|block| match block {
+                MdBlock::Code(code) => code
+                    .code
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            })
+        })?;
+    if text.chars().count() <= EXCERPT_CHARS {
+        return Some(text);
+    }
+    let mut cut: String = text.chars().take(EXCERPT_CHARS).collect();
+    cut.push('…');
+    Some(cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note_excerpt;
+
+    #[test]
+    fn an_excerpt_is_the_first_text_without_its_marks() {
+        assert_eq!(
+            note_excerpt("# Nginx 502\n\nCheck **upstream** with `curl`.").as_deref(),
+            Some("Nginx 502")
+        );
+        assert_eq!(
+            note_excerpt("\n\n```sh\n\ndf -h\n```\n").as_deref(),
+            Some("df -h")
+        );
+        assert_eq!(note_excerpt("   \n"), None);
+        let long = "word ".repeat(80);
+        let cut = note_excerpt(&long).expect("an excerpt");
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut.chars().count(), super::EXCERPT_CHARS + 1);
     }
 }

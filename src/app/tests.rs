@@ -60632,6 +60632,7 @@ fn runbook_notes_dangling_rebind_and_ai_handoff(cx: &mut TestAppContext) {
         "fenced Markdown code block exposes Insert and Confirm & Run buttons"
     );
 
+    click(cx, "notes.rebind.trigger");
     click(cx, "notes.rebind.global");
     cx.run_until_parked();
     assert_eq!(
@@ -60898,16 +60899,21 @@ fn runbook_notes_ssh_hosts_and_host_derived_groups_without_truncation(cx: &mut T
         })
     });
     cx.run_until_parked();
+    click(cx, "notes.rebind.trigger");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the rebind list is open");
     assert!(
-        cx.debug_bounds("notes.rebind.host.7").is_some(),
+        rows.iter().any(|row| row == "notes.rebind.host.7"),
         "SSH host #7 beyond old .take(4) cap must be reachable in dangling rebind UI"
     );
     assert!(
-        cx.debug_bounds("notes.rebind.group.7").is_some(),
+        rows.iter().any(|row| row == "notes.rebind.group.7"),
         "host-derived group #7 beyond old .take(4) cap must be reachable in dangling rebind UI"
     );
 
-    // Rebind the dangling note to SSH host #7.
+    // Rebind the dangling note to SSH host #7, found by its name.
+    type_here(cx, "ssh-node-7");
     click(cx, "notes.rebind.host.7");
     cx.run_until_parked();
     assert_eq!(
@@ -60930,12 +60936,16 @@ fn runbook_notes_ssh_hosts_and_host_derived_groups_without_truncation(cx: &mut T
         view.update(app, |view, cx| view.open_notes_editor_for_test(cx));
     });
     cx.run_until_parked();
+    click(cx, "notes.editor.scope.trigger");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the scope list is open");
     assert!(
-        cx.debug_bounds("notes.editor.scope.host.7").is_some(),
+        rows.iter().any(|row| row == "notes.editor.scope.host.7"),
         "SSH host #7 must be selectable in Runbook note editor"
     );
     assert!(
-        cx.debug_bounds("notes.editor.scope.group.7").is_some(),
+        rows.iter().any(|row| row == "notes.editor.scope.group.7"),
         "host-derived group #7 must be selectable in Runbook note editor"
     );
 }
@@ -64033,5 +64043,373 @@ fn a_stopped_reply_offers_retry_and_send_waits_for_words(cx: &mut TestAppContext
             .recorded_requests()
             .iter()
             .all(|request| request.body.contains("tail the log"))
+    );
+}
+
+/// Saves `count` SSH hosts named `ssh-node-{n}`, each in its own group
+/// `{group}-{n}`, before a window opens, and returns their ids in order.
+fn seed_grouped_ssh_hosts(dir: &TempDir, count: usize, group: &str) -> Vec<shellune_core::HostId> {
+    let mut book = shellune_storage::HostBook::new();
+    let mut ids = Vec::new();
+    for idx in 0..count {
+        let mut host = shellune_core::HostConfig::new(
+            format!("ssh-node-{idx}"),
+            format!("10.30.0.{}", idx + 1),
+            22,
+            "ops",
+        )
+        .expect("valid ssh host");
+        host.set_group(Some(format!("{group}-{idx}")));
+        ids.push(host.id());
+        book.insert(host).expect("add ssh host");
+    }
+    dir.store().save(&book).expect("save host book");
+    ids
+}
+
+#[gpui::test]
+fn the_notes_dialog_shows_the_list_beside_the_note_and_ten_groups_keep_the_filters_short(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("notes-split-filters");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_grouped_ssh_hosts(&dir, 10, "team");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for (title, tags) in [
+                ("Disk triage", vec!["ops", "disk", "prod", "linux", "lvm"]),
+                ("Nginx reload", vec!["nginx"]),
+            ] {
+                view.notes_create_for_test(
+                    title,
+                    tags.into_iter().map(str::to_owned).collect(),
+                    shellune_core::NoteScope::Global,
+                    "Check the **mount** first.\n\n```sh\ndf -h\n```",
+                    cx,
+                )
+                .expect("note created");
+            }
+            view.open_notes_tool(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // The list and the open note sit side by side inside the dialog.
+    let dialog = bounds_of(cx, "tool.notes");
+    let list = bounds_of(cx, "notes.list");
+    let detail = bounds_of(cx, "notes.detail");
+    assert_inside_bounds(list, dialog, "notes.list");
+    assert_inside_bounds(detail, dialog, "notes.detail");
+    assert!(
+        list.right() <= detail.left(),
+        "the list is left of the note: {list:?} / {detail:?}"
+    );
+    assert!(
+        list.top() < detail.bottom() && detail.top() < list.bottom(),
+        "the list and the note share the same rows: {list:?} / {detail:?}"
+    );
+
+    // A row reads at a glance: the excerpt has no Markdown marks, at most three tags
+    // are drawn and the rest are counted.
+    assert!(cx.debug_bounds("notes.row.0.updated").is_some());
+    assert!(cx.debug_bounds("notes.row.0.excerpt").is_some());
+    assert!(cx.debug_bounds("notes.row.0.more_tags").is_some());
+    assert!(cx.debug_bounds("notes.row.1.more_tags").is_none());
+    assert!(cx.debug_bounds("notes.detail.updated").is_some());
+
+    // Ten groups are one drop-down, not ten buttons: the filters stay within two
+    // lines of controls.
+    let filters = bounds_of(cx, "notes.filters");
+    let trigger = bounds_of(cx, "notes.filter.group.trigger");
+    assert!(
+        filters.size.height <= trigger.size.height * 2.0 + px(16.0),
+        "the filters keep to two lines: {filters:?}, a control is {trigger:?}"
+    );
+    assert!(cx.debug_bounds("notes.filter.group.0").is_none());
+    click(cx, "notes.filter.group.trigger");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the group list is open");
+    assert!(searchable);
+    assert_eq!(rows.len(), 10);
+    click(cx, "notes.filter.group.3");
+    // No note is in that group: the empty list offers to clear the filters.
+    assert!(cx.debug_bounds("notes.empty.clear").is_some());
+    click(cx, "notes.empty.clear");
+    assert!(
+        cx.update(|_window, app| view.read(app).drawn_note_for_test())
+            .is_some(),
+        "clearing the filters lists the notes again"
+    );
+}
+
+#[gpui::test]
+fn arrow_keys_move_the_selected_note_and_its_code_is_drawn_once_in_place(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-arrow-keys");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let ids = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let ids: Vec<_> = [
+                ("First", "Plain words."),
+                (
+                    "Second",
+                    "Look first.\n\n```sh\ndf -h\n```\n\nThen clean up.",
+                ),
+                ("Third", "More words."),
+            ]
+            .into_iter()
+            .map(|(title, body)| {
+                view.notes_create_for_test(
+                    title,
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    body,
+                    cx,
+                )
+                .expect("note created")
+            })
+            .collect();
+            view.open_notes_tool(cx);
+            ids
+        })
+    });
+    cx.run_until_parked();
+    let order: Vec<_> = cx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .notes()
+            .iter()
+            .map(shellune_core::Note::id)
+            .collect()
+    });
+    assert_eq!(order.len(), ids.len());
+
+    click(cx, "notes.row.0");
+    let shown =
+        |cx: &mut VisualTestContext| cx.update(|_window, app| view.read(app).shown_note_for_test());
+    assert_eq!(shown(cx), Some(order[0]));
+    press_key(cx, "down");
+    assert_eq!(shown(cx), Some(order[1]));
+    press_key(cx, "down");
+    press_key(cx, "down");
+    assert_eq!(shown(cx), Some(order[2]), "the last note stays selected");
+    press_key(cx, "up");
+    assert_eq!(shown(cx), Some(order[1]));
+
+    // The note with code is the one shown when its row is selected; its code block
+    // is drawn once, between the words around it, with its buttons.
+    let second = ids[1];
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.notes_select_for_test(second, cx));
+    });
+    cx.run_until_parked();
+    let before = bounds_of(cx, "notes.md.0");
+    let code = bounds_of(cx, "notes.code_block.0");
+    let after = bounds_of(cx, "notes.md.2");
+    assert!(before.origin.y < code.origin.y && code.origin.y < after.origin.y);
+    assert!(cx.debug_bounds("notes.code_block.1").is_none());
+    for button in ["copy", "insert", "run"] {
+        let selector: &'static str = Box::leak(format!("notes.code.{button}.0").into_boxed_str());
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+    }
+}
+
+#[gpui::test]
+fn escape_on_an_edited_note_asks_first_and_the_save_shortcut_saves(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-editor-dirty");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Disk",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "old",
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    let body = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.read(app)
+                .notes_book_for_test()
+                .get(id)
+                .map(|note| note.body().to_owned())
+        })
+    };
+    let focus_body = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+    };
+
+    // An editor with nothing changed closes on Escape without asking.
+    click(cx, "notes.detail.edit");
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+
+    // A changed body asks first; Keep editing keeps what was typed.
+    click(cx, "notes.detail.edit");
+    focus_body(cx);
+    type_here(cx, " new");
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::ToList)
+    );
+    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+    click(cx, "notes.discard.keep");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        None
+    );
+    let draft = cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app));
+    assert!(
+        draft.as_deref().is_some_and(|draft| draft.contains("new")),
+        "the draft is kept: {draft:?}"
+    );
+
+    // Discard drops the draft and leaves the note as it was.
+    press_key(cx, "escape");
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(body(cx).as_deref(), Some("old"));
+
+    // Cancel asks the same question.
+    click(cx, "notes.detail.edit");
+    focus_body(cx);
+    type_here(cx, " x");
+    click(cx, "notes.editor.cancel");
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test())
+            .is_some()
+    );
+    click(cx, "notes.discard.keep");
+
+    // The save shortcut saves and goes back to the note.
+    press_key(cx, "secondary-s");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(
+        body(cx).is_some_and(|body| body.contains('x') && body != "old"),
+        "the edit was saved"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).shown_note_for_test()),
+        Some(id)
+    );
+    assert!(cx.debug_bounds("notes.detail").is_some());
+
+    // A blank title is refused at the title field.
+    click(cx, "notes.new");
+    focus_body(cx);
+    type_here(cx, "steps");
+    press_key(cx, "secondary-enter");
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(cx.debug_bounds("notes.editor.title_problem").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
+        1,
+        "nothing was saved"
+    );
+}
+
+#[gpui::test]
+fn a_dangling_note_is_rebound_to_one_of_twenty_hosts_through_the_search(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-rebind-search");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let hosts = seed_grouped_ssh_hosts(&dir, 20, "rack");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Orphan",
+                    Vec::new(),
+                    shellune_core::NoteScope::Host {
+                        host_id: shellune_core::HostId::new(),
+                    },
+                    "Rebind me.",
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(id, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+
+    click(cx, "notes.rebind.trigger");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the rebind list is open");
+    assert!(searchable, "a long list can be searched");
+    assert_eq!(
+        rows.len(),
+        1 + 20 + 20,
+        "Global, every host and every group"
+    );
+    type_here(cx, "node-17");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_drawn_for_test()),
+        Some((true, vec!["notes.rebind.host.17".to_owned()]))
+    );
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .notes_book_for_test()
+                .get(id)
+                .map(|note| note.scope().clone())
+        }),
+        Some(shellune_core::NoteScope::Host { host_id: hosts[17] })
+    );
+    assert!(!cx.update(|_window, app| view.read(app).note_is_dangling_for_test(id)));
+}
+
+#[gpui::test]
+fn closing_the_notes_side_panel_with_an_edited_draft_asks_first(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.toggle_notes_side_panel(cx));
+    });
+    cx.run_until_parked();
+    click(cx, "notes.new");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, "half a runbook");
+
+    click(cx, "notes.side.close");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::CloseSidePanel)
+    );
+    assert!(cx.debug_bounds("notes.side_panel").is_some());
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(
+        !cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()),
+        "the panel closed once the draft was discarded"
     );
 }
