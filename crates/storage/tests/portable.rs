@@ -1789,8 +1789,8 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
         .ai_providers
         .create(
             "OpenAI",
-            AiProtocol::OpenAiCompatible,
-            "https://api.openai.com/v1",
+            AiProtocol::OpenAiResponses,
+            "https://api.openai.com/v1/responses",
             "gpt-4.1",
             false,
             true,
@@ -1824,7 +1824,11 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
             .document;
     let json = String::from_utf8(exported.to_json().expect("encodes")).expect("utf8");
     assert!(json.contains("Nginx Runbook"), "{json}");
-    assert!(json.contains("https://api.openai.com/v1"), "{json}");
+    assert!(
+        json.contains("https://api.openai.com/v1/responses"),
+        "{json}"
+    );
+    assert!(json.contains("openai_responses"), "{json}");
     assert!(!json.contains("local-only prompt"), "history excluded");
     assert!(!json.contains("39444"), "mcp config excluded");
     assert!(!json.contains("notes_enabled"), "R1 toggle excluded");
@@ -1860,8 +1864,8 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
             .ai_providers
             .get(provider_id)
             .expect("provider")
-            .name(),
-        "OpenAI"
+            .protocol(),
+        AiProtocol::OpenAiResponses
     );
     // R1 toggles on dst were preserved.
     assert_eq!(applied.state.preferences.notes_enabled, Some(true));

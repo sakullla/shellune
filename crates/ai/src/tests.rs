@@ -40,6 +40,18 @@ fn anthropic_provider(base_url: String) -> AiProviderConfig {
     .expect("valid loopback provider")
 }
 
+fn responses_provider(base_url: String) -> AiProviderConfig {
+    AiProviderConfig::new(
+        "Mock OpenAI Responses",
+        AiProtocol::OpenAiResponses,
+        base_url,
+        "gpt-4.1-mini",
+        false,
+        true,
+    )
+    .expect("valid loopback provider")
+}
+
 #[test]
 fn openai_compatible_streams_deltas_utf8_headers_and_history() {
     let server = MockAiServer::start();
@@ -1034,4 +1046,332 @@ fn openai_compatible_explicit_null_error_field_does_not_fail_valid_responses() {
         .expect("JSON with error: null succeeds");
     assert_eq!(json_res.content, "json ok");
     assert_eq!(json_res.finish_reason, Some(FinishReason::Stop));
+}
+
+#[test]
+fn openai_responses_builds_input_instructions_and_bearer_request() {
+    let server = MockAiServer::start();
+    server.enqueue(MockResponse::openai_responses_sse(
+        "gpt-4.1-mini",
+        &["Use ", "the attached line."],
+    ));
+    let provider = responses_provider(server.base_url("v1"));
+    let key = SecretString::new("sk-responses-secret-314");
+    let context = ExplicitContext::new().with_chip(ContextChip::SelectedTerminalText {
+        label: Some("selected".to_owned()),
+        text: "explicit terminal line".to_owned(),
+    });
+    let request = ChatRequest::new("Diagnose this")
+        .with_system_prompt("Be exact.")
+        .with_history(vec![
+            ChatMessage::user("Earlier question"),
+            ChatMessage::assistant("Earlier answer"),
+        ])
+        .with_context(context)
+        .with_max_tokens(321)
+        .with_temperature(0.25);
+
+    let mut events = Vec::new();
+    let response = AiClient::new()
+        .stream_chat(
+            &provider,
+            Some(&key),
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            |event| events.push(event),
+        )
+        .expect("Responses stream succeeds");
+
+    assert_eq!(response.content, "Use the attached line.");
+    assert_eq!(response.model.as_deref(), Some("gpt-4.1-mini"));
+    assert_eq!(response.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::TextDelta("Use ".to_owned()),
+            StreamEvent::TextDelta("the attached line.".to_owned()),
+            StreamEvent::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+        "completed output_text must not be appended after deltas"
+    );
+
+    let recorded = server.recorded_requests();
+    let req = &recorded[0];
+    assert_eq!(req.path, "/v1/responses");
+    assert_eq!(
+        req.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-responses-secret-314")
+    );
+    assert!(!req.headers.contains_key("x-api-key"));
+    let payload = req.json.as_ref().expect("JSON request");
+    assert_eq!(payload["model"], "gpt-4.1-mini");
+    assert_eq!(payload["stream"], true);
+    assert_eq!(payload["instructions"], "Be exact.");
+    assert_eq!(payload["max_output_tokens"], 321);
+    assert_eq!(payload["temperature"], 0.25);
+    let input = payload["input"].as_array().expect("input array");
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[0]["content"], "Earlier question");
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[1]["content"], "Earlier answer");
+    assert_eq!(input[2]["role"], "user");
+    let current = input[2]["content"].as_str().expect("current user text");
+    assert!(current.contains("Diagnose this"));
+    assert!(current.contains("explicit terminal line"));
+    assert!(payload.get("messages").is_none());
+    assert!(payload.get("system").is_none());
+    assert!(payload.get("max_tokens").is_none());
+    for forbidden in ["previous_response_id", "tools", "background", "reasoning"] {
+        assert!(payload.get(forbidden).is_none(), "unexpected {forbidden}");
+    }
+}
+
+#[test]
+fn openai_responses_omits_authorization_for_missing_empty_and_blank_keys() {
+    let server = MockAiServer::start();
+    let provider = responses_provider(server.base_url("v1/responses"));
+    let blank = SecretString::new("  \t  ");
+    let empty = SecretString::new("");
+    for key in [None, Some(&empty), Some(&blank)] {
+        server.enqueue(MockResponse::openai_responses_sse("local-model", &["ok"]));
+        let response = AiClient::new()
+            .stream_chat(
+                &provider,
+                key,
+                &ChatRequest::new("hello").with_system_prompt(""),
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect("keyless local Responses succeeds");
+        assert_eq!(response.content, "ok");
+    }
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    for request in recorded {
+        assert_eq!(request.path, "/v1/responses");
+        assert!(!request.headers.contains_key("authorization"));
+        assert!(request.json.expect("JSON").get("instructions").is_none());
+    }
+}
+
+#[test]
+fn openai_responses_rejects_incomplete_empty_and_error_streams_without_leaking_keys() {
+    let server = MockAiServer::start();
+    let provider = responses_provider(server.base_url("v1"));
+    let client = AiClient::new();
+    let secret = "sk-responses-do-not-leak-719";
+    let key = SecretString::new(secret);
+
+    let delta = json!({"type":"response.output_text.delta","delta":"partial"});
+    let cases = vec![
+        (
+            vec![SseFrame::immediate(format!("data: {delta}\n\n"))],
+            "early EOF",
+        ),
+        (
+            vec![SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "type":"response.completed",
+                    "response":{"status":"completed","model":"gpt-4.1-mini","output_text":"full only"}
+                })
+            ))],
+            "completed without deltas",
+        ),
+        (
+            vec![SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "type":"response.failed",
+                    "response":{"status":"failed","error":{"message":format!("failed with {secret}")}}
+                })
+            ))],
+            "failed",
+        ),
+        (
+            vec![SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "type":"response.incomplete",
+                    "response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}
+                })
+            ))],
+            "incomplete",
+        ),
+        (
+            vec![SseFrame::immediate(format!(
+                "data: {}\n\n",
+                json!({
+                    "type":"error",
+                    "error":{"code":"invalid_api_key","message":format!("bad key {secret}")}
+                })
+            ))],
+            "error",
+        ),
+    ];
+
+    for (frames, label) in cases {
+        server.enqueue(MockResponse::SseStream {
+            header_delay: Duration::ZERO,
+            frames,
+            tail_delay: Duration::ZERO,
+        });
+        let err = client
+            .stream_chat(
+                &provider,
+                Some(&key),
+                &ChatRequest::new("hello"),
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err(label);
+        assert!(
+            !format!("{err} | {err:?}").contains(secret),
+            "{label}: {err}"
+        );
+        match label {
+            "early EOF" | "completed without deltas" => {
+                assert!(
+                    matches!(err, AiError::InvalidResponse { .. }),
+                    "{label}: {err:?}"
+                );
+            }
+            "error" => assert!(matches!(err, AiError::Authentication { .. }), "{err:?}"),
+            _ => assert!(matches!(err, AiError::Provider { .. }), "{label}: {err:?}"),
+        }
+    }
+}
+
+#[test]
+fn openai_responses_cancellation_interrupts_a_stalled_stream() {
+    let server = MockAiServer::start();
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            ),
+            SseFrame::delayed(
+                Duration::from_secs(10),
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+            ),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancel);
+    let mut deltas = Vec::new();
+    let started = Instant::now();
+    let err = AiClient::new()
+        .stream_chat(
+            &responses_provider(server.base_url("v1")),
+            None,
+            &ChatRequest::new("hello"),
+            cancel,
+            |event| {
+                if let StreamEvent::TextDelta(delta) = event {
+                    deltas.push(delta);
+                    let trigger = Arc::clone(&trigger);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        trigger.store(true, Ordering::SeqCst);
+                    });
+                }
+            },
+        )
+        .expect_err("cancelled");
+    assert_eq!(err, AiError::Cancelled);
+    assert_eq!(deltas, vec!["partial"]);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn openai_responses_json_fallback_reads_aggregate_and_all_message_blocks() {
+    let server = MockAiServer::start();
+    let provider = responses_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "status":"completed",
+            "model":"gpt-4.1-mini",
+            "output_text":"aggregate reply",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"ignored duplicate"}]}]
+        })
+        .to_string(),
+    });
+    let aggregate = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("hello"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("aggregate output_text");
+    assert_eq!(aggregate.content, "aggregate reply");
+    assert_eq!(aggregate.model.as_deref(), Some("gpt-4.1-mini"));
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "status":"completed",
+            "model":"gpt-4.1-mini",
+            "output":[
+                {"type":"reasoning","summary":[]},
+                {"type":"message","content":[
+                    {"type":"refusal","refusal":"not used"},
+                    {"type":"output_text","text":"first "}
+                ]},
+                {"type":"message","content":[{"type":"output_text","text":"second"}]}
+            ]
+        })
+        .to_string(),
+    });
+    let blocks = client
+        .stream_chat(
+            &provider,
+            None,
+            &ChatRequest::new("hello"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("message output blocks");
+    assert_eq!(blocks.content, "first second");
+
+    for body in [
+        json!({"status":"completed","output_text":"   "}),
+        json!({"status":"failed","error":{"message":"generation failed"}}),
+        json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}),
+        json!({"status":"completed"}),
+        json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text"}]}]}),
+    ] {
+        server.enqueue(MockResponse::Json {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_string(),
+        });
+        let err = client
+            .stream_chat(
+                &provider,
+                None,
+                &ChatRequest::new("hello"),
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err("empty, unsuccessful, or malformed JSON must fail");
+        assert!(
+            matches!(
+                err,
+                AiError::InvalidResponse { .. } | AiError::Provider { .. }
+            ),
+            "{err:?}"
+        );
+    }
 }

@@ -131,6 +131,52 @@ impl MockResponse {
         }
     }
 
+    /// Helper building a standard OpenAI Responses SSE stream from text chunks.
+    #[must_use]
+    pub fn openai_responses_sse(model: &str, chunks: &[&str]) -> Self {
+        let mut frames: Vec<SseFrame> = chunks
+            .iter()
+            .enumerate()
+            .map(|(sequence_number, text)| {
+                let payload = json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg-mock",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "sequence_number": sequence_number,
+                    "delta": text,
+                });
+                SseFrame::immediate(format!(
+                    "event: response.output_text.delta\ndata: {payload}\n\n"
+                ))
+            })
+            .collect();
+        let output_text = chunks.concat();
+        let completed = json!({
+            "type": "response.completed",
+            "sequence_number": chunks.len(),
+            "response": {
+                "id": "resp-mock",
+                "status": "completed",
+                "model": model,
+                "output_text": output_text,
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": output_text }]
+                }]
+            }
+        });
+        frames.push(SseFrame::immediate(format!(
+            "event: response.completed\ndata: {completed}\n\n"
+        )));
+        Self::SseStream {
+            header_delay: Duration::ZERO,
+            frames,
+            tail_delay: Duration::ZERO,
+        }
+    }
+
     /// Helper building a standard Anthropic Messages SSE stream from text chunks.
     #[must_use]
     pub fn anthropic_sse(model: &str, chunks: &[&str]) -> Self {

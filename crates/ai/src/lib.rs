@@ -2,8 +2,8 @@
 //!
 //! This crate has zero GPUI dependency and zero external MCP Client functionality (R9):
 //!
-//! * [`AiClient`] streams OpenAI-compatible (`/chat/completions`) and Anthropic
-//!   (`/v1/messages`) SSE responses over `ureq 3.5.2` (rustls + platform-verifier
+//! * [`AiClient`] streams OpenAI Chat Completions, OpenAI Responses, and Anthropic
+//!   SSE responses over `ureq 3.5.2` (rustls + platform-verifier
 //!   + socks-proxy), honoring real-time [`std::sync::atomic::AtomicBool`] cancellation;
 //! * [`ExplicitContext`] and [`ContextChip`] assemble only user-selected chips
 //!   (selected terminal text, OSC 133/633 command blocks, desensitized host metadata,

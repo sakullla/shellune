@@ -85,6 +85,13 @@ pub fn resolve_endpoint_url(provider: &AiProviderConfig) -> Result<String, AiErr
                 format!("{base}/chat/completions")
             }
         }
+        AiProtocol::OpenAiResponses => {
+            if base.ends_with("/responses") {
+                base.to_owned()
+            } else {
+                format!("{base}/responses")
+            }
+        }
         AiProtocol::Anthropic => {
             if base.ends_with("/messages") {
                 base.to_owned()
@@ -403,6 +410,34 @@ mod tests {
         assert_eq!(
             resolve_endpoint_url(&openai_full).expect("ok"),
             "http://127.0.0.1:8080/chat/completions"
+        );
+
+        let responses = AiProviderConfig::new(
+            "OpenAI Responses",
+            AiProtocol::OpenAiResponses,
+            "https://api.openai.com/v1/",
+            "gpt-4.1",
+            false,
+            true,
+        )
+        .expect("valid");
+        assert_eq!(
+            resolve_endpoint_url(&responses).expect("ok"),
+            "https://api.openai.com/v1/responses"
+        );
+
+        let responses_full = AiProviderConfig::new(
+            "OpenAI Responses Full",
+            AiProtocol::OpenAiResponses,
+            "https://api.openai.com/v1/responses",
+            "gpt-4.1",
+            false,
+            true,
+        )
+        .expect("valid");
+        assert_eq!(
+            resolve_endpoint_url(&responses_full).expect("ok"),
+            "https://api.openai.com/v1/responses"
         );
 
         let anthropic_root = AiProviderConfig::new(

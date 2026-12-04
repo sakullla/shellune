@@ -36,6 +36,9 @@ pub enum AiProtocol {
     /// OpenAI Chat Completions compatible API (OpenAI, DeepSeek, Ollama, vLLM, gateways).
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
+    /// OpenAI Responses API.
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
     /// Anthropic Messages API.
     #[serde(rename = "anthropic")]
     Anthropic,
@@ -47,6 +50,7 @@ impl AiProtocol {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "openai_compatible",
+            Self::OpenAiResponses => "openai_responses",
             Self::Anthropic => "anthropic",
         }
     }
@@ -324,7 +328,7 @@ impl AiProviderConfig {
         &self.name
     }
 
-    /// Wire protocol (`OpenAiCompatible` or `Anthropic`).
+    /// Wire protocol (`OpenAiCompatible`, `OpenAiResponses`, or `Anthropic`).
     #[must_use]
     pub fn protocol(&self) -> AiProtocol {
         self.protocol
@@ -611,6 +615,16 @@ mod tests {
                 true,
             )
             .expect("created");
+        let responses = book
+            .create(
+                "OpenAI Responses",
+                AiProtocol::OpenAiResponses,
+                "https://api.openai.com/v1/responses",
+                "gpt-4.1",
+                false,
+                false,
+            )
+            .expect("created");
         let anthropic = book
             .create(
                 "Claude",
@@ -649,7 +663,9 @@ mod tests {
 
         let json = serde_json::to_string_pretty(&book).expect("encodes");
         assert!(json.contains("\"openai_compatible\""), "{json}");
+        assert!(json.contains("\"openai_responses\""), "{json}");
         assert!(json.contains("\"anthropic\""), "{json}");
+        assert_eq!(AiProtocol::OpenAiResponses.as_str(), "openai_responses");
         for forbidden in [
             "password",
             "passphrase",
@@ -663,6 +679,14 @@ mod tests {
         let decoded: AiProviderBook = serde_json::from_str(&json).expect("decodes");
         assert_eq!(decoded, book);
         assert_eq!(decoded.validate(), Ok(()));
+        assert_eq!(decoded.version(), AI_PROVIDERS_FORMAT_VERSION);
+        assert_eq!(
+            decoded
+                .get(responses)
+                .expect("responses provider")
+                .protocol(),
+            AiProtocol::OpenAiResponses
+        );
 
         // Removing the default falls back to the first remaining provider.
         book.remove(anthropic).expect("removed");

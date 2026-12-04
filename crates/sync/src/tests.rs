@@ -3199,8 +3199,8 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
             .ai_providers
             .create(
                 "OpenAI",
-                AiProtocol::OpenAiCompatible,
-                "https://api.openai.com/v1",
+                AiProtocol::OpenAiResponses,
+                "https://api.openai.com/v1/responses",
                 "gpt-4.1",
                 false,
                 true,
@@ -3248,7 +3248,7 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
     let remote_json = remote_text(&server);
     assert!(remote_json.contains("Deploy Checklist"), "{remote_json}");
     assert!(
-        remote_json.contains("https://api.openai.com/v1"),
+        remote_json.contains("https://api.openai.com/v1/responses"),
         "{remote_json}"
     );
     assert!(
@@ -3290,8 +3290,8 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
             .ai_providers
             .get(provider_id)
             .expect("provider synced")
-            .model(),
-        "gpt-4.1"
+            .protocol(),
+        AiProtocol::OpenAiResponses
     );
     assert_eq!(b_state.preferences.notes_enabled, Some(true));
     assert_eq!(b_state.preferences.ai_enabled, Some(true));

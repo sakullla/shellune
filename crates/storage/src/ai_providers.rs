@@ -123,8 +123,28 @@ mod tests {
         )
         .expect("anthropic");
 
+        let responses = book
+            .create(
+                "OpenAI Responses",
+                AiProtocol::OpenAiResponses,
+                "https://api.openai.com/v1/responses",
+                "gpt-4.1",
+                false,
+                false,
+            )
+            .expect("responses");
+
         store.save(&book).expect("saves");
-        assert_eq!(store.load().expect("loads"), book);
+        let loaded = store.load().expect("loads");
+        assert_eq!(loaded, book);
+        assert_eq!(loaded.version(), AI_PROVIDERS_FORMAT_VERSION);
+        assert_eq!(
+            loaded
+                .get(responses)
+                .expect("responses provider")
+                .protocol(),
+            AiProtocol::OpenAiResponses
+        );
 
         #[cfg(unix)]
         {

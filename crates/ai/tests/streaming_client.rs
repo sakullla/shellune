@@ -10,7 +10,7 @@ use shellune_ai::{AiClient, ChatRequest, FinishReason, StreamEvent};
 use shellune_core::{AiProtocol, AiProviderConfig, SecretString};
 
 #[test]
-fn test_support_mock_server_drives_public_streaming_api_for_both_protocols() {
+fn test_support_mock_server_drives_public_streaming_api_for_all_protocols() {
     let server = MockAiServer::start();
     let client = AiClient::new();
 
@@ -65,5 +65,30 @@ fn test_support_mock_server_drives_public_streaming_api_for_both_protocols() {
         )
         .expect("anthropic ok");
     assert_eq!(res.content, "Anthropic stream");
+    assert_eq!(res.finish_reason, Some(FinishReason::Stop));
+
+    server.enqueue(MockResponse::openai_responses_sse(
+        "gpt-4.1",
+        &["Responses ", "stream"],
+    ));
+    let responses = AiProviderConfig::new(
+        "OpenAI Responses",
+        AiProtocol::OpenAiResponses,
+        server.base_url("v1"),
+        "gpt-4.1",
+        false,
+        false,
+    )
+    .expect("valid");
+    let res = client
+        .stream_chat(
+            &responses,
+            None,
+            &ChatRequest::new("Say hello"),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("responses ok");
+    assert_eq!(res.content, "Responses stream");
     assert_eq!(res.finish_reason, Some(FinishReason::Stop));
 }

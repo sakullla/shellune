@@ -1,6 +1,6 @@
-//! Streaming OpenAI-compatible and Anthropic LLM client on `ureq 3.5.2` (R5, R6, R9).
+//! Streaming OpenAI-compatible, OpenAI Responses and Anthropic LLM client on `ureq 3.5.2`.
 //!
-//! This client deliberately implements only chat completion / messages streaming
+//! This client deliberately implements only text completion / messages streaming
 //! with explicitly provided context chips. It contains zero external MCP Client
 //! functionality (R9).
 
@@ -242,6 +242,37 @@ impl AiClient {
                 }
                 Ok(Value::Object(body))
             }
+            AiProtocol::OpenAiResponses => {
+                let input: Vec<Value> = conversation
+                    .into_iter()
+                    .map(|msg| {
+                        json!({
+                            "role": msg.role.as_str(),
+                            "content": msg.content,
+                        })
+                    })
+                    .collect();
+                let mut body = Map::new();
+                body.insert(
+                    "model".to_owned(),
+                    Value::String(provider.model().to_owned()),
+                );
+                body.insert("stream".to_owned(), Value::Bool(true));
+                body.insert("input".to_owned(), Value::Array(input));
+                if !system_text.is_empty() {
+                    body.insert(
+                        "instructions".to_owned(),
+                        Value::String(system_text.to_owned()),
+                    );
+                }
+                if let Some(max_tokens) = request.max_tokens {
+                    body.insert("max_output_tokens".to_owned(), json!(max_tokens));
+                }
+                if let Some(temperature) = request.temperature {
+                    body.insert("temperature".to_owned(), json!(temperature));
+                }
+                Ok(Value::Object(body))
+            }
             AiProtocol::Anthropic => {
                 let messages: Vec<Value> = conversation
                     .into_iter()
@@ -319,7 +350,7 @@ impl AiClient {
             .filter(|value| !value.is_empty());
 
         match provider.protocol() {
-            AiProtocol::OpenAiCompatible => {
+            AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => {
                 if let Some(key) = non_empty_key {
                     req = req.header("Authorization", &format!("Bearer {key}"));
                 }
@@ -399,6 +430,7 @@ impl AiClient {
         let mut finish_reason: Option<FinishReason> = None;
         let mut model: Option<String> = None;
         let mut seen_protocol_event = false;
+        let mut responses_completed = false;
 
         while let Some(event) = sse
             .next_event(&cancel)
@@ -422,6 +454,17 @@ impl AiClient {
                     &mut seen_protocol_event,
                     &mut on_event,
                 )?,
+                AiProtocol::OpenAiResponses => handle_responses_event(
+                    event.event.as_deref(),
+                    data,
+                    api_key,
+                    &mut full_content,
+                    &mut finish_reason,
+                    &mut model,
+                    &mut seen_protocol_event,
+                    &mut responses_completed,
+                    &mut on_event,
+                )?,
                 AiProtocol::Anthropic => handle_anthropic_event(
                     event.event.as_deref(),
                     data,
@@ -441,6 +484,20 @@ impl AiClient {
 
         if cancel.load(Ordering::Acquire) {
             return Err(AiError::Cancelled);
+        }
+
+        if provider.protocol() == AiProtocol::OpenAiResponses {
+            if !responses_completed {
+                return Err(AiError::InvalidResponse {
+                    reason: "OpenAI Responses SSE stream ended before response.completed"
+                        .to_owned(),
+                });
+            }
+            if full_content.trim().is_empty() {
+                return Err(AiError::InvalidResponse {
+                    reason: "OpenAI Responses completed without any output text".to_owned(),
+                });
+            }
         }
 
         if !seen_protocol_event {
@@ -511,6 +568,167 @@ where
     }
 
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_responses_event<F>(
+    event_name: Option<&str>,
+    data: &str,
+    api_key: Option<&SecretString>,
+    full_content: &mut String,
+    finish_reason: &mut Option<FinishReason>,
+    model: &mut Option<String>,
+    seen_protocol_event: &mut bool,
+    completed: &mut bool,
+    on_event: &mut F,
+) -> Result<bool, AiError>
+where
+    F: FnMut(StreamEvent),
+{
+    let value: Value = serde_json::from_str(data).map_err(|error| AiError::InvalidResponse {
+        reason: redact_secret(
+            &format!("invalid OpenAI Responses SSE JSON: {error}"),
+            api_key,
+        ),
+    })?;
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or(event_name)
+        .unwrap_or("");
+
+    match kind {
+        "response.output_text.delta" => {
+            *seen_protocol_event = true;
+            let delta = value.get("delta").and_then(Value::as_str).ok_or_else(|| {
+                AiError::InvalidResponse {
+                    reason: "OpenAI Responses text delta did not contain a string delta".to_owned(),
+                }
+            })?;
+            if !delta.is_empty() {
+                full_content.push_str(delta);
+                on_event(StreamEvent::TextDelta(delta.to_owned()));
+            }
+        }
+        "response.completed" => {
+            *seen_protocol_event = true;
+            *completed = true;
+            *finish_reason = Some(FinishReason::Stop);
+            if model.is_none() {
+                *model = value
+                    .get("response")
+                    .and_then(|response| response.get("model"))
+                    .or_else(|| value.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            // The completed event carries the full output too. Deltas already
+            // emitted above are the sole source of content, so it is not repeated.
+            return Ok(true);
+        }
+        "response.failed" | "response.incomplete" | "error" => {
+            *seen_protocol_event = true;
+            return Err(classify_responses_event_error(&value, kind, api_key));
+        }
+        _ => {}
+    }
+
+    Ok(false)
+}
+
+fn classify_responses_event_error(
+    value: &Value,
+    kind: &str,
+    api_key: Option<&SecretString>,
+) -> AiError {
+    let response = value.get("response").unwrap_or(value);
+    if let Some(error) = response
+        .get("error")
+        .or_else(|| value.get("error"))
+        .filter(|error| !error.is_null())
+    {
+        return classify_inline_error(error, api_key);
+    }
+    let detail = response
+        .get("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("provider stream error");
+    AiError::Provider {
+        status: 0,
+        message: redact_secret(&format!("OpenAI Responses event {kind}: {detail}"), api_key),
+    }
+}
+
+fn classify_responses_status(
+    value: &Value,
+    status: &str,
+    api_key: Option<&SecretString>,
+) -> AiError {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        return classify_inline_error(error, api_key);
+    }
+    if matches!(status, "failed" | "incomplete") {
+        let detail = value
+            .get("incomplete_details")
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("provider returned an unsuccessful response");
+        AiError::Provider {
+            status: 0,
+            message: redact_secret(
+                &format!("OpenAI Responses status {status}: {detail}"),
+                api_key,
+            ),
+        }
+    } else {
+        AiError::InvalidResponse {
+            reason: format!("OpenAI Responses returned unexpected status {status:?}"),
+        }
+    }
+}
+
+fn responses_json_text(value: &Value) -> Result<String, AiError> {
+    match value.get("output_text") {
+        Some(Value::String(text)) => return Ok(text.clone()),
+        Some(Value::Null) | None => {}
+        Some(_) => {
+            return Err(AiError::InvalidResponse {
+                reason: "OpenAI Responses output_text was not a string".to_owned(),
+            });
+        }
+    }
+
+    let output = value
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AiError::InvalidResponse {
+            reason: "OpenAI Responses did not contain output_text or an output array".to_owned(),
+        })?;
+    let mut text = String::new();
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let content = item
+            .get("content")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AiError::InvalidResponse {
+                reason: "OpenAI Responses message did not contain a content array".to_owned(),
+            })?;
+        for block in content {
+            if block.get("type").and_then(Value::as_str) == Some("output_text") {
+                let piece = block.get("text").and_then(Value::as_str).ok_or_else(|| {
+                    AiError::InvalidResponse {
+                        reason: "OpenAI Responses output_text block did not contain text"
+                            .to_owned(),
+                    }
+                })?;
+                text.push_str(piece);
+            }
+        }
+    }
+    Ok(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,6 +887,15 @@ where
                 .map(FinishReason::parse);
             (text, reason)
         }
+        AiProtocol::OpenAiResponses => {
+            if let Some(status) = value.get("status").and_then(Value::as_str)
+                && status != "completed"
+            {
+                return Err(classify_responses_status(&value, status, api_key));
+            }
+            let text = responses_json_text(&value)?;
+            (text, Some(FinishReason::Stop))
+        }
         AiProtocol::Anthropic => {
             let blocks = value
                 .get("content")
@@ -691,6 +918,12 @@ where
             (text, reason)
         }
     };
+
+    if protocol == AiProtocol::OpenAiResponses && content.trim().is_empty() {
+        return Err(AiError::InvalidResponse {
+            reason: "OpenAI Responses completed without any output text".to_owned(),
+        });
+    }
 
     if !content.is_empty() {
         on_event(StreamEvent::TextDelta(content.clone()));
