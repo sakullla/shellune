@@ -160,6 +160,29 @@ impl ShelluneView {
     }
 
     fn choose_settings_result(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_ai_provider_editor_focus(window, cx);
+        if self
+            .ai_provider_editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty(cx))
+        {
+            self.dismiss_settings_search(window, cx);
+        }
+        if !self.request_ai_provider_editor_leave(
+            super::super::ai::AiProviderLeaveIntent::SettingsSearch(item),
+            cx,
+        ) {
+            return;
+        }
+        self.choose_settings_result_now(item, window, cx);
+    }
+
+    pub(in crate::app::view) fn choose_settings_result_now(
+        &mut self,
+        item: Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_nav.search = None;
         self.settings_nav.control_focus = None;
         let category = item.category();

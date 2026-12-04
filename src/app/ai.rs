@@ -294,12 +294,27 @@ impl AiHistoryLibrary {
 }
 
 /// Editor form state for adding or editing an AI provider in Settings (R5).
+/// Non-secret values an AI provider editor started with. The typed key is never
+/// included: dirty tracking only asks whether a new secret was entered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiProviderOriginal {
+    pub name: String,
+    pub protocol: AiProtocol,
+    pub base_url: String,
+    pub model: String,
+    pub clear_api_key: bool,
+    pub allow_insecure_http: bool,
+    pub had_api_key: bool,
+}
+
 pub struct AiProviderEditor {
     /// Existing provider id, or `None` when adding a new provider.
     pub id: Option<AiProviderId>,
+    /// Identity of this particular opening, including repeated edits of one provider.
+    pub generation: u64,
     /// Display name field.
     pub name: Entity<TextField>,
-    /// Wire protocol (`OpenAiCompatible` or `Anthropic`).
+    /// Wire protocol (`OpenAiCompatible`, `OpenAiResponses`, or `Anthropic`).
     pub protocol: AiProtocol,
     /// Base URL field.
     pub base_url: Entity<TextField>,
@@ -311,8 +326,29 @@ pub struct AiProviderEditor {
     pub clear_api_key: bool,
     /// Explicit confirmation for non-loopback plaintext `http://` URLs (R5).
     pub allow_insecure_http: bool,
-    /// Inline validation or persistence error.
+    /// Non-secret opening values used by the shared leave guard.
+    pub original: AiProviderOriginal,
+    /// Validation beside the name field.
+    pub name_problem: Option<String>,
+    /// Validation beside the base URL field.
+    pub base_url_problem: Option<String>,
+    /// Validation beside the model field.
+    pub model_problem: Option<String>,
+    /// Inline persistence error, or a validation error with no single field.
     pub problem: Option<String>,
+}
+
+impl AiProviderEditor {
+    /// Whether this opening differs from its non-secret baseline or holds a new key.
+    pub fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.name.read(cx).text() != self.original.name
+            || self.protocol != self.original.protocol
+            || self.base_url.read(cx).text() != self.original.base_url
+            || self.model.read(cx).text() != self.original.model
+            || self.clear_api_key != self.original.clear_api_key
+            || self.allow_insecure_http != self.original.allow_insecure_http
+            || !self.api_key.read(cx).text().is_empty()
+    }
 }
 
 /// Active streaming AI request state (R1, R5).

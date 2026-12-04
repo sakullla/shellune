@@ -61013,6 +61013,457 @@ fn ai_provider_vault_first_save_refuses_persist_on_locked_vault_cancel(cx: &mut 
 }
 
 #[gpui::test]
+fn ai_provider_three_protocols_save_without_a_key_or_vault(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-three-protocols");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+
+    for (index, (name, protocol, selector)) in [
+        (
+            "Chat",
+            shellune_core::AiProtocol::OpenAiCompatible,
+            "settings.ai.protocol.openai",
+        ),
+        (
+            "Responses",
+            shellune_core::AiProtocol::OpenAiResponses,
+            "settings.ai.protocol.responses",
+        ),
+        (
+            "Claude",
+            shellune_core::AiProtocol::Anthropic,
+            "settings.ai.protocol.anthropic",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        click(cx, "settings.ai.add");
+        for choice in [
+            "settings.ai.protocol.openai",
+            "settings.ai.protocol.responses",
+            "settings.ai.protocol.anthropic",
+        ] {
+            assert!(cx.debug_bounds(choice).is_some(), "missing {choice}");
+        }
+        click(cx, selector);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    name,
+                    protocol,
+                    "http://127.0.0.1:11434/v1",
+                    "local-model",
+                    "",
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        if protocol == shellune_core::AiProtocol::OpenAiResponses {
+            assert!(cx.debug_bounds("settings.ai.responses.help").is_some());
+            assert!(
+                crate::app::copy::ai_for(crate::app::copy::Locale::Chinese)
+                    .protocol_responses_hint
+                    .contains("/responses")
+            );
+        }
+        click(cx, "settings.ai.editor.save");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_providers_book_for_test().len()),
+            index + 1
+        );
+        assert!(cx.update(|_window, app| {
+            view.read(app)
+                .ai_provider_editor_generation_for_test()
+                .is_none()
+        }));
+    }
+    let protocols = cx.update(|_window, app| {
+        view.read(app)
+            .ai_providers_book_for_test()
+            .providers()
+            .iter()
+            .map(|provider| (provider.protocol(), provider.has_api_key()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        protocols,
+        vec![
+            (shellune_core::AiProtocol::OpenAiCompatible, false),
+            (shellune_core::AiProtocol::OpenAiResponses, false),
+            (shellune_core::AiProtocol::Anthropic, false),
+        ]
+    );
+    assert!(!shellune_storage::VaultStore::at(dir.path()).exists());
+}
+
+#[gpui::test]
+fn ai_provider_validation_is_local_and_preserves_the_other_fields(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-field-errors");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+
+    for (name, url, model, selector) in [
+        (
+            "",
+            "https://api.example.com/v1",
+            "gpt-4.1",
+            "settings.ai.editor.name.problem",
+        ),
+        (
+            "Named",
+            "not a URL",
+            "gpt-4.1",
+            "settings.ai.editor.base_url.problem",
+        ),
+        (
+            "Named",
+            "https://api.example.com/v1",
+            "",
+            "settings.ai.editor.model.problem",
+        ),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    name,
+                    shellune_core::AiProtocol::OpenAiResponses,
+                    url,
+                    model,
+                    "typed-but-not-persisted",
+                    cx,
+                );
+            });
+        });
+        click(cx, "settings.ai.editor.save");
+        assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).ai_provider_editor_values_for_test(app)),
+            Some((name.to_owned(), url.to_owned(), model.to_owned()))
+        );
+        assert!(cx.update(|_window, app| view.read(app).ai_providers_book_for_test().is_empty()));
+    }
+}
+
+#[gpui::test]
+fn ai_provider_dirty_guard_covers_cancel_add_edit_and_main_navigation(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-dirty-primary");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Unsaved",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "bad URL",
+                "model",
+                "new-secret",
+                cx,
+            );
+            view.reveal_ai_provider_key_for_test(cx);
+            view.focus_ai_provider_key_for_test(window, cx);
+            view.save_ai_provider_editor(cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.editor.cancel");
+    assert!(
+        cx.debug_bounds("settings.ai.editor.discard_guard")
+            .is_some()
+    );
+    click(cx, "settings.ai.editor.keep");
+    assert!(
+        cx.debug_bounds("settings.ai.editor.base_url.problem")
+            .is_some()
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_name_for_test(app)),
+        Some("Unsaved".to_owned())
+    );
+    assert!(
+        cx.update(|_window, app| { view.read(app).ai_provider_key_revealed_for_test(app) }),
+        "Keep must not re-mask the key"
+    );
+    assert!(
+        cx.update(|window, app| { view.read(app).ai_provider_key_focused_for_test(window, app) }),
+        "Keep must restore the field focus"
+    );
+
+    click(cx, "settings.ai.add");
+    click(cx, "settings.ai.editor.discard");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_id_for_test()),
+        Some(None)
+    );
+    assert!(!cx.update(|_window, app| view.read(app).ai_provider_editor_dirty_for_test(app)));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Existing",
+                shellune_core::AiProtocol::OpenAiResponses,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "",
+                cx,
+            );
+            view.save_ai_provider_editor(cx);
+            view.open_new_ai_provider(cx);
+            view.set_ai_provider_form_for_test(
+                "Changed",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "",
+                cx,
+            );
+        });
+    });
+    click(cx, "settings.ai.edit.0");
+    click(cx, "settings.ai.editor.discard");
+    let existing =
+        cx.update(|_window, app| view.read(app).ai_providers_book_for_test().providers()[0].id());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_id_for_test()),
+        Some(Some(existing))
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Leave me",
+                shellune_core::AiProtocol::OpenAiResponses,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "",
+                cx,
+            );
+        });
+    });
+    click(cx, "nav.hosts");
+    assert!(cx.update(|_window, app| view.read(app).ai_provider_leave_pending_for_test()));
+    click(cx, "settings.ai.editor.keep");
+    assert!(cx.debug_bounds("settings.ai.editor").is_some());
+    click(cx, "nav.hosts");
+    click(cx, "settings.ai.editor.discard");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_id_for_test()),
+        None
+    );
+}
+
+#[gpui::test]
+fn ai_provider_dirty_guard_covers_keyboard_steps(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-dirty-settings");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Dirty",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "",
+                cx,
+            );
+        });
+    });
+
+    click(cx, "settings.category.appearance");
+    assert!(
+        cx.debug_bounds("settings.ai.editor.discard_guard")
+            .is_some()
+    );
+    click(cx, "settings.ai.editor.keep");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id()),
+        ("workspace", "ai-providers")
+    );
+    click(cx, "settings.category.appearance");
+    click(cx, "settings.ai.editor.discard");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id().0),
+        "appearance"
+    );
+
+    for (selector, expected) in [
+        ("settings.item.modules", ("workspace", "modules")),
+        ("settings.item.mcp-server", ("workspace", "mcp-server")),
+    ] {
+        click(cx, "settings.category.workspace");
+        click(cx, "settings.item.ai-providers");
+        click(cx, "settings.ai.add");
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_ai_provider_form_for_test(
+                    "Dirty",
+                    shellune_core::AiProtocol::OpenAiCompatible,
+                    "http://127.0.0.1:11434/v1",
+                    "local",
+                    "",
+                    cx,
+                );
+            });
+        });
+        click(cx, selector);
+        assert!(
+            cx.debug_bounds("settings.ai.editor.discard_guard")
+                .is_some()
+        );
+        click(cx, "settings.ai.editor.discard");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).settings_page_id()),
+            expected
+        );
+    }
+
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Dirty",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "",
+                cx,
+            );
+        });
+    });
+    let settings_focus = cx.update(|_window, app| {
+        view.read(app)
+            .destination_focus(Destination::Settings)
+            .clone()
+    });
+    cx.update(|window, _app| window.focus(&settings_focus));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.ai.editor.discard_guard")
+            .is_some()
+    );
+    click(cx, "settings.ai.editor.discard");
+}
+
+#[gpui::test]
+fn ai_provider_dirty_guard_covers_settings_search(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-provider-dirty-search");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Dirty",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "",
+                cx,
+            );
+        });
+    });
+    click(cx, "settings.search.open");
+    cx.simulate_input("modules");
+    cx.run_until_parked();
+    click(cx, "settings.search.result.modules");
+    assert!(cx.debug_bounds("settings.search.results").is_none());
+    assert!(
+        cx.debug_bounds("settings.ai.editor.discard_guard")
+            .is_some()
+    );
+    click(cx, "settings.ai.editor.discard");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id()),
+        ("workspace", "modules")
+    );
+}
+
+#[gpui::test]
+fn ai_provider_pending_save_blocks_races_and_stale_completion_keeps_new_editor(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-provider-pending-generation");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_hold_open_for_test(true);
+            view.security_reread_for_test(cx);
+            view.set_ai_provider_form_for_test(
+                "Pending",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:11434/v1",
+                "local",
+                "secret",
+                cx,
+            );
+            view.save_ai_provider_editor(cx);
+            view.save_ai_provider_editor(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()));
+    assert!(cx.debug_bounds("settings.ai.editor.saving").is_some());
+    let first = cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test());
+    click(cx, "settings.ai.add");
+    click(cx, "nav.hosts");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test()),
+        first
+    );
+    assert!(cx.debug_bounds("settings.ai.editor.saving").is_some());
+
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.simulate_later_ai_provider_editor_for_test()
+        });
+    });
+    let later = cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test());
+    assert_ne!(first, later);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.security_release_open_for_test(cx));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if !cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test()),
+        later,
+        "the old completion must not close the later editor"
+    );
+    assert!(cx.update(|_window, app| {
+        view.read(app).ai_providers_book_for_test().providers()[0].has_api_key()
+    }));
+}
+
+#[gpui::test]
 fn disabling_notes_strips_attached_note_chips_from_ai_context(cx: &mut TestAppContext) {
     let dir = TempDir::new("notes-disable-strips-chips");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());

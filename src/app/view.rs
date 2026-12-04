@@ -850,6 +850,14 @@ pub struct ShelluneView {
     ai_panel: AiPanelState,
     /// Active AI provider editor form in Settings.
     ai_provider_editor: Option<AiProviderEditor>,
+    /// The one navigation intent waiting for an unsaved-provider decision.
+    ai_provider_leave: Option<ai::AiProviderLeaveIntent>,
+    /// Last provider field with the keyboard, restored by Keep editing.
+    ai_provider_last_focus: Option<FocusHandle>,
+    /// The editor generation whose asynchronous Vault save may close on success.
+    ai_provider_save_generation: Option<(u64, Option<shellune_core::AiProviderId>)>,
+    /// Monotonic identity for each provider editor opening.
+    next_ai_provider_generation: u64,
     /// AI provider awaiting delete confirmation in Settings.
     ai_provider_delete: Option<shellune_core::AiProviderId>,
     /// Currently open session right-side context panel (Notes or AI).
@@ -3312,6 +3320,10 @@ impl ShelluneView {
             ai_history: AiHistoryLibrary::load(ai_history_store),
             ai_panel: AiPanelState::new(),
             ai_provider_editor: None,
+            ai_provider_leave: None,
+            ai_provider_last_focus: None,
+            ai_provider_save_generation: None,
+            next_ai_provider_generation: 1,
             ai_provider_delete: None,
             session_side_panel: None,
             mcp: mcp_controller,
@@ -8501,6 +8513,18 @@ impl ShelluneView {
     /// on screen. A host list that is still loading does not get in the way: the
     /// destination changes either way.
     fn select(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_ai_provider_editor_focus(window, cx);
+        if self.workspace.destination() == Destination::Settings
+            && destination != Destination::Settings
+        {
+            if !self.request_ai_provider_editor_leave(
+                ai::AiProviderLeaveIntent::Destination(destination),
+                cx,
+            ) {
+                return;
+            }
+            self.reset_ai_provider_reveal(cx);
+        }
         self.security_reset_reveal();
         // A capture layer that is still open belongs to the page that opened it; leaving
         // it behind would keep taking every key.
@@ -25687,14 +25711,26 @@ impl Render for ShelluneView {
                 this.open_global_forwards(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextDestination, window, cx| {
-                this.workspace.select_next();
-                let next = this.workspace.destination();
-                this.select(next, window, cx);
+                // The dirty guard must run before the destination changes.
+                let next = this.workspace.destination().next();
+                if this.request_ai_provider_editor_leave(
+                    ai::AiProviderLeaveIntent::Destination(next),
+                    cx,
+                ) {
+                    this.workspace.select_next();
+                    this.select(next, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PreviousDestination, window, cx| {
-                this.workspace.select_previous();
-                let previous = this.workspace.destination();
-                this.select(previous, window, cx);
+                // The dirty guard must run before the destination changes.
+                let previous = this.workspace.destination().previous();
+                if this.request_ai_provider_editor_leave(
+                    ai::AiProviderLeaveIntent::Destination(previous),
+                    cx,
+                ) {
+                    this.workspace.select_previous();
+                    this.select(previous, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CycleTextSize, _window, cx| {
                 this.workspace.cycle_text_size();
@@ -25898,6 +25934,7 @@ impl Render for ShelluneView {
             .size_full()
             .capture_any_mouse_down(cx.listener(|this, _event, window, cx| {
                 this.pointer_input = true;
+                this.remember_ai_provider_editor_focus(window, cx);
                 this.note_content_focus(window, cx);
             }))
             .child(

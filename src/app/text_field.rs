@@ -18,6 +18,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -462,6 +463,8 @@ pub struct TextField {
     revealable: bool,
     /// Whether a masked field is showing its text for now.
     revealed: bool,
+    /// Invalidates an older automatic-hide callback after every reveal/reset.
+    reveal_generation: u64,
     /// Whether a non-empty field offers a trailing clear button.
     clearable: bool,
     /// Whether the field holds a path, and the system chooser can fill it.
@@ -529,6 +532,7 @@ impl TextField {
             masked: false,
             revealable: false,
             revealed: false,
+            reveal_generation: 0,
             clearable: false,
             browse: None,
             leading: None,
@@ -557,6 +561,7 @@ impl TextField {
     /// Draws the line as bullets instead of characters.
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
         if self.masked != masked {
+            self.reveal_generation = self.reveal_generation.wrapping_add(1);
             self.masked = masked;
             self.revealed = false;
             cx.notify();
@@ -567,6 +572,37 @@ impl TextField {
     pub fn set_revealable(&mut self, revealable: bool, cx: &mut Context<Self>) {
         if self.revealable != revealable {
             self.revealable = revealable;
+            cx.notify();
+        }
+    }
+
+    /// Shows or hides the secret, and starts a 30-second timer for this reveal only.
+    pub fn toggle_reveal(&mut self, cx: &mut Context<Self>) {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        self.revealed = !self.revealed;
+        let generation = self.reveal_generation;
+        if self.revealed {
+            cx.spawn(async move |field, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let _ = field.update(cx, |field, cx| {
+                    if field.reveal_generation == generation && field.revealed {
+                        field.revealed = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Immediately masks the field and invalidates its outstanding reveal timer.
+    pub fn reset_reveal(&mut self, cx: &mut Context<Self>) {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        if self.revealed {
+            self.revealed = false;
             cx.notify();
         }
     }
@@ -789,6 +825,7 @@ impl TextField {
     /// A field that no longer holds anything is hidden again: the eye is not drawn on
     /// an empty field, and text typed after clearing must not reappear in the clear.
     fn veil_when_empty(&mut self) {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
         if self.model.text().is_empty() {
             self.revealed = false;
         }
@@ -1333,7 +1370,7 @@ impl Render for TextField {
                             MouseButton::Left,
                             cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.revealed = !this.revealed;
+                                this.toggle_reveal(cx);
                                 window.focus(&this.focus);
                                 cx.notify();
                             }),
@@ -1345,7 +1382,7 @@ impl Render for TextField {
                             }
                             match event.keystroke.key.as_str() {
                                 "enter" | "space" => {
-                                    this.revealed = !this.revealed;
+                                    this.toggle_reveal(cx);
                                     cx.stop_propagation();
                                     cx.notify();
                                 }
@@ -2078,6 +2115,69 @@ mod tests {
                 "empty field re-veils after cut"
             );
         });
+    }
+
+    #[gpui::test]
+    fn reveal_hides_after_thirty_seconds_and_old_timers_cannot_hide_a_new_reveal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_window, cx| {
+            let field = cx.new(|cx| {
+                let mut field = TextField::with_text("Password", "secret", cx);
+                field.set_masked(true, cx);
+                field.set_revealable(true, cx);
+                field
+            });
+            Holder {
+                width: 300.0,
+                zoom: theme::Zoom::default(),
+                field,
+            }
+        });
+        cx.run_until_parked();
+        let revealed = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| view.read(app).field.read(app).is_revealed())
+        };
+        cx.update(|_window, app| {
+            view.read(app)
+                .field
+                .clone()
+                .update(app, |field, cx| field.toggle_reveal(cx));
+        });
+        assert!(revealed(cx));
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            view.read(app)
+                .field
+                .clone()
+                .update(app, |field, cx| field.toggle_reveal(cx));
+        });
+        assert!(!revealed(cx), "manual Hide is immediate");
+        cx.update(|_window, app| {
+            view.read(app)
+                .field
+                .clone()
+                .update(app, |field, cx| field.toggle_reveal(cx));
+        });
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        assert!(revealed(cx), "the first reveal's timer is stale");
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        assert!(!revealed(cx), "the second reveal expires at 30 seconds");
+
+        cx.update(|_window, app| {
+            view.read(app).field.clone().update(app, |field, cx| {
+                field.toggle_reveal(cx);
+                field.set_text("", cx);
+                field.set_text("next", cx);
+            });
+        });
+        assert!(!revealed(cx), "clearing immediately masks and invalidates");
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert!(!revealed(cx));
     }
 
     #[gpui::test]

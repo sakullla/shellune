@@ -32,7 +32,8 @@ use super::ShelluneView;
 use super::notes::{AI_MODAL_WIDTH, SIDE_PANEL_WIDTH};
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::{
-    AiLastRequest, AiProviderEditor, AiProviderSaveError, AiStreamState, AiVaultKeyError,
+    AiLastRequest, AiProviderEditor, AiProviderOriginal, AiProviderSaveError, AiStreamState,
+    AiVaultKeyError,
 };
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
@@ -61,6 +62,20 @@ const AI_FOLLOW_SLACK: f32 = 24.0;
 
 /// The widest a message bubble is drawn, as a share of the transcript.
 const AI_BUBBLE_SHARE: f32 = 0.88;
+
+/// The action deferred while an edited provider asks whether to keep or discard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AiProviderLeaveIntent {
+    Cancel,
+    Add,
+    Edit(AiProviderId),
+    SettingsCategory(super::settings::Category),
+    SettingsItem(super::settings::Category, usize),
+    SettingsStepCategory(isize),
+    SettingsStepItem(isize),
+    SettingsSearch(super::settings::Item),
+    Destination(Destination),
+}
 
 /// Maximum number of prior turns sent as conversation history to the model.
 const MAX_HISTORY_TURNS_SENT: usize = 20;
@@ -1096,7 +1111,11 @@ impl ShelluneView {
                         format!("ai.provider.pick.{idx}"),
                         provider.name().to_owned(),
                     )
-                    .detail(provider.model().to_owned())
+                    .detail(format!(
+                        "{} · {}",
+                        ai_protocol_label(provider.protocol(), self.workspace.locale()),
+                        provider.model()
+                    ))
                     .chosen(selected_id == Some(provider.id()))
                 })
                 .collect();
@@ -1786,6 +1805,120 @@ impl ShelluneView {
     // Settings -> Workspace -> AI Providers CRUD (R5, R9)
     // -----------------------------------------------------------------------
 
+    /// Runs an intent only when no unsaved provider input would be lost. A dirty
+    /// editor keeps the first intent and all of its input/focus until answered.
+    pub(super) fn request_ai_provider_editor_leave(
+        &mut self,
+        intent: AiProviderLeaveIntent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.ai_provider_form_save_pending() {
+            return false;
+        }
+        let Some(editor) = self.ai_provider_editor.as_ref() else {
+            return true;
+        };
+        if editor.is_dirty(cx) {
+            if self.ai_provider_leave.is_none() {
+                self.ai_provider_leave = Some(intent);
+            }
+            cx.notify();
+            return false;
+        }
+        self.reset_ai_provider_reveal(cx);
+        true
+    }
+
+    fn perform_ai_provider_leave_intent(
+        &mut self,
+        intent: AiProviderLeaveIntent,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            AiProviderLeaveIntent::Cancel => self.close_ai_provider_editor(cx),
+            AiProviderLeaveIntent::Add => self.open_new_ai_provider(cx),
+            AiProviderLeaveIntent::Edit(id) => self.open_edit_ai_provider(id, cx),
+            AiProviderLeaveIntent::SettingsCategory(category) => {
+                self.settings_select_category(category, cx);
+            }
+            AiProviderLeaveIntent::SettingsItem(category, index) => {
+                self.settings_select_item(category, index, cx);
+            }
+            AiProviderLeaveIntent::SettingsStepCategory(delta) => {
+                self.settings_step_category(delta, cx);
+            }
+            AiProviderLeaveIntent::SettingsStepItem(delta) => {
+                self.settings_step_item(delta, cx);
+            }
+            AiProviderLeaveIntent::SettingsSearch(item) => {
+                if let Some(window) = window {
+                    self.choose_settings_result_now(item, window, cx);
+                }
+            }
+            AiProviderLeaveIntent::Destination(destination) => {
+                if let Some(window) = window {
+                    self.select(destination, window, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn remember_ai_provider_editor_focus(&mut self, window: &Window, cx: &App) {
+        let Some(editor) = self.ai_provider_editor.as_ref() else {
+            return;
+        };
+        for field in [
+            &editor.name,
+            &editor.base_url,
+            &editor.model,
+            &editor.api_key,
+        ] {
+            let field = field.read(cx);
+            if field.focus_handle().is_focused(window) {
+                self.ai_provider_last_focus = Some(field.focus_handle().clone());
+                return;
+            }
+        }
+    }
+
+    fn close_ai_provider_editor(&mut self, cx: &mut Context<Self>) {
+        self.reset_ai_provider_reveal(cx);
+        self.ai_provider_editor = None;
+        self.ai_provider_leave = None;
+        self.ai_provider_last_focus = None;
+        cx.notify();
+    }
+
+    pub(super) fn reset_ai_provider_reveal(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = self
+            .ai_provider_editor
+            .as_ref()
+            .map(|editor| editor.api_key.clone())
+        {
+            field.update(cx, |field, cx| field.reset_reveal(cx));
+        }
+    }
+
+    fn keep_ai_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_provider_leave = None;
+        if let Some(focus) = self.ai_provider_last_focus.clone() {
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    fn discard_ai_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_provider_form_save_pending() {
+            return;
+        }
+        let Some(intent) = self.ai_provider_leave.take() else {
+            return;
+        };
+        self.close_ai_provider_editor(cx);
+        self.perform_ai_provider_leave_intent(intent, Some(window), cx);
+    }
+
     /// Navigates directly to Settings -> Workspace -> AI Providers.
     pub fn open_ai_provider_settings(&mut self, cx: &mut Context<Self>) {
         self.tool = None;
@@ -1797,6 +1930,9 @@ impl ShelluneView {
 
     /// Opens the new AI provider form in Settings.
     pub fn open_new_ai_provider(&mut self, cx: &mut Context<Self>) {
+        if !self.request_ai_provider_editor_leave(AiProviderLeaveIntent::Add, cx) {
+            return;
+        }
         let strings = copy::ai_for(self.workspace.locale());
         let name = cx.new(|cx| TextField::new(strings.field_name_placeholder, cx));
         let base_url = cx.new(|cx| {
@@ -1815,8 +1951,11 @@ impl ShelluneView {
         });
         cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
         self.ai_provider_delete = None;
+        self.ai_provider_leave = None;
+        self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
         self.ai_provider_editor = Some(AiProviderEditor {
             id: None,
+            generation: self.next_ai_provider_generation.wrapping_sub(1),
             name,
             protocol: AiProtocol::OpenAiCompatible,
             base_url,
@@ -1824,6 +1963,18 @@ impl ShelluneView {
             api_key,
             clear_api_key: false,
             allow_insecure_http: false,
+            original: AiProviderOriginal {
+                name: String::new(),
+                protocol: AiProtocol::OpenAiCompatible,
+                base_url: "https://api.openai.com/v1".to_owned(),
+                model: String::new(),
+                clear_api_key: false,
+                allow_insecure_http: false,
+                had_api_key: false,
+            },
+            name_problem: None,
+            base_url_problem: None,
+            model_problem: None,
             problem: None,
         });
         cx.notify();
@@ -1831,6 +1982,9 @@ impl ShelluneView {
 
     /// Opens the edit form for an existing AI provider in Settings.
     pub fn open_edit_ai_provider(&mut self, id: AiProviderId, cx: &mut Context<Self>) {
+        if !self.request_ai_provider_editor_leave(AiProviderLeaveIntent::Edit(id), cx) {
+            return;
+        }
         let Some(provider) = self.ai_providers.get(id).cloned() else {
             return;
         };
@@ -1850,8 +2004,11 @@ impl ShelluneView {
         });
         cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
         self.ai_provider_delete = None;
+        self.ai_provider_leave = None;
+        self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
         self.ai_provider_editor = Some(AiProviderEditor {
             id: Some(id),
+            generation: self.next_ai_provider_generation.wrapping_sub(1),
             name,
             protocol: provider.protocol(),
             base_url,
@@ -1859,8 +2016,61 @@ impl ShelluneView {
             api_key,
             clear_api_key: false,
             allow_insecure_http: provider.allow_insecure_http(),
+            original: AiProviderOriginal {
+                name: provider.name().to_owned(),
+                protocol: provider.protocol(),
+                base_url: provider.base_url().to_owned(),
+                model: provider.model().to_owned(),
+                clear_api_key: false,
+                allow_insecure_http: provider.allow_insecure_http(),
+                had_api_key: provider.has_api_key(),
+            },
+            name_problem: None,
+            base_url_problem: None,
+            model_problem: None,
             problem: None,
         });
+        cx.notify();
+    }
+
+    fn report_ai_provider_field_problem(
+        &mut self,
+        problem: shellune_core::AiProviderProblem,
+        cx: &mut Context<Self>,
+    ) {
+        let message = AiProviderSaveError::Problem(problem.clone()).text(self.workspace.locale());
+        if let Some(editor) = self.ai_provider_editor.as_mut() {
+            editor.name_problem = None;
+            editor.base_url_problem = None;
+            editor.model_problem = None;
+            editor.problem = None;
+            let field = match problem {
+                shellune_core::AiProviderProblem::EmptyName
+                | shellune_core::AiProviderProblem::NameTooLong { .. }
+                | shellune_core::AiProviderProblem::ControlCharacterInName => {
+                    editor.name_problem = Some(message);
+                    editor.name.clone()
+                }
+                shellune_core::AiProviderProblem::EmptyBaseUrl
+                | shellune_core::AiProviderProblem::BaseUrlTooLong { .. }
+                | shellune_core::AiProviderProblem::InvalidBaseUrl
+                | shellune_core::AiProviderProblem::InsecureHttpNotConfirmed { .. } => {
+                    editor.base_url_problem = Some(message);
+                    editor.base_url.clone()
+                }
+                shellune_core::AiProviderProblem::EmptyModel
+                | shellune_core::AiProviderProblem::ModelTooLong { .. }
+                | shellune_core::AiProviderProblem::ControlCharacterInModel => {
+                    editor.model_problem = Some(message);
+                    editor.model.clone()
+                }
+                shellune_core::AiProviderProblem::Unknown { .. } => {
+                    editor.problem = Some(message);
+                    editor.name.clone()
+                }
+            };
+            field.update(cx, |field, cx| field.set_invalid(true, cx));
+        }
         cx.notify();
     }
 
@@ -1869,6 +2079,15 @@ impl ShelluneView {
     pub fn save_ai_provider_editor(&mut self, cx: &mut Context<Self>) {
         if self.ai_provider_form_save_pending() {
             return;
+        }
+        if let Some(editor) = self.ai_provider_editor.as_mut() {
+            editor.name_problem = None;
+            editor.base_url_problem = None;
+            editor.model_problem = None;
+            editor.problem = None;
+            for field in [&editor.name, &editor.base_url, &editor.model] {
+                field.update(cx, |field, cx| field.set_invalid(false, cx));
+            }
         }
         let Some(editor) = self.ai_provider_editor.as_ref() else {
             return;
@@ -1932,10 +2151,7 @@ impl ShelluneView {
         let saved_id = match validated {
             Ok(saved_id) => saved_id,
             Err(problem) => {
-                if let Some(editor) = self.ai_provider_editor.as_mut() {
-                    editor.problem = Some(AiProviderSaveError::Problem(problem).text(locale));
-                }
-                cx.notify();
+                self.report_ai_provider_field_problem(problem, cx);
                 return;
             }
         };
@@ -1954,6 +2170,10 @@ impl ShelluneView {
             base_book,
             next_book: next,
         };
+        self.ai_provider_save_generation = self
+            .ai_provider_editor
+            .as_ref()
+            .map(|editor| (editor.generation, editor.id));
         if !raw_key.is_empty() {
             if let Some(editor) = self.ai_provider_editor.as_mut() {
                 editor.problem = None;
@@ -1982,6 +2202,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let locale = self.workspace.locale();
+        let save_generation = self.ai_provider_save_generation.take();
         let to_commit = if self.ai_providers.book() == &form.base_book {
             form.next_book
         } else {
@@ -2017,12 +2238,11 @@ impl ShelluneView {
         match self.ai_providers.commit_book(to_commit) {
             Ok(()) => {
                 self.note_data_changed(cx);
-                if self
-                    .ai_provider_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.id == form.editing)
-                {
-                    self.ai_provider_editor = None;
+                if self.ai_provider_editor.as_ref().is_some_and(|editor| {
+                    Some((editor.generation, editor.id)) == save_generation
+                        && editor.id == form.editing
+                }) {
+                    self.close_ai_provider_editor(cx);
                 }
                 self.toast(
                     Tone::Positive,
@@ -2190,6 +2410,7 @@ impl ShelluneView {
                 let is_default = default_id == Some(id);
                 let protocol_label = match provider.protocol() {
                     AiProtocol::OpenAiCompatible => strings.protocol_openai,
+                    AiProtocol::OpenAiResponses => strings.protocol_openai_responses,
                     AiProtocol::Anthropic => strings.protocol_anthropic,
                 };
                 let mut row = div()
@@ -2340,6 +2561,7 @@ impl ShelluneView {
         let strings = copy::ai_for(self.workspace.locale());
         let current_url = editor.base_url.read(cx).text().to_owned();
         let needs_http_confirm = ai_requires_insecure_http_confirmation(&current_url).is_some();
+        let save_pending = self.ai_provider_form_save_pending();
         let is_editing_with_key = editor
             .id
             .and_then(|id| self.ai_providers.get(id))
@@ -2365,6 +2587,25 @@ impl ShelluneView {
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     if let Some(editor) = this.ai_provider_editor.as_mut() {
                         editor.protocol = AiProtocol::OpenAiCompatible;
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                components::compact_button(
+                    strings.protocol_openai_responses,
+                    if editor.protocol == AiProtocol::OpenAiResponses {
+                        Variant::Primary
+                    } else {
+                        Variant::Ghost
+                    },
+                    metrics,
+                )
+                .id("settings.ai.protocol.responses")
+                .debug_selector(|| "settings.ai.protocol.responses".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(editor) = this.ai_provider_editor.as_mut() {
+                        editor.protocol = AiProtocol::OpenAiResponses;
                         cx.notify();
                     }
                 })),
@@ -2402,15 +2643,50 @@ impl ShelluneView {
             .bg(theme::swatch(palette::CANVAS))
             .debug_selector(|| "settings.ai.editor".to_owned())
             .child(components::field_row(strings.field_name, metrics).child(editor.name.clone()))
+            .children(ai_inline_problem(
+                "settings.ai.editor.name.problem",
+                editor.name_problem.as_deref(),
+                metrics,
+            ))
             .child(components::field_row(strings.field_protocol, metrics).child(protocol_row))
             .child(
                 components::field_row(strings.field_base_url, metrics)
                     .child(editor.base_url.clone()),
             )
+            .children(ai_inline_problem(
+                "settings.ai.editor.base_url.problem",
+                editor.base_url_problem.as_deref(),
+                metrics,
+            ))
             .child(components::field_row(strings.field_model, metrics).child(editor.model.clone()))
+            .children(ai_inline_problem(
+                "settings.ai.editor.model.problem",
+                editor.model_problem.as_deref(),
+                metrics,
+            ))
             .child(
                 components::field_row(strings.field_api_key, metrics).child(editor.api_key.clone()),
             );
+
+        form = form
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .whitespace_normal()
+                    .debug_selector(|| "settings.ai.key.help".to_owned())
+                    .child(strings.api_key_help),
+            )
+            .when(editor.protocol == AiProtocol::OpenAiResponses, |form| {
+                form.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .whitespace_normal()
+                        .debug_selector(|| "settings.ai.responses.help".to_owned())
+                        .child(strings.protocol_responses_hint),
+                )
+            });
 
         if is_editing_with_key {
             let checked = editor.clear_api_key;
@@ -2479,6 +2755,52 @@ impl ShelluneView {
             );
         }
 
+        if self.ai_provider_leave.is_some() {
+            form = form.child(
+                components::banner(Tone::Warning, metrics)
+                    .debug_selector(|| "settings.ai.editor.discard_guard".to_owned())
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .whitespace_normal()
+                            .child(strings.provider_discard_prompt),
+                    )
+                    .child(
+                        components::compact_button(
+                            strings.provider_keep_editing,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("settings.ai.editor.keep")
+                        .debug_selector(|| "settings.ai.editor.keep".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.keep_ai_provider_editor(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        components::compact_button(
+                            strings.provider_discard_confirm,
+                            Variant::Danger,
+                            metrics,
+                        )
+                        .id("settings.ai.editor.discard")
+                        .debug_selector(|| "settings.ai.editor.discard".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.discard_ai_provider_editor(window, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+
         if let Some(problem) = editor.problem.as_ref() {
             form = form.child(
                 components::banner(Tone::Danger, metrics)
@@ -2502,22 +2824,60 @@ impl ShelluneView {
                 .justify_end()
                 .gap(metrics.scale(spacing::TIGHT))
                 .child(
-                    components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                        .id("settings.ai.editor.cancel")
-                        .debug_selector(|| "settings.ai.editor.cancel".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.ai_provider_editor = None;
-                            cx.notify();
-                        })),
+                    components::compact_button_with_state(
+                        strings.cancel,
+                        Variant::Ghost,
+                        if save_pending {
+                            ControlState::Disabled
+                        } else {
+                            ControlState::Resting
+                        },
+                        metrics,
+                    )
+                    .id("settings.ai.editor.cancel")
+                    .debug_selector(|| "settings.ai.editor.cancel".to_owned())
+                    .when(!save_pending, |button| {
+                        button.on_click(cx.listener(|this, _event, window, cx| {
+                            this.remember_ai_provider_editor_focus(window, cx);
+                            if this
+                                .request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx)
+                            {
+                                this.close_ai_provider_editor(cx);
+                            }
+                        }))
+                    }),
                 )
                 .child(
-                    components::compact_button(strings.save_provider, Variant::Primary, metrics)
-                        .id("settings.ai.editor.save")
-                        .debug_selector(|| "settings.ai.editor.save".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
+                    components::compact_button_with_state(
+                        if save_pending {
+                            strings.saving_provider
+                        } else {
+                            strings.save_provider
+                        },
+                        Variant::Primary,
+                        if save_pending {
+                            ControlState::Disabled
+                        } else {
+                            ControlState::Resting
+                        },
+                        metrics,
+                    )
+                    .id("settings.ai.editor.save")
+                    .debug_selector(|| "settings.ai.editor.save".to_owned())
+                    .when(!save_pending, |button| {
+                        button.on_click(cx.listener(|this, _event, window, cx| {
+                            this.remember_ai_provider_editor_focus(window, cx);
                             this.save_ai_provider_editor(cx);
-                        })),
-                ),
+                        }))
+                    }),
+                )
+                .when(save_pending, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(|| "settings.ai.editor.saving".to_owned())
+                            .child(components::loading_indicator(metrics)),
+                    )
+                }),
         )
     }
 
@@ -2633,6 +2993,101 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn ai_provider_editor_dirty_for_test(&self, cx: &App) -> bool {
+        self.ai_provider_editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty(cx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_leave_pending_for_test(&self) -> bool {
+        self.ai_provider_leave.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_editor_id_for_test(&self) -> Option<Option<AiProviderId>> {
+        self.ai_provider_editor.as_ref().map(|editor| editor.id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_editor_generation_for_test(&self) -> Option<u64> {
+        self.ai_provider_editor
+            .as_ref()
+            .map(|editor| editor.generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_editor_values_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<(String, String, String)> {
+        self.ai_provider_editor.as_ref().map(|editor| {
+            (
+                editor.name.read(cx).text().to_owned(),
+                editor.base_url.read(cx).text().to_owned(),
+                editor.model.read(cx).text().to_owned(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_key_focused_for_test(&self, window: &Window, cx: &App) -> bool {
+        self.ai_provider_editor
+            .as_ref()
+            .is_some_and(|editor| editor.api_key.read(cx).focus_handle().is_focused(window))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_editor_name_for_test(&self, cx: &App) -> Option<String> {
+        self.ai_provider_editor
+            .as_ref()
+            .map(|editor| editor.name.read(cx).text().to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_provider_key_revealed_for_test(&self, cx: &App) -> bool {
+        self.ai_provider_editor
+            .as_ref()
+            .is_some_and(|editor| editor.api_key.read(cx).is_revealed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_ai_provider_key_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self
+            .ai_provider_editor
+            .as_ref()
+            .map(|editor| editor.api_key.clone())
+        {
+            let focus = field.read(cx).focus_handle().clone();
+            window.focus(&focus);
+            self.ai_provider_last_focus = Some(focus);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reveal_ai_provider_key_for_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = self
+            .ai_provider_editor
+            .as_ref()
+            .map(|editor| editor.api_key.clone())
+        {
+            field.update(cx, |field, cx| field.toggle_reveal(cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_later_ai_provider_editor_for_test(&mut self) {
+        if let Some(editor) = self.ai_provider_editor.as_mut() {
+            editor.generation = self.next_ai_provider_generation;
+            self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn ai_provider_editor_problem_for_test(&self) -> Option<String> {
         self.ai_provider_editor
             .as_ref()
@@ -2704,6 +3159,32 @@ impl ShelluneView {
             .as_ref()
             .map(|area| area.read(cx).placeholder().to_owned())
     }
+}
+
+fn ai_protocol_label(protocol: AiProtocol, locale: copy::Locale) -> &'static str {
+    let strings = copy::ai_for(locale);
+    match protocol {
+        AiProtocol::OpenAiCompatible => strings.protocol_openai,
+        AiProtocol::OpenAiResponses => strings.protocol_openai_responses,
+        AiProtocol::Anthropic => strings.protocol_anthropic,
+    }
+}
+
+fn ai_inline_problem(
+    selector: &'static str,
+    problem: Option<&str>,
+    metrics: Metrics,
+) -> Option<Div> {
+    problem.map(|problem| {
+        div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .text_size(metrics.caption_size())
+            .text_color(theme::Tone::Danger.text())
+            .debug_selector(move || selector.to_owned())
+            .child(SharedString::from(problem.to_owned()))
+    })
 }
 
 /// The row a message sits in: a reply on the left, the user's words on the right.

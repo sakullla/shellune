@@ -891,6 +891,7 @@ impl ShelluneView {
                     move || selector.clone()
                 })
                 .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.remember_ai_provider_editor_focus(_window, cx);
                     this.settings_select_category(category, cx);
                 })),
             );
@@ -944,6 +945,7 @@ impl ShelluneView {
                 move || selector.clone()
             })
             .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.remember_ai_provider_editor_focus(_window, cx);
                 this.settings_select_item(category, index, cx);
             }))
     }
@@ -1028,6 +1030,7 @@ impl ShelluneView {
                         move || selector.clone()
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.remember_ai_provider_editor_focus(_window, cx);
                         this.settings_select_item(category, index, cx);
                     })),
             );
@@ -2356,6 +2359,14 @@ impl ShelluneView {
 
     /// Opens one category, keeping the item it was last on (R16).
     pub(super) fn settings_select_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        if category != self.settings_nav.category
+            && !self.request_ai_provider_editor_leave(
+                super::ai::AiProviderLeaveIntent::SettingsCategory(category),
+                cx,
+            )
+        {
+            return;
+        }
         self.security_reset_reveal();
         self.settings_nav.nav_focus = false;
         self.settings_nav.category = category;
@@ -2364,8 +2375,26 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens one item of one category.
+    /// Opens one item of one category, preserving an edited provider first.
     pub(super) fn settings_select_item(
+        &mut self,
+        category: Category,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if (category != self.settings_nav.category || index != self.settings_nav.item_of(category))
+            && !self.request_ai_provider_editor_leave(
+                super::ai::AiProviderLeaveIntent::SettingsItem(category, index),
+                cx,
+            )
+        {
+            return;
+        }
+        self.settings_select_item_now(category, index, cx);
+    }
+
+    /// Opens one item of one category.
+    fn settings_select_item_now(
         &mut self,
         category: Category,
         index: usize,
@@ -2392,7 +2421,13 @@ impl ShelluneView {
     }
 
     /// Moves the chosen category by one, wrapping.
-    fn settings_step_category(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(super) fn settings_step_category(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.request_ai_provider_editor_leave(
+            super::ai::AiProviderLeaveIntent::SettingsStepCategory(delta),
+            cx,
+        ) {
+            return;
+        }
         self.security_reset_reveal();
         let all = Category::ALL;
         let at = all
@@ -2405,7 +2440,13 @@ impl ShelluneView {
     }
 
     /// Moves the chosen item inside the current category, wrapping.
-    fn settings_step_item(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(super) fn settings_step_item(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.request_ai_provider_editor_leave(
+            super::ai::AiProviderLeaveIntent::SettingsStepItem(delta),
+            cx,
+        ) {
+            return;
+        }
         self.security_reset_reveal();
         let category = self.settings_nav.category;
         let count = category.items().len();
@@ -2429,6 +2470,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_ai_provider_editor_focus(window, cx);
         if self.key_capture.is_some() {
             return;
         }

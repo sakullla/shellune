@@ -7527,7 +7527,15 @@ ai_strings! {
     /// Field: protocol
     field_protocol: "Protocol", "协议类型";
     /// Protocol option: OpenAI-compatible
-    protocol_openai: "OpenAI-compatible", "OpenAI 兼容";
+    protocol_openai: "OpenAI Chat Completions", "OpenAI Chat Completions（聊天补全）";
+    /// Protocol option: OpenAI Responses
+    protocol_openai_responses: "OpenAI Responses", "OpenAI Responses（响应）";
+    /// Explains the Responses endpoint appended to the base URL
+    protocol_responses_hint: "Uses the Responses API. The client appends /responses unless the base URL already ends in it.",
+        "使用 Responses API；若 Base URL 尚未以 /responses 结尾，客户端会自动追加。";
+    /// Explains unauthenticated and existing-key behavior
+    api_key_help: "No key is required: requests are sent without authentication. When editing, blank keeps the stored key; only Remove deletes it.",
+        "可不设置 API Key，请求将不进行身份认证。编辑时留空会保留已有密钥，只有勾选清除才会删除。";
     /// Protocol option: Anthropic
     protocol_anthropic: "Anthropic", "Anthropic 协议";
     /// Field: base URL
@@ -7556,6 +7564,14 @@ ai_strings! {
         "我已了解该非回环 http:// 地址未经 TLS 加密，确认允许发送请求";
     /// Save provider button
     save_provider: "Save provider", "保存提供商";
+    /// Saving provider button
+    saving_provider: "Saving…", "保存中…";
+    /// Unsaved provider edits question
+    provider_discard_prompt: "Discard unsaved provider changes?", "放弃未保存的提供商修改？";
+    /// Keep the provider editor and its current input
+    provider_keep_editing: "Keep editing", "继续编辑";
+    /// Discard and perform the originally requested action
+    provider_discard_confirm: "Discard changes", "放弃修改";
     /// Cancel provider edit
     cancel: "Cancel", "取消";
     /// AI assistant panel title
