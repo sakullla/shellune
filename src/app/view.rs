@@ -16763,11 +16763,6 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return true;
         }
-        // A drop-down picker floats over the panel that opened it: Escape closes the
-        // list and leaves the panel where it was (ADR-2).
-        if self.dismiss_picker(window, cx) {
-            return true;
-        }
         // A backup or vault dialog sits above pages and connection editors: Escape closes
         // only the topmost dialog and leaves any underlying draft untouched.
         if self.security_dialog_open() {
@@ -16776,6 +16771,12 @@ impl ShelluneView {
         }
         if self.backup.is_some() {
             self.close_backup(cx);
+            return true;
+        }
+        // A drop-down picker floats over the panel that opened it: Escape closes the
+        // list and leaves the panel where it was (ADR-2). A dialog opened over that
+        // panel is above the picker, so it goes first.
+        if self.dismiss_picker(window, cx) {
             return true;
         }
         // The sync conflict question: Escape is "not now", which changes nothing and

@@ -63485,6 +63485,75 @@ fn an_open_note_toast_action_shows_the_note_and_goes_away(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn an_open_note_toast_action_draws_the_note_even_when_the_search_hides_it(cx: &mut TestAppContext) {
+    let dir = TempDir::new("toast-open-note-search");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let (first, second) = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let first = view
+                .notes_create_for_test(
+                    "First",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "one",
+                    cx,
+                )
+                .expect("note created");
+            let second = view
+                .notes_create_for_test(
+                    "Second",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "two",
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            (first, second)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.notes_search_for_test("First", cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).drawn_note_for_test()),
+        Some(first),
+        "the search narrows the list to the first note"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.toast_with_action(
+                Tone::Positive,
+                "Saved to note",
+                None,
+                Some(crate::app::view::ToastAction::OpenNote(second)),
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "toast.action.0");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert_eq!(view.shown_note_for_test(), Some(second));
+        assert_eq!(
+            view.drawn_note_for_test(),
+            Some(second),
+            "the detail pane draws the revealed note, not the first match"
+        );
+        assert_eq!(
+            view.notes_search_text_for_test(app).as_deref(),
+            Some(""),
+            "the search field is cleared along with its mirror"
+        );
+    });
+}
+
+#[gpui::test]
 fn rendered_markdown_draws_each_code_block_once_in_place_with_its_buttons(cx: &mut TestAppContext) {
     let dir = TempDir::new("markdown-probe");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());

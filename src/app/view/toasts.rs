@@ -198,9 +198,19 @@ impl ShelluneView {
         } else {
             self.open_notes_tool(cx);
         }
-        // The note is shown whatever the list was narrowed to.
+        // The note is shown whatever the list was narrowed to: by scope, tag or a
+        // search that it does not match. The mirror is cleared first so the field's
+        // observer finds nothing to change.
         self.notes_panel.scope_filter = crate::app::notes::NotesFilter::All;
         self.notes_panel.tag_filter = None;
+        self.notes_panel.query.clear();
+        if let Some(field) = self.notes_panel.search.clone() {
+            field.update(cx, |field, cx| {
+                if !field.text().is_empty() {
+                    field.set_text(String::new(), cx);
+                }
+            });
+        }
         self.notes_panel.selected = Some(note);
         cx.notify();
     }
