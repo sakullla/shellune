@@ -12,9 +12,9 @@
 //! * deterministic teardown on disable or controller drop so the `127.0.0.1`
 //!   port is released and pending approvals are cancelled immediately.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::oneshot;
 use gpui::{Entity, ScrollHandle};
@@ -27,6 +27,7 @@ use shellune_mcp::{
 };
 use shellune_storage::{McpSettings, McpSettingsStore};
 use shellune_terminal::BoundedTerminalText;
+use uuid::Uuid;
 
 use crate::app::text_field::TextField;
 
@@ -406,6 +407,20 @@ pub struct McpController {
     pub pending_approvals: VecDeque<PendingApproval>,
     /// Scroll handle for the full content preview inside the approval banner.
     pub approval_scroll: ScrollHandle,
+    /// When each queued approval reached this window, on the GPUI executor clock, so the
+    /// banner can count down the seconds left before the server rejects it.
+    pub approval_received: HashMap<Uuid, Instant>,
+    /// The request whose long content the user unfolded; any other front request starts
+    /// folded again.
+    pub approval_expanded: Option<Uuid>,
+    /// One-second repaint beat that runs only while an approval is waiting.
+    pub approval_ticker: Option<gpui::Task<()>>,
+    /// Whether the inline "rotate the token?" question is open on the settings page.
+    pub token_rotate_confirm: bool,
+    /// Whether the Streamable HTTP config preview is unfolded on the settings page.
+    pub http_preview_open: bool,
+    /// Whether the stdio bridge config preview is unfolded on the settings page.
+    pub stdio_preview_open: bool,
 }
 
 impl McpController {
@@ -431,6 +446,12 @@ impl McpController {
             approval_task: None,
             pending_approvals: VecDeque::new(),
             approval_scroll: ScrollHandle::new(),
+            approval_received: HashMap::new(),
+            approval_expanded: None,
+            approval_ticker: None,
+            token_rotate_confirm: false,
+            http_preview_open: false,
+            stdio_preview_open: false,
         }
     }
 
@@ -458,6 +479,7 @@ impl McpController {
     pub fn stop_server(&mut self) {
         // Drop queued approval prompts first so waiting callers fail immediately.
         self.pending_approvals.clear();
+        self.forget_settled_approvals();
         // Close the backend queue and cancel GPUI background tasks.
         if let Some(queue) = self.backend_queue.take() {
             queue.close();
@@ -476,7 +498,28 @@ impl McpController {
         let before = self.pending_approvals.len();
         self.pending_approvals
             .retain(|pending| !pending.is_cancelled());
+        self.forget_settled_approvals();
         self.pending_approvals.len() != before
+    }
+
+    /// Drops the arrival times and the unfolded mark of approvals no longer queued,
+    /// and stops the countdown beat once nothing waits.
+    pub fn forget_settled_approvals(&mut self) {
+        let queued: Vec<Uuid> = self
+            .pending_approvals
+            .iter()
+            .map(PendingApproval::request_id)
+            .collect();
+        self.approval_received.retain(|id, _| queued.contains(id));
+        if self
+            .approval_expanded
+            .is_some_and(|id| !queued.contains(&id))
+        {
+            self.approval_expanded = None;
+        }
+        if queued.is_empty() {
+            self.approval_ticker = None;
+        }
     }
 }
 

@@ -3141,6 +3141,12 @@ impl ShelluneView {
         let mcp_port_initial = mcp_initial_settings.port.to_string();
         let mcp_port_field =
             cx.new(|cx| TextField::with_text(mcp_port_placeholder, &mcp_port_initial, cx));
+        // A port typed into the field is judged as it is typed: invalid at once, and
+        // "Apply port" only lights up for a valid port that differs from the saved one.
+        cx.observe(&mcp_port_field, |view, _field, cx| {
+            view.mcp_port_field_changed(cx);
+        })
+        .detach();
         let mcp_controller = McpController::load(mcp_store, online, mcp_port_field);
         // The group tree lives in the same directory as the hosts, and one service
         // writes both so a moved branch and the hosts in it cannot part.

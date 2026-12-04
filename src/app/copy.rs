@@ -7842,7 +7842,7 @@ mcp_strings! {
     /// Approval banner heading
     approval_title: "MCP Approval Required", "需要人工审批 MCP 操作";
     /// Approval banner queue badge
-    approval_queue: "{current} of {total} pending", "待审批 {current} / {total}";
+    approval_queue: "{current}/{total}", "第 {current}/{total} 个";
     /// Approval banner field label: caller
     approval_caller: "Client", "调用客户端";
     /// Approval banner field label: operation
@@ -7870,6 +7870,56 @@ mcp_strings! {
     approval_approve_exec: "Approve & Execute", "批准并执行";
     /// Reject button
     approval_deny: "Reject", "拒绝";
+    /// Approval banner countdown before the request is rejected on its own
+    approval_seconds_left: "{seconds}s left", "剩余 {seconds} 秒";
+    /// Unfold long approval content
+    approval_expand: "Show all", "展开全部";
+    /// Fold long approval content again
+    approval_collapse: "Collapse", "收起";
+    /// Toast: approval sent
+    toast_approved: "MCP request approved", "已批准 MCP 请求";
+    /// Toast: rejection sent
+    toast_rejected: "MCP request rejected", "已拒绝 MCP 请求";
+    /// Inline question before rotating the token
+    token_rotate_prompt: "Rotate the token? The old token stops working at once; connected clients need the new configuration.",
+        "确认轮换令牌？旧令牌将立即失效，已连接的客户端需要更新配置。";
+    /// Confirm rotation
+    token_rotate_confirm: "Rotate", "轮换";
+    /// Cancel an inline question
+    cancel: "Cancel", "取消";
+    /// Streamable HTTP config preview heading
+    preview_http_title: "Streamable HTTP config", "Streamable HTTP 配置";
+    /// stdio bridge config preview heading
+    preview_stdio_title: "stdio bridge config", "stdio 桥接配置";
+    /// Config preview hint
+    preview_hint: "Token masked in the preview; Copy uses the real token.", "预览中令牌已打码，复制时使用真实令牌。";
+    /// Tool list heading
+    tools_label: "Exposed tools", "开放的工具";
+    /// Tool list hint
+    tools_hint: "Tools marked “Needs approval” wait for your decision in this window on every call.",
+        "标注“需审批”的工具每次调用都要在本窗口人工批准。";
+    /// Chip on approval-gated tools
+    tool_needs_approval: "Needs approval", "需审批";
+    /// Tool description: list_hosts
+    tool_list_hosts: "List saved hosts, without credentials", "列出已保存主机（不含凭据）";
+    /// Tool description: list_sessions
+    tool_list_sessions: "List open sessions", "列出已打开的会话";
+    /// Tool description: read_terminal_output
+    tool_read_terminal_output: "Read recent terminal output", "读取终端最近输出";
+    /// Tool description: read_command_blocks
+    tool_read_command_blocks: "Read recent command blocks", "读取最近的命令块";
+    /// Tool description: search_notes
+    tool_search_notes: "Search Runbook notes", "搜索运维笔记";
+    /// Tool description: get_note
+    tool_get_note: "Read one Runbook note", "读取一条运维笔记";
+    /// Tool description: insert_terminal_text
+    tool_insert_terminal_text: "Insert draft text into a terminal", "向终端插入草稿文本";
+    /// Tool description: execute_terminal_command
+    tool_execute_terminal_command: "Run a command in a terminal", "在终端执行命令";
+    /// Tool description: create_note
+    tool_create_note: "Create a Runbook note", "新建运维笔记";
+    /// Tool description: append_note
+    tool_append_note: "Append to a Runbook note", "追加内容到运维笔记";
 }
 
 /// The MCP strings of one language.

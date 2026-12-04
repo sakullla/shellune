@@ -61836,7 +61836,9 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
     );
 
     // 6. Live token rotation invalidates old token immediately and persists new token.
+    //    Rotation is confirmed inline first.
     click(cx, "settings.mcp.token.rotate");
+    click(cx, "settings.mcp.token.rotate.confirm");
     cx.run_until_parked();
     let rotated = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("new token"));
     assert_ne!(rotated, token);
@@ -62827,6 +62829,352 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
     assert!(
         std::net::TcpStream::connect(("127.0.0.1", live_port)).is_err(),
         "loopback port must be closed even when mcp.json persistence failed"
+    );
+}
+
+/// Builds one live approval prompt the way the MCP server hands it to the window,
+/// without a client: the returned future is the waiting tool call, so keeping it alive
+/// keeps the prompt live, and polling it reads the decision.
+fn mcp_injected_approval(
+    operation: shellune_mcp::ApprovalOperation,
+    timeout_secs: u64,
+) -> (
+    shellune_mcp::PendingApproval,
+    shellune_mcp::BoxFuture<
+        'static,
+        Result<shellune_mcp::ApprovalDecision, shellune_mcp::ApprovalError>,
+    >,
+) {
+    use shellune_mcp::ApprovalGate as _;
+    let (gate, mut receiver) = shellune_mcp::approval_channel();
+    let gate: &'static shellune_mcp::ChannelApprovalGate = Box::leak(Box::new(gate));
+    let mut call = gate.request_approval(shellune_mcp::ApprovalRequest {
+        request_id: uuid::Uuid::new_v4(),
+        caller: shellune_mcp::McpCallerInfo {
+            client_name: "claude-code".to_owned(),
+            client_version: Some("1.2.3".to_owned()),
+            session_id: "mcp-session".to_owned(),
+        },
+        operation,
+        timeout_secs,
+    });
+    let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(call.as_mut().poll(&mut poll_cx).is_pending());
+    let pending = receiver.try_recv().expect("the prompt reached the window");
+    (pending, call)
+}
+
+/// The decision a waiting injected tool call received, if any yet.
+fn mcp_injected_decision(
+    call: &mut shellune_mcp::BoxFuture<
+        'static,
+        Result<shellune_mcp::ApprovalDecision, shellune_mcp::ApprovalError>,
+    >,
+) -> Option<Result<shellune_mcp::ApprovalDecision, shellune_mcp::ApprovalError>> {
+    let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match call.as_mut().poll(&mut poll_cx) {
+        std::task::Poll::Ready(decision) => Some(decision),
+        std::task::Poll::Pending => None,
+    }
+}
+
+#[gpui::test]
+fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-rotate-confirm");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+
+    // Stopped: the copy buttons are drawn disabled and a press copies nothing.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
+    let toasts_before = cx.update(|_window, app| view.read(app).toast_titles().len());
+    for selector in ["settings.mcp.copy.http", "settings.mcp.copy.stdio"] {
+        click(cx, selector);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("untouched".to_owned()),
+            "{selector} copies nothing while the server is stopped"
+        );
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        toasts_before,
+        "a disabled copy button says nothing"
+    );
+
+    click(cx, "settings.mcp.enabled");
+    let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
+
+    // Rotate asks first; cancelling leaves the token alone.
+    assert!(
+        cx.debug_bounds("settings.mcp.token.rotate.prompt")
+            .is_none()
+    );
+    click(cx, "settings.mcp.token.rotate");
+    assert!(
+        cx.debug_bounds("settings.mcp.token.rotate.prompt")
+            .is_some()
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_token_for_test()),
+        Some(token.clone()),
+        "opening the question changes nothing"
+    );
+    click(cx, "settings.mcp.token.rotate.cancel");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_token_rotate_confirm_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_token_for_test()),
+        Some(token.clone()),
+        "cancelling keeps the token"
+    );
+
+    // Confirming rotates it.
+    click(cx, "settings.mcp.token.rotate");
+    click(cx, "settings.mcp.token.rotate.confirm");
+    let rotated = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
+    assert_ne!(rotated, token, "confirming rotates the token");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_token_rotate_confirm_for_test()));
+
+    // Running: the copy buttons copy the real configuration.
+    click(cx, "settings.mcp.copy.http");
+    let clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("copied");
+    assert!(clip.contains(&rotated), "copy still carries the real token");
+}
+
+#[gpui::test]
+fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-port-preview");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+
+    // The field holds the saved port: nothing to apply.
+    assert!(
+        cx.debug_bounds("settings.mcp.port.apply.disabled")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("settings.mcp.port.apply").is_none());
+    assert!(cx.debug_bounds("settings.mcp.port.invalid").is_none());
+
+    // Not a port: flagged at once, still nothing to apply.
+    type_into(cx, "settings.mcp.port", "x9");
+    assert!(
+        cx.debug_bounds("settings.mcp.port.invalid").is_some(),
+        "an invalid port is flagged as it is typed"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_port_input_for_test(app)),
+        (false, false)
+    );
+
+    // A valid, different port can be applied; once applied it is the saved one again.
+    clear_field(cx, "settings.mcp.port", 4);
+    type_into(cx, "settings.mcp.port", "47123");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_port_input_for_test(app)),
+        (true, true)
+    );
+    assert!(cx.debug_bounds("settings.mcp.port.apply").is_some());
+    click(cx, "settings.mcp.port.apply");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_port_input_for_test(app)),
+        (true, false),
+        "the applied port is the saved one, so Apply rests again"
+    );
+    click(cx, "settings.mcp.port.auto");
+
+    // Previews show the running configuration with the token masked.
+    click(cx, "settings.mcp.enabled");
+    let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
+    assert!(cx.debug_bounds("settings.mcp.preview.http.body").is_none());
+    click(cx, "settings.mcp.preview.http");
+    click(cx, "settings.mcp.preview.stdio");
+    assert!(cx.debug_bounds("settings.mcp.preview.http.body").is_some());
+    assert!(cx.debug_bounds("settings.mcp.preview.stdio.body").is_some());
+    for stdio in [false, true] {
+        let preview = cx
+            .update(|_window, app| view.read(app).mcp_config_preview_for_test(stdio))
+            .expect("a running server has a preview");
+        assert!(
+            !preview.contains(&token),
+            "the preview never shows the real token: {preview}"
+        );
+        assert!(preview.contains("••••"), "the preview masks the token");
+    }
+
+    // The tool list names every exposed tool and marks the four that ask first.
+    for name in shellune_mcp::EXPOSED_TOOL_NAMES {
+        let selector: &'static str =
+            Box::leak(format!("settings.mcp.tool.{name}").into_boxed_str());
+        assert!(cx.debug_bounds(selector).is_some(), "{name} is listed");
+    }
+    let gated = shellune_mcp::EXPOSED_TOOL_NAMES
+        .iter()
+        .filter(|name| {
+            let selector: &'static str =
+                Box::leak(format!("settings.mcp.tool.{name}.approval").into_boxed_str());
+            cx.debug_bounds(selector).is_some()
+        })
+        .count();
+    assert_eq!(shellune_mcp::EXPOSED_TOOL_NAMES.len(), 10);
+    assert_eq!(gated, 4, "exactly the approval-gated tools are marked");
+}
+
+#[gpui::test]
+fn mcp_approval_banner_counts_down_folds_long_content_and_confirms_with_a_toast(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+    let pane = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .clone()
+    });
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+
+    let long_command = (1..=12)
+        .map(|line| format!("echo step-{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (first, mut first_call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: session_id.to_string(),
+            session_label: "web".to_owned(),
+            command: long_command.clone(),
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(first, cx));
+    });
+    cx.run_until_parked();
+
+    // The banner arrives without taking the keyboard or covering the window.
+    assert!(cx.debug_bounds("mcp.approval.banner").is_some());
+    assert!(cx.debug_bounds("modal.scrim").is_none());
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "the banner leaves the keyboard on the terminal"
+    );
+
+    // The countdown starts at the server's timeout and falls as time passes.
+    let countdown = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.mcp_front_approval_countdown_for_test(cx)
+            })
+        })
+        .expect("a prompt is waiting")
+    };
+    assert_eq!(countdown(cx), (120, false));
+    assert!(cx.debug_bounds("mcp.approval.countdown").is_some());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(countdown(cx), (117, false), "the countdown falls with time");
+
+    // Long content starts folded and unfolds on request.
+    assert!(cx.debug_bounds("mcp.approval.content.folded").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_expanded_for_test()),
+        Some(false)
+    );
+    click(cx, "mcp.approval.expand");
+    assert!(cx.debug_bounds("mcp.approval.content.expanded").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_expanded_for_test()),
+        Some(true)
+    );
+
+    // A second request shows the queue position, and arriving while the person types
+    // leaves the keyboard where it is.
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    let (second, mut second_call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::InsertTerminalText {
+            session_id: session_id.to_string(),
+            session_label: "web".to_owned(),
+            text: "x".repeat(500),
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(second, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp.approval.queue").is_some());
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "a queued request does not take the keyboard either"
+    );
+
+    // Ten seconds or fewer left turns the countdown to the danger tone.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(108));
+    cx.run_until_parked();
+    assert_eq!(countdown(cx), (9, true));
+    assert!(cx.debug_bounds("mcp.approval.countdown.urgent").is_some());
+
+    // Approving says so in a toast and answers the waiting call.
+    click(cx, "mcp.approval.approve");
+    assert!(matches!(
+        mcp_injected_decision(&mut first_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Approved))
+    ));
+    let english = crate::app::copy::mcp_for(crate::app::copy::Locale::English);
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_entries())
+            .contains(&(
+                crate::app::theme::Tone::Positive,
+                english.toast_approved.to_owned()
+            )),
+        "approving shows a positive toast"
+    );
+
+    // The next request starts folded again and its rejection is confirmed too.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        1
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_expanded_for_test()),
+        Some(false),
+        "unfolding does not carry over to the next request"
+    );
+    click(cx, "mcp.approval.deny");
+    assert!(matches!(
+        mcp_injected_decision(&mut second_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_entries())
+            .contains(&(
+                crate::app::theme::Tone::Neutral,
+                english.toast_rejected.to_owned()
+            )),
+        "rejecting shows a neutral toast"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0
     );
 }
 
