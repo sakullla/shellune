@@ -306,7 +306,7 @@ impl AiClient {
             reason: format!("could not serialize request body: {error}"),
         })?;
 
-        let agent = agent_for(&url, self.timeouts)?;
+        let agent = agent_for(&url, self.timeouts, Arc::clone(&cancel))?;
         let _cancel_guard = CancelGuard::start(agent.clone(), Arc::clone(&cancel));
 
         let mut req = agent

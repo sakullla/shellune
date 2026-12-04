@@ -1,12 +1,19 @@
 //! HTTP transport setup on `ureq 3.5.2` (rustls + platform-verifier + socks-proxy)
 //! and non-loopback `http://` risk guard enforcement (R5).
 
-use std::time::Duration;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use shellune_core::{
     AiProtocol, AiProviderConfig, AiProviderProblem, SecretString, is_ai_loopback_host,
 };
 use ureq::http;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 
 use crate::error::{AiError, redact_secret};
 
@@ -18,6 +25,14 @@ pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default idle timeout between consecutive bytes/chunks of a streaming response.
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum socket read slice before re-checking the cancellation flag.
+///
+/// On Windows, `TcpStream::shutdown(Shutdown::Both)` does not reliably wake a
+/// thread already blocked in `recv()` when the peer stays silent. Slicing each
+/// transport read ensures in-flight header and streaming reads observe
+/// cancellation promptly on every platform without shortening the real timeout.
+const CANCEL_READ_SLICE: Duration = Duration::from_millis(50);
 
 /// Anthropic Messages API version header value.
 pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -87,7 +102,11 @@ pub fn resolve_endpoint_url(provider: &AiProviderConfig) -> Result<String, AiErr
 /// certificate verifier, environment proxy (bypassing loopback and `NO_PROXY`),
 /// zero redirects (to avoid leaking API keys or downgrading HTTPS to HTTP),
 /// and streaming-friendly per-read idle timeouts.
-pub(crate) fn agent_for(url: &str, timeouts: AiTimeouts) -> Result<ureq::Agent, AiError> {
+pub(crate) fn agent_for(
+    url: &str,
+    timeouts: AiTimeouts,
+    cancel: Arc<AtomicBool>,
+) -> Result<ureq::Agent, AiError> {
     let uri: http::Uri = url.parse().map_err(|_| AiError::InvalidConfig {
         reason: format!("\"{url}\" is not a valid address"),
     })?;
@@ -108,7 +127,7 @@ pub(crate) fn agent_for(url: &str, timeouts: AiTimeouts) -> Result<ureq::Agent, 
         })
         .transpose()?;
 
-    let agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .proxy(proxy)
@@ -123,10 +142,153 @@ pub(crate) fn agent_for(url: &str, timeouts: AiTimeouts) -> Result<ureq::Agent, 
         .timeout_recv_body(None)
         .timeout_per_read(Some(timeouts.idle_read))
         .timeout_per_write(Some(timeouts.idle_read))
-        .build()
-        .into();
+        .build();
+
+    let agent = ureq::Agent::with_parts(
+        config,
+        CancellableConnector::new(cancel),
+        DefaultResolver::default(),
+    );
 
     Ok(agent)
+}
+
+fn cancelled_io_error() -> ureq::Error {
+    ureq::Error::Io(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "request cancelled",
+    ))
+}
+
+#[derive(Debug)]
+struct CancellableConnector {
+    inner: DefaultConnector,
+    cancel: Arc<AtomicBool>,
+}
+
+impl CancellableConnector {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: DefaultConnector::new(),
+            cancel,
+        }
+    }
+}
+
+impl Connector<()> for CancellableConnector {
+    type Out = CancellableTransport;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
+        }
+        let Some(inner) = self.inner.connect(details, chained)? else {
+            return Ok(None);
+        };
+        Ok(Some(CancellableTransport {
+            inner,
+            cancel: Arc::clone(&self.cancel),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct CancellableTransport {
+    inner: Box<dyn Transport>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Transport for CancellableTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
+        }
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let effective = timeout.for_read();
+        if effective.after.is_zero() {
+            return Err(ureq::Error::Timeout(effective.reason));
+        }
+
+        let total_budget = if effective.after.is_not_happening() {
+            None
+        } else {
+            Some(*effective.after)
+        };
+        let started = Instant::now();
+
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(cancelled_io_error());
+            }
+
+            let slice = match total_budget {
+                Some(budget) => {
+                    let remaining = budget.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(ureq::Error::Timeout(effective.reason));
+                    }
+                    remaining.min(CANCEL_READ_SLICE)
+                }
+                None => CANCEL_READ_SLICE,
+            };
+
+            let slice_timeout = NextTimeout {
+                after: slice.into(),
+                reason: effective.reason,
+                per_read: Some(slice.into()),
+                per_write: timeout.per_write,
+            };
+
+            match self.inner.await_input(slice_timeout) {
+                Ok(progress) => return Ok(progress),
+                Err(ureq::Error::Timeout(_)) => {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(cancelled_io_error());
+                    }
+                    if let Some(budget) = total_budget
+                        && started.elapsed() >= budget
+                    {
+                        return Err(ureq::Error::Timeout(effective.reason));
+                    }
+                }
+                Err(ureq::Error::Io(ref err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(cancelled_io_error());
+                    }
+                    if let Some(budget) = total_budget
+                        && started.elapsed() >= budget
+                    {
+                        return Err(ureq::Error::Timeout(effective.reason));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.cancel.load(Ordering::Acquire) && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
 }
 
 /// Classifies a `ureq::Error` into a secret-safe [`AiError`].
@@ -322,5 +484,103 @@ mod tests {
             proxy_for("https://llm.internal.corp/v1/chat/completions", &no_proxy),
             None
         );
+    }
+
+    #[derive(Debug)]
+    struct SilentTimeoutTransport {
+        buffers: ureq::unversioned::transport::LazyBuffers,
+    }
+
+    impl SilentTimeoutTransport {
+        fn new() -> Self {
+            Self {
+                buffers: ureq::unversioned::transport::LazyBuffers::new(64, 64),
+            }
+        }
+    }
+
+    impl Transport for SilentTimeoutTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(
+            &mut self,
+            _amount: usize,
+            _timeout: NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            let effective = timeout.for_read();
+            if let Some(wait) = effective.not_zero() {
+                std::thread::sleep(*wait);
+            }
+            Err(ureq::Error::Timeout(effective.reason))
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn cancellable_transport_aborts_stalled_read_without_socket_shutdown() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+
+        let mut transport = CancellableTransport {
+            inner: Box::new(SilentTimeoutTransport::new()),
+            cancel,
+        };
+        let started = Instant::now();
+        let err = transport
+            .await_input(NextTimeout {
+                after: Duration::from_secs(30).into(),
+                reason: ureq::Timeout::RecvResponse,
+                per_read: Some(Duration::from_secs(30).into()),
+                per_write: None,
+            })
+            .expect_err("cancelled");
+        stopper.join().expect("join");
+
+        assert!(
+            matches!(err, ureq::Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::Interrupted),
+            "expected Interrupted error, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "sliced cancel took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancellable_transport_preserves_timeout_reason_when_not_cancelled() {
+        let mut transport = CancellableTransport {
+            inner: Box::new(SilentTimeoutTransport::new()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let started = Instant::now();
+        let err = transport
+            .await_input(NextTimeout {
+                after: Duration::from_millis(120).into(),
+                reason: ureq::Timeout::RecvResponse,
+                per_read: Some(Duration::from_secs(30).into()),
+                per_write: None,
+            })
+            .expect_err("timed out");
+
+        assert!(
+            matches!(err, ureq::Error::Timeout(ureq::Timeout::RecvResponse)),
+            "expected RecvResponse timeout, got {err:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
