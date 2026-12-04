@@ -1072,16 +1072,20 @@ impl ShelluneView {
         root = root.child(list);
 
         // Selected note detail / reader pane (resolved strictly against visible notes).
-        let active_note = self
-            .notes_panel
-            .selected
-            .and_then(|id| visible.iter().copied().find(|note| note.id() == id))
-            .or_else(|| visible.first().copied());
-        if let Some(note) = active_note {
+        if let Some(note) = self.active_note_in(&visible) {
             root = root.child(self.note_detail_view(note, in_side_panel, cx));
         }
 
         root
+    }
+
+    /// The note the detail pane draws: the selected one when the list shows it,
+    /// otherwise the first one the list shows.
+    fn active_note_in<'a>(&self, visible: &[&'a Note]) -> Option<&'a Note> {
+        self.notes_panel
+            .selected
+            .and_then(|id| visible.iter().copied().find(|note| note.id() == id))
+            .or_else(|| visible.first().copied())
     }
 
     fn note_detail_view(
@@ -1582,6 +1586,31 @@ impl ShelluneView {
         self.notes_panel.selected = Some(id);
         cx.notify();
         Ok(id)
+    }
+
+    /// The note the detail pane draws, resolved the way the page resolves it.
+    #[cfg(test)]
+    pub(crate) fn drawn_note_for_test(&self) -> Option<NoteId> {
+        let visible = self.filtered_notes();
+        self.active_note_in(&visible).map(Note::id)
+    }
+
+    /// Types `text` into the notes search field, as a person would.
+    #[cfg(test)]
+    pub(crate) fn notes_search_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.ensure_notes_search_field(cx);
+        if let Some(field) = self.notes_panel.search.clone() {
+            field.update(cx, |field, cx| field.set_text(text.to_owned(), cx));
+        }
+    }
+
+    /// The text in the notes search field, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_search_text_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.notes_panel
+            .search
+            .as_ref()
+            .map(|field| field.read(cx).text().to_owned())
     }
 
     #[cfg(test)]
