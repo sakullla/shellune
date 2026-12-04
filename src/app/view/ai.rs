@@ -75,6 +75,7 @@ pub(super) enum AiProviderLeaveIntent {
     SettingsStepItem(isize),
     SettingsSearch(super::settings::Item),
     Destination(Destination),
+    ActivateSession(shellune_core::SessionId),
 }
 
 /// Maximum number of prior turns sent as conversation history to the model.
@@ -1861,6 +1862,11 @@ impl ShelluneView {
                     self.select(destination, window, cx);
                 }
             }
+            AiProviderLeaveIntent::ActivateSession(id) => {
+                if let Some(window) = window {
+                    self.activate_in(id, window, cx);
+                }
+            }
         }
     }
 
@@ -1970,7 +1976,6 @@ impl ShelluneView {
                 model: String::new(),
                 clear_api_key: false,
                 allow_insecure_http: false,
-                had_api_key: false,
             },
             name_problem: None,
             base_url_problem: None,
@@ -2023,7 +2028,6 @@ impl ShelluneView {
                 model: provider.model().to_owned(),
                 clear_api_key: false,
                 allow_insecure_http: provider.allow_insecure_http(),
-                had_api_key: provider.has_api_key(),
             },
             name_problem: None,
             base_url_problem: None,
@@ -2584,12 +2588,14 @@ impl ShelluneView {
                 )
                 .id("settings.ai.protocol.openai")
                 .debug_selector(|| "settings.ai.protocol.openai".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                        editor.protocol = AiProtocol::OpenAiCompatible;
-                        cx.notify();
-                    }
-                })),
+                .when(!save_pending, |button| {
+                    button.on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(editor) = this.ai_provider_editor.as_mut() {
+                            editor.protocol = AiProtocol::OpenAiCompatible;
+                            cx.notify();
+                        }
+                    }))
+                }),
             )
             .child(
                 components::compact_button(
@@ -2603,12 +2609,14 @@ impl ShelluneView {
                 )
                 .id("settings.ai.protocol.responses")
                 .debug_selector(|| "settings.ai.protocol.responses".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                        editor.protocol = AiProtocol::OpenAiResponses;
-                        cx.notify();
-                    }
-                })),
+                .when(!save_pending, |button| {
+                    button.on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(editor) = this.ai_provider_editor.as_mut() {
+                            editor.protocol = AiProtocol::OpenAiResponses;
+                            cx.notify();
+                        }
+                    }))
+                }),
             )
             .child(
                 components::compact_button(
@@ -2622,13 +2630,58 @@ impl ShelluneView {
                 )
                 .id("settings.ai.protocol.anthropic")
                 .debug_selector(|| "settings.ai.protocol.anthropic".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                        editor.protocol = AiProtocol::Anthropic;
-                        cx.notify();
-                    }
-                })),
+                .when(!save_pending, |button| {
+                    button.on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(editor) = this.ai_provider_editor.as_mut() {
+                            editor.protocol = AiProtocol::Anthropic;
+                            cx.notify();
+                        }
+                    }))
+                }),
             );
+
+        let name_control = if save_pending {
+            ai_read_only_field(
+                editor.name.read(cx).text().to_owned(),
+                "settings.ai.editor.name.disabled",
+                metrics,
+            )
+            .into_any_element()
+        } else {
+            editor.name.clone().into_any_element()
+        };
+        let base_url_control = if save_pending {
+            ai_read_only_field(
+                editor.base_url.read(cx).text().to_owned(),
+                "settings.ai.editor.base_url.disabled",
+                metrics,
+            )
+            .into_any_element()
+        } else {
+            editor.base_url.clone().into_any_element()
+        };
+        let model_control = if save_pending {
+            ai_read_only_field(
+                editor.model.read(cx).text().to_owned(),
+                "settings.ai.editor.model.disabled",
+                metrics,
+            )
+            .into_any_element()
+        } else {
+            editor.model.clone().into_any_element()
+        };
+        let api_key_control = if save_pending {
+            let key = editor.api_key.read(cx).text();
+            let masked = if key.is_empty() {
+                String::new()
+            } else {
+                "•".repeat(key.chars().count())
+            };
+            ai_read_only_field(masked, "settings.ai.editor.api_key.disabled", metrics)
+                .into_any_element()
+        } else {
+            editor.api_key.clone().into_any_element()
+        };
 
         let mut form = div()
             .flex()
@@ -2642,31 +2695,26 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::ACCENT))
             .bg(theme::swatch(palette::CANVAS))
             .debug_selector(|| "settings.ai.editor".to_owned())
-            .child(components::field_row(strings.field_name, metrics).child(editor.name.clone()))
+            .child(components::field_row(strings.field_name, metrics).child(name_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.name.problem",
                 editor.name_problem.as_deref(),
                 metrics,
             ))
             .child(components::field_row(strings.field_protocol, metrics).child(protocol_row))
-            .child(
-                components::field_row(strings.field_base_url, metrics)
-                    .child(editor.base_url.clone()),
-            )
+            .child(components::field_row(strings.field_base_url, metrics).child(base_url_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.base_url.problem",
                 editor.base_url_problem.as_deref(),
                 metrics,
             ))
-            .child(components::field_row(strings.field_model, metrics).child(editor.model.clone()))
+            .child(components::field_row(strings.field_model, metrics).child(model_control))
             .children(ai_inline_problem(
                 "settings.ai.editor.model.problem",
                 editor.model_problem.as_deref(),
                 metrics,
             ))
-            .child(
-                components::field_row(strings.field_api_key, metrics).child(editor.api_key.clone()),
-            );
+            .child(components::field_row(strings.field_api_key, metrics).child(api_key_control));
 
         form = form
             .child(
@@ -2700,12 +2748,14 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if let Some(editor) = this.ai_provider_editor.as_mut() {
-                            editor.clear_api_key = !editor.clear_api_key;
-                            cx.notify();
-                        }
-                    }))
+                    .when(!save_pending, |row| {
+                        row.on_click(cx.listener(|this, _event, _window, cx| {
+                            if let Some(editor) = this.ai_provider_editor.as_mut() {
+                                editor.clear_api_key = !editor.clear_api_key;
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .child(components::checkbox_box(checked, metrics))
                     .child(
                         div()
@@ -2735,12 +2785,14 @@ impl ShelluneView {
                             .w_full()
                             .min_w_0()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                if let Some(editor) = this.ai_provider_editor.as_mut() {
-                                    editor.allow_insecure_http = !editor.allow_insecure_http;
-                                    cx.notify();
-                                }
-                            }))
+                            .when(!save_pending, |row| {
+                                row.on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(editor) = this.ai_provider_editor.as_mut() {
+                                        editor.allow_insecure_http = !editor.allow_insecure_http;
+                                        cx.notify();
+                                    }
+                                }))
+                            })
                             .child(components::checkbox_box(checked, metrics))
                             .child(
                                 div()
@@ -3168,6 +3220,18 @@ fn ai_protocol_label(protocol: AiProtocol, locale: copy::Locale) -> &'static str
         AiProtocol::OpenAiResponses => strings.protocol_openai_responses,
         AiProtocol::Anthropic => strings.protocol_anthropic,
     }
+}
+
+fn ai_read_only_field(text: String, selector: &'static str, metrics: Metrics) -> Div {
+    components::field_frame(ControlState::Disabled, metrics)
+        .debug_selector(move || selector.to_owned())
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(text)),
+        )
 }
 
 fn ai_inline_problem(

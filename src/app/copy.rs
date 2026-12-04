@@ -7502,8 +7502,8 @@ ai_strings! {
     /// Settings item: AI providers (R5)
     settings_providers: "AI providers", "AI 模型提供商";
     /// Settings item hint: AI providers
-    settings_providers_hint: "Configure OpenAI-compatible and Anthropic endpoints. API keys are stored encrypted in the Vault; chat history stays local to this device.",
-        "配置 OpenAI 兼容与 Anthropic 模型端点。API Key 加密存入密码库，对话历史仅留本机。";
+    settings_providers_hint: "Configure OpenAI Chat Completions, OpenAI Responses, and Anthropic endpoints. API keys are stored encrypted in the Vault; chat history stays local to this device.",
+        "配置 OpenAI Chat Completions、OpenAI Responses 与 Anthropic 模型端点。API Key 加密存入密码库，对话历史仅留本机。";
     /// Add provider button
     add_provider: "Add provider", "新增提供商";
     /// Edit provider button
@@ -7526,7 +7526,7 @@ ai_strings! {
     field_name_placeholder: "e.g. OpenAI, Claude, Local Ollama", "例如：OpenAI、Claude、本地 Ollama";
     /// Field: protocol
     field_protocol: "Protocol", "协议类型";
-    /// Protocol option: OpenAI-compatible
+    /// Protocol option: OpenAI Chat Completions
     protocol_openai: "OpenAI Chat Completions", "OpenAI Chat Completions（聊天补全）";
     /// Protocol option: OpenAI Responses
     protocol_openai_responses: "OpenAI Responses", "OpenAI Responses（响应）";
@@ -7534,7 +7534,7 @@ ai_strings! {
     protocol_responses_hint: "Uses the Responses API. The client appends /responses unless the base URL already ends in it.",
         "使用 Responses API；若 Base URL 尚未以 /responses 结尾，客户端会自动追加。";
     /// Explains unauthenticated and existing-key behavior
-    api_key_help: "No key is required: requests are sent without authentication. When editing, blank keeps the stored key; only Remove deletes it.",
+    api_key_help: "No key is required: requests are sent without authentication. For an existing key, blank keeps it; only Remove deletes it.",
         "可不设置 API Key，请求将不进行身份认证。编辑时留空会保留已有密钥，只有勾选清除才会删除。";
     /// Protocol option: Anthropic
     protocol_anthropic: "Anthropic", "Anthropic 协议";

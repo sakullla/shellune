@@ -304,7 +304,6 @@ pub struct AiProviderOriginal {
     pub model: String,
     pub clear_api_key: bool,
     pub allow_insecure_http: bool,
-    pub had_api_key: bool,
 }
 
 pub struct AiProviderEditor {

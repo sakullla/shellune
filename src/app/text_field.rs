@@ -825,8 +825,8 @@ impl TextField {
     /// A field that no longer holds anything is hidden again: the eye is not drawn on
     /// an empty field, and text typed after clearing must not reappear in the clear.
     fn veil_when_empty(&mut self) {
-        self.reveal_generation = self.reveal_generation.wrapping_add(1);
         if self.model.text().is_empty() {
+            self.reveal_generation = self.reveal_generation.wrapping_add(1);
             self.revealed = false;
         }
     }
@@ -2166,6 +2166,20 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(15));
         cx.run_until_parked();
         assert!(!revealed(cx), "the second reveal expires at 30 seconds");
+
+        cx.update(|_window, app| {
+            view.read(app).field.clone().update(app, |field, cx| {
+                field.toggle_reveal(cx);
+                field.set_text("changed", cx);
+            });
+        });
+        assert!(
+            revealed(cx),
+            "editing a non-empty field does not hide it early"
+        );
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert!(!revealed(cx), "editing must not cancel the reveal timer");
 
         cx.update(|_window, app| {
             view.read(app).field.clone().update(app, |field, cx| {

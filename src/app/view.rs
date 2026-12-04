@@ -7050,6 +7050,12 @@ impl ShelluneView {
     /// already borrowed while a key action runs, so from a shortcut that focus would be
     /// lost and the next shortcut would land on the terminal that was just hidden.
     pub fn activate_in(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_ai_provider_editor_focus(window, cx);
+        if !self
+            .request_ai_provider_editor_leave(ai::AiProviderLeaveIntent::ActivateSession(id), cx)
+        {
+            return;
+        }
         self.activate(id, cx);
         if self.active == Some(id) {
             let handle = self
@@ -25711,6 +25717,7 @@ impl Render for ShelluneView {
                 this.open_global_forwards(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextDestination, window, cx| {
+                this.remember_ai_provider_editor_focus(window, cx);
                 // The dirty guard must run before the destination changes.
                 let next = this.workspace.destination().next();
                 if this.request_ai_provider_editor_leave(
@@ -25722,6 +25729,7 @@ impl Render for ShelluneView {
                 }
             }))
             .on_action(cx.listener(|this, _: &PreviousDestination, window, cx| {
+                this.remember_ai_provider_editor_focus(window, cx);
                 // The dirty guard must run before the destination changes.
                 let previous = this.workspace.destination().previous();
                 if this.request_ai_provider_editor_leave(
