@@ -194,8 +194,18 @@ impl ShelluneView {
             return;
         }
         // A draft with unsaved changes is not dropped behind the user's back: the
-        // editor asks first and shows the note once the draft is discarded.
-        if self.notes_panel.editor.is_some() {
+        // editor asks first and shows the note once the draft is discarded. A draft
+        // left behind the AI side panel is brought back so the question is seen.
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            let shown = self.tool == Some(super::shell::Tool::Notes)
+                || self.session_side_panel == Some(super::SessionSidePanel::Notes);
+            if !shown && editor.is_dirty(cx) {
+                if self.session_side_panel.is_some() {
+                    self.session_side_panel = Some(super::SessionSidePanel::Notes);
+                } else {
+                    self.open_tool(super::shell::Tool::Notes, cx);
+                }
+            }
             self.notes_leave_editor(crate::app::notes::LeaveEditor::RevealNote(note), cx);
             return;
         }

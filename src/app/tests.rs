@@ -64804,6 +64804,86 @@ fn a_dangling_note_is_rebound_to_one_of_twenty_hosts_through_the_search(cx: &mut
 }
 
 #[gpui::test]
+fn opening_a_note_from_a_toast_brings_back_a_draft_left_behind_the_ai_panel(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    live_remote(cx, &view);
+    let target = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let target = view
+                .notes_create_for_test(
+                    "Target",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "t",
+                    cx,
+                )
+                .expect("note created");
+            view.toggle_notes_side_panel(cx);
+            target
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.new");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, "half a runbook");
+    click(cx, "notes.side.switch_ai");
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+
+    // The draft's panel comes back with the question on screen.
+    cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::RevealNote(target))
+    );
+    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).shown_note_for_test()),
+        Some(target)
+    );
+}
+
+#[gpui::test]
+fn an_untouched_note_with_crlf_line_endings_closes_without_asking(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-crlf");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Windows",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "one\r\ntwo\rthree",
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(id, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.detail.edit");
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        None
+    );
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+}
+
+#[gpui::test]
 fn closing_the_notes_side_panel_with_an_edited_draft_asks_first(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     live_remote(cx, &view);

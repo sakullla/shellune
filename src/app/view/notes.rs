@@ -444,11 +444,13 @@ impl ShelluneView {
             }
         })
         .detach();
+        // The baseline is what the fields hold, not the stored text: the body area
+        // turns CRLF and CR into LF, and an untouched note must not look edited.
         let original = EditorSnapshot {
-            title: title.to_owned(),
-            tags: parse_tags_input(tags),
+            title: title_field.read(cx).text().to_owned(),
+            tags: parse_tags_input(tags_field.read(cx).text()),
             scope: scope.clone(),
-            body: body.to_owned(),
+            body: body_area.read(cx).text().to_owned(),
         };
         self.notes_panel.pending_delete = None;
         self.notes_panel.editor = Some(NoteEditor {
