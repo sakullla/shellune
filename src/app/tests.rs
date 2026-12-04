@@ -61425,6 +61425,23 @@ fn ai_provider_pending_save_blocks_races_and_stale_completion_keeps_new_editor(
     cx.run_until_parked();
     assert!(cx.update(|_window, app| view.read(app).ai_provider_form_save_pending()));
     assert!(cx.debug_bounds("settings.ai.editor.saving").is_some());
+    for selector in [
+        "settings.ai.editor.name.disabled",
+        "settings.ai.editor.base_url.disabled",
+        "settings.ai.editor.model.disabled",
+        "settings.ai.editor.api_key.disabled",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "pending input must become read-only: {selector}"
+        );
+    }
+    click(cx, "settings.ai.protocol.responses");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_protocol_for_test()),
+        Some(shellune_core::AiProtocol::OpenAiCompatible),
+        "a pending save must not accept a different protocol"
+    );
     let first = cx.update(|_window, app| view.read(app).ai_provider_editor_generation_for_test());
     click(cx, "settings.ai.add");
     click(cx, "nav.hosts");
@@ -61461,6 +61478,13 @@ fn ai_provider_pending_save_blocks_races_and_stale_completion_keeps_new_editor(
     assert!(cx.update(|_window, app| {
         view.read(app).ai_providers_book_for_test().providers()[0].has_api_key()
     }));
+    cx.run_until_parked();
+    click(cx, "settings.ai.protocol.responses");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_protocol_for_test()),
+        Some(shellune_core::AiProtocol::OpenAiResponses),
+        "editing works again after the pending save settles"
+    );
 }
 
 #[gpui::test]
@@ -64866,6 +64890,380 @@ fn a_stopped_reply_offers_retry_and_send_waits_for_words(cx: &mut TestAppContext
             .recorded_requests()
             .iter()
             .all(|request| request.body.contains("tail the log"))
+    );
+}
+
+/// One OpenAI-compatible SSE `content` frame, as the mock provider writes them.
+fn openai_chunk_frame(text: &str) -> shellune_ai::testing::SseFrame {
+    shellune_ai::testing::SseFrame::delayed(
+        std::time::Duration::from_millis(200),
+        format!(
+            "data: {{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"model\":\"Local-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n"
+        ),
+    )
+}
+
+#[gpui::test]
+fn a_transcript_scrolled_up_holds_its_position_marks_new_text_and_jumps_back(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-scroll-unread");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // An earlier conversation long enough that the transcript already overflows: the
+    // scroll assertions then measure a real box from the first chunk on.
+    let earlier = "An earlier answer about the same outage. ".repeat(30);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for _ in 0..3 {
+                view.ai_push_history_for_test(
+                    "global",
+                    shellune_storage::AiMessageRole::Assistant,
+                    &earlier,
+                    cx,
+                );
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Ten slow chunks: the reply grows while the test scrolls, one chunk at a time.
+    let line = "The answer keeps going with more detail about the failing service. ";
+    let mut frames: Vec<shellune_ai::testing::SseFrame> =
+        (0..10).map(|_| openai_chunk_frame(line)).collect();
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"model\":\"Local-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    ));
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: [DONE]\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("what broke", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    cx.run_until_parked();
+
+    // Sending brings the reader to the end, following the text as it arrives.
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(max > 1.0, "the transcript overflows: {max}");
+    assert!(follow, "sending follows the end");
+    assert!(!unread);
+    assert!(
+        (offset + max).abs() < 1.0,
+        "following sits at the end: {offset} of {max}"
+    );
+
+    // The reader scrolls up to the top: nothing below moves them again.
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| view.ai_scroll_transcript_for_test(0.0));
+    });
+    let (offset, max_at_scroll, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(offset, 0.0, "the transcript is at its top");
+    assert!(!follow, "a scroll away from the end stops following");
+    assert!(!unread, "nothing arrived unseen yet");
+
+    // A later chunk leaves that position alone and says so.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut arrived = false;
+    let mut seen = (0.0, 0.0, true, false, 0);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        let (offset, max, follow, unread) =
+            cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+        seen = (offset, max, follow, unread, seen.4 + 1);
+        if max > max_at_scroll + 1.0 {
+            assert_eq!(offset, 0.0, "new text does not move the reader: {offset}");
+            assert!(!follow);
+            assert!(unread, "the new text is marked unseen");
+            arrived = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        arrived,
+        "the reply kept streaming after the scroll: {seen:?} from {max_at_scroll}"
+    );
+    assert!(
+        cx.debug_bounds("ai.transcript.jump").is_some(),
+        "the way back to the newest text is shown"
+    );
+
+    // The affordance goes back down and follows again.
+    click(cx, "ai.transcript.jump");
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow, "jumping back restores following");
+    assert!(!unread, "seen text is no longer marked");
+    assert!(
+        (offset + max).abs() < 1.0,
+        "the transcript is back at its end: {offset} of {max}"
+    );
+
+    // The rest of the reply lands once, in one message, with nothing repeated.
+    wait_for_ai_stream(cx, &view);
+    let messages = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    assert_eq!(
+        messages.len(),
+        5,
+        "three earlier replies, one question, one reply"
+    );
+    assert_eq!(
+        messages[4]
+            .content
+            .matches("The answer keeps going")
+            .count(),
+        10,
+        "every chunk appears once: {}",
+        messages[4].content
+    );
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow && !unread);
+    assert!((offset + max).abs() < 1.0);
+}
+
+#[gpui::test]
+fn closing_and_reopening_the_panel_keeps_the_draft_and_the_chips(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-draft-roundtrip");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("keep these words", cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_selection_text_to_ai("picked output".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.chip.0").is_some(), "the chip is drawn");
+
+    click(cx, "ai.close");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None,
+        "the dialog is closed"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_ai_panel(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("keep these words".to_owned()),
+        "the unsent words are still in the composer"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().len()),
+        1,
+        "the attached chip is still attached"
+    );
+    assert!(cx.debug_bounds("ai.chip.0").is_some());
+}
+
+#[gpui::test]
+fn a_missing_provider_is_explained_instead_of_a_silent_send(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-no-provider");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("ai.no_providers").is_some(),
+        "the panel says no provider is configured"
+    );
+    assert!(
+        cx.debug_bounds("ai.open_settings").is_some(),
+        "and offers the way to configure one"
+    );
+    assert!(
+        cx.debug_bounds("ai.send").is_some(),
+        "the composer stays reachable, with Send explaining why it is unavailable"
+    );
+    click(cx, "ai.send");
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+            .is_empty(),
+        "nothing was sent or recorded"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_retry_state_for_test()),
+        (None, false),
+        "no turn failed: there was none to send"
+    );
+}
+
+#[gpui::test]
+fn retry_repeats_the_failed_turn_and_leaves_the_new_draft_alone(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-retry-draft");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("first ask", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"upstream exploded"}}"#.to_owned(),
+    });
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+    let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+    assert!(
+        error.is_some() && retryable,
+        "the failure is offered for retry"
+    );
+
+    // Words typed after the failure are not the words Retry sends, nor are they lost.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("second draft", cx)
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Try `df -h`."],
+    ));
+    click(cx, "ai.retry");
+    wait_for_ai_stream(cx, &view);
+
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 2, "one request for the turn and one retry");
+    assert!(
+        recorded[1].body.contains("first ask"),
+        "Retry sends the turn that failed: {}",
+        recorded[1].body
+    );
+    assert!(
+        !recorded[1].body.contains("second draft"),
+        "Retry does not send the new draft: {}",
+        recorded[1].body
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("second draft".to_owned()),
+        "the composer keeps what was typed"
+    );
+    let messages = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    assert_eq!(
+        messages.last().map(|message| message.content.as_str()),
+        Some("Try `df -h`.")
+    );
+}
+
+#[gpui::test]
+fn a_failed_ai_to_note_write_keeps_the_reply_and_toasts_no_success(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-note-write-failure");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let target = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let target = view
+                .notes_create_for_test(
+                    "Nginx runbook",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "Start here.",
+                    cx,
+                )
+                .expect("note created");
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::Assistant,
+                "Reload with `systemctl reload nginx`.",
+                cx,
+            );
+            view.open_ai_panel(cx);
+            target
+        })
+    });
+    cx.run_until_parked();
+
+    let too_long = "x".repeat(shellune_core::MAX_NOTE_BODY_CHARS + 1);
+    let saved = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.save_ai_reply_as_note("Too long".to_owned(), too_long.clone(), cx)
+        })
+    });
+    assert!(saved.is_err(), "a body past the limit is not saved");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().notes().len()),
+        1,
+        "no note was added"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_actions()),
+        vec![None],
+        "the failure is said without a way to open a note that was never written"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).toast_titles())
+            .is_empty(),
+        "the failure is said at all"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+            .last()
+            .map(|message| message.content.as_str()),
+        Some("Reload with `systemctl reload nginx`."),
+        "the reply it came from is still there"
+    );
+
+    // Appending fails the same way: the note keeps its body and no success is claimed.
+    let appended = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.append_ai_reply_to_note(target, &too_long, cx)
+        })
+    });
+    assert!(appended.is_err(), "an oversized append is refused");
+    let body = cx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .get(target)
+            .map(|note| note.body().to_owned())
+    });
+    assert_eq!(
+        body.as_deref(),
+        Some("Start here."),
+        "the note is unchanged"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_actions()),
+        vec![None, None],
+        "neither failure offers the open-note action"
     );
 }
 

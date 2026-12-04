@@ -202,6 +202,9 @@ impl ShelluneView {
             return;
         }
         self.ensure_ai_prompt_field(cx);
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        let conversation = self.ai_conversation_id();
+        self.ai_panel.sync_transcript(&conversation, slack);
         if self.shows_terminal(self.workspace.destination()) && self.active.is_some() {
             if let Some(session_id) = self.active
                 && self.files.is_open(session_id)
@@ -401,15 +404,20 @@ impl ShelluneView {
     }
 
     /// Follows a wheel over the transcript: a scroll up away from the end stops the
-    /// transcript following new text; coming back to the end starts it again.
+    /// transcript following new text; coming back to the end starts it again. The same
+    /// rule covers the keyboard and a dragged scrollbar, which move the offset only.
     fn ai_note_scroll(&mut self, event: &ScrollWheelEvent, window: &Window) {
-        let handle = &self.ai_panel.scroll;
-        let delta = event.delta.pixel_delta(window.line_height());
-        let max = handle.max_offset().height;
-        let next = (handle.offset().y + delta.y).clamp(-max, px(0.0));
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        let conversation = self.ai_conversation_id();
+        self.ai_panel.sync_transcript(&conversation, slack);
+        let next = {
+            let handle = &self.ai_panel.scroll;
+            let delta = event.delta.pixel_delta(window.line_height());
+            let max = handle.max_offset().height;
+            (handle.offset().y + delta.y).clamp(-max, px(0.0))
+        };
         // `next` runs from zero at the top to `-max` at the end.
-        let from_end = max + next;
-        self.ai_panel.follow_bottom = from_end <= self.metrics().scale(AI_FOLLOW_SLACK);
+        self.ai_panel.note_user_scroll(next, slack);
     }
 
     /// Cancels an active streaming AI request immediately, preserving any partial
@@ -429,6 +437,10 @@ impl ShelluneView {
                     },
                 );
             }
+            let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+            let conversation = self.ai_conversation_id();
+            self.ai_panel.sync_transcript(&conversation, slack);
+            let _ = self.ai_panel.new_content();
             cx.notify();
         }
     }
@@ -442,6 +454,8 @@ impl ShelluneView {
         self.ai_panel.error = None;
         self.ai_panel.retryable = false;
         self.ai_panel.last_request = None;
+        self.ai_panel.transcript_conversation = Some(conv_id);
+        self.ai_panel.jump_to_bottom();
         self.toast(
             Tone::Positive,
             copy::ai_for(self.workspace.locale()).toast_history_cleared,
@@ -458,6 +472,8 @@ impl ShelluneView {
         self.ai_panel.pending_clear = false;
         self.ai_panel.retryable = false;
         self.ai_panel.last_request = None;
+        self.ai_panel.transcript_conversation = None;
+        self.ai_panel.jump_to_bottom();
         self.toast(
             Tone::Positive,
             copy::ai_for(self.workspace.locale()).toast_history_cleared,
@@ -610,9 +626,9 @@ impl ShelluneView {
         self.ai_panel.retryable = false;
         self.ai_panel.pending_clear = false;
         self.drop_ai_pickers();
-        // Sending brings the reader to the end and keeps them there.
-        self.ai_panel.follow_bottom = true;
-        self.ai_panel.scroll.scroll_to_bottom();
+        // Sending brings the reader to the end and keeps them there (R2).
+        self.ai_panel.transcript_conversation = Some(conv_id.clone());
+        self.ai_panel.jump_to_bottom();
 
         let request = ChatRequest::new(prompt_text)
             .with_history(history)
@@ -674,6 +690,8 @@ impl ShelluneView {
         msg: AiStreamMsg,
         cx: &mut Context<Self>,
     ) -> bool {
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        let conversation = self.ai_conversation_id();
         let Some(active) = self.ai_panel.stream.as_mut() else {
             return false;
         };
@@ -683,7 +701,9 @@ impl ShelluneView {
         match msg {
             AiStreamMsg::Delta(delta) => {
                 active.partial.push_str(&delta);
-                self.ai_panel.follow();
+                // A scroll of any kind since the last chunk counts before this one lands.
+                self.ai_panel.sync_transcript(&conversation, slack);
+                let _ = self.ai_panel.new_content();
                 cx.notify();
                 true
             }
@@ -744,7 +764,8 @@ impl ShelluneView {
                         self.ai_panel.retryable = true;
                     }
                 }
-                self.ai_panel.follow();
+                self.ai_panel.sync_transcript(&conversation, slack);
+                let _ = self.ai_panel.new_content();
                 cx.notify();
                 false
             }
@@ -975,21 +996,25 @@ impl ShelluneView {
             );
         }
 
-        // Transcript: it fills the panel and follows new text down until the reader
-        // scrolls up away from the end.
-        let mut transcript = div()
-            .id("ai.transcript")
-            .debug_selector(|| "ai.transcript".to_owned())
+        // Transcript: the panel's main surface. The conversation sits straight on the
+        // canvas - no card and no second border - so a reply's Markdown and code get the
+        // whole width; it scrolls on its own and follows new text down until the reader
+        // scrolls away from its end (R1, R2, R8).
+        let slack = metrics.scale(AI_FOLLOW_SLACK);
+        let at_end = self.ai_panel.at_end(slack);
+        let tracked = self.ai_panel.transcript_conversation.as_deref() == Some(conv_id.as_str());
+        let unread = tracked && self.ai_panel.unread_while_scrolled;
+        let away = tracked && (!self.ai_panel.follow_bottom || !at_end);
+
+        let mut lines = div()
+            .id("ai.transcript.lines")
+            .debug_selector(|| "ai.transcript.lines".to_owned())
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::CANVAS))
+            .gap(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
             .when(in_side_panel, |d| d.flex_1().min_h_0().overflow_y_scroll())
             .when(!in_side_panel, |d| {
                 d.min_h(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT))
@@ -1002,28 +1027,53 @@ impl ShelluneView {
             }));
 
         if messages.is_empty() && self.ai_panel.stream.is_none() {
-            transcript = transcript.child(self.ai_empty_state(cx));
+            lines = lines.child(self.ai_empty_state(cx));
         } else {
             let actions = self.markdown_code_actions(cx);
             for (idx, msg) in messages.iter().enumerate() {
-                transcript = transcript.child(self.render_ai_message(idx, msg, &actions, cx));
+                lines = lines.child(self.render_ai_message(idx, msg, &actions, cx));
             }
         }
         if let Some(stream) = self.ai_panel.stream.as_ref() {
-            transcript = transcript.child(self.ai_streaming_bubble(&stream.partial));
+            lines = lines.child(self.ai_streaming_bubble(&stream.partial));
         }
-        root = root.child(transcript);
+        root = root.child(
+            div()
+                .debug_selector(|| "ai.transcript".to_owned())
+                .relative()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .bg(theme::swatch(palette::CANVAS))
+                .when(in_side_panel, |d| d.flex_1().min_h_0())
+                .child(lines)
+                .when(away, |panel| {
+                    panel.child(self.ai_scroll_affordance(unread, cx))
+                }),
+        );
 
         // The last turn failed or was stopped: say so, and offer to send it again.
         if let Some(problem) = self.ai_retry_banner(cx) {
             root = root.child(problem);
         }
 
-        // Attached context, the attach menu and, while anything is attached, the one
-        // line that says only that goes with the message (R6).
-        root = root.child(self.ai_context_row(cx));
+        // The chips, their one privacy line and the composer are one input area under a
+        // single rule, outside the transcript so the words can always be reached (R1, R2).
+        let mut input = div()
+            .debug_selector(|| "ai.input".to_owned())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .pt(metrics.scale(spacing::TIGHT))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .child(self.ai_context_row(cx));
         if !self.ai_panel.context.is_empty() {
-            root = root.child(
+            input = input.child(
                 div()
                     .flex()
                     .flex_none()
@@ -1043,13 +1093,60 @@ impl ShelluneView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .whitespace_normal()
                             .child(strings.context_privacy_hint),
                     ),
             );
         }
 
-        root.child(self.ai_composer(active_provider.is_some(), cx))
+        root.child(input.child(self.ai_composer(active_provider.is_some(), cx)))
+    }
+
+    /// The way back to the newest text, drawn over the bottom of the transcript: it
+    /// says when text arrived unseen and always restores following (R2, R8).
+    fn ai_scroll_affordance(&self, unread: bool, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::ai_for(self.workspace.locale());
+        let label = if unread {
+            format!("{} · {}", strings.new_content, strings.scroll_to_bottom)
+        } else {
+            strings.scroll_to_bottom.to_owned()
+        };
+        let tone = if unread {
+            palette::ACCENT
+        } else {
+            palette::TEXT_SECONDARY
+        };
+        div()
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(metrics.scale(spacing::TIGHT))
+            .flex()
+            .justify_center()
+            .child(
+                components::floating_bar(metrics)
+                    .id("ai.transcript.jump")
+                    .debug_selector(|| "ai.transcript.jump".to_owned())
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ai_panel.jump_to_bottom();
+                        cx.notify();
+                    }))
+                    .child(icons::icon(
+                        Icon::ChevronDown,
+                        metrics.small_icon_size(),
+                        theme::swatch(tone),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(tone))
+                            .child(label),
+                    ),
+            )
     }
 
     /// The panel's first row: which provider answers, and the more-actions menu.
@@ -1295,7 +1392,6 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
         let mut bubble = ai_bubble(true, metrics)
-            .border_color(theme::swatch(palette::ACCENT))
             .debug_selector(|| "ai.streaming".to_owned())
             .child(
                 div()
@@ -2239,7 +2335,7 @@ impl ShelluneView {
             }
             merged.ai_providers
         };
-        match self.ai_providers.commit_book(to_commit) {
+        let result = match self.ai_providers.commit_book(to_commit) {
             Ok(()) => {
                 self.note_data_changed(cx);
                 if self.ai_provider_editor.as_ref().is_some_and(|editor| {
@@ -2257,7 +2353,9 @@ impl ShelluneView {
                 Ok(())
             }
             Err(error) => Err(error.text(locale)),
-        }
+        };
+        cx.notify();
+        result
     }
 
     /// Sets the default AI provider in Settings (R5).
@@ -3057,6 +3155,13 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn ai_provider_editor_protocol_for_test(&self) -> Option<AiProtocol> {
+        self.ai_provider_editor
+            .as_ref()
+            .map(|editor| editor.protocol)
+    }
+
+    #[cfg(test)]
     pub(crate) fn ai_provider_editor_id_for_test(&self) -> Option<Option<AiProviderId>> {
         self.ai_provider_editor.as_ref().map(|editor| editor.id)
     }
@@ -3198,6 +3303,31 @@ impl ShelluneView {
         (self.ai_panel.error.clone(), self.ai_panel.retryable)
     }
 
+    /// The transcript's offset, its furthest offset, whether it follows new text and
+    /// whether it holds an unread mark, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_transcript_for_test(&self) -> (f32, f32, bool, bool) {
+        (
+            self.ai_panel.scroll.offset().y.into(),
+            self.ai_panel.scroll.max_offset().height.into(),
+            self.ai_panel.follow_bottom,
+            self.ai_panel.unread_while_scrolled,
+        )
+    }
+
+    /// Scrolls the transcript by hand, as a wheel, the keyboard or a dragged scrollbar
+    /// would, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_scroll_transcript_for_test(&mut self, offset_y: f32) {
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        let conversation = self.ai_conversation_id();
+        self.ai_panel.sync_transcript(&conversation, slack);
+        self.ai_panel
+            .scroll
+            .set_offset(gpui::point(px(0.0), px(offset_y)));
+        self.ai_panel.sync_follow(slack);
+    }
+
     /// The provider the panel sends to, for a test.
     #[cfg(test)]
     pub(crate) fn ai_active_provider_for_test(&self) -> Option<AiProviderId> {
@@ -3261,29 +3391,24 @@ fn ai_bubble_row(is_assistant: bool) -> Div {
         .when(!is_assistant, |row| row.justify_end())
 }
 
-/// A message's card: a reply on the raised surface, the user's words on the accent
-/// tint, each no wider than most of the transcript.
+/// A message in the transcript: a reply takes the whole width on the panel's own
+/// canvas with no card of its own, so its Markdown and code blocks get every pixel;
+/// the user's own words keep a tinted bubble no wider than most of the width.
 fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
-    div()
+    let bubble = div()
         .flex()
         .flex_col()
         .min_w_0()
-        .max_w(relative(AI_BUBBLE_SHARE))
-        .when(is_assistant, |bubble| bubble.w(relative(AI_BUBBLE_SHARE)))
-        .gap(metrics.scale(spacing::HAIRLINE))
-        .p(metrics.scale(spacing::TIGHT))
-        .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(theme::swatch(if is_assistant {
-            palette::BORDER
-        } else {
-            palette::ACCENT_TINT
-        }))
-        .bg(theme::swatch(if is_assistant {
-            palette::RAISED
-        } else {
-            palette::ACCENT_TINT
-        }))
+        .gap(metrics.scale(spacing::HAIRLINE));
+    if is_assistant {
+        bubble.w_full().py(metrics.scale(spacing::HALF))
+    } else {
+        bubble
+            .max_w(relative(AI_BUBBLE_SHARE))
+            .p(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::ACCENT_TINT))
+    }
 }
 
 /// How long a command block ran, read at a glance: `850 ms`, `4.2 s`, `3 m 05 s`.

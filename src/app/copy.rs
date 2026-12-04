@@ -7717,6 +7717,10 @@ ai_strings! {
     stopped_notice: "The reply was stopped.", "已停止生成。";
     /// Retry the last turn
     retry: "Retry", "重试";
+    /// What arrived while the reader was scrolled up
+    new_content: "New content", "有新内容";
+    /// Way back to the newest text after scrolling up
+    scroll_to_bottom: "Back to bottom", "回到底部";
     /// Heading of the empty conversation
     empty_title: "Ask about your terminal", "向 AI 询问终端相关问题";
     /// First example prompt of the empty conversation

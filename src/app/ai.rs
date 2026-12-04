@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui::{Entity, ScrollHandle};
+use gpui::{Entity, Pixels, ScrollHandle, px};
 
 use shellune_ai::{ContextChip, ExplicitContext};
 use shellune_core::{
@@ -404,6 +404,12 @@ pub struct AiPanelState {
     /// Whether the transcript follows new text down; a scroll up away from the end
     /// stops it until the reader comes back to the end or sends again.
     pub follow_bottom: bool,
+    /// Whether text arrived while the reader was away from the end: the transcript
+    /// says so and offers the way back down without moving what is being read.
+    pub unread_while_scrolled: bool,
+    /// The conversation the two marks above describe. A switch starts the transcript
+    /// clean instead of carrying an old conversation's unread mark (R2, R8).
+    pub transcript_conversation: Option<String>,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
 }
@@ -429,6 +435,8 @@ impl AiPanelState {
             retryable: false,
             pending_clear: false,
             follow_bottom: true,
+            unread_while_scrolled: false,
+            transcript_conversation: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -455,11 +463,64 @@ impl AiPanelState {
         }
     }
 
-    /// Scrolls the transcript to its end when it is following new text.
-    pub fn follow(&self) {
+    /// Whether the end of the transcript is within `slack` of where the reader is,
+    /// read from the scroll handle so wheel, keyboard and drag scrolling all count.
+    #[must_use]
+    pub fn at_end(&self, slack: Pixels) -> bool {
+        let max = self.scroll.max_offset().height;
+        if max <= px(0.0) {
+            return true;
+        }
+        // The offset runs from zero at the top to `-max` at the end.
+        max + self.scroll.offset().y <= slack
+    }
+
+    /// Re-derives following from the handle's real offset without moving it.
+    pub fn sync_follow(&mut self, slack: Pixels) {
+        self.follow_bottom = self.at_end(slack);
+        if self.follow_bottom {
+            self.unread_while_scrolled = false;
+        }
+    }
+
+    /// Notes a hand scroll that ends at `next` (negative, from the top) and follows
+    /// the reader to whatever they can now see.
+    pub fn note_user_scroll(&mut self, next: Pixels, slack: Pixels) {
+        let max = self.scroll.max_offset().height;
+        self.follow_bottom = max + next <= slack;
+        if self.follow_bottom {
+            self.unread_while_scrolled = false;
+        }
+    }
+
+    /// New text arrived: it is followed down, or marked unseen without moving.
+    /// Returns whether the transcript stayed at its end.
+    pub fn new_content(&mut self) -> bool {
         if self.follow_bottom {
             self.scroll.scroll_to_bottom();
+            true
+        } else {
+            self.unread_while_scrolled = true;
+            false
         }
+    }
+
+    /// Sends the reader back to the end, following again and clearing the mark.
+    pub fn jump_to_bottom(&mut self) {
+        self.follow_bottom = true;
+        self.unread_while_scrolled = false;
+        self.scroll.scroll_to_bottom();
+    }
+
+    /// Brings the transcript's tracking up to date for `conversation`. A conversation
+    /// that is not the one the marks describe starts at its end with no mark.
+    pub fn sync_transcript(&mut self, conversation: &str, slack: Pixels) {
+        if self.transcript_conversation.as_deref() == Some(conversation) {
+            self.sync_follow(slack);
+            return;
+        }
+        self.transcript_conversation = Some(conversation.to_owned());
+        self.jump_to_bottom();
     }
 }
 
