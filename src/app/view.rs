@@ -3652,6 +3652,12 @@ impl ShelluneView {
                 self.session_side_panel = None;
             }
             self.ai_panel.strip_note_chips();
+            if matches!(
+                self.open_picker_kind(),
+                Some(shell::PickerKind::AiAppendNote(_))
+            ) {
+                self.open_picker = None;
+            }
             self.mcp_cancel_note_approvals();
         }
         if !self.ai_enabled {

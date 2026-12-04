@@ -336,6 +336,16 @@ impl AiStreamState {
     }
 }
 
+/// The last turn sent from the panel, kept so a failed or stopped turn can be sent
+/// again as it was (ADR-4).
+#[derive(Clone, Debug, Default)]
+pub struct AiLastRequest {
+    /// The words of the prompt, trimmed.
+    pub prompt: String,
+    /// The context chips that went with it.
+    pub chips: ExplicitContext,
+}
+
 /// Interactive state of the Built-in AI Assistant panel (R5, R6).
 pub struct AiPanelState {
     /// User-selected provider override (falls back to default provider when `None`).
@@ -350,10 +360,15 @@ pub struct AiPanelState {
     pub next_request_id: u64,
     /// Last structured error message (secret-redacted).
     pub error: Option<String>,
-    /// Whether the inline OSC 133/633 command block picker is expanded.
-    pub block_picker_open: bool,
-    /// Message index whose "Append to existing note" picker is expanded.
-    pub append_note_for: Option<usize>,
+    /// The last turn sent, for "Retry".
+    pub last_request: Option<AiLastRequest>,
+    /// Whether the last turn failed or was stopped, so it can be sent again.
+    pub retryable: bool,
+    /// Whether "Clear chat" is waiting for its inline confirmation.
+    pub pending_clear: bool,
+    /// Whether the transcript follows new text down; a scroll up away from the end
+    /// stops it until the reader comes back to the end or sends again.
+    pub follow_bottom: bool,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
 }
@@ -375,8 +390,10 @@ impl AiPanelState {
             stream: None,
             next_request_id: 1,
             error: None,
-            block_picker_open: false,
-            append_note_for: None,
+            last_request: None,
+            retryable: false,
+            pending_clear: false,
+            follow_bottom: true,
             scroll: ScrollHandle::new(),
         }
     }
@@ -394,15 +411,29 @@ impl AiPanelState {
         self.stream.is_some()
     }
 
-    /// Strips any attached Runbook note chips from the pending explicit context
-    /// and closes any append-to-note picker (R1: disabling Notes stops AI access).
+    /// Strips any attached Runbook note chips from the pending explicit context and
+    /// from the turn kept for "Retry" (R1: disabling Notes stops AI access).
     pub fn strip_note_chips(&mut self) {
-        for idx in (0..self.context.len()).rev() {
-            if matches!(self.context.chips().get(idx), Some(ContextChip::Note(_))) {
-                self.context.remove(idx);
-            }
+        strip_notes(&mut self.context);
+        if let Some(last) = self.last_request.as_mut() {
+            strip_notes(&mut last.chips);
         }
-        self.append_note_for = None;
+    }
+
+    /// Scrolls the transcript to its end when it is following new text.
+    pub fn follow(&self) {
+        if self.follow_bottom {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+}
+
+/// Removes every note chip of `context`.
+fn strip_notes(context: &mut ExplicitContext) {
+    for idx in (0..context.len()).rev() {
+        if matches!(context.chips().get(idx), Some(ContextChip::Note(_))) {
+            context.remove(idx);
+        }
     }
 }
 

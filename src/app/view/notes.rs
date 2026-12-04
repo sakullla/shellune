@@ -71,6 +71,12 @@ impl ShelluneView {
                 self.session_side_panel = None;
             }
             self.ai_panel.strip_note_chips();
+            if matches!(
+                self.open_picker_kind(),
+                Some(super::shell::PickerKind::AiAppendNote(_))
+            ) {
+                self.open_picker = None;
+            }
             self.mcp_cancel_note_approvals();
         }
         let _ = self.persist_preferences();
@@ -254,10 +260,11 @@ impl ShelluneView {
             Ok(id) => {
                 self.note_data_changed(cx);
                 self.notes_panel.selected = Some(id);
-                self.toast(
+                self.toast_with_action(
                     Tone::Positive,
                     copy::notes_for(locale).toast_saved,
                     None,
+                    Some(super::toasts::ToastAction::OpenNote(id)),
                     cx,
                 );
                 cx.notify();
@@ -293,14 +300,14 @@ impl ShelluneView {
         match self.notes.append_body(id, addition) {
             Ok(()) => {
                 self.note_data_changed(cx);
-                self.ai_panel.append_note_for = None;
-                self.toast(
+                self.toast_with_action(
                     Tone::Positive,
                     copy::fill(
                         copy::notes_for(locale).toast_appended,
                         &[("title", title.as_str())],
                     ),
                     None,
+                    Some(super::toasts::ToastAction::OpenNote(id)),
                     cx,
                 );
                 cx.notify();

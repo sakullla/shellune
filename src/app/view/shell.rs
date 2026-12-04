@@ -3461,6 +3461,8 @@ pub(crate) enum PickerKind {
     AiProvider,
     /// The AI panel's "+ Attach" menu.
     AiAttach,
+    /// The AI panel's more-actions menu: provider settings, clear the chat.
+    AiMore,
     /// The note an AI reply (by message index) is appended to.
     AiAppendNote(usize),
     /// The notes list's group filter.
@@ -3488,6 +3490,8 @@ pub(crate) struct PickerItem {
     pub detail: Option<SharedString>,
     /// An icon before the words.
     pub icon: Option<Icon>,
+    /// A short state at the end of the row, in its tone: a command's exit status.
+    pub badge: Option<(SharedString, Tone)>,
     /// Whether this is the value in force; it carries a tick.
     pub chosen: bool,
     /// Whether the choice can be taken now.
@@ -3504,9 +3508,17 @@ impl PickerItem {
             label: label.into(),
             detail: None,
             icon: None,
+            badge: None,
             chosen: false,
             enabled: true,
         }
+    }
+
+    /// The same choice with a short state at its end.
+    #[must_use]
+    pub fn badge(mut self, label: impl Into<SharedString>, tone: Tone) -> Self {
+        self.badge = Some((label.into(), tone));
+        self
     }
 
     /// The same choice with a quieter second part.
@@ -3605,6 +3617,11 @@ impl ShelluneView {
         self.open_picker
             .as_ref()
             .is_some_and(|picker| picker.kind == kind)
+    }
+
+    /// Which picker is open, if any.
+    pub(crate) fn open_picker_kind(&self) -> Option<PickerKind> {
+        self.open_picker.as_ref().map(|picker| picker.kind)
     }
 
     /// Opens the picker of `kind` over `count` choices, or closes it when it is open.
@@ -3869,6 +3886,11 @@ impl ShelluneView {
                         .child(detail)
                 }))
                 .child(div().flex_1())
+                .children(
+                    item.badge
+                        .clone()
+                        .map(|(label, tone)| components::chip(label, tone, metrics).flex_none()),
+                )
                 .when(item.chosen, |entry| {
                     entry.child(icons::icon(
                         Icon::Check,

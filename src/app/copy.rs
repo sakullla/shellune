@@ -7576,8 +7576,8 @@ ai_strings! {
     /// Clear all local history button
     clear_all_history: "Clear all history", "清空全部本机历史";
     /// Empty chat message
-    empty_chat: "Start a conversation or attach terminal context above.",
-        "在下方输入问题，或在上方显式附带终端上下文开始对话。";
+    empty_chat: "Nothing from the terminal is sent unless you attach it. Try one of these:",
+        "除非你主动附加，终端内容不会被发送。可以试试：";
     /// User role label
     role_user: "You", "你";
     /// Assistant role label
@@ -7645,6 +7645,56 @@ ai_strings! {
     problem_unknown: "This AI provider is no longer configured.", "该 AI 提供商已不存在。";
     /// Save failed
     save_failed: "Could not save AI provider: {reason}", "保存 AI 提供商失败：{reason}";
+    /// Tooltip of the AI panel's more-actions button
+    more_actions: "More actions", "更多操作";
+    /// More menu entry: open provider settings
+    provider_settings: "Provider settings", "模型提供商设置";
+    /// Inline question before clearing the conversation
+    clear_prompt: "Clear this conversation? Its local history is deleted.",
+        "清空当前对话？本机保存的记录将被删除。";
+    /// Confirm button of the clear question
+    clear_confirm: "Clear", "清空";
+    /// Trigger of the attach menu
+    attach_menu: "+ Attach", "+ 附加";
+    /// Attach menu entry: the active terminal's selection
+    attach_menu_selection: "Selected text", "选中文本";
+    /// Attach menu entry: the active session's host
+    attach_menu_host: "Host info", "主机信息";
+    /// Detail of the attach menu's selection entry
+    attach_menu_selection_detail: "From the active terminal", "来自当前终端";
+    /// Detail of the attach menu's host entry
+    attach_menu_host_detail: "Name, address and user, no secrets", "名称、地址与用户，不含密钥";
+    /// Status of a command block still running
+    block_running: "Running", "运行中";
+    /// Status of a command block that ended with an exit code
+    block_exit: "Exit {code}", "退出码 {code}";
+    /// Status of a command block that ended without an exit code
+    block_ended: "Ended", "已结束";
+    /// Tooltip of a message's copy button
+    copy_message: "Copy message", "复制消息";
+    /// What the send shortcut beside the composer does
+    send_hint: "send", "发送";
+    /// What Enter in the composer does
+    newline_hint: "new line", "换行";
+    /// Why Send is unavailable: no provider
+    send_needs_provider: "Configure an AI provider first", "请先配置 AI 模型提供商";
+    /// Why Send is unavailable: nothing to send
+    send_needs_text: "Type a question or attach context", "请输入问题或附加上下文";
+    /// Shown after a reply was stopped
+    stopped_notice: "The reply was stopped.", "已停止生成。";
+    /// Retry the last turn
+    retry: "Retry", "重试";
+    /// Heading of the empty conversation
+    empty_title: "Ask about your terminal", "向 AI 询问终端相关问题";
+    /// First example prompt of the empty conversation
+    example_one: "Why does ssh say \"Permission denied (publickey)\"?",
+        "为什么 ssh 提示 Permission denied (publickey)？";
+    /// Second example prompt of the empty conversation
+    example_two: "Write a command that lists the 10 largest files under /var",
+        "写一条命令列出 /var 下最大的 10 个文件";
+    /// Third example prompt of the empty conversation
+    example_three: "Explain the output of systemctl status nginx",
+        "解释 systemctl status nginx 的输出含义";
 }
 
 /// The AI strings of one language.
