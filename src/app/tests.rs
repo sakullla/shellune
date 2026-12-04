@@ -63312,3 +63312,219 @@ async fn plain_and_v1_password_backup_imports_prune_and_preserve_ai_api_keys(
         "v1 password backup Replace tombstones removed AI provider's API key"
     );
 }
+
+#[gpui::test]
+fn a_long_picker_filters_by_search_takes_enter_and_escape_closes_only_the_picker(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("picker-search");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_notes_tool(cx);
+            view.show_picker_probe_for_test(10, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+
+    // Ten choices: the list opens with a search field that holds the keyboard.
+    click(cx, "picker.probe.trigger");
+    assert!(cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the picker is open");
+    assert!(
+        searchable,
+        "a list of eight or more choices can be searched"
+    );
+    assert_eq!(rows.len(), 10);
+    assert!(cx.debug_bounds("picker.search").is_some());
+
+    // A search keeps only the matching choices.
+    type_here(cx, "bravo 7");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_query_for_test(app)),
+        Some("bravo 7".to_owned()),
+        "the search field has the keyboard"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_drawn_for_test()),
+        Some((true, vec!["picker.probe.item.7".to_owned()])),
+        "only the matching choice is left"
+    );
+
+    // Enter takes the match and closes the list.
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_probe_picks_for_test()),
+        vec![7]
+    );
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+
+    // Escape closes the list and only the list: the notes tool under it stays.
+    click(cx, "picker.probe.trigger");
+    assert!(cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes),
+        "the tool under the picker stays open"
+    );
+    // The next Escape is the tool's.
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+}
+
+#[gpui::test]
+fn a_short_picker_has_no_search_and_answers_arrows_and_a_press_outside(cx: &mut TestAppContext) {
+    let dir = TempDir::new("picker-short");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.show_picker_probe_for_test(5, cx));
+    });
+    cx.run_until_parked();
+
+    click(cx, "picker.probe.trigger");
+    assert!(cx.debug_bounds("picker.card").is_some());
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the picker is open");
+    assert!(!searchable, "a short list is read at a glance");
+    assert_eq!(rows.len(), 5);
+    press_key(cx, "down");
+    press_key(cx, "down");
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_probe_picks_for_test()),
+        vec![1]
+    );
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+
+    // A click on a row takes it; a press anywhere else closes the list unchanged.
+    click(cx, "picker.probe.trigger");
+    click(cx, "picker.probe.item.3");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_probe_picks_for_test()),
+        vec![1, 3]
+    );
+    click(cx, "picker.probe.trigger");
+    assert!(cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    cx.simulate_click(point(px(700.0), px(500.0)), Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_probe_picks_for_test()),
+        vec![1, 3]
+    );
+}
+
+#[gpui::test]
+fn an_open_note_toast_action_shows_the_note_and_goes_away(cx: &mut TestAppContext) {
+    let dir = TempDir::new("toast-open-note");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let (first, second) = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let first = view
+                .notes_create_for_test(
+                    "First",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "one",
+                    cx,
+                )
+                .expect("note created");
+            let second = view
+                .notes_create_for_test(
+                    "Second",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "two",
+                    cx,
+                )
+                .expect("note created");
+            view.toast_with_action(
+                Tone::Positive,
+                "Saved to note",
+                None,
+                Some(crate::app::view::ToastAction::OpenNote(second)),
+                cx,
+            );
+            (first, second)
+        })
+    });
+    cx.run_until_parked();
+    assert_ne!(first, second);
+    assert!(
+        cx.debug_bounds("toast.action.0").is_some(),
+        "a toast with an action draws its button"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_actions()),
+        vec![Some(crate::app::view::ToastAction::OpenNote(second))]
+    );
+
+    click(cx, "toast.action.0");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert_eq!(view.tool_for_test(), Some(crate::app::view::Tool::Notes));
+        assert_eq!(view.shown_note_for_test(), Some(second));
+        assert!(view.toast_titles().is_empty(), "the toast goes away");
+    });
+}
+
+#[gpui::test]
+fn rendered_markdown_draws_each_code_block_once_in_place_with_its_buttons(cx: &mut TestAppContext) {
+    let dir = TempDir::new("markdown-probe");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.show_markdown_probe_for_test(
+                "# Check disks\n\nRun `df -h` **first**:\n\n```sh\ndf -h\n```\n\n- then\n\n```bash\ndu -sh /var/log\n```\n\n```sh\nstill streaming",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let heading = bounds_of(cx, "probe.md.0");
+    let first = bounds_of(cx, "probe.code_block.0");
+    let item = bounds_of(cx, "probe.md.3");
+    let second = bounds_of(cx, "probe.code_block.1");
+    let streaming = bounds_of(cx, "probe.code_block.2");
+    // In the order of the text: each code block sits where it was written.
+    assert!(heading.origin.y < first.origin.y);
+    assert!(first.origin.y < item.origin.y);
+    assert!(item.origin.y < second.origin.y);
+    assert!(second.origin.y < streaming.origin.y);
+    for index in 0..3 {
+        for button in ["copy", "insert", "run"] {
+            let selector: &'static str =
+                Box::leak(format!("probe.code.{button}.{index}").into_boxed_str());
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "{selector} is drawn on the code block"
+            );
+        }
+    }
+    assert!(cx.debug_bounds("probe.code_block.3").is_none());
+
+    // Copy puts the code itself on the clipboard.
+    click(cx, "probe.code.copy.1");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("du -sh /var/log".to_owned())
+    );
+}

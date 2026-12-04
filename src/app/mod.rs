@@ -37,6 +37,8 @@ pub mod hosts;
 pub mod icons;
 pub mod keymap;
 pub mod layout;
+/// Shared Markdown renderer for AI replies and runbook notes (ADR-1).
+pub mod markdown;
 /// Local MCP Server controller and GPUI backend bridge (R1, R7, R8, R10, R11).
 pub mod mcp;
 pub mod monogram;

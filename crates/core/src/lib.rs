@@ -24,6 +24,7 @@ mod group;
 mod host;
 mod ids;
 pub mod io_budget;
+mod markdown;
 mod note;
 mod session;
 mod shell;
@@ -79,6 +80,7 @@ pub use ids::{
     AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
     TransferId,
 };
+pub use markdown::{MdBlock, MdInline, inline_plain_text, parse_inlines, parse_markdown};
 pub use note::{
     MAX_NOTE_BODY_CHARS, MAX_NOTE_TAG_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS,
     NOTES_FORMAT_VERSION, Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope,

@@ -8,6 +8,8 @@
 //! the hosts home first, then one tab per open terminal. Settings sit at the right
 //! end with search, next to the window buttons.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, KeyDownEvent, Pixels, SharedString, Stateful,
@@ -3434,4 +3436,695 @@ fn progress_pulse(metrics: theme::Metrics) -> AnyElement {
     } else {
         dot.into_any_element()
     }
+}
+
+// ---------------------------------------------------------------------------
+// The drop-down picker (ADR-2) and the code buttons of rendered Markdown (ADR-1).
+// ---------------------------------------------------------------------------
+
+/// A picker shows its search field from this many choices on: a short list is read
+/// at a glance, a long one is narrowed by typing.
+pub(crate) const PICKER_SEARCH_FROM: usize = 8;
+
+/// The width of a picker's card, before zoom.
+const PICKER_WIDTH: f32 = 280.0;
+
+/// How many rows a picker shows before its list scrolls.
+const PICKER_ROWS: f32 = 8.0;
+
+/// Which drop-down is open. Only one is open at a time, wherever it is drawn (ADR-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// The panels adopt the picker one by one; until each does, its kind is only named.
+#[allow(dead_code)]
+pub(crate) enum PickerKind {
+    /// The AI panel's provider.
+    AiProvider,
+    /// The AI panel's "+ Attach" menu.
+    AiAttach,
+    /// The note an AI reply (by message index) is appended to.
+    AiAppendNote(usize),
+    /// The notes list's group filter.
+    NotesGroupFilter,
+    /// The notes list's tag filter.
+    NotesTagFilter,
+    /// The note editor's scope.
+    NotesEditorScope,
+    /// The new scope of a note whose host or group is gone.
+    NotesRebind(shellune_core::NoteId),
+    /// The picker the tests drive directly.
+    #[cfg(test)]
+    Probe,
+}
+
+/// One choice of a picker.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PickerItem {
+    /// The name a test finds the row by.
+    pub selector: SharedString,
+    /// The words of the choice.
+    pub label: SharedString,
+    /// A quieter second part: a model, a host's address, an update time.
+    pub detail: Option<SharedString>,
+    /// An icon before the words.
+    pub icon: Option<Icon>,
+    /// Whether this is the value in force; it carries a tick.
+    pub chosen: bool,
+    /// Whether the choice can be taken now.
+    pub enabled: bool,
+}
+
+// The builders are used as the panels adopt the picker.
+#[allow(dead_code)]
+impl PickerItem {
+    /// A choice named `selector` that reads `label`.
+    pub fn new(selector: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Self {
+            selector: selector.into(),
+            label: label.into(),
+            detail: None,
+            icon: None,
+            chosen: false,
+            enabled: true,
+        }
+    }
+
+    /// The same choice with a quieter second part.
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// The same choice with an icon.
+    #[must_use]
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// The same choice, marked as the value in force or not.
+    #[must_use]
+    pub fn chosen(mut self, chosen: bool) -> Self {
+        self.chosen = chosen;
+        self
+    }
+
+    /// The same choice, available or not.
+    #[must_use]
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// The choices of `items` a search keeps, as indices in order: every word of the
+/// search has to be in the label or the detail, ignoring case.
+#[must_use]
+pub(crate) fn picker_matches(items: &[PickerItem], query: &str) -> Vec<usize> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            if words.is_empty() {
+                return true;
+            }
+            let mut haystack = item.label.to_lowercase();
+            if let Some(detail) = &item.detail {
+                haystack.push(' ');
+                haystack.push_str(&detail.to_lowercase());
+            }
+            words.iter().all(|word| haystack.contains(word.as_str()))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// What a pick does: the view, and the index of the item in the list it was given.
+type PickHandler = Rc<dyn Fn(&mut ShelluneView, usize, &mut Window, &mut Context<ShelluneView>)>;
+
+/// The open picker (ADR-2).
+pub(crate) struct OpenPicker {
+    kind: PickerKind,
+    /// The search field; drawn only for a long list.
+    query: gpui::Entity<TextField>,
+    /// The search the list was last narrowed by: a new phrase marks the first row.
+    phrase: String,
+    /// The row Enter takes, as an index into the narrowed list.
+    highlight: usize,
+    scroll: gpui::ScrollHandle,
+    /// Holds the keyboard when there is no search field.
+    focus: gpui::FocusHandle,
+    /// What had the keyboard before the picker opened, which gets it back.
+    return_focus: Option<gpui::FocusHandle>,
+    /// Whether the last frame drew the picker. One whose place is gone (its panel
+    /// closed) is dropped instead of spending an Escape.
+    drawn: Rc<std::cell::Cell<bool>>,
+    /// Whether the last frame drew the search field, and the rows it drew.
+    #[cfg(test)]
+    drawn_rows: std::cell::RefCell<(bool, Vec<String>)>,
+}
+
+impl OpenPicker {
+    /// Marks the picker as not drawn yet in the frame that is starting.
+    pub(super) fn begin_frame(&self) {
+        self.drawn.set(false);
+    }
+
+    /// Whether the last frame drew the picker.
+    pub(super) fn was_drawn(&self) -> bool {
+        self.drawn.get()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ShelluneView {
+    /// Whether the picker of `kind` is open.
+    pub(crate) fn picker_is_open(&self, kind: PickerKind) -> bool {
+        self.open_picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == kind)
+    }
+
+    /// Opens the picker of `kind` over `count` choices, or closes it when it is open.
+    /// Any other open picker closes: one is open at a time.
+    pub(crate) fn toggle_picker(
+        &mut self,
+        kind: PickerKind,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.picker_is_open(kind) {
+            self.close_picker(window, cx);
+            return;
+        }
+        let return_focus = match self.open_picker.take() {
+            Some(previous) => previous.return_focus,
+            None => window.focused(cx),
+        };
+        let placeholder = copy::shared_for(self.workspace.locale()).picker_search;
+        let query = cx.new(|cx| {
+            let mut field = TextField::new(placeholder, cx);
+            field.set_leading_icon(Icon::Search, cx);
+            field
+        });
+        cx.observe(&query, |this, query, cx| {
+            let text = query.read(cx).text().to_owned();
+            if let Some(picker) = this.open_picker.as_mut()
+                && picker.query == query
+                && picker.phrase != text
+            {
+                picker.phrase = text;
+                picker.highlight = 0;
+                picker.scroll.scroll_to_item(0);
+            }
+            cx.notify();
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        if count >= PICKER_SEARCH_FROM {
+            window.focus(query.read(cx).focus_handle());
+        } else {
+            window.focus(&focus);
+        }
+        self.open_picker = Some(OpenPicker {
+            kind,
+            query,
+            phrase: String::new(),
+            highlight: 0,
+            scroll: gpui::ScrollHandle::new(),
+            focus,
+            return_focus,
+            drawn: Rc::new(std::cell::Cell::new(true)),
+            #[cfg(test)]
+            drawn_rows: std::cell::RefCell::new((false, Vec::new())),
+        });
+        cx.notify();
+    }
+
+    /// Closes the open picker and gives the keyboard back to what had it.
+    pub(crate) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.open_picker.take() {
+            match picker.return_focus {
+                Some(handle) => window.focus(&handle),
+                None => window.focus(&self.root_focus),
+            }
+            cx.notify();
+        }
+    }
+
+    /// Escape's step for the picker: closes it when it is on screen. One left open
+    /// by a panel that has gone is dropped without spending the key.
+    pub(super) fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let drawn = self.open_picker.as_ref().is_some_and(OpenPicker::was_drawn);
+        if drawn {
+            self.close_picker(window, cx);
+        } else {
+            self.open_picker = None;
+        }
+        drawn
+    }
+
+    /// Takes the choice at `index` of `items`: closes the picker, then does the pick.
+    fn take_pick(
+        &mut self,
+        items: &[PickerItem],
+        index: usize,
+        on_pick: &PickHandler,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !items.get(index).is_some_and(|item| item.enabled) {
+            return;
+        }
+        self.close_picker(window, cx);
+        on_pick(self, index, window, cx);
+        cx.notify();
+    }
+
+    /// Up and Down move the mark through the narrowed list, Enter takes the marked
+    /// row. Escape is the window's: it closes the topmost layer, which is this.
+    fn picker_key(
+        &mut self,
+        event: &KeyDownEvent,
+        items: &[PickerItem],
+        on_pick: &PickHandler,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.number_of_modifiers() != 0 {
+            return;
+        }
+        let Some(picker) = self.open_picker.as_mut() else {
+            return;
+        };
+        let visible = picker_matches(items, picker.query.read(cx).text());
+        let last = visible.len().saturating_sub(1);
+        match event.keystroke.key.as_str() {
+            "down" => {
+                picker.highlight = (picker.highlight + 1).min(last);
+                picker.scroll.scroll_to_item(picker.highlight);
+            }
+            "up" => {
+                picker.highlight = picker.highlight.saturating_sub(1).min(last);
+                picker.scroll.scroll_to_item(picker.highlight);
+            }
+            "enter" => {
+                if let Some(&index) = visible.get(picker.highlight.min(last)) {
+                    self.take_pick(items, index, on_pick, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// A drop-down: a [`components::select_trigger`] named `selector` that opens the
+    /// picker of `kind` over `items`, drawn under it while open. `on_pick` gets the
+    /// index of the item taken.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_control(
+        &self,
+        kind: PickerKind,
+        selector: &'static str,
+        label: impl Into<SharedString>,
+        sublabel: Option<SharedString>,
+        enabled: bool,
+        items: Vec<PickerItem>,
+        on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let open = self.picker_is_open(kind);
+        let count = items.len();
+        let trigger = components::select_trigger(label, sublabel, open, enabled, metrics)
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .when(enabled, |trigger| {
+                trigger.on_click(cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_picker(kind, count, window, cx);
+                }))
+            });
+        div()
+            .relative()
+            .flex()
+            .min_w_0()
+            .child(trigger)
+            .children(self.picker_popover(kind, items, on_pick, cx))
+    }
+
+    /// The picker of `kind`, when it is the open one: a card under the element it is
+    /// placed after, over a backdrop that closes it on a press anywhere else. The
+    /// caller puts it in a `relative` container right after its trigger.
+    pub(crate) fn picker_popover(
+        &self,
+        kind: PickerKind,
+        items: Vec<PickerItem>,
+        on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let picker = self
+            .open_picker
+            .as_ref()
+            .filter(|picker| picker.kind == kind)?;
+        picker.drawn.set(true);
+        let metrics = self.metrics();
+        let strings = copy::shared_for(self.workspace.locale());
+        let on_pick: PickHandler = Rc::new(on_pick);
+        let items = Rc::new(items);
+        let searchable = items.len() >= PICKER_SEARCH_FROM;
+        let query = picker.query.read(cx).text().to_owned();
+        let visible = picker_matches(&items, &query);
+        #[cfg(test)]
+        picker.drawn_rows.replace((
+            searchable,
+            visible
+                .iter()
+                .map(|&index| items[index].selector.to_string())
+                .collect(),
+        ));
+        let marked = picker.highlight.min(visible.len().saturating_sub(1));
+        let row_height = metrics.compact_control_height();
+
+        let mut list = div()
+            .id("picker.options")
+            .debug_selector(|| "picker.options".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(components::HAIRLINE_WIDTH))
+            .max_h(row_height * PICKER_ROWS + px(components::HAIRLINE_WIDTH) * (PICKER_ROWS - 1.0))
+            .overflow_y_scroll()
+            .track_scroll(&picker.scroll);
+        for (row, &index) in visible.iter().enumerate() {
+            let item = &items[index];
+            let selected = row == marked;
+            let enabled = item.enabled;
+            let hover = theme::swatch(palette::SURFACE_HOVER);
+            let ink = theme::swatch(if enabled {
+                palette::TEXT_PRIMARY
+            } else {
+                palette::TEXT_MUTED
+            });
+            let selector = item.selector.clone();
+            let mut entry = div()
+                .id(item.selector.clone())
+                .debug_selector(move || selector.to_string())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .h(row_height)
+                .px(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::SMALL))
+                .text_size(metrics.label_size())
+                .text_color(ink)
+                .when(selected, |entry| {
+                    entry.bg(theme::swatch(palette::SURFACE_SELECTED))
+                })
+                .when(enabled && !selected, |entry| {
+                    entry.hover(move |style| style.bg(hover))
+                })
+                .children(
+                    item.icon
+                        .map(|icon| icons::icon(icon, metrics.small_icon_size(), ink)),
+                )
+                .child(
+                    div()
+                        .flex_shrink()
+                        .min_w_0()
+                        .truncate()
+                        .child(item.label.clone()),
+                )
+                .children(item.detail.clone().map(|detail| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(detail)
+                }))
+                .child(div().flex_1())
+                .when(item.chosen, |entry| {
+                    entry.child(icons::icon(
+                        Icon::Check,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::ACCENT),
+                    ))
+                });
+            if enabled {
+                let items = items.clone();
+                let on_pick = on_pick.clone();
+                entry = entry.cursor_pointer().on_click(cx.listener(
+                    move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.take_pick(&items, index, &on_pick, window, cx);
+                    },
+                ));
+            }
+            list = list.child(entry);
+        }
+        let none = visible.is_empty().then(|| {
+            div()
+                .debug_selector(|| "picker.none".to_owned())
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::TIGHT))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(if items.is_empty() {
+                    strings.picker_empty
+                } else {
+                    strings.picker_no_match
+                })
+        });
+        let keys_items = items.clone();
+        let keys_pick = on_pick.clone();
+        let card = components::menu_card("picker.card", metrics)
+            .id("picker.card")
+            .track_focus(&picker.focus)
+            .occlude()
+            .w(metrics.scale(PICKER_WIDTH))
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.picker_key(event, &keys_items, &keys_pick, window, cx);
+            }))
+            .when(searchable, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .debug_selector(|| "picker.search".to_owned())
+                        .child(picker.query.clone()),
+                )
+            })
+            .children(none)
+            .when(!visible.is_empty(), |card| card.child(list))
+            .when(searchable, |card| {
+                card.child(
+                    div()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HAIRLINE))
+                        .border_t_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(strings.picker_keys),
+                )
+            });
+        let viewport = gpui::size(self.viewport_width, self.viewport_height);
+        let backdrop = gpui::deferred(
+            gpui::anchored().position(gpui::Point::default()).child(
+                div()
+                    .id("picker.backdrop")
+                    .debug_selector(|| "picker.backdrop".to_owned())
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .occlude()
+                    .on_any_mouse_down(cx.listener(|this, _event, window, cx| {
+                        this.close_picker(window, cx);
+                    })),
+            ),
+        )
+        .with_priority(2);
+        let floating = gpui::deferred(
+            gpui::anchored()
+                .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+                .child(components::menu_enter(card, "picker.enter")),
+        )
+        .with_priority(3);
+        Some(
+            div()
+                .absolute()
+                .top_full()
+                .left_0()
+                .mt(metrics.scale(spacing::HALF))
+                .child(backdrop)
+                .child(floating)
+                .into_any_element(),
+        )
+    }
+
+    /// The buttons of the code blocks a rendered reply or note shows: Copy puts the
+    /// code on the clipboard; Insert types it into the active terminal; Run runs it
+    /// there behind the terminal's own confirmation, always (ADR-1).
+    pub(crate) fn markdown_code_actions(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> crate::app::markdown::CodeActions {
+        use crate::app::markdown::{CodeAction, CodeActions};
+        let live_terminal = self
+            .shows_terminal(self.workspace.destination())
+            .then(|| self.active_pane())
+            .flatten()
+            .is_some_and(|pane| pane.read(cx).is_live());
+        let view = cx.entity().downgrade();
+        CodeActions {
+            live_terminal,
+            on_action: Rc::new(move |action, block, _window, cx| {
+                let code = block.code.clone();
+                let _ = view.update(cx, |view, cx| match action {
+                    CodeAction::Copy => view.copy_text(code, cx),
+                    CodeAction::Insert => view.stage_terminal_command(&code, false, false, cx),
+                    CodeAction::Run => view.stage_terminal_command(&code, true, true, cx),
+                });
+            }),
+        }
+    }
+
+    /// The picker the tests drive: a drop-down over `count` choices drawn above the
+    /// page, which records what is picked.
+    #[cfg(test)]
+    pub(super) fn picker_probe(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.picker_probe.as_ref()?.count;
+        let items = (0..count)
+            .map(|index| {
+                let name = if index % 2 == 0 { "alpha" } else { "bravo" };
+                PickerItem::new(
+                    format!("picker.probe.item.{index}"),
+                    format!("{name} {index}"),
+                )
+                .detail(format!("host-{index}.example"))
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .top(px(48.0))
+                .left(px(48.0))
+                .occlude()
+                .child(self.select_control(
+                    PickerKind::Probe,
+                    "picker.probe.trigger",
+                    "Probe",
+                    None,
+                    true,
+                    items,
+                    |this, index, _window, cx| {
+                        if let Some(probe) = this.picker_probe.as_mut() {
+                            probe.picked.push(index);
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The Markdown the tests draw through the shared renderer, with code buttons.
+    #[cfg(test)]
+    pub(super) fn markdown_probe(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let source = self.markdown_probe.as_ref()?;
+        let blocks = shellune_core::parse_markdown(source);
+        let options = crate::app::markdown::MarkdownOptions::new("probe", self.workspace.locale())
+            .with_actions(self.markdown_code_actions(cx));
+        Some(
+            div()
+                .absolute()
+                .top(px(120.0))
+                .left(px(48.0))
+                .w(px(480.0))
+                .occlude()
+                .debug_selector(|| "probe.markdown".to_owned())
+                .child(crate::app::markdown::render_markdown(
+                    &blocks,
+                    &options,
+                    self.metrics(),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// Draws `source` through the shared Markdown renderer, for a test.
+    #[cfg(test)]
+    pub(crate) fn show_markdown_probe_for_test(&mut self, source: &str, cx: &mut Context<Self>) {
+        self.markdown_probe = Some(source.to_owned());
+        cx.notify();
+    }
+
+    /// The Markdown probe is not drawn outside the tests.
+    #[cfg(not(test))]
+    pub(super) fn markdown_probe(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// The probe's picker is not drawn outside the tests.
+    #[cfg(not(test))]
+    pub(super) fn picker_probe(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// Draws the probe picker over `count` choices, for a test.
+    #[cfg(test)]
+    pub(crate) fn show_picker_probe_for_test(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.picker_probe = Some(PickerProbe {
+            count,
+            picked: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    /// What the probe's picker has picked, in order, for a test.
+    #[cfg(test)]
+    pub(crate) fn picker_probe_picks_for_test(&self) -> Vec<usize> {
+        self.picker_probe
+            .as_ref()
+            .map(|probe| probe.picked.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether any picker is open, for a test.
+    #[cfg(test)]
+    pub(crate) fn picker_open_for_test(&self) -> bool {
+        self.open_picker.is_some()
+    }
+
+    /// Whether the open picker drew its search field, and the selectors of the rows
+    /// it drew, in the last frame, for a test.
+    #[cfg(test)]
+    pub(crate) fn picker_drawn_for_test(&self) -> Option<(bool, Vec<String>)> {
+        self.open_picker
+            .as_ref()
+            .map(|picker| picker.drawn_rows.borrow().clone())
+    }
+
+    /// What is typed in the open picker's search, for a test.
+    #[cfg(test)]
+    pub(crate) fn picker_query_for_test(&self, cx: &App) -> Option<String> {
+        self.open_picker
+            .as_ref()
+            .map(|picker| picker.query.read(cx).text().to_owned())
+    }
+}
+
+/// The tests' picker: how many choices it offers and what was picked.
+#[cfg(test)]
+pub(crate) struct PickerProbe {
+    count: usize,
+    picked: Vec<usize>,
 }

@@ -7814,6 +7814,77 @@ pub fn mcp_for(locale: Locale) -> &'static McpStrings {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared pieces of the AI, notes and MCP surfaces: rendered Markdown code blocks,
+// the drop-down picker and toast actions (ADR-1, ADR-2, ADR-3).
+// ---------------------------------------------------------------------------
+
+/// Declares [`SharedStrings`] and its two tables from one list.
+macro_rules! shared_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the pieces the AI panel, the notes and MCP share.
+        pub struct SharedStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl SharedStrings {
+            /// Every string of the table, in declaration order, for the completeness test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The shared strings in English.
+        pub static ENGLISH_SHARED: SharedStrings = SharedStrings { $($field: $en,)* };
+        /// The shared strings in Chinese.
+        pub static CHINESE_SHARED: SharedStrings = SharedStrings { $($field: $zh,)* };
+    };
+}
+
+shared_strings! {
+    /// Label of a code block that names no language
+    code_plain: "Code", "代码";
+    /// Copy button of a rendered code block
+    code_copy: "Copy", "复制";
+    /// Tooltip of a code block's copy button
+    code_copy_hint: "Copy the code", "复制代码";
+    /// Insert button of a rendered code block
+    code_insert: "Insert", "插入";
+    /// Tooltip of a code block's insert button
+    code_insert_hint: "Type into the active terminal without running it",
+        "输入到当前终端，不执行";
+    /// Run button of a rendered code block
+    code_run: "Run…", "运行…";
+    /// Tooltip of a code block's run button
+    code_run_hint: "Run in the active terminal after you confirm", "确认后在当前终端运行";
+    /// Tooltip of insert/run while no terminal can take the code
+    code_no_terminal: "Open a live terminal session to insert or run code",
+        "打开一个已连接的终端会话后才能插入或运行";
+    /// Placeholder of a drop-down trigger with nothing chosen
+    select_placeholder: "Choose…", "请选择…";
+    /// Placeholder of a picker's search field
+    picker_search: "Type to filter", "输入关键字筛选";
+    /// A picker's search matched nothing
+    picker_no_match: "No matches", "没有匹配项";
+    /// A picker has nothing to offer
+    picker_empty: "Nothing to choose from", "暂无可选项";
+    /// The keys a picker answers
+    picker_keys: "↑↓ move · Enter choose · Esc close", "↑↓ 移动 · Enter 选择 · Esc 关闭";
+    /// Action button on a toast about a saved note
+    toast_open_note: "Open note", "打开笔记";
+}
+
+/// The shared strings of one language.
+#[must_use]
+pub fn shared_for(locale: Locale) -> &'static SharedStrings {
+    match locale {
+        Locale::English => &ENGLISH_SHARED,
+        Locale::Chinese => &CHINESE_SHARED,
+    }
+}
+
 /// Why an AI provider configuration cannot be saved, in a language.
 #[must_use]
 pub fn ai_provider_problem_text(
@@ -8158,6 +8229,17 @@ mod ux_tests {
             for name in ["{port}", "{reason}", "{current}", "{total}", "{seconds}"] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
+        }
+    }
+
+    #[test]
+    fn both_shared_tables_are_complete_and_translated() {
+        let english = ENGLISH_SHARED.all();
+        let chinese = CHINESE_SHARED.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
         }
     }
 

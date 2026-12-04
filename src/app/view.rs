@@ -130,6 +130,8 @@ pub use startup::{
     SYSTEM_MOTION_WAIT, StartupStage, folder_url,
 };
 pub use titlebar::{custom_titlebar, traffic_light_position};
+#[cfg(test)]
+pub(crate) use toasts::ToastAction;
 
 /// Where one control of a file column was drawn (R4).
 ///
@@ -887,6 +889,14 @@ pub struct ShelluneView {
     host_advanced: bool,
     /// The host dialog's jump host picker, while it is open (R3).
     jump_picker: Option<host_dialog::JumpPicker>,
+    /// The one drop-down picker that is open, wherever it is drawn (ADR-2).
+    open_picker: Option<shell::OpenPicker>,
+    /// The picker the tests drive, when one is shown.
+    #[cfg(test)]
+    picker_probe: Option<shell::PickerProbe>,
+    /// The Markdown the tests draw through the shared renderer, when one is shown.
+    #[cfg(test)]
+    markdown_probe: Option<String>,
     /// The tunnel form's through-host picker, while it is open (ADR-7).
     forward_host_picker: Option<forwarding::ForwardHostPicker>,
     /// The keyboard stop of the tunnel form's through-host control.
@@ -3320,6 +3330,11 @@ impl ShelluneView {
             forward_only_dial: false,
             host_advanced: false,
             jump_picker: None,
+            open_picker: None,
+            #[cfg(test)]
+            picker_probe: None,
+            #[cfg(test)]
+            markdown_probe: None,
             forward_host_picker: None,
             forward_host_focus: cx.focus_handle(),
             remote_more: false,
@@ -16748,6 +16763,11 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return true;
         }
+        // A drop-down picker floats over the panel that opened it: Escape closes the
+        // list and leaves the panel where it was (ADR-2).
+        if self.dismiss_picker(window, cx) {
+            return true;
+        }
         // A backup or vault dialog sits above pages and connection editors: Escape closes
         // only the topmost dialog and leaves any underlying draft untouched.
         if self.security_dialog_open() {
@@ -25227,6 +25247,10 @@ impl Render for ShelluneView {
         }
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
+        // The open picker says again whether it is on screen in this frame.
+        if let Some(picker) = self.open_picker.as_ref() {
+            picker.begin_frame();
+        }
         // Opt-in only: a walkthrough can ask the process for its own viewport.
         // A normal launch does not print.
         log_viewport_for_walkthrough(window, zoom_percent(self.workspace.zoom()));
@@ -25844,6 +25868,8 @@ impl Render for ShelluneView {
                 })
                 .children(layers.into_iter().flatten())
                 .children(self.toast_stack(cx))
+                .children(self.picker_probe(cx))
+                .children(self.markdown_probe(cx))
                 // The start fading out over the page it became, above everything (R3).
                 .children(self.startup_crossfade()),
             )

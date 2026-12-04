@@ -218,7 +218,7 @@ pub fn extract_code_blocks(markdown: &str) -> Vec<NoteCodeBlock> {
     blocks
 }
 
-fn strip_up_to_three_spaces(line: &str) -> &str {
+pub(crate) fn strip_up_to_three_spaces(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < 3 && i < bytes.len() && bytes[i] == b' ' {
@@ -227,7 +227,7 @@ fn strip_up_to_three_spaces(line: &str) -> &str {
     &line[i..]
 }
 
-fn parse_opening_fence(line: &str) -> Option<(char, usize, Option<String>)> {
+pub(crate) fn parse_opening_fence(line: &str) -> Option<(char, usize, Option<String>)> {
     let rest = strip_up_to_three_spaces(line);
     let first = rest.chars().next()?;
     if first != '`' && first != '~' {
@@ -250,7 +250,7 @@ fn parse_opening_fence(line: &str) -> Option<(char, usize, Option<String>)> {
     Some((first, fence_len, language))
 }
 
-fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
+pub(crate) fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
     let rest = strip_up_to_three_spaces(line);
     let count = rest.chars().take_while(|&ch| ch == fence_char).count();
     count >= min_len && rest[count..].trim().is_empty()

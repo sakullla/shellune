@@ -2219,11 +2219,25 @@ pub const ICON_TILE: f32 = 24.0;
 ///
 /// The caller gives it its id, its close button and its place in the stack; the toast
 /// is the [`popover_surface`] and its words, like a menu and a tooltip (ADR-7).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn toast(
     tone: Tone,
     icon: Icon,
     title: Div,
     detail: Option<SharedString>,
+    metrics: Metrics,
+) -> Div {
+    toast_with_action(tone, icon, title, detail, None, metrics)
+}
+
+/// A [`toast`] with one action under its words: a small text button such as "Open
+/// note", which the caller wires to what it does (ADR-3).
+pub fn toast_with_action(
+    tone: Tone,
+    icon: Icon,
+    title: Div,
+    detail: Option<SharedString>,
+    action: Option<AnyElement>,
     metrics: Metrics,
 ) -> Div {
     popover_surface()
@@ -2282,7 +2296,11 @@ pub fn toast(
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .line_clamp(2)
                         .child(preview)
-                })),
+                }))
+                .children(
+                    action
+                        .map(|action| div().flex().pt(metrics.scale(spacing::HALF)).child(action)),
+                ),
         )
 }
 
@@ -2733,6 +2751,76 @@ pub fn search_field(
     )
     .children(clear)
     .children(shortcut.map(|shortcut| kbd(shortcut, metrics)))
+}
+
+/// The face of a drop-down: the chosen value, an optional quieter detail after it
+/// (a provider's model, a group's path) and a chevron at the end that turns up while
+/// the list is open (ADR-2).
+///
+/// It is a field's surface one compact control high, so a row of filters or a panel
+/// header keeps one line however many values the list holds. An unavailable trigger
+/// is drawn in the disabled face and takes no pointer; the caller names it, opens the
+/// list on a press and draws the list (see the view's picker).
+pub fn select_trigger(
+    label: impl Into<SharedString>,
+    sublabel: Option<SharedString>,
+    open: bool,
+    enabled: bool,
+    metrics: Metrics,
+) -> Div {
+    let state = if !enabled {
+        ControlState::Disabled
+    } else if open {
+        ControlState::Focused
+    } else {
+        ControlState::Resting
+    };
+    let face = field_face(state);
+    let hover_border = theme::swatch(palette::BORDER_STRONG);
+    let muted = theme::swatch(if enabled {
+        palette::TEXT_MUTED
+    } else {
+        palette::DISABLED_TEXT
+    });
+    painted(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .min_w_0()
+            .max_w_full()
+            .h(metrics.compact_control_height())
+            .gap(metrics.scale(spacing::NARROW))
+            .pl(metrics.scale(spacing::TIGHT))
+            .pr(metrics.scale(spacing::NARROW))
+            .rounded(px(radius::MEDIUM))
+            .text_size(metrics.label_size()),
+        face,
+    )
+    .when(enabled, |trigger| {
+        trigger.cursor_pointer().when(!open, |trigger| {
+            trigger.hover(move |style| style.border_color(hover_border))
+        })
+    })
+    .child(div().flex_shrink().min_w_0().truncate().child(label.into()))
+    .children(sublabel.map(|sublabel| {
+        div()
+            .flex_shrink()
+            .min_w_0()
+            .truncate()
+            .text_size(metrics.caption_size())
+            .text_color(muted)
+            .child(sublabel)
+    }))
+    .child(icons::icon(
+        if open {
+            Icon::ChevronUp
+        } else {
+            Icon::ChevronDown
+        },
+        metrics.small_icon_size(),
+        muted,
+    ))
 }
 
 /// The face of a [`list_row`] in one state.

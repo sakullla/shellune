@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{Context, Div, SharedString, div};
+use shellune_core::NoteId;
 
 use super::ShelluneView;
 use crate::app::components;
@@ -36,6 +37,17 @@ pub(super) struct Toast {
     tone: Tone,
     title: String,
     detail: Option<String>,
+    action: Option<ToastAction>,
+}
+
+/// What the one button on a toast does (ADR-3). Pressing it does the thing and takes
+/// the toast away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Saving or appending an AI reply to a note offers it (ADR-4).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum ToastAction {
+    /// Show this note in the notes panel, or open the notes tool on it.
+    OpenNote(NoteId),
 }
 
 /// The icon a tone carries, here and wherever a state is shown with an icon.
@@ -101,6 +113,19 @@ impl ShelluneView {
         detail: Option<String>,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.toast_with_action(tone, title, detail, None, cx)
+    }
+
+    /// [`Self::toast`] with one button that acts on what the message is about, such
+    /// as opening the note that was just saved (ADR-3).
+    pub(crate) fn toast_with_action(
+        &mut self,
+        tone: Tone,
+        title: impl Into<String>,
+        detail: Option<String>,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         self.next_toast += 1;
         let id = self.next_toast;
         self.toasts.push(Toast {
@@ -108,6 +133,7 @@ impl ShelluneView {
             tone,
             title: title.into(),
             detail,
+            action,
         });
         if self.toasts.len() > MOST {
             self.toasts.remove(0);
@@ -141,6 +167,42 @@ impl ShelluneView {
             });
         })
         .detach();
+    }
+
+    /// Does what a toast's button says, then takes the toast away.
+    fn run_toast_action(&mut self, id: u64, action: ToastAction, cx: &mut Context<Self>) {
+        self.dismiss_toast(id, cx);
+        match action {
+            ToastAction::OpenNote(note) => self.reveal_note(note, cx),
+        }
+    }
+
+    /// Shows one note: in the session's notes panel when it is open, otherwise in the
+    /// notes tool. A note that has been deleted since says so instead.
+    pub(crate) fn reveal_note(&mut self, note: NoteId, cx: &mut Context<Self>) {
+        if !self.notes_enabled() {
+            return;
+        }
+        if self.notes.get(note).is_none() {
+            let locale = self.workspace.locale();
+            self.toast(
+                Tone::Warning,
+                crate::app::copy::notes_for(locale).problem_unknown,
+                None,
+                cx,
+            );
+            return;
+        }
+        if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
+            self.notes_panel.reset_transient();
+        } else {
+            self.open_notes_tool(cx);
+        }
+        // The note is shown whatever the list was narrowed to.
+        self.notes_panel.scope_filter = crate::app::notes::NotesFilter::All;
+        self.notes_panel.tag_filter = None;
+        self.notes_panel.selected = Some(note);
+        cx.notify();
     }
 
     pub(super) fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -207,11 +269,27 @@ impl ShelluneView {
                 .as_deref()
                 .filter(|detail| detail.chars().count() > 48 || detail.contains('\n'))
                 .map(|detail| SharedString::from(detail.to_owned()));
-            let card = components::toast(
+            let action = toast.action.map(|action| {
+                let label = match action {
+                    ToastAction::OpenNote(_) => {
+                        crate::app::copy::shared_for(self.workspace.locale()).toast_open_note
+                    }
+                };
+                components::compact_button(label, components::Variant::Secondary, metrics)
+                    .id(("toast.action", id as usize))
+                    .debug_selector(move || format!("toast.action.{index}"))
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        cx.stop_propagation();
+                        view.run_toast_action(id, action, cx);
+                    }))
+                    .into_any_element()
+            });
+            let card = components::toast_with_action(
                 tone,
                 tone_icon(tone),
                 title,
                 toast.detail.clone().map(SharedString::from),
+                action,
                 metrics,
             )
             .id(("toast", id as usize))
@@ -260,6 +338,18 @@ impl ShelluneView {
             .iter()
             .map(|toast| (toast.tone, toast.title.clone()))
             .collect()
+    }
+
+    /// The note the notes panel or tool shows, for a test.
+    #[cfg(test)]
+    pub(crate) fn shown_note_for_test(&self) -> Option<NoteId> {
+        self.notes_panel.selected
+    }
+
+    /// The action of every toast on screen, oldest first, for a test.
+    #[cfg(test)]
+    pub(crate) fn toast_actions(&self) -> Vec<Option<ToastAction>> {
+        self.toasts.iter().map(|toast| toast.action).collect()
     }
 
     /// Whether the pointer is recorded as hovering over the toast stack, for a test.
