@@ -64836,10 +64836,13 @@ fn opening_a_note_from_a_toast_brings_back_a_draft_left_behind_the_ai_panel(
     click(cx, "notes.side.switch_ai");
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
 
-    // The draft's panel comes back with the question on screen.
+    // The draft moves into the notes dialog with the question on screen.
     cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
     cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
         Some(crate::app::notes::LeaveEditor::RevealNote(target))
@@ -64851,6 +64854,51 @@ fn opening_a_note_from_a_toast_brings_back_a_draft_left_behind_the_ai_panel(
         cx.update(|_window, app| view.read(app).shown_note_for_test()),
         Some(target)
     );
+}
+
+#[gpui::test]
+fn opening_a_note_from_a_toast_on_another_page_shows_the_draft_question(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    live_remote(cx, &view);
+    let target = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let target = view
+                .notes_create_for_test(
+                    "Target",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "t",
+                    cx,
+                )
+                .expect("note created");
+            view.toggle_notes_side_panel(cx);
+            target
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.new");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, "half a runbook");
+    go(cx, crate::app::actions::GoToHosts);
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+    click(cx, "notes.discard.confirm");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).shown_note_for_test()),
+        Some(target)
+    );
+    assert!(cx.debug_bounds("notes.detail").is_some());
 }
 
 #[gpui::test]

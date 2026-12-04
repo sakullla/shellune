@@ -126,6 +126,16 @@ impl ShelluneView {
         self.open_tool(Tool::Notes, cx);
     }
 
+    /// Whether the session's notes side panel is on screen now: no dialog over it,
+    /// the session's page shown, and the files not in its place.
+    pub(super) fn notes_side_panel_drawn(&self) -> bool {
+        self.session_side_panel == Some(super::SessionSidePanel::Notes)
+            && self.notes_enabled
+            && self.tool.is_none()
+            && self.shows_terminal(self.workspace.destination())
+            && !self.active.is_some_and(|id| self.files.is_open(id))
+    }
+
     /// Opens the standalone Runbook notes tool pre-filtered to one saved host (R2).
     pub fn open_notes_for_host(&mut self, host_id: HostId, cx: &mut Context<Self>) {
         if !self.notes_enabled {
