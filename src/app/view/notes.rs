@@ -514,6 +514,9 @@ impl ShelluneView {
                 }
                 self.notes_panel.reset_transient();
             }
+            LeaveEditor::RevealNote(note) => {
+                self.reveal_note(note, cx);
+            }
         }
         cx.notify();
     }

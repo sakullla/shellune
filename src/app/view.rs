@@ -16236,6 +16236,18 @@ impl ShelluneView {
             || self.security_dialog_owns_focus(handle, cx)
     }
 
+    /// Whether a dialog that sits above the AI and notes panels is open. Their pickers
+    /// close when one appears.
+    fn dialog_over_pickers_open(&self, cx: &gpui::App) -> bool {
+        self.update_confirm_open()
+            || self.sync_dialog_open()
+            || self.security_dialog_open()
+            || self.backup.is_some()
+            || self.key_capture.is_some()
+            || self.paste_prompt_open(cx)
+            || self.question_open()
+    }
+
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.tool.is_some()
@@ -23606,6 +23618,19 @@ impl ShelluneView {
             })
     }
 
+    /// Opens the shortcut capture layer, a dialog over everything else, for a test.
+    #[cfg(test)]
+    pub fn raise_key_capture_for_test(&mut self, cx: &mut Context<Self>) {
+        self.keys_capture_start("probe", cx);
+    }
+
+    /// Whether the shortcut capture layer is open, for a test.
+    #[cfg(test)]
+    #[must_use]
+    pub fn key_capture_open_for_test(&self) -> bool {
+        self.key_capture.is_some()
+    }
+
     /// The entries the open delete question is about, for a test (R14).
     #[cfg(test)]
     pub fn files_delete_question_for_test(&self) -> Option<Vec<String>> {
@@ -25260,6 +25285,12 @@ impl Render for ShelluneView {
         }
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
+        // A dialog raised over the AI and notes panels (an update, sync, security or
+        // backup dialog, a question) closes their open picker: it would otherwise float
+        // above the dialog. Focus stays with the dialog.
+        if self.open_picker.is_some() && self.dialog_over_pickers_open(cx) {
+            self.open_picker = None;
+        }
         // The open picker says again whether it is on screen in this frame.
         if let Some(picker) = self.open_picker.as_ref() {
             picker.begin_frame();

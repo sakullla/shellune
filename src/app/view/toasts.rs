@@ -193,6 +193,12 @@ impl ShelluneView {
             );
             return;
         }
+        // A draft with unsaved changes is not dropped behind the user's back: the
+        // editor asks first and shows the note once the draft is discarded.
+        if self.notes_panel.editor.is_some() {
+            self.notes_leave_editor(crate::app::notes::LeaveEditor::RevealNote(note), cx);
+            return;
+        }
         if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
             self.notes_panel.reset_transient();
         } else {

@@ -298,6 +298,8 @@ pub enum LeaveEditor {
     CloseTool,
     /// Close the session's notes side panel.
     CloseSidePanel,
+    /// Show another note, as a toast's "Open note" asks.
+    RevealNote(NoteId),
 }
 
 /// Draft editor state for creating or editing a Runbook note.

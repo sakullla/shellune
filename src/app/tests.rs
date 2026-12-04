@@ -63678,6 +63678,30 @@ async fn plain_and_v1_password_backup_imports_prune_and_preserve_ai_api_keys(
 }
 
 #[gpui::test]
+fn a_dialog_raised_over_the_panels_closes_their_open_picker(cx: &mut TestAppContext) {
+    let dir = TempDir::new("picker-dialog");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_notes_tool(cx);
+            view.show_picker_probe_for_test(3, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "picker.probe.trigger");
+    assert!(cx.update(|_window, app| view.read(app).picker_open_for_test()));
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.raise_key_capture_for_test(cx)));
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).picker_open_for_test()));
+    assert!(
+        cx.update(|_window, app| view.read(app).key_capture_open_for_test()),
+        "the dialog stays"
+    );
+}
+
+#[gpui::test]
 fn a_long_picker_filters_by_search_takes_enter_and_escape_closes_only_the_picker(
     cx: &mut TestAppContext,
 ) {
@@ -64674,6 +64698,54 @@ fn escape_on_an_edited_note_asks_first_and_the_save_shortcut_saves(cx: &mut Test
         cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
         1,
         "nothing was saved"
+    );
+}
+
+#[gpui::test]
+fn opening_another_note_from_a_toast_asks_before_dropping_an_edited_draft(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-reveal-dirty");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let (first, second) = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let first = view
+                .notes_create_for_test("One", Vec::new(), shellune_core::NoteScope::Global, "a", cx)
+                .expect("note created");
+            let second = view
+                .notes_create_for_test("Two", Vec::new(), shellune_core::NoteScope::Global, "b", cx)
+                .expect("note created");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(first, cx);
+            (first, second)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.detail.edit");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, " draft");
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(second, cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::RevealNote(second))
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).shown_note_for_test()),
+        Some(first)
+    );
+
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).shown_note_for_test()),
+        Some(second)
     );
 }
 
