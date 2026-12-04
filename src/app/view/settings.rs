@@ -2563,6 +2563,32 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Checks the selected item's measured anchor against the settings viewport.
+    /// Navigation selection alone does not prove that a capture shows its card.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_settings_item_visible(&self, item: Item) -> Result<(), String> {
+        let viewport = self.settings_scroll.bounds();
+        if viewport.size.height <= px(0.0) {
+            return Err("the settings viewport has not been laid out".to_owned());
+        }
+        let content_y = self
+            .settings_item_offsets
+            .borrow()
+            .get(&item)
+            .copied()
+            .ok_or_else(|| format!("the {} anchor has not been measured", item.id()))?;
+        let item_y = viewport.origin.y + content_y + self.settings_scroll.offset().y;
+        if item_y < viewport.origin.y || item_y >= viewport.bottom() {
+            return Err(format!(
+                "the {} card is outside the settings viewport (item y {:?}, viewport {:?})",
+                item.id(),
+                item_y,
+                viewport
+            ));
+        }
+        Ok(())
+    }
+
     /// Types a query into the shortcut search, for a capture (R2).
     #[cfg(feature = "ui-capture")]
     pub fn capture_settings_query(&mut self, query: &str, cx: &mut Context<Self>) {

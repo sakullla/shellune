@@ -64961,3 +64961,60 @@ fn closing_the_notes_side_panel_with_an_edited_draft_asks_first(cx: &mut TestApp
         "the panel closed once the draft was discarded"
     );
 }
+
+#[cfg(feature = "ui-capture")]
+#[gpui::test]
+fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppContext) {
+    let ids = [
+        "ai-empty",
+        "ai-history",
+        "ai-provider",
+        "mcp-configuration",
+        "mcp-approval",
+        "mcp-error",
+        "notes-empty",
+        "notes-master-detail",
+        "notes-edit",
+        "notes-dirty",
+        "notes-dangling",
+    ];
+    for id in ids {
+        let scenario = crate::app::capture::scenarios::SCENARIOS
+            .iter()
+            .find(|scenario| scenario.id == id)
+            .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+        let dir = TempDir::new(&format!("capture-fixture-{id}"));
+        (scenario.prepare)(&dir.path()).unwrap_or_else(|error| panic!("{id}: {error}"));
+        let destination = (scenario.start)().destination();
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, cx) = sync_window(cx, &dir, &secrets, destination);
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                crate::app::capture::scenarios::install(
+                    scenario,
+                    crate::app::capture::scenarios::Variant::dark(),
+                    view,
+                    window,
+                    cx,
+                )
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            (scenario.ready)(view.read(app), app).unwrap_or_else(|error| panic!("{id}: {error}"));
+        });
+        if matches!(id, "mcp-configuration" | "mcp-error") {
+            let viewport = cx
+                .debug_bounds("settings.scroll")
+                .expect("the settings viewport is drawn");
+            let card = cx
+                .debug_bounds("settings.card.mcp-server")
+                .expect("the MCP Server card is drawn");
+            assert!(
+                card.origin.y >= viewport.origin.y && card.origin.y < viewport.bottom(),
+                "{id}: MCP Server card {card:?} is not visible in viewport {viewport:?}"
+            );
+        }
+    }
+}

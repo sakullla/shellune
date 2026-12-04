@@ -343,6 +343,17 @@ impl NoteEditor {
     }
 }
 
+/// Static Runbook surfaces available to the hidden-window capture tool.
+#[cfg(feature = "ui-capture")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotesCaptureState {
+    Empty,
+    Browse,
+    Edit,
+    Dirty,
+    Dangling,
+}
+
 /// Interactive UI state for both the Runbook notes modal tool and session side panel.
 #[derive(Default)]
 pub struct NotesPanelState {

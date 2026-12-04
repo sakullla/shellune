@@ -1152,6 +1152,10 @@ impl ShelluneView {
     /// Seconds left on the front approval and whether they are few enough to warn,
     /// as the banner's countdown shows them.
     fn mcp_front_approval_countdown(&self, cx: &Context<Self>) -> Option<(u64, bool)> {
+        #[cfg(feature = "ui-capture")]
+        if let Some(left) = self.mcp.capture_approval_seconds_left {
+            return Some((left, left <= APPROVAL_URGENT_SECS));
+        }
         let request = self.mcp.pending_approvals.front()?.request();
         let left = self.mcp_approval_seconds_left(request.request_id, request.timeout_secs, cx);
         Some((left, left <= APPROVAL_URGENT_SECS))
@@ -2055,6 +2059,65 @@ impl ShelluneView {
     // -----------------------------------------------------------------------
     // Test Seams
     // -----------------------------------------------------------------------
+
+    /// Shows the stopped MCP configuration with fixture-only token metadata.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_mcp_settings(&mut self, error: bool, cx: &mut Context<Self>) {
+        self.capture_settings_page(crate::app::view::settings::Item::McpServer, cx);
+        self.settings_reveal_item(
+            crate::app::view::settings::Category::Workspace,
+            crate::app::view::settings::Item::McpServer,
+        );
+        self.mcp.token = Some(SecretString::new("capture-token-not-a-credential"));
+        self.mcp.http_preview_open = true;
+        self.mcp.status_error = error.then(|| {
+            "fixture: the requested loopback port is already in use; no listener was started"
+                .to_owned()
+        });
+        cx.notify();
+    }
+
+    /// Installs one already-constructed approval without an MCP client or listener.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_mcp_approval(
+        &mut self,
+        pending: shellune_mcp::PendingApproval,
+        cx: &mut Context<Self>,
+    ) {
+        let prune_after = self
+            .mcp
+            .approval_timeout
+            .saturating_add(APPROVAL_PRUNE_GRACE);
+        self.mcp_enqueue_approval(pending, prune_after, cx);
+        self.mcp.approval_ticker = None;
+        self.mcp.capture_approval_seconds_left = Some(90);
+        cx.notify();
+    }
+
+    /// Whether a static MCP settings or approval fixture has arrived.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_mcp_ready(&self, approval: bool, error: bool) -> Result<(), String> {
+        if self.mcp_running() {
+            return Err("the static MCP fixture unexpectedly opened a listener".to_owned());
+        }
+        if approval {
+            if self.mcp.pending_approvals.len() != 1 {
+                return Err("the MCP approval fixture is not waiting exactly once".to_owned());
+            }
+            if self.mcp.capture_approval_seconds_left != Some(90) {
+                return Err("the MCP approval countdown is not frozen".to_owned());
+            }
+            return Ok(());
+        }
+        if self.settings_page_id() != ("workspace", "mcp-server") {
+            return Err("the MCP settings page is not open".to_owned());
+        }
+        self.capture_settings_item_visible(crate::app::view::settings::Item::McpServer)?;
+        if self.mcp.status_error.is_some() != error {
+            return Err("the MCP settings error does not match the fixture".to_owned());
+        }
+        Ok(())
+    }
 
     /// Queues `pending` exactly as the approval task does when the server sends one.
     #[cfg(test)]

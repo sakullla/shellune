@@ -24,11 +24,12 @@ use std::path::Path;
 use gpui::{App, Context, Window};
 
 use shellune_core::{
-    HostConfig, LocalShell, SessionFailure, SessionId, SessionState, SnippetBook, SplitAxis,
-    TerminalMode,
+    AiProtocol, AiProviderBook, HostConfig, LocalShell, NoteBook, NoteScope, SessionFailure,
+    SessionId, SessionState, SnippetBook, SplitAxis, TerminalMode,
 };
 use shellune_storage::{
-    HostEdit, HostStore, KeymapEntry, KeymapPreferences, Preferences, PreferencesStore,
+    AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiMessageRole, AiProviderStore, HostEdit,
+    HostStore, KeymapEntry, KeymapPreferences, NoteStore, Preferences, PreferencesStore,
     SnippetStore,
 };
 use shellune_terminal::SelectionType;
@@ -451,6 +452,115 @@ fn seed_conflicting_keymap(root: &Path) -> Result<(), String> {
 /// Nothing to prepare: the empty page is what a fresh data directory holds.
 fn nothing(_: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Writes two non-secret provider records. Their documentation-only URLs are never opened.
+fn seed_ai_providers(root: &Path) -> Result<(), String> {
+    let mut book = AiProviderBook::new();
+    for (name, protocol, url, model) in [
+        (
+            "Fixture OpenAI",
+            AiProtocol::OpenAiCompatible,
+            "https://api.openai.example.invalid/v1",
+            "gpt-fixture",
+        ),
+        (
+            "Fixture Anthropic",
+            AiProtocol::Anthropic,
+            "https://api.anthropic.example.invalid",
+            "claude-fixture",
+        ),
+    ] {
+        book.create(name, protocol, url, model, false, false)
+            .map_err(|error| format!("the AI provider fixture is invalid: {error}"))?;
+    }
+    AiProviderStore::at(root)
+        .save(&book)
+        .map_err(|error| format!("the AI provider fixture could not be written: {error}"))
+}
+
+/// Adds a fixed two-turn global conversation. No model produced or receives these words.
+fn seed_ai_history(root: &Path) -> Result<(), String> {
+    seed_ai_providers(root)?;
+    let provider = AiProviderStore::at(root)
+        .load()
+        .map_err(|error| format!("the AI provider fixture could not be read: {error}"))?
+        .default_provider_id();
+    let mut book = AiHistoryBook::new();
+    for (role, content, created_unix) in [
+        (
+            AiMessageRole::User,
+            "Why did the fixture deployment return HTTP 502?",
+            1_794_816_000,
+        ),
+        (
+            AiMessageRole::Assistant,
+            "Check the upstream health first.\n\n```sh\ncurl -i https://status.example.invalid/health\n```\n\nThen compare the upstream timeout with the gateway log. This reply is static fixture text.",
+            1_794_816_005,
+        ),
+    ] {
+        book.push_message(
+            "global",
+            provider,
+            AiHistoryMessage {
+                role,
+                content: content.to_owned(),
+                created_unix,
+                cancelled: false,
+            },
+        );
+    }
+    AiHistoryStore::at(root)
+        .save(&book)
+        .map_err(|error| format!("the AI history fixture could not be written: {error}"))
+}
+
+/// Writes fixed Runbook records, including one whose host does not exist in this store.
+fn seed_notes(root: &Path) -> Result<(), String> {
+    let missing_host = saved_hosts()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the dangling-note host fixture is empty".to_owned())?
+        .id();
+    let mut book = NoteBook::new();
+    for (title, tags, scope, body, updated) in [
+        (
+            "Release checklist",
+            vec!["release".to_owned(), "ops".to_owned()],
+            NoteScope::Global,
+            "# Release checklist\n\n1. Run the workspace tests.\n2. Review the changelog.\n3. Record the release candidate.\n\n```sh\ncargo test --workspace --all-features\n```",
+            1_794_816_000,
+        ),
+        (
+            "Gateway 502 triage",
+            vec!["nginx".to_owned(), "incident".to_owned()],
+            NoteScope::Global,
+            "Compare upstream response time with the gateway timeout before changing retry policy.\n\nKeep the original request ID in the incident log.",
+            1_794_816_100,
+        ),
+        (
+            "Database maintenance",
+            vec!["database".to_owned(), "runbook".to_owned()],
+            NoteScope::Global,
+            "Confirm the backup, announce the maintenance window, and check replication after the migration.",
+            1_794_816_200,
+        ),
+        (
+            "Retired host recovery",
+            vec!["archive".to_owned()],
+            NoteScope::Host {
+                host_id: missing_host,
+            },
+            "This note belongs to a deliberately absent fixture host. Rebinding is never automatic.",
+            1_794_816_300,
+        ),
+    ] {
+        book.create(title, tags, scope, body, updated)
+            .map_err(|error| format!("the note fixture {title} is invalid: {error}"))?;
+    }
+    NoteStore::at(root)
+        .save(&book)
+        .map_err(|error| format!("the note fixture could not be written: {error}"))
 }
 
 /// Nothing to install: the destination is the whole state.
@@ -2200,6 +2310,151 @@ fn show_tab_list(
     show_tabs(view, window, cx)?;
     view.capture_open_tab_list(window, cx);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// AI, MCP and Runbook fixtures
+// ---------------------------------------------------------------------------
+
+fn show_ai_empty(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.open_ai_panel(cx);
+    Ok(())
+}
+
+fn show_ai_provider(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_ai_provider_editor(cx)
+}
+
+fn show_mcp_settings(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_mcp_settings(false, cx);
+    Ok(())
+}
+
+fn show_mcp_error(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_mcp_settings(true, cx);
+    Ok(())
+}
+
+type CaptureApprovalCall = shellune_mcp::BoxFuture<
+    'static,
+    Result<shellune_mcp::ApprovalDecision, shellune_mcp::ApprovalError>,
+>;
+static CAPTURE_APPROVAL_CALL: std::sync::Mutex<Option<CaptureApprovalCall>> =
+    std::sync::Mutex::new(None);
+
+/// Constructs the same live pending request the server would send, then freezes only its
+/// displayed countdown. The waiting call is held, not answered, and no client exists.
+fn show_mcp_approval(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    use shellune_mcp::ApprovalGate as _;
+
+    let (gate, mut receiver) = shellune_mcp::approval_channel();
+    let gate: &'static shellune_mcp::ChannelApprovalGate = Box::leak(Box::new(gate));
+    let mut call = gate.request_approval(shellune_mcp::ApprovalRequest {
+        request_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-00000000a001")
+            .map_err(|error| format!("the approval fixture id is invalid: {error}"))?,
+        caller: shellune_mcp::McpCallerInfo {
+            client_name: "fixture-client".to_owned(),
+            client_version: Some("1.0.0".to_owned()),
+            session_id: "fixture-mcp-session".to_owned(),
+        },
+        operation: shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "fixture-terminal-session".to_owned(),
+            session_label: "display-only deployment terminal".to_owned(),
+            command: "printf 'fixture only: this command is never executed'".to_owned(),
+        },
+        timeout_secs: 120,
+    });
+    let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    if !call.as_mut().poll(&mut poll_cx).is_pending() {
+        return Err("the approval fixture did not remain pending".to_owned());
+    }
+    let pending = receiver
+        .try_recv()
+        .ok_or_else(|| "the approval fixture could not be queued".to_owned())?;
+    view.capture_mcp_approval(pending, cx);
+    let mut slot = match CAPTURE_APPROVAL_CALL.lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *slot = Some(call);
+    Ok(())
+}
+
+fn show_notes_empty(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::Empty, cx)
+}
+
+fn show_notes_browse(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::Browse, cx)
+}
+
+/// Leaves editor text fields after the modal's own first-frame focus request has run.
+/// The static fixture keeps the editor open but does not depend on which field was focused.
+fn defocus_notes_editor_for_capture(view: &ShelluneView, window: &mut Window) {
+    let focus = view.root_focus().clone();
+    window.on_next_frame(move |window, _cx| {
+        window.focus(&focus);
+        let focus = focus.clone();
+        window.on_next_frame(move |window, _cx| {
+            window.focus(&focus);
+        });
+    });
+}
+
+fn show_notes_edit(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::Edit, cx)?;
+    defocus_notes_editor_for_capture(view, window);
+    Ok(())
+}
+
+fn show_notes_dirty(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::Dirty, cx)?;
+    defocus_notes_editor_for_capture(view, window);
+    Ok(())
+}
+
+fn show_notes_dangling(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::Dangling, cx)
 }
 
 // ---------------------------------------------------------------------------
@@ -4402,6 +4657,131 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: forward_host_picker_ready,
     },
     Scenario {
+        id: "ai-empty",
+        title: "AI · 空对话",
+        category: Category::Overlay,
+        fixture: "two static provider records and no conversation history; no model or network client is started",
+        evidence: "shows the empty AI dialog and provider-aware composer; the provider records contain no API keys and no request was sent",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_providers,
+        install: show_ai_empty,
+        ready: |view, cx| view.capture_ai_ready(Some(0), cx),
+    },
+    Scenario {
+        id: "ai-history",
+        title: "AI · 历史对话与 Markdown",
+        category: Category::Overlay,
+        fixture: "a fixed user question and assistant Markdown reply loaded from isolated ai_history.json",
+        evidence: "shows the existing transcript and code actions using static text; it is not evidence of a model response, streaming or command execution",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_history,
+        install: show_ai_empty,
+        ready: |view, cx| view.capture_ai_ready(Some(2), cx),
+    },
+    Scenario {
+        id: "ai-provider",
+        title: "AI · 提供商配置",
+        category: Category::Settings,
+        fixture: "two static provider records with the default provider open in the existing editor; no secret is stored",
+        evidence: "shows provider list and edit form; the documentation-only endpoints were never resolved or contacted",
+        start: || page(Destination::Settings),
+        prepare: seed_ai_providers,
+        install: show_ai_provider,
+        ready: |view, cx| view.capture_ai_ready(None, cx),
+    },
+    Scenario {
+        id: "mcp-configuration",
+        title: "MCP · 停止态配置与工具",
+        category: Category::Settings,
+        fixture: "default-disabled MCP settings with fixture-only masked token metadata and the stopped HTTP preview open",
+        evidence: "shows configuration controls and tool approval labels without a listener; no endpoint is claimed and no external MCP client ran",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_mcp_settings,
+        ready: |view, _cx| view.capture_mcp_ready(false, false),
+    },
+    Scenario {
+        id: "mcp-approval",
+        title: "MCP · 单次命令审批",
+        category: Category::Overlay,
+        fixture: "one live in-process pending approval with fixed caller, target and command text; countdown frozen at 90 seconds",
+        evidence: "shows the existing approval banner; no external client, terminal or listener exists and the command is never executed or decided",
+        start: || page(Destination::Hosts),
+        prepare: nothing,
+        install: show_mcp_approval,
+        ready: |view, _cx| view.capture_mcp_ready(true, false),
+    },
+    Scenario {
+        id: "mcp-error",
+        title: "MCP · 启动错误",
+        category: Category::Settings,
+        fixture: "stopped MCP settings with a fixed port-in-use diagnostic and fixture-only masked token metadata",
+        evidence: "shows the existing error presentation; the diagnostic is fixture state, not evidence of a bind attempt or operating-system failure",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_mcp_error,
+        ready: |view, _cx| view.capture_mcp_ready(false, true),
+    },
+    Scenario {
+        id: "notes-empty",
+        title: "Runbook · 空笔记库",
+        category: Category::Overlay,
+        fixture: "an empty isolated notes.json and the existing Runbook dialog",
+        evidence: "shows the empty-library guidance and new-note action; no note was created",
+        start: || page(Destination::Hosts),
+        prepare: nothing,
+        install: show_notes_empty,
+        ready: |view, cx| view.capture_notes_ready(crate::app::notes::NotesCaptureState::Empty, cx),
+    },
+    Scenario {
+        id: "notes-master-detail",
+        title: "Runbook · 主从列表与 Markdown",
+        category: Category::Overlay,
+        fixture: "four fixed notes with stable content and timestamps, loaded before the view starts",
+        evidence: "shows the existing list and selected Markdown detail; timestamps are fixtures and no note was edited or command run",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes,
+        install: show_notes_browse,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::Browse, cx)
+        },
+    },
+    Scenario {
+        id: "notes-edit",
+        title: "Runbook · 编辑笔记",
+        category: Category::Overlay,
+        fixture: "the fixed note library with the first note open unchanged in the existing editor",
+        evidence: "shows the clean editing form and plaintext warning; no save was attempted",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes,
+        install: show_notes_edit,
+        ready: |view, cx| view.capture_notes_ready(crate::app::notes::NotesCaptureState::Edit, cx),
+    },
+    Scenario {
+        id: "notes-dirty",
+        title: "Runbook · 未保存修改离开确认",
+        category: Category::Overlay,
+        fixture: "the fixed note editor plus one in-memory unsaved paragraph and its real leave guard",
+        evidence: "shows the dirty draft and discard/keep question; the addition was not persisted and no product guard was bypassed",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes,
+        install: show_notes_dirty,
+        ready: |view, cx| view.capture_notes_ready(crate::app::notes::NotesCaptureState::Dirty, cx),
+    },
+    Scenario {
+        id: "notes-dangling",
+        title: "Runbook · 悬挂作用域",
+        category: Category::Overlay,
+        fixture: "one fixed note bound to an absent documentation host, selected by the existing dangling filter",
+        evidence: "shows the dangling notice and explicit rebinding controls; no host or group was created and the note was not rebound",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes,
+        install: show_notes_dangling,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::Dangling, cx)
+        },
+    },
+    Scenario {
         id: "settings",
         title: "设置 · 分类导航与外观",
         category: Category::Settings,
@@ -5755,4 +6135,46 @@ fn batch_cancelling_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> 
         return Err("a cancelling run is not a finished one".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ai_mcp_notes_registry_tests {
+    use super::*;
+
+    #[test]
+    fn the_static_ai_mcp_and_notes_states_are_registered_at_the_regular_size() {
+        let expected = [
+            "ai-empty",
+            "ai-history",
+            "ai-provider",
+            "mcp-configuration",
+            "mcp-approval",
+            "mcp-error",
+            "notes-empty",
+            "notes-master-detail",
+            "notes-edit",
+            "notes-dirty",
+            "notes-dangling",
+        ];
+        for id in expected {
+            let scenario = SCENARIOS
+                .iter()
+                .find(|scenario| scenario.id == id)
+                .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+            let variant = scenario.variant(Variant::dark());
+            assert_eq!((variant.width, variant.height), (1120.0, 720.0), "{id}");
+            assert_eq!(variant.zoom, Zoom::Regular, "{id}");
+            assert!(!scenario.fixture.is_empty(), "{id}");
+            assert!(!scenario.evidence.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn every_capture_id_is_unique() {
+        let mut ids: Vec<&str> = SCENARIOS.iter().map(|scenario| scenario.id).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total);
+    }
 }

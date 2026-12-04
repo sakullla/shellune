@@ -415,6 +415,9 @@ pub struct McpController {
     pub approval_expanded: Option<Uuid>,
     /// One-second repaint beat that runs only while an approval is waiting.
     pub approval_ticker: Option<gpui::Task<()>>,
+    /// Frozen countdown used only by the static capture fixture.
+    #[cfg(feature = "ui-capture")]
+    pub capture_approval_seconds_left: Option<u64>,
     /// Whether the inline "rotate the token?" question is open on the settings page.
     pub token_rotate_confirm: bool,
     /// Whether the Streamable HTTP config preview is unfolded on the settings page.
@@ -449,6 +452,8 @@ impl McpController {
             approval_received: HashMap::new(),
             approval_expanded: None,
             approval_ticker: None,
+            #[cfg(feature = "ui-capture")]
+            capture_approval_seconds_left: None,
             token_rotate_confirm: false,
             http_preview_open: false,
             stdio_preview_open: false,

@@ -2526,6 +2526,53 @@ impl ShelluneView {
         self.metrics().scale(SIDE_PANEL_WIDTH)
     }
 
+    /// Opens the provider editor for a static capture without contacting a provider.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_provider_editor(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.capture_settings_page(crate::app::view::settings::Item::AiProviders, cx);
+        let id = self
+            .ai_providers
+            .default_provider()
+            .map(AiProviderConfig::id)
+            .ok_or_else(|| "the AI provider fixture is empty".to_owned())?;
+        self.open_edit_ai_provider(id, cx);
+        Ok(())
+    }
+
+    /// Whether the requested AI fixture is the state the panel or editor renders.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_ready(&self, messages: Option<usize>, cx: &App) -> Result<(), String> {
+        if let Some(expected) = messages {
+            if self.capture_overlay() != Some("ai") {
+                return Err("the AI dialog is not open".to_owned());
+            }
+            let actual = self
+                .ai_history
+                .get("global")
+                .map_or(0, |conversation| conversation.messages.len());
+            if actual != expected {
+                return Err(format!(
+                    "the AI conversation holds {actual} messages, not {expected}"
+                ));
+            }
+            if self.ai_panel.is_streaming() {
+                return Err("the static AI fixture unexpectedly has a live stream".to_owned());
+            }
+            return Ok(());
+        }
+        if self.settings_page_id() != ("workspace", "ai-providers") {
+            return Err("the AI provider settings page is not open".to_owned());
+        }
+        let editor = self
+            .ai_provider_editor
+            .as_ref()
+            .ok_or_else(|| "no AI provider editor is open".to_owned())?;
+        if editor.name.read(cx).text().is_empty() {
+            return Err("the AI provider editor did not load its fixture".to_owned());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn ai_providers_book_for_test(&self) -> &shellune_core::AiProviderBook {
         self.ai_providers.book()

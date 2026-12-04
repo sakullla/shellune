@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, px,
+    App, Context, Div, FontWeight, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, px,
 };
 
 use shellune_core::{
@@ -1982,6 +1982,84 @@ impl ShelluneView {
             })
             .children(leave_question)
             .child(footer)
+    }
+
+    /// Opens one static Runbook state without saving or executing anything.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_notes_state(
+        &mut self,
+        state: crate::app::notes::NotesCaptureState,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use crate::app::notes::NotesCaptureState as State;
+
+        self.open_notes_tool(cx);
+        match state {
+            State::Empty | State::Browse => {}
+            State::Edit | State::Dirty => {
+                let id = self
+                    .notes
+                    .notes()
+                    .first()
+                    .map(Note::id)
+                    .ok_or_else(|| "the note editor fixture is empty".to_owned())?;
+                self.open_edit_note(id, cx);
+                if state == State::Dirty {
+                    if let Some(editor) = self.notes_panel.editor.as_ref() {
+                        editor.body.update(cx, |body, cx| {
+                            let changed =
+                                format!("{}\n\nUnsaved capture-only addition.", body.text());
+                            body.replace_all(&changed, cx);
+                        });
+                    }
+                    self.notes_leave_editor(LeaveEditor::ToList, cx);
+                }
+            }
+            State::Dangling => {
+                self.notes_panel.scope_filter = NotesFilter::Dangling;
+                self.ensure_selected_note();
+                cx.notify();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the named static Runbook state is what the real dialog renders.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_notes_ready(
+        &self,
+        state: crate::app::notes::NotesCaptureState,
+        cx: &App,
+    ) -> Result<(), String> {
+        use crate::app::notes::NotesCaptureState as State;
+
+        if self.capture_overlay() != Some("notes") {
+            return Err("the Runbook dialog is not open".to_owned());
+        }
+        match state {
+            State::Empty if self.notes.notes().is_empty() => Ok(()),
+            State::Empty => Err("the empty Runbook fixture contains notes".to_owned()),
+            State::Browse if self.filtered_notes().len() >= 3 => Ok(()),
+            State::Browse => Err("the Runbook master-detail fixture has too few rows".to_owned()),
+            State::Edit => match self.notes_panel.editor.as_ref() {
+                Some(editor) if !editor.is_dirty(cx) => Ok(()),
+                Some(_) => Err("the clean editor fixture is unexpectedly dirty".to_owned()),
+                None => Err("the note editor is not open".to_owned()),
+            },
+            State::Dirty => match self.notes_panel.editor.as_ref() {
+                Some(editor) if editor.is_dirty(cx) && editor.confirm_leave.is_some() => Ok(()),
+                Some(_) => Err("the dirty editor has no leave confirmation".to_owned()),
+                None => Err("the dirty note editor is not open".to_owned()),
+            },
+            State::Dangling => {
+                let visible = self.filtered_notes();
+                if visible.is_empty() || visible.iter().any(|note| !self.note_is_dangling(note)) {
+                    Err("the dangling filter is not showing only dangling notes".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     #[cfg(test)]
