@@ -3736,11 +3736,11 @@ impl ShelluneView {
         if !self.notes_enabled {
             if self.tool == Some(shell::Tool::Notes) {
                 self.tool = None;
-                self.notes_panel.reset_transient();
             }
             if self.session_side_panel == Some(SessionSidePanel::Notes) {
                 self.session_side_panel = None;
             }
+            self.notes_panel.reset_transient();
             self.ai_panel.strip_note_chips();
             if matches!(
                 self.open_picker_kind(),
@@ -16402,6 +16402,7 @@ impl ShelluneView {
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.tool.is_some()
+            || self.notes_panel.template_fill.is_some()
             || self.batch.view().is_open()
             || self.import.is_open()
             || self.quick_open
@@ -16461,6 +16462,13 @@ impl ShelluneView {
             || self.tab_rename.is_some()
         {
             return self.root_focus.clone();
+        }
+        if let Some(dialog) = self.notes_panel.template_fill.as_ref() {
+            return dialog
+                .fields
+                .first()
+                .map(|field| field.read(cx).focus_handle().clone())
+                .unwrap_or_else(|| self.root_focus.clone());
         }
         if self.tool == Some(shell::Tool::Snippets) {
             return self.snippet_focus.clone();
@@ -19172,6 +19180,7 @@ impl ShelluneView {
     /// another modal or overlay (R3).
     fn markdown_surface_visible(&self, cx: &gpui::App) -> bool {
         if self.palette.is_some()
+            || self.notes_panel.template_fill.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -19195,13 +19204,20 @@ impl ShelluneView {
         }
         if self.tool == Some(shell::Tool::Notes)
             && self.notes_enabled
-            && self.notes_panel.editor.is_none()
+            && self
+                .notes_panel
+                .editor
+                .as_ref()
+                .is_none_or(|editor| editor.mode != crate::app::notes::NoteEditorMode::Edit)
         {
             return true;
         }
         if self.tool.is_none()
             && (self.ai_side_panel_drawn()
-                || (self.notes_side_panel_drawn() && self.notes_panel.editor.is_none()))
+                || (self.notes_side_panel_drawn()
+                    && self.notes_panel.editor.as_ref().is_none_or(|editor| {
+                        editor.mode == crate::app::notes::NoteEditorMode::Preview
+                    })))
         {
             return true;
         }

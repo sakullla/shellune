@@ -72075,3 +72075,194 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
         &["mcp.status_pill", "settings.card.mcp-server"],
     );
 }
+
+#[gpui::test]
+fn t6_notes_template_fill_modal_focus_isolation_mcp_jump_markdown_copy_and_disable(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let pane = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session)
+            .expect("live session pane")
+            .clone()
+    });
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Restart Service",
+                vec!["ops".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check status then restart.\n\n```sh\nsystemctl restart {{service}}\n```",
+                cx,
+            )
+            .expect("template note");
+            view.toggle_notes_side_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None,
+        "Notes is open in the docked side panel with tool == None"
+    );
+
+    // Seed a Markdown selection in the docked Notes reader before opening {{var}} template fill.
+    let md_sel = cx.update(|_window, app| view.read(app).markdown_selection_for_test());
+    md_sel.set_for_test("notes.md.0", "Check status then restart.", 0..12);
+    assert_eq!(md_sel.selected_text().as_deref(), Some("Check status"));
+
+    // Open {{var}} template fill modal from the docked Notes side panel.
+    click(cx, "notes.code.insert.0");
+    assert!(cx.update(|_window, app| view.read(app).notes_template_fill_open_for_test()));
+    assert!(
+        cx.update(|_window, app| view.read(app).has_blocking_modal(app)),
+        "notes_panel.template_fill must register as a blocking modal"
+    );
+    assert_eq!(
+        md_sel.selected_text(),
+        None,
+        "opening template_fill clears any hidden Markdown selection"
+    );
+
+    // Even if a stale Markdown selection exists while template_fill is open, render() clears it
+    // (markdown_surface_visible == false) so secondary-c cannot hijack hidden reader text.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
+    md_sel.set_for_test("notes.md.0", "Check status then restart.", 0..12);
+    cx.update(|window, _app| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        md_sel.selected_text(),
+        None,
+        "markdown_surface_visible must be false while template_fill modal is open"
+    );
+    press_key(cx, "secondary-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("sentinel"),
+        "Cmd/Ctrl+C in unselected template field must not copy hidden reader Markdown"
+    );
+
+    // Inject a pending MCP approval targeting this live session so the floating top-layer banner
+    // draws over modal.scrim, then click its target session jump button.
+    let (pending, _call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::InsertTerminalText {
+            session_id: session.to_string(),
+            session_label: "prod-web".to_owned(),
+            text: "systemctl status nginx".to_owned(),
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp.approval.overlay").is_some());
+
+    let sent_before = snippet_sent(cx, &view, session);
+    click(cx, "mcp.approval.target");
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_template_fill_open_for_test()),
+        "clicking MCP target jump must not bypass open template_fill modal"
+    );
+    assert!(
+        !cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "focus must NEVER leak into the hidden live terminal behind template_fill modal"
+    );
+
+    // Opening and closing Command Palette over template_fill must restore focus inside the
+    // template_fill modal (first parameter field), never into the obscured live terminal.
+    cx.update(|window, app| view.update(app, |view, cx| view.toggle_palette(window, cx)));
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).palette_open()));
+    assert!(cx.update(|_window, app| view.read(app).notes_template_fill_open_for_test()));
+    assert!(
+        !cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "closing palette over template_fill must not focus the hidden terminal pane"
+    );
+    type_here(cx, "nginx");
+    assert_eq!(
+        snippet_sent(cx, &view, session),
+        sent_before,
+        "typing after closing palette over template_fill must not reach the hidden terminal"
+    );
+
+    // Disabling the Notes module while template_fill is open from the docked side panel
+    // (tool == None) must unconditionally close template_fill via reset_transient().
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_notes_enabled(false, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).notes_template_fill_open_for_test()),
+        "set_notes_enabled(false) must close template_fill even when opened from side panel"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).has_blocking_modal(app)),
+        "no blocking modal should remain after disabling Notes"
+    );
+
+    // Re-enable Notes and verify partial Markdown selection is preserved in Notes Editor
+    // Split and Preview modes, and cleared again in raw Edit mode.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_notes_enabled(true, cx);
+            view.open_new_note_tool(cx);
+            view.notes_set_editor_body_for_test("Selectable preview phrase here.", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    click(cx, "notes.editor.mode.split");
+    md_sel.set_for_test(
+        "notes.preview.md.0",
+        "Selectable preview phrase here.",
+        0..18,
+    );
+    cx.update(|window, _app| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        md_sel.selected_text().as_deref(),
+        Some("Selectable preview"),
+        "Markdown selection must persist across frames in Notes Editor Split mode"
+    );
+
+    click(cx, "notes.editor.mode.preview");
+    md_sel.set_for_test(
+        "notes.preview.md.0",
+        "Selectable preview phrase here.",
+        11..25,
+    );
+    cx.update(|window, _app| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        md_sel.selected_text().as_deref(),
+        Some("preview phrase"),
+        "Markdown selection must persist across frames in Notes Editor Preview mode"
+    );
+    press_key(cx, "secondary-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("preview phrase"),
+        "Cmd/Ctrl+C in Notes Editor Preview mode must copy the partial Markdown selection"
+    );
+
+    click(cx, "notes.editor.mode.edit");
+    cx.update(|window, _app| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        md_sel.selected_text(),
+        None,
+        "switching back to raw Edit mode clears Markdown selection"
+    );
+}

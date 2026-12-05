@@ -136,11 +136,12 @@ impl ShelluneView {
         if !enabled {
             if self.tool == Some(Tool::Notes) {
                 self.tool = None;
-                self.notes_panel.reset_transient();
             }
             if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
                 self.session_side_panel = None;
             }
+            self.notes_panel.reset_transient();
+            self.markdown_selection.clear();
             self.ai_panel.strip_note_chips();
             if matches!(
                 self.open_picker_kind(),
@@ -1457,6 +1458,7 @@ impl ShelluneView {
             })
             .detach();
         }
+        self.markdown_selection.clear();
         self.notes_panel.template_fill = Some(NoteTemplateFill {
             template: code,
             vars,
