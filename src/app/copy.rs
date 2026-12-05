@@ -7943,6 +7943,27 @@ mcp_strings! {
     tool_create_note: "Create a Runbook note", "新建运维笔记";
     /// Tool description: append_note
     tool_append_note: "Append to a Runbook note", "追加内容到运维笔记";
+    /// Heading of the tools a client may call without asking
+    tools_direct_label: "Run without asking", "直接调用";
+    /// Heading of the tools that wait for a decision in this window
+    tools_gated_label: "Ask in this window every time", "每次在本窗口审批";
+    /// Disclosure title of the advanced port and token section
+    advanced_label: "Advanced: port and token", "高级：端口与令牌";
+    /// Disclosure hint of the advanced port and token section
+    advanced_hint: "A fixed loopback port and the Bearer Token. Most clients need neither.",
+        "固定回环端口与认证令牌，多数客户端无需修改。";
+    /// Why the client configuration cannot be copied while the server is stopped
+    copy_needs_running: "Turn on the server first: the configuration carries its running address.",
+        "请先开启服务：客户端配置需要使用运行中的监听地址。";
+    /// Toast: the clipboard did not take what was copied (never names the content)
+    toast_copy_failed: "Could not copy to the clipboard. Nothing was copied; try again.",
+        "未能写入剪贴板，内容未复制，请重试。";
+    /// Toast: the token was rotated but could only be kept in memory
+    toast_token_rotated_ephemeral: "MCP Bearer Token rotated for this run only. It could not be saved, so clients need the new token again after a restart.",
+        "已轮换 MCP 认证令牌，但仅本次运行有效：令牌未能保存，重启后需要重新配置客户端。";
+    /// Toast: a request ended on its own before anyone decided
+    toast_approval_ended: "An MCP request ended before a decision (timed out or cancelled by the client) and was not applied.",
+        "一个 MCP 请求在审批前已结束（超时或被客户端取消），未被执行。";
 }
 
 /// The MCP strings of one language.

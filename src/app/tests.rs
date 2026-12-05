@@ -679,13 +679,15 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
                 ("ai-providers", "settings.ai.add", &["settings.ai.add"][..]),
                 (
                     "mcp-server",
-                    "settings.row.mcp-enabled",
+                    "settings.mcp.header",
                     &[
                         "settings.mcp.enabled",
                         "settings.mcp.status",
-                        "settings.mcp.port",
                         "settings.mcp.copy.http",
                         "settings.mcp.copy.stdio",
+                        "settings.mcp.copy.reason",
+                        "settings.mcp.advanced",
+                        "settings.mcp.tools.list",
                     ][..],
                 ),
             ],
@@ -62311,7 +62313,8 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
     );
 
     // 6. Live token rotation invalidates old token immediately and persists new token.
-    //    Rotation is confirmed inline first.
+    //    Rotation is confirmed inline first; the token sits in the folded advanced section.
+    click(cx, "settings.mcp.advanced");
     click(cx, "settings.mcp.token.rotate");
     click(cx, "settings.mcp.token.rotate.confirm");
     cx.run_until_parked();
@@ -63383,7 +63386,10 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
 
-    // Rotate asks first; cancelling leaves the token alone.
+    // Rotate asks first; cancelling leaves the token alone. The token lives in the
+    // advanced section, folded until it is asked for.
+    assert!(cx.debug_bounds("settings.mcp.token.rotate").is_none());
+    click(cx, "settings.mcp.advanced");
     assert!(
         cx.debug_bounds("settings.mcp.token.rotate.prompt")
             .is_none()
@@ -63431,6 +63437,7 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     click(cx, "settings.category.workspace");
     click(cx, "settings.item.mcp-server");
+    click(cx, "settings.mcp.advanced");
 
     // The field holds the saved port: nothing to apply.
     assert!(
@@ -63608,12 +63615,17 @@ fn mcp_approval_banner_counts_down_folds_long_content_and_confirms_with_a_toast(
     assert_eq!(countdown(cx), (9, true));
     assert!(cx.debug_bounds("mcp.approval.countdown.urgent").is_some());
 
-    // Approving says so in a toast and answers the waiting call.
+    // Approving says so in a toast and answers the waiting call; the pointer press
+    // leaves the keyboard on the terminal.
     click(cx, "mcp.approval.approve");
     assert!(matches!(
         mcp_injected_decision(&mut first_call),
         Some(Ok(shellune_mcp::ApprovalDecision::Approved))
     ));
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "answering with the pointer does not take the keyboard"
+    );
     let english = crate::app::copy::mcp_for(crate::app::copy::Locale::English);
     assert!(
         cx.update(|_window, app| view.read(app).toast_entries())
@@ -63650,6 +63662,511 @@ fn mcp_approval_banner_counts_down_folds_long_content_and_confirms_with_a_toast(
     assert_eq!(
         cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
         0
+    );
+}
+
+/// The MCP page reads in the order of the task: the state and its switch, what a
+/// client needs, the folded advanced port and token, then the tools grouped by
+/// whether they ask first. Stopped, the copy actions are unavailable and say why
+/// (R4).
+#[gpui::test]
+fn mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-layout");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+
+    // Stopped: the switch leads, copying is unavailable with its reason on the page,
+    // there is nothing to preview, and the advanced controls stay folded.
+    let header = bounds_of(cx, "settings.mcp.header");
+    let switch = bounds_of(cx, "settings.mcp.enabled");
+    let client = bounds_of(cx, "settings.mcp.client");
+    let advanced = bounds_of(cx, "settings.mcp.advanced");
+    let tools = bounds_of(cx, "settings.mcp.tools");
+    assert!(
+        switch.origin.y < header.bottom(),
+        "the switch is in the head"
+    );
+    assert!(
+        header.bottom() <= client.origin.y,
+        "{header:?} then {client:?}"
+    );
+    assert!(
+        client.bottom() <= advanced.origin.y,
+        "{client:?} then {advanced:?}"
+    );
+    assert!(
+        advanced.bottom() <= tools.origin.y,
+        "{advanced:?} then {tools:?}"
+    );
+    assert!(cx.debug_bounds("settings.mcp.copy.reason").is_some());
+    assert!(cx.debug_bounds("settings.mcp.preview.http").is_none());
+    assert!(cx.debug_bounds("settings.mcp.port").is_none());
+    assert!(cx.debug_bounds("settings.mcp.token.rotate").is_none());
+
+    // The tools come in two groups, the gated ones last, in a bounded list.
+    let direct = bounds_of(cx, "settings.mcp.tools.direct");
+    let gated = bounds_of(cx, "settings.mcp.tools.gated");
+    assert!(direct.bottom() <= gated.origin.y);
+    for name in shellune_mcp::EXPOSED_TOOL_NAMES {
+        let selector: &'static str =
+            Box::leak(format!("settings.mcp.tool.{name}").into_boxed_str());
+        let row = bounds_of(cx, selector);
+        if shellune_mcp::APPROVAL_GATED_TOOL_NAMES.contains(name) {
+            assert!(row.origin.y >= gated.bottom() - px(0.5), "{name} is gated");
+        } else {
+            assert!(
+                row.bottom() <= gated.origin.y + px(0.5),
+                "{name} runs directly"
+            );
+        }
+    }
+    let list = bounds_of(cx, "settings.mcp.tools.list");
+    let zoom = cx.update(|_window, app| view.read(app).workspace().zoom().factor());
+    assert!(
+        list.size.height <= px(260.0 * zoom + 0.5),
+        "the tool list is bounded: {list:?}"
+    );
+
+    // Running: the main action is copying the HTTP configuration, right under the state.
+    click(cx, "settings.mcp.enabled");
+    assert!(cx.update(|_window, app| view.read(app).mcp_running()));
+    let http = bounds_of(cx, "settings.mcp.copy.http");
+    assert!(http.origin.y < bounds_of(cx, "settings.mcp.advanced").origin.y);
+    assert!(cx.debug_bounds("settings.mcp.copy.url").is_some());
+
+    // The advanced section unfolds on request and folds again. (Bounds of a control
+    // drawn once stay recorded, so the folded state is read from the view.)
+    assert!(!cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    click(cx, "settings.mcp.advanced");
+    assert!(cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    assert!(cx.debug_bounds("settings.mcp.port").is_some());
+    assert!(cx.debug_bounds("settings.mcp.token.rotate").is_some());
+    click(cx, "settings.mcp.advanced");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+}
+
+/// A token that could only be kept in memory is reported as such: no plain "rotated"
+/// success, a warning that it lasts for this run, and the warning beside the token
+/// (R4, R9).
+#[gpui::test]
+fn mcp_rotating_a_token_the_keyring_refuses_warns_instead_of_claiming_success(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-rotate-ephemeral");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::unavailable());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    click(cx, "settings.mcp.enabled");
+    let token = cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(view.mcp_running(), "the server runs on an in-memory token");
+        view.mcp_token_for_test().expect("token")
+    });
+
+    // The unsaved token opens the advanced section by itself, so the warning is seen.
+    assert!(cx.debug_bounds("settings.mcp.token_warning").is_some());
+    click(cx, "settings.mcp.token.rotate");
+    click(cx, "settings.mcp.token.rotate.confirm");
+    let english = crate::app::copy::mcp_for(Locale::English);
+    let (rotated, toasts) = cx.update(|_window, app| {
+        let view = view.read(app);
+        (
+            view.mcp_token_for_test().expect("token"),
+            view.toast_entries(),
+        )
+    });
+    assert_ne!(rotated, token, "the live token was still rotated");
+    assert!(
+        toasts.contains(&(
+            crate::app::theme::Tone::Warning,
+            english.toast_token_rotated_ephemeral.to_owned()
+        )),
+        "{toasts:?}"
+    );
+    assert!(
+        !toasts
+            .iter()
+            .any(|(_, title)| title == english.toast_token_rotated),
+        "no persisted-success toast for a token kept in memory: {toasts:?}"
+    );
+    assert!(cx.debug_bounds("settings.mcp.token_warning").is_some());
+    assert!(
+        toasts.iter().all(|(_, title)| !title.contains(&rotated)),
+        "no toast names the token"
+    );
+}
+
+/// A copy is reported as done only when the clipboard reads back what was written;
+/// otherwise a danger toast says nothing was copied, without the secret (R4).
+#[gpui::test]
+fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppContext) {
+    assert!(ShelluneView::mcp_clipboard_holds_for_test(
+        "a\nb",
+        Some("a\nb")
+    ));
+    assert!(ShelluneView::mcp_clipboard_holds_for_test(
+        "a\nb",
+        Some("a\r\nb")
+    ));
+    assert!(!ShelluneView::mcp_clipboard_holds_for_test("a\nb", None));
+    assert!(!ShelluneView::mcp_clipboard_holds_for_test(
+        "a\nb",
+        Some("")
+    ));
+    assert!(!ShelluneView::mcp_clipboard_holds_for_test(
+        "token",
+        Some("other")
+    ));
+
+    let dir = TempDir::new("mcp-copy-readback");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    click(cx, "settings.mcp.enabled");
+    let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
+    let english = crate::app::copy::mcp_for(Locale::English);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.mcp_force_clipboard_readback_for_test(Some(Some("something else".to_owned())));
+        });
+    });
+    click(cx, "settings.mcp.copy.http");
+    let toasts = cx.update(|_window, app| view.read(app).toast_entries());
+    assert!(
+        toasts.contains(&(
+            crate::app::theme::Tone::Danger,
+            english.toast_copy_failed.to_owned()
+        )),
+        "{toasts:?}"
+    );
+    assert!(
+        !toasts
+            .iter()
+            .any(|(_, title)| title == english.toast_http_config_copied),
+        "a failed copy is not reported as copied: {toasts:?}"
+    );
+    assert!(toasts.iter().all(|(_, title)| !title.contains(&token)));
+    assert!(cx.update(|_window, app| view.read(app).mcp_last_toast_detail_for_test().is_none()));
+
+    // The clipboard that reads back what was written is a success again.
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.mcp_force_clipboard_readback_for_test(None)
+        });
+    });
+    click(cx, "settings.mcp.copy.stdio");
+    assert!(
+        cx.update(|_window, app| view.read(app).toast_entries())
+            .contains(&(
+                crate::app::theme::Tone::Positive,
+                english.toast_stdio_config_copied.to_owned()
+            ))
+    );
+}
+
+/// The switch, the copy buttons and the advanced controls are keyboard stops: Tab and
+/// Shift+Tab walk them in page order (the port field included), Enter and Space press
+/// the one with the ring, and a disabled control is skipped (R4, R8).
+#[gpui::test]
+fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut TestAppContext) {
+    use crate::app::mcp::McpStop;
+    let dir = TempDir::new("mcp-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        })
+    };
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_focus_stop_for_test(McpStop::Enabled, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(focused(cx), Some(McpStop::Enabled));
+
+    // Stopped, the disabled copy buttons are not stops: Tab goes on to "Advanced".
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::Advanced));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused(cx), Some(McpStop::Enabled));
+
+    // Space on the switch starts the server, once, and keeps the ring on the switch.
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).mcp_running()));
+    assert_eq!(focused(cx), Some(McpStop::Enabled));
+
+    // Running, the copy buttons are the next stops; Enter copies the configuration.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::CopyHttp));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
+    let toasts_before = cx.update(|_window, app| view.read(app).mcp_toasts_shown_for_test());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let endpoint = cx.update(|_window, app| view.read(app).mcp_endpoint_url().expect("url"));
+    let clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("copied");
+    assert!(clip.contains(&endpoint), "{clip}");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_toasts_shown_for_test()),
+        toasts_before + 1,
+        "one key press copies once and says so once"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::CopyStdio));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::CopyUrl));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::PreviewHttp));
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("settings.mcp.preview.http.body").is_some());
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::Advanced));
+
+    // Enter unfolds the advanced section; Tab enters the port field and leaves it for
+    // "Auto" (Apply rests while the field holds the saved port).
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("settings.mcp.port").is_some());
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::Port));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::PortAuto));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::TokenReveal));
+    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused(cx), Some(McpStop::Port));
+}
+
+/// The approval banner never takes the keyboard on its own; a press on its surface
+/// gives it the keyboard on Reject. Tab walks Reject and Approve and leaves for the
+/// terminal past the end, Enter answers exactly the request shown, a request that
+/// took the front under the keyboard is shown before any approval, and a repeated or
+/// stale answer and a timeout are each reported once (R5, R8, R9).
+#[gpui::test]
+fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestAppContext) {
+    use crate::app::mcp::McpStop;
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+    let pane = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .clone()
+    });
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        })
+    };
+    let toasts = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).mcp_toasts_shown_for_test())
+    };
+    let exec = |command: &str| shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+        session_id: session_id.to_string(),
+        session_label: "web".to_owned(),
+        command: command.to_owned(),
+    };
+    let (first, mut first_call) = mcp_injected_approval(exec("echo first"), 120);
+    let first_id = first.request_id();
+    let (second, second_call) = mcp_injected_approval(exec("echo second"), 120);
+    let second_id = second.request_id();
+    let (third, mut third_call) = mcp_injected_approval(exec("echo third"), 120);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(first, cx);
+            view.mcp_push_approval_for_test(second, cx);
+            view.mcp_push_approval_for_test(third, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "queued requests leave the keyboard on the terminal"
+    );
+
+    // The decision sits in the footer, below the details and inside the banner.
+    let banner = bounds_of(cx, "mcp.approval.banner");
+    let footer = bounds_of(cx, "mcp.approval.footer");
+    assert!(footer.bottom() <= banner.bottom() + px(0.5));
+    assert!(bounds_of(cx, "mcp.approval.approve").origin.y >= footer.origin.y - px(0.5));
+
+    // A press on the banner's surface gives it the keyboard, on Reject.
+    click(cx, "mcp.approval.target");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
+    cx.simulate_keystrokes("tab");
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "past the last stop the keyboard goes back to the terminal"
+    );
+    click(cx, "mcp.approval.target");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
+
+    // Enter approves exactly the first request, once, and lands on the next Reject.
+    let before = toasts(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        mcp_injected_decision(&mut first_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Approved))
+    ));
+    assert_eq!(toasts(cx), before + 1, "one approval, one toast");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_id_for_test()),
+        Some(second_id)
+    );
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+
+    // A second press for the answered request does nothing and says nothing.
+    let before = toasts(cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_approve_request(first_id, cx);
+            view.mcp_deny_request(first_id, cx);
+        });
+    });
+    assert_eq!(toasts(cx), before);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        2
+    );
+
+    // The second request ends on its own while the keyboard is on Approve: the end is
+    // reported once, and the press that follows only shows the third request.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
+    drop(second_call);
+    let before = toasts(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(toasts(cx), before + 1, "the ended request is reported once");
+    let third_id = cx
+        .update(|_window, app| view.read(app).mcp_front_approval_id_for_test())
+        .expect("the third request is shown");
+    assert_ne!(third_id, second_id);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        mcp_injected_decision(&mut third_call).is_none(),
+        "the press meant for an earlier request does not approve the next one"
+    );
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    let before = toasts(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_approve_request(second_id, cx));
+    });
+    assert_eq!(
+        toasts(cx),
+        before,
+        "the ended request is not reported again"
+    );
+
+    // Reject from the keyboard answers the third request and gives the keyboard back.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        mcp_injected_decision(&mut third_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0
+    );
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "with nothing left the keyboard goes back to the terminal"
+    );
+}
+
+/// At 720×480 with Chinese and 115% text, an unfolded very long note keeps the
+/// banner within its share of the window, scrolls its details, and keeps Reject and
+/// Approve on screen (R1, R5).
+#[gpui::test]
+fn mcp_long_note_approval_keeps_its_decision_footer_in_the_narrow_window(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    workspace.set_locale(Locale::Chinese);
+    workspace.set_zoom(Zoom::Comfortable);
+    let (view, cx) =
+        cx.add_window_view(move |_window, cx| ShelluneView::with_workspace(cx, workspace));
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+
+    let body = (1..=240)
+        .map(|line| format!("步骤 {line}: 检查 nginx 配置并重新加载服务，记录输出与回滚点。"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (pending, _call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "很长的运维笔记标题，用来检查窄窗口里的换行与目标展示".repeat(3),
+            tags: vec!["nginx".to_owned(), "回滚".to_owned(), "生产环境".to_owned()],
+            scope: "global".to_owned(),
+            body,
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp.approval.content.folded").is_some());
+    click(cx, "mcp.approval.expand");
+    assert!(cx.debug_bounds("mcp.approval.content.expanded").is_some());
+
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    let banner = bounds_of(cx, "mcp.approval.banner");
+    assert!(
+        banner.size.height <= viewport.height * 0.6 + px(1.0),
+        "the banner keeps to its share of the window: {banner:?} in {viewport:?}"
+    );
+    for selector in [
+        "mcp.approval.footer",
+        "mcp.approval.deny",
+        "mcp.approval.approve",
+        "mcp.approval.countdown",
+        "mcp.approval.operation",
+    ] {
+        let bounds = bounds_of(cx, selector);
+        assert_fits_inside(bounds, viewport, selector);
+        assert!(
+            bounds.bottom() <= banner.bottom() + px(0.5),
+            "{selector} stays inside the banner: {bounds:?} in {banner:?}"
+        );
+    }
+    let body_box = bounds_of(cx, "mcp.approval.body");
+    let footer = bounds_of(cx, "mcp.approval.footer");
+    assert!(
+        body_box.bottom() <= footer.origin.y + px(0.5),
+        "the details end above the footer: {body_box:?} / {footer:?}"
+    );
+    assert!(
+        cx.debug_bounds("modal.scrim").is_none(),
+        "the long request still does not cover the window"
     );
 }
 

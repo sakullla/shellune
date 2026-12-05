@@ -12,12 +12,13 @@
 //! * deterministic teardown on disable or controller drop so the `127.0.0.1`
 //!   port is released and pending approvals are cancelled immediately.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_channel::oneshot;
-use gpui::{Entity, ScrollHandle};
+use gpui::{Entity, FocusHandle, ScrollHandle};
 use shellune_core::SecretString;
 use shellune_mcp::{
     AppendNoteResult, BoxFuture, CreateNoteInput, DEFAULT_APPROVAL_TIMEOUT, ExecuteCommandResult,
@@ -372,6 +373,72 @@ impl McpBackend for GpuiMcpBackend {
     }
 }
 
+/// How many decided, cancelled or expired approval IDs the window remembers, so a
+/// second press or a late callback for one of them is answered once and then ignored.
+pub const SETTLED_APPROVAL_MEMORY: usize = 64;
+
+/// A keyboard stop of the MCP settings page or of the approval banner, in the order
+/// Tab walks them. Each stop has one focus handle for the life of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpStop {
+    /// The start/stop switch at the head of the page.
+    Enabled,
+    /// Copy the Streamable HTTP client configuration.
+    CopyHttp,
+    /// Copy the stdio bridge client configuration.
+    CopyStdio,
+    /// Copy the loopback endpoint URL.
+    CopyUrl,
+    /// Unfold or fold the masked HTTP preview.
+    PreviewHttp,
+    /// Unfold or fold the masked stdio preview.
+    PreviewStdio,
+    /// Unfold or fold the advanced port and token section.
+    Advanced,
+    /// The port field; its focus handle belongs to the text field itself.
+    Port,
+    /// Apply the typed port.
+    PortApply,
+    /// Switch to an automatic port.
+    PortAuto,
+    /// Show or hide the token.
+    TokenReveal,
+    /// Copy the token.
+    TokenCopy,
+    /// Ask to rotate the token.
+    TokenRotate,
+    /// Confirm the rotation.
+    RotateConfirm,
+    /// Keep the token.
+    RotateCancel,
+    /// Unfold or fold the long content of the front approval.
+    ApprovalExpand,
+    /// Reject the front approval.
+    ApprovalDeny,
+    /// Approve the front approval.
+    ApprovalApprove,
+}
+
+impl McpStop {
+    /// How many stops there are.
+    pub const COUNT: usize = Self::ApprovalApprove as usize + 1;
+
+    /// The index of this stop's focus handle.
+    #[must_use]
+    pub const fn slot(self) -> usize {
+        self as usize
+    }
+
+    /// Whether the stop is in the approval banner rather than on the settings page.
+    #[must_use]
+    pub const fn in_banner(self) -> bool {
+        matches!(
+            self,
+            Self::ApprovalExpand | Self::ApprovalDeny | Self::ApprovalApprove
+        )
+    }
+}
+
 /// Controller held by `ShelluneView` for the device-local MCP Server (R1, R7, R8, R11).
 pub struct McpController {
     /// Device-local `mcp.json` store.
@@ -424,6 +491,31 @@ pub struct McpController {
     pub http_preview_open: bool,
     /// Whether the stdio bridge config preview is unfolded on the settings page.
     pub stdio_preview_open: bool,
+    /// Whether the advanced port and token section is unfolded (window-local, not saved).
+    pub advanced_open: bool,
+    /// Scroll handle of the approval banner's details between its head and its footer.
+    pub approval_body_scroll: ScrollHandle,
+    /// Scroll handle of the bounded tool list on the settings page.
+    pub tools_scroll: ScrollHandle,
+    /// Focus handles of every [`McpStop`], made on the first draw that needs them.
+    pub focus: OnceCell<Vec<FocusHandle>>,
+    /// Whether Tab in the port field already walks on to the page's next stop.
+    pub port_tab_wired: Cell<bool>,
+    /// Requests already decided, cancelled or expired, newest last, at most
+    /// [`SETTLED_APPROVAL_MEMORY`]. A press bound to one of them does nothing more.
+    pub settled_approvals: VecDeque<Uuid>,
+    /// Requests that ended on their own (timeout or client cancel) since the window
+    /// last said so.
+    pub expired_unreported: usize,
+    /// The request the banner showed when the keyboard last arrived in it or answered
+    /// in it; Approve from the keyboard acts only on that request.
+    pub approval_key_front: Option<Uuid>,
+    /// Set while a press on one of the banner's buttons bubbles up, so the banner's
+    /// own press handler leaves the keyboard alone.
+    pub banner_button_down: bool,
+    /// Test seam: what the clipboard reads back after a copy, instead of the real read.
+    #[cfg(test)]
+    pub clipboard_readback: Option<Option<String>>,
 }
 
 impl McpController {
@@ -457,7 +549,36 @@ impl McpController {
             token_rotate_confirm: false,
             http_preview_open: false,
             stdio_preview_open: false,
+            advanced_open: false,
+            approval_body_scroll: ScrollHandle::new(),
+            tools_scroll: ScrollHandle::new(),
+            focus: OnceCell::new(),
+            port_tab_wired: Cell::new(false),
+            settled_approvals: VecDeque::new(),
+            expired_unreported: 0,
+            approval_key_front: None,
+            banner_button_down: false,
+            #[cfg(test)]
+            clipboard_readback: None,
         }
+    }
+
+    /// Remembers that `request_id` has been answered or has ended, forgetting the
+    /// oldest remembered one past [`SETTLED_APPROVAL_MEMORY`].
+    pub fn remember_settled(&mut self, request_id: Uuid) {
+        if self.settled_approvals.contains(&request_id) {
+            return;
+        }
+        if self.settled_approvals.len() >= SETTLED_APPROVAL_MEMORY {
+            self.settled_approvals.pop_front();
+        }
+        self.settled_approvals.push_back(request_id);
+    }
+
+    /// Whether `request_id` was already answered or ended in this window.
+    #[must_use]
+    pub fn was_settled(&self, request_id: Uuid) -> bool {
+        self.settled_approvals.contains(&request_id)
     }
 
     /// Whether the loopback MCP Server is currently listening on `127.0.0.1`.
@@ -483,7 +604,14 @@ impl McpController {
     /// closes the backend RPC queue, and releases the `127.0.0.1` port (R1, R7).
     pub fn stop_server(&mut self) {
         // Drop queued approval prompts first so waiting callers fail immediately.
-        self.pending_approvals.clear();
+        let dropped: Vec<Uuid> = self
+            .pending_approvals
+            .drain(..)
+            .map(|pending| pending.request_id())
+            .collect();
+        for request_id in dropped {
+            self.remember_settled(request_id);
+        }
         self.forget_settled_approvals();
         // Close the backend queue and cancel GPUI background tasks.
         if let Some(queue) = self.backend_queue.take() {
@@ -499,12 +627,26 @@ impl McpController {
 
     /// Removes any queued approval prompts whose waiting MCP call has already
     /// timed out or been cancelled. Returns `true` if any item was removed.
+    ///
+    /// Each removed request is remembered as settled and counted once in
+    /// [`Self::expired_unreported`], so the window says it ended exactly once.
     pub fn prune_cancelled_approvals(&mut self) -> bool {
-        let before = self.pending_approvals.len();
-        self.pending_approvals
-            .retain(|pending| !pending.is_cancelled());
+        let mut ended = Vec::new();
+        self.pending_approvals.retain(|pending| {
+            let cancelled = pending.is_cancelled();
+            if cancelled {
+                ended.push(pending.request_id());
+            }
+            !cancelled
+        });
+        for request_id in &ended {
+            if !self.was_settled(*request_id) {
+                self.expired_unreported += 1;
+            }
+            self.remember_settled(*request_id);
+        }
         self.forget_settled_approvals();
-        self.pending_approvals.len() != before
+        !ended.is_empty()
     }
 
     /// Drops the arrival times and the unfolded mark of approvals no longer queued,
