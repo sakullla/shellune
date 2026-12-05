@@ -453,6 +453,8 @@ impl ShelluneView {
             // A newer release is said here on every page, and a press opens its card
             // in the settings (R2).
             .children(self.update_topbar_chip(cx))
+            // Ambient local MCP Server status pill (hidden when stopped & healthy, R7).
+            .children(self.mcp_topbar_indicator(cx))
             .child(trailing)
             .children(controls)
     }
@@ -938,8 +940,9 @@ impl ShelluneView {
         // Each notice the full row would draw takes at least an icon's room beside the
         // parts above; without that room the row folds them into its controls instead
         // of letting the current tab give way (R2).
-        let notices =
-            (self.topbar_notice_count() + usize::from(self.security_topbar_lock_shown())) as f32;
+        let notices = (self.topbar_notice_count()
+            + usize::from(self.security_topbar_lock_shown())
+            + usize::from(self.mcp_topbar_visible())) as f32;
         self.viewport_width
             < metrics.scale(HEADER_FULL_ROW + NOTICE_ICON_ROOM * notices)
                 + super::titlebar::window_controls_width(Platform::current())

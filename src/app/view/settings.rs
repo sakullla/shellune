@@ -2439,6 +2439,9 @@ impl ShelluneView {
         self.security_reset_reveal();
         self.settings_nav.category = category;
         self.settings_nav.set_item(category, index);
+        if self.settings_nav.current() == Item::McpServer {
+            self.mcp_hydrate_token();
+        }
         self.settings_nav.nav_focus = false;
         self.settings_reveal_item(category, self.settings_nav.current());
         self.keys_selected = 0;

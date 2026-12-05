@@ -683,11 +683,13 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
                     &[
                         "settings.mcp.enabled",
                         "settings.mcp.status",
-                        "settings.mcp.copy.http",
-                        "settings.mcp.copy.stdio",
+                        "settings.mcp.preset.tabs",
+                        "settings.mcp.preset.copy",
+                        "settings.mcp.test_endpoint",
                         "settings.mcp.copy.reason",
                         "settings.mcp.advanced",
                         "settings.mcp.tools.list",
+                        "settings.mcp.audit.empty",
                     ][..],
                 ),
             ],
@@ -62283,8 +62285,9 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         hosts_reply.body
     );
 
-    // 5. One-click copy for Streamable HTTP config, stdio config, and token never echo secrets into toasts.
-    click(cx, "settings.mcp.copy.http");
+    // 5. One-click copy for Streamable HTTP config (Claude Code preset), stdio config
+    //    (Claude Desktop preset), and token never echo secrets into toasts.
+    click(cx, "settings.mcp.preset.copy");
     cx.run_until_parked();
     let http_clip = cx
         .read_from_clipboard()
@@ -62300,7 +62303,8 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         "copying HTTP config must NOT echo Bearer Token into toast detail"
     );
 
-    click(cx, "settings.mcp.copy.stdio");
+    click(cx, "settings.mcp.preset.claude_desktop");
+    click(cx, "settings.mcp.preset.copy");
     cx.run_until_parked();
     let stdio_clip = cx
         .read_from_clipboard()
@@ -63372,10 +63376,10 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     click(cx, "settings.category.workspace");
     click(cx, "settings.item.mcp-server");
 
-    // Stopped: the copy buttons are drawn disabled and a press copies nothing.
+    // Stopped: the copy and self-test buttons are drawn disabled and copy nothing.
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
     let toasts_before = cx.update(|_window, app| view.read(app).toast_titles().len());
-    for selector in ["settings.mcp.copy.http", "settings.mcp.copy.stdio"] {
+    for selector in ["settings.mcp.preset.copy", "settings.mcp.test_endpoint"] {
         click(cx, selector);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
@@ -63386,7 +63390,7 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     assert_eq!(
         cx.update(|_window, app| view.read(app).toast_titles().len()),
         toasts_before,
-        "a disabled copy button says nothing"
+        "a disabled copy/test button says nothing"
     );
 
     click(cx, "settings.mcp.enabled");
@@ -63425,8 +63429,8 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     assert_ne!(rotated, token, "confirming rotates the token");
     assert!(!cx.update(|_window, app| view.read(app).mcp_token_rotate_confirm_for_test()));
 
-    // Running: the copy buttons copy the real configuration.
-    click(cx, "settings.mcp.copy.http");
+    // Running: Copy copies the real configuration.
+    click(cx, "settings.mcp.preset.copy");
     let clip = cx
         .read_from_clipboard()
         .and_then(|item| item.text())
@@ -63480,17 +63484,14 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
     );
     click(cx, "settings.mcp.port.auto");
 
-    // Previews show the running configuration with the token masked.
+    // Previews show the running configuration live with the token masked across all presets.
+    assert!(cx.debug_bounds("settings.mcp.preset.preview").is_none());
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| view.read(app).mcp_token_for_test().expect("token"));
-    assert!(cx.debug_bounds("settings.mcp.preview.http.body").is_none());
-    click(cx, "settings.mcp.preview.http");
-    click(cx, "settings.mcp.preview.stdio");
-    assert!(cx.debug_bounds("settings.mcp.preview.http.body").is_some());
-    assert!(cx.debug_bounds("settings.mcp.preview.stdio.body").is_some());
-    for stdio in [false, true] {
+    assert!(cx.debug_bounds("settings.mcp.preset.preview").is_some());
+    for preset in shellune_mcp::McpClientPreset::ALL {
         let preview = cx
-            .update(|_window, app| view.read(app).mcp_config_preview_for_test(stdio))
+            .update(|_window, app| view.read(app).mcp_preset_preview_for_test(*preset))
             .expect("a running server has a preview");
         assert!(
             !preview.contains(&token),
@@ -63715,7 +63716,7 @@ fn mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section(
         label.size.width > label.size.height,
         "the state is one line of text, not a letter a line: {label:?}"
     );
-    assert!(cx.debug_bounds("settings.mcp.preview.http").is_none());
+    assert!(cx.debug_bounds("settings.mcp.preset.preview").is_none());
     assert!(cx.debug_bounds("settings.mcp.port").is_none());
     assert!(cx.debug_bounds("settings.mcp.token.rotate").is_none());
 
@@ -63743,12 +63744,13 @@ fn mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section(
         "the tool list is bounded: {list:?}"
     );
 
-    // Running: the main action is copying the HTTP configuration, right under the state.
+    // Running: the main action is copying the active client preset, right under the state.
     click(cx, "settings.mcp.enabled");
     assert!(cx.update(|_window, app| view.read(app).mcp_running()));
-    let http = bounds_of(cx, "settings.mcp.copy.http");
-    assert!(http.origin.y < bounds_of(cx, "settings.mcp.advanced").origin.y);
+    let copy_preset = bounds_of(cx, "settings.mcp.preset.copy");
+    assert!(copy_preset.origin.y < bounds_of(cx, "settings.mcp.advanced").origin.y);
     assert!(cx.debug_bounds("settings.mcp.copy.url").is_some());
+    assert!(cx.debug_bounds("settings.mcp.preset.preview").is_some());
 
     // The advanced section unfolds on request and folds again. (Bounds of a control
     // drawn once stay recorded, so the folded state is read from the view.)
@@ -63849,7 +63851,7 @@ fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppCon
             view.mcp_force_clipboard_readback_for_test(Some(Some("something else".to_owned())));
         });
     });
-    click(cx, "settings.mcp.copy.http");
+    click(cx, "settings.mcp.preset.copy");
     let toasts = cx.update(|_window, app| view.read(app).toast_entries());
     assert!(
         toasts.contains(&(
@@ -63861,7 +63863,7 @@ fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppCon
     assert!(
         !toasts
             .iter()
-            .any(|(_, title)| title == english.toast_http_config_copied),
+            .any(|(_, title)| title == english.toast_preset_config_copied),
         "a failed copy is not reported as copied: {toasts:?}"
     );
     assert!(toasts.iter().all(|(_, title)| !title.contains(&token)));
@@ -63873,7 +63875,8 @@ fn mcp_copy_reads_the_clipboard_back_before_saying_it_copied(cx: &mut TestAppCon
             view.mcp_force_clipboard_readback_for_test(None)
         });
     });
-    click(cx, "settings.mcp.copy.stdio");
+    click(cx, "settings.mcp.preset.claude_desktop");
+    click(cx, "settings.mcp.preset.copy");
     assert!(
         cx.update(|_window, app| view.read(app).toast_entries())
             .contains(&(
@@ -63920,18 +63923,18 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     assert_eq!(focused(cx), Some(McpStop::Enabled));
 
     // Running, the stops follow the page: the address's copy button in the head,
-    // then the client buttons; Enter copies the configuration.
+    // then Copy config and Test endpoint; Enter copies the configuration.
     let switch = bounds_of(cx, "settings.mcp.enabled");
     let url = bounds_of(cx, "settings.mcp.copy.url");
-    let http = bounds_of(cx, "settings.mcp.copy.http");
+    let copy_preset = bounds_of(cx, "settings.mcp.preset.copy");
     assert!(
-        switch.origin.y <= url.origin.y && url.bottom() <= http.origin.y + px(0.5),
+        switch.origin.y <= url.origin.y && url.bottom() <= copy_preset.origin.y + px(0.5),
         "the address's copy button is drawn between the switch and the client buttons"
     );
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::CopyUrl));
     cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::CopyHttp));
+    assert_eq!(focused(cx), Some(McpStop::CopyPreset));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
     let toasts_before = cx.update(|_window, app| view.read(app).mcp_toasts_shown_for_test());
     cx.simulate_keystrokes("enter");
@@ -63948,12 +63951,7 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
         "one key press copies once and says so once"
     );
     cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::CopyStdio));
-    cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::PreviewHttp));
-    cx.simulate_keystrokes("enter");
-    assert!(cx.debug_bounds("settings.mcp.preview.http.body").is_some());
-    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::TestEndpoint));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::Advanced));
 
@@ -64032,7 +64030,7 @@ fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestA
     assert!(bounds_of(cx, "mcp.approval.approve").origin.y >= footer.origin.y - px(0.5));
 
     // A press on the banner's surface gives it the keyboard, on Reject.
-    click(cx, "mcp.approval.target");
+    click(cx, "mcp.approval.caller");
     assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
@@ -64041,7 +64039,7 @@ fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestA
         cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
         "past the last stop the keyboard goes back to the terminal"
     );
-    click(cx, "mcp.approval.target");
+    click(cx, "mcp.approval.caller");
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
 
@@ -64297,14 +64295,35 @@ fn f6_steps_from_the_terminal_to_a_waiting_approval_and_back_without_answering(
     assert!(pane_focused(cx));
     assert!(mcp_injected_decision(&mut second_call).is_none());
 
-    // A dialog over the window keeps the key: the banner is under it.
+    // Anti-occlusion (R8): when a modal/palette is open, the approval banner rises into
+    // a non-blocking top overlay above `modal.scrim` so F6 still reaches Reject without
+    // answering, and Escape / F6 hands focus cleanly back to the palette.
     cx.update(|window, app| {
         view.update(app, |view, cx| view.toggle_palette(window, cx));
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("modal.scrim").is_some());
+    assert!(cx.debug_bounds("mcp.approval.overlay").is_some());
+    assert_eq!(
+        focused(cx),
+        None,
+        "opening a modal keeps focus in the modal, never stolen by the banner"
+    );
     cx.simulate_keystrokes("f6");
     cx.run_until_parked();
-    assert_eq!(focused(cx), None, "the step does not reach under a dialog");
+    assert_eq!(
+        focused(cx),
+        Some(McpStop::ApprovalDeny),
+        "F6 reaches the top-layer approval banner even while a modal is open"
+    );
+    assert!(mcp_injected_decision(&mut second_call).is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        focused(cx),
+        None,
+        "Escape leaves the top-layer banner back to the open modal"
+    );
     assert!(mcp_injected_decision(&mut second_call).is_none());
 }
 
@@ -64499,7 +64518,7 @@ fn the_held_open_advanced_section_says_why_and_fits_the_narrow_large_text_window
     // the port field.
     cx.update(|window, app| {
         view.update(app, |view, cx| {
-            view.mcp_focus_stop_for_test(McpStop::PreviewStdio, window, cx);
+            view.mcp_focus_stop_for_test(McpStop::TestEndpoint, window, cx);
         });
     });
     cx.run_until_parked();
@@ -68248,10 +68267,12 @@ fn a_reduced_motion_stream_is_marked_still_answers_one_send_and_jumps_back_at_on
     // sends nothing again and does not pull the reader down.
     wheel_ai_transcript(cx, 1000.0);
     cx.update(|_window, app| {
-        view.update(app, |view, cx| view.set_ai_prompt_for_test("again", cx));
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("again", cx);
+            view.ai_send_prompt(cx);
+        });
     });
-    click(cx, "ai.send");
-    press_key(cx, "enter");
+    press_key(cx, "secondary-enter");
     cx.run_until_parked();
     wait_for_ai_stream(cx, &view);
     let messages = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
@@ -71260,5 +71281,669 @@ fn t6_notes_template_enter_submit_comma_invalid_tag_and_split_title_refresh(
     assert!(
         first_block_height_without_h1 < first_block_height_with_h1,
         "title edit in Split mode must immediately refresh preview and suppress duplicate H1 ({first_block_height_without_h1:?} < {first_block_height_with_h1:?})"
+    );
+}
+
+// ===========================================================================
+// T7: Local MCP Server Ambient Status, Client Presets, Self-Test, Audit Log
+//     & Anti-Occlusion Approval Banner
+// ===========================================================================
+
+#[gpui::test]
+fn t7_mcp_ambient_topbar_status_pill_and_quick_popover(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-mcp-topbar");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // Stopped & healthy: ambient status pill is completely hidden.
+    assert!(
+        cx.debug_bounds("mcp.status_pill").is_none(),
+        "topbar MCP pill must stay hidden while stopped & healthy"
+    );
+
+    // Start server -> pill appears in topbar.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_mcp_enabled(true, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).mcp_running()));
+    assert!(
+        cx.debug_bounds("mcp.status_pill").is_some(),
+        "topbar MCP pill appears when running"
+    );
+
+    // Clicking the pill opens the lightweight quick-action popover.
+    click(cx, "mcp.status_pill");
+    assert!(cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()));
+    assert!(cx.debug_bounds("mcp.status_popover").is_some());
+    assert!(cx.debug_bounds("mcp.popover.endpoint").is_some());
+    assert!(cx.debug_bounds("mcp.popover.copy_url").is_some());
+    assert!(cx.debug_bounds("mcp.popover.open_settings").is_some());
+    assert!(cx.debug_bounds("mcp.popover.stop_server").is_some());
+
+    // Copy URL inside popover copies the exact loopback endpoint.
+    let endpoint = cx.update(|_window, app| view.read(app).mcp_endpoint_url().expect("endpoint"));
+    click(cx, "mcp.popover.copy_url");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(endpoint),
+        "popover Copy URL copies the active loopback endpoint"
+    );
+
+    // Escape closes the popover cleanly.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()),
+        "Escape closes the MCP status popover"
+    );
+
+    // Open MCP Settings from popover navigates straight to Settings -> Workspace -> McpServer.
+    click(cx, "mcp.status_pill");
+    click(cx, "mcp.popover.open_settings");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Settings
+    );
+    assert!(!cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()));
+
+    // Stop server from popover stops the listener and hides the topbar pill again.
+    click(cx, "mcp.status_pill");
+    click(cx, "mcp.popover.stop_server");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_running()));
+    assert!(!cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()));
+
+    // Pending approval also makes the ambient pill visible even if stopped/simulated.
+    let (pending, _call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "Incident".to_owned(),
+            tags: Vec::new(),
+            scope: "global".to_owned(),
+            body: "check logs".to_owned(),
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp.status_pill").is_some());
+    click(cx, "mcp.status_pill");
+    assert!(cx.debug_bounds("mcp.popover.pending").is_some());
+    assert!(cx.debug_bounds("mcp.popover.focus_approval").is_some());
+}
+
+#[gpui::test]
+fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_test(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp::{McpProbeState, McpStop};
+    use shellune_mcp::McpClientPreset;
+    use shellune_storage::SecretStore as _;
+
+    let dir = TempDir::new("t7-mcp-settings");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let seeded_token = "shl_mcp_preexisting_keyring_token_1234567890";
+    secrets
+        .save_app(
+            shellune_storage::AppSecret::McpToken,
+            &shellune_core::SecretString::new(seeded_token),
+        )
+        .expect("seed keyring token");
+
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+
+    // 1. Existing keyring token is hydrated while stopped without starting a listener.
+    assert!(!cx.update(|_window, app| view.read(app).mcp_running()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_token_for_test()),
+        Some(seeded_token.to_owned()),
+        "existing keyring token must hydrate while MCP server is stopped"
+    );
+    click(cx, "settings.mcp.advanced");
+    assert!(cx.debug_bounds("settings.mcp.token.reveal").is_some());
+    assert!(!cx.update(|_window, app| view.read(app).mcp_token_revealed_for_test()));
+
+    // 2. Revealing the Bearer Token auto-hides after exactly 30 seconds.
+    click(cx, "settings.mcp.token.reveal");
+    assert!(cx.update(|_window, app| view.read(app).mcp_token_revealed_for_test()));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(29));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).mcp_token_revealed_for_test()),
+        "token stays revealed before 30s elapses"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).mcp_token_revealed_for_test()),
+        "revealed Bearer Token must auto-hide after 30s"
+    );
+
+    // 3. Pressing Enter inside the port field submits and persists the typed port.
+    clear_field(cx, "settings.mcp.port", 4);
+    type_into(cx, "settings.mcp.port", "48231");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_port_input_for_test(app)),
+        (true, true)
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_port_input_for_test(app)),
+        (true, false),
+        "Enter inside port field must apply and persist the port"
+    );
+
+    // Switch back to Auto (0), collapse Advanced, and start the server -> ephemeral port 0 warning appears.
+    click(cx, "settings.mcp.port.auto");
+    click(cx, "settings.mcp.advanced");
+    assert!(!cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    click(cx, "settings.mcp.enabled");
+    assert!(cx.update(|_window, app| view.read(app).mcp_running()));
+    assert!(
+        cx.debug_bounds("settings.mcp.port_ephemeral_warning")
+            .is_some(),
+        "ephemeral port 0 warning must appear while running on automatic port 0"
+    );
+    click(cx, "settings.mcp.port_ephemeral.fix");
+    assert!(cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    assert_eq!(
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        }),
+        Some(McpStop::Port),
+        "Set fixed port action opens Advanced and focuses the port input"
+    );
+
+    // 4. Client preset tabs: Claude Code, Cursor, Claude Desktop, Codex, Generic (HTTP / stdio).
+    let endpoint = cx.update(|_window, app| view.read(app).mcp_endpoint_url().expect("endpoint"));
+    click(cx, "settings.mcp.preset.cursor");
+    click(cx, "settings.mcp.preset.copy");
+    let cursor_clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("cursor snippet");
+    assert!(cursor_clip.contains(&endpoint), "{cursor_clip}");
+    assert!(cursor_clip.contains("\"headers\""), "{cursor_clip}");
+    assert!(cursor_clip.contains(seeded_token), "{cursor_clip}");
+    assert!(cx.update(|_window, app| view.read(app).mcp_last_toast_detail_for_test().is_none()));
+
+    click(cx, "settings.mcp.preset.codex");
+    click(cx, "settings.mcp.preset.copy");
+    let codex_clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("codex snippet");
+    assert!(
+        codex_clip.contains("[mcp_servers.shellune]"),
+        "{codex_clip}"
+    );
+    assert!(codex_clip.contains(&endpoint), "{codex_clip}");
+    assert!(codex_clip.contains(seeded_token), "{codex_clip}");
+
+    click(cx, "settings.mcp.preset.generic");
+    assert!(
+        cx.debug_bounds("settings.mcp.preset.generic.http")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("settings.mcp.preset.generic.stdio")
+            .is_some()
+    );
+    click(cx, "settings.mcp.preset.generic.stdio");
+    let preview = cx
+        .update(|_window, app| {
+            view.read(app)
+                .mcp_preset_preview_for_test(McpClientPreset::GenericStdio)
+        })
+        .expect("generic stdio preview");
+    assert!(!preview.contains(seeded_token));
+    assert!(preview.contains("••••"));
+
+    // 5. Loopback Test endpoint self-test runs initialize + ping against live 127.0.0.1 server.
+    click(cx, "settings.mcp.test_endpoint");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        let state = cx.update(|_window, app| view.read(app).mcp_probe_state_for_test());
+        if matches!(state, McpProbeState::Ok { .. }) {
+            break;
+        }
+        if let McpProbeState::Err { message } = state {
+            panic!("self-test failed unexpectedly: {message}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        matches!(
+            cx.update(|_window, app| view.read(app).mcp_probe_state_for_test()),
+            McpProbeState::Ok { .. }
+        ),
+        "loopback Test endpoint self-test must succeed on running server"
+    );
+    assert!(
+        cx.debug_bounds("settings.mcp.test_endpoint.result")
+            .is_some()
+    );
+
+    // Stopping the server clears the self-test state.
+    click(cx, "settings.mcp.enabled");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_probe_state_for_test()),
+        McpProbeState::Idle
+    );
+}
+
+#[gpui::test]
+fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-mcp-audit");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    assert!(cx.debug_bounds("settings.mcp.audit.empty").is_some());
+
+    click(cx, "settings.mcp.enabled");
+    let (port, token) = cx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().expect("port"),
+            v.mcp_token_for_test().expect("token"),
+        )
+    });
+    let sid = mcp_initialize_session(cx, port, &token);
+
+    // Invoke real read-only MCP tool over loopback HTTP and verify audit event arrives.
+    let rx = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":40,"method":"tools/call",
+            "params":{"name":"list_hosts","arguments":{}}
+        })
+        .to_string(),
+    );
+    let reply = pump_until_mcp_reply(cx, &rx).expect("list_hosts reply");
+    assert_eq!(reply.status, 200);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if !cx
+            .update(|_window, app| view.read(app).mcp_audit_events_for_test())
+            .is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let events = cx.update(|_window, app| view.read(app).mcp_audit_events_for_test());
+    assert!(
+        events.iter().any(|e| e.tool_name == "list_hosts"
+            && e.outcome == shellune_mcp::McpAuditOutcome::ReadAllowed),
+        "real MCP tool call must appear in Recent Activity: {events:?}"
+    );
+    for event in &events {
+        let json = serde_json::to_string(event).expect("serialize audit");
+        assert!(
+            !json.contains(&token),
+            "audit record must never contain Bearer Token: {json}"
+        );
+    }
+
+    // Push 105 events -> ring buffer stays strictly bounded at MAX_MCP_AUDIT_EVENTS (100).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for i in 0..105usize {
+                view.mcp_push_audit_event_for_test(
+                    shellune_mcp::McpAuditEvent {
+                        id: uuid::Uuid::new_v4(),
+                        timestamp_unix: crate::app::remote::now_unix(),
+                        caller: format!("client-{i}"),
+                        tool_name: "list_sessions".to_owned(),
+                        target_summary: Some(format!("call-{i}")),
+                        outcome: shellune_mcp::McpAuditOutcome::ReadAllowed,
+                        duration_ms: 2,
+                        error_summary: None,
+                    },
+                    cx,
+                );
+            }
+        });
+    });
+    cx.run_until_parked();
+    let bounded = cx.update(|_window, app| view.read(app).mcp_audit_events_for_test());
+    assert_eq!(bounded.len(), crate::app::mcp::MAX_MCP_AUDIT_EVENTS);
+    assert_eq!(
+        bounded.last().and_then(|e| e.target_summary.as_deref()),
+        Some("call-104")
+    );
+    assert!(cx.debug_bounds("settings.mcp.audit.list").is_some());
+    assert!(cx.debug_bounds("settings.mcp.audit.row.0").is_some());
+
+    // Clicking Clear empties the audit ring buffer.
+    click(cx, "settings.mcp.audit.clear");
+    assert!(
+        cx.update(|_window, app| view.read(app).mcp_audit_events_for_test())
+            .is_empty()
+    );
+    assert!(cx.debug_bounds("settings.mcp.audit.empty").is_some());
+}
+
+#[gpui::test]
+fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_copy_and_high_risk(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp::McpStop;
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let session_1 = live_remote(cx, &view);
+    let session_2 = live_remote_second(cx, &view, session_1);
+    show_remote_terminal(cx, &view, session_1);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(session_1)
+    );
+
+    // Seed one Runbook note to verify inline read-only preview on AppendNote target click.
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_notes_enabled(true, cx);
+            view.notes_create_for_test(
+                "Deploy Checklist",
+                vec!["prod".to_owned()],
+                shellune_core::NoteScope::Global,
+                "1. Drain traffic\n2. Restart nginx",
+                cx,
+            )
+            .expect("seed note")
+        })
+    });
+    cx.run_until_parked();
+
+    let dangerous_cmd = "sudo rm -rf /tmp/old-release\necho cleanup-done";
+    let (req_1, mut call_1) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: session_2.to_string(),
+            session_label: "web-2".to_owned(),
+            command: dangerous_cmd.to_owned(),
+        },
+        120,
+    );
+    let id_1 = req_1.request_id();
+    let (req_2, mut call_2) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::AppendNote {
+            note_id: note_id.to_string(),
+            note_title: "Deploy Checklist".to_owned(),
+            addition: "\n3. Verify healthcheck".to_owned(),
+        },
+        120,
+    );
+    let id_2 = req_2.request_id();
+    let (req_3, mut call_3) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::InsertTerminalText {
+            session_id: session_1.to_string(),
+            session_label: "web-1".to_owned(),
+            text: "ls -la".to_owned(),
+        },
+        120,
+    );
+
+    // Open a modal (Command Palette -> draws modal.scrim), then push 3 approvals.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.toggle_palette(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(req_1, cx);
+            view.mcp_push_approval_for_test(req_2, cx);
+            view.mcp_push_approval_for_test(req_3, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Anti-occlusion: banner renders in floating top layer ABOVE modal.scrim without stealing focus.
+    assert!(cx.debug_bounds("modal.scrim").is_some());
+    assert!(cx.debug_bounds("mcp.approval.overlay").is_some());
+    assert!(cx.debug_bounds("mcp.approval.banner").is_some());
+    assert_eq!(
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        }),
+        None,
+        "floating approval overlay must never steal focus from the open modal"
+    );
+
+    // F6 reaches ApprovalDeny above the modal; Escape returns focus back to the modal.
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        }),
+        Some(McpStop::ApprovalDeny)
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        }),
+        None
+    );
+
+    // 2. HighRisk badge + warning reasons are rendered for `sudo rm -rf` multiline command.
+    assert!(cx.debug_bounds("mcp.approval.high_risk").is_some());
+    assert!(cx.debug_bounds("mcp.approval.high_risk.reasons").is_some());
+
+    // 3. Copy content copies the exact full command to the clipboard.
+    click(cx, "mcp.approval.copy");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(dangerous_cmd.to_owned()),
+        "Copy button must copy full approval payload"
+    );
+
+    // 4. Clicking Target on terminal operation closes non-dirty modal and jumps to session_2.
+    click(cx, "mcp.approval.target");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(session_2),
+        "clicking terminal target must jump to the target terminal session"
+    );
+
+    // 5. Queue navigation: Next moves to req_2 (AppendNote), Prev returns to req_1.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_displayed_approval_id_for_test()),
+        Some(id_1)
+    );
+    click(cx, "mcp.approval.next");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_displayed_approval_id_for_test()),
+        Some(id_2)
+    );
+
+    // 6. Clicking Target on AppendNote toggles inline read-only note preview.
+    assert!(cx.debug_bounds("mcp.approval.note_preview").is_none());
+    click(cx, "mcp.approval.target");
+    assert!(
+        cx.debug_bounds("mcp.approval.note_preview").is_some(),
+        "clicking AppendNote target toggles inline read-only note preview"
+    );
+    click(cx, "mcp.approval.prev");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_displayed_approval_id_for_test()),
+        Some(id_1)
+    );
+
+    // 7. Reject all denies EVERY queued approval (strictly no Approve all — R10).
+    assert!(cx.debug_bounds("mcp.approval.reject_all").is_some());
+    assert!(cx.debug_bounds("mcp.approval.approve_all").is_none());
+    click(cx, "mcp.approval.reject_all");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0
+    );
+    assert!(matches!(
+        mcp_injected_decision(&mut call_1),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+    assert!(matches!(
+        mcp_injected_decision(&mut call_2),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+    assert!(matches!(
+        mcp_injected_decision(&mut call_3),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+}
+
+#[gpui::test]
+fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t7-mcp-narrow");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let workspace = view.workspace_mut_for_test();
+            workspace.set_locale(Locale::Chinese);
+            workspace.set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    click(cx, "settings.mcp.enabled");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_audit_event_for_test(
+                shellune_mcp::McpAuditEvent {
+                    id: uuid::Uuid::new_v4(),
+                    timestamp_unix: crate::app::remote::now_unix(),
+                    caller: "claude-code 1.0".to_owned(),
+                    tool_name: "read_terminal_output".to_owned(),
+                    target_summary: Some("prod-web-01 (session)".to_owned()),
+                    outcome: shellune_mcp::McpAuditOutcome::ReadAllowed,
+                    duration_ms: 4,
+                    error_summary: None,
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    assert_within_width(
+        bounds_of(cx, "mcp.status_pill"),
+        viewport,
+        "narrow 720x480 Chinese 115% mcp.status_pill",
+    );
+    click(cx, "mcp.status_pill");
+    assert_within_width(
+        bounds_of(cx, "mcp.status_popover"),
+        viewport,
+        "narrow 720x480 Chinese 115% mcp.status_popover",
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    let card = bounds_of(cx, "settings.card.mcp-server");
+    assert!(
+        card.right() <= viewport.width + px(0.5),
+        "MCP card stays inside 720px narrow window: {card:?} in {viewport:?}"
+    );
+    for selector in [
+        "settings.mcp.status.label",
+        "settings.mcp.port_ephemeral_warning",
+        "settings.mcp.preset.tabs",
+        "settings.mcp.preset.copy",
+        "settings.mcp.test_endpoint",
+        "settings.mcp.preset.preview",
+        "settings.mcp.tools.list",
+        "settings.mcp.audit.list",
+        "settings.mcp.audit.clear",
+    ] {
+        let bounds = bounds_of(cx, selector);
+        assert!(
+            bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+            "{selector} drawn in 720x480 Chinese 115%: {bounds:?}"
+        );
+        assert!(
+            bounds.origin.x >= card.origin.x - px(0.5) && bounds.right() <= card.right() + px(0.5),
+            "{selector} stays inside MCP card: {bounds:?} in {card:?}"
+        );
+    }
+
+    // Push 2 high-risk approvals while palette modal is open at 720x480 Chinese 115%.
+    let (a1, _c1) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            session_label: "prod-db".to_owned(),
+            command: "sudo systemctl stop postgresql && rm -rf /tmp/cache".to_owned(),
+        },
+        120,
+    );
+    let (a2, _c2) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::InsertTerminalText {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            session_label: "prod-web".to_owned(),
+            text: "nginx -t".to_owned(),
+        },
+        120,
+    );
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.toggle_palette(window, cx);
+            view.mcp_push_approval_for_test(a1, cx);
+            view.mcp_push_approval_for_test(a2, cx);
+        });
+    });
+    cx.run_until_parked();
+    for selector in [
+        "mcp.approval.overlay",
+        "mcp.approval.banner",
+        "mcp.approval.high_risk",
+        "mcp.approval.footer",
+        "mcp.approval.reject_all",
+        "mcp.approval.deny",
+        "mcp.approval.approve",
+    ] {
+        assert_fits_inside(
+            bounds_of(cx, selector),
+            viewport,
+            &format!("720x480 Chinese 115% floating approval: {selector}"),
+        );
+    }
+
+    // Dual theme (Dark/Light) x 90%/100%/115% text size matrix on regular window.
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "T7 MCP top-layer high-risk approval",
+        &[
+            "mcp.approval.overlay",
+            "mcp.approval.banner",
+            "mcp.approval.high_risk",
+            "mcp.approval.footer",
+            "mcp.approval.reject_all",
+            "mcp.approval.deny",
+            "mcp.approval.approve",
+        ],
+        &["mcp.status_pill", "settings.card.mcp-server"],
     );
 }

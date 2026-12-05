@@ -3035,8 +3035,9 @@ impl ShelluneView {
         // Old update files are removed, and one check runs a while after the window
         // opened when the automatic switch is on (R2).
         self.start_updates(cx);
-        // Local MCP Server defaults to off and starts here only when explicitly
-        // enabled in device-local `mcp.json` (R1, R7).
+        // Hydrate any existing local MCP token from the OS keyring without starting
+        // a listener; the server starts only when explicitly enabled in `mcp.json` (R1, R7).
+        self.mcp_hydrate_token();
         self.mcp_start_if_enabled(cx);
     }
 
@@ -17084,6 +17085,9 @@ impl ShelluneView {
             self.close_host_menu(window, cx);
             return true;
         }
+        if self.close_mcp_status_popover(cx) {
+            return true;
+        }
         if self.close_home_menu(cx) {
             return true;
         }
@@ -26818,22 +26822,11 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &SelectTab9, window, cx| {
                 let last = this.workspace.layout().tabs().len().saturating_sub(1);
                 this.select_tab(last, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .children(header)
-                    .children(notice)
-                    .children(self.mcp_approval_banner(cx))
-                    .child({
-                        let page = self.destination_panel(window, cx);
-                        self.page_entrance(page)
-                    }),
-            );
+            }));
+        let page = {
+            let panel = self.destination_panel(window, cx);
+            self.page_entrance(panel)
+        };
         // Floating layers, drawn after the page and so above it, the later the
         // higher. They are plain layers rather than deferred draws, so a field
         // inside one can still defer its own right-click menu: gpui refuses a
@@ -26870,6 +26863,7 @@ impl Render for ShelluneView {
             self.tab_list_overlay(window, cx),
             self.session_menu_overlay(window, cx),
             self.session_more_overlay(window, cx),
+            self.mcp_status_popover_overlay(window, cx),
             self.palette_overlay(window, cx),
             self.key_capture_overlay(window, cx),
             self.paste_overlay(window, cx),
@@ -26880,6 +26874,25 @@ impl Render for ShelluneView {
         ];
         #[cfg(test)]
         self.record_frame(forms_drawn);
+        let modal_drawn = self.modal_drawn.replace(false);
+        let in_flow_approval = (!modal_drawn)
+            .then(|| self.mcp_approval_banner(false, cx))
+            .flatten();
+        let floating_approval = modal_drawn
+            .then(|| self.mcp_approval_banner(true, cx))
+            .flatten();
+        let root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .children(header)
+                .children(notice)
+                .children(in_flow_approval)
+                .child(page),
+        );
         // Draw one scrim for the current frame, including when one dialog replaces
         // another. Each modal keeps its own backdrop for hit testing.
         div()
@@ -26890,7 +26903,7 @@ impl Render for ShelluneView {
                 this.note_content_focus(window, cx);
             }))
             .child(
-                root.when(self.modal_drawn.replace(false), |root| {
+                root.when(modal_drawn, |root| {
                     root.child(
                         div()
                             .absolute()
@@ -26900,6 +26913,9 @@ impl Render for ShelluneView {
                     )
                 })
                 .children(layers.into_iter().flatten())
+                // Non-blocking top-layer MCP approval banner painted above modal scrims
+                // and dialogs whenever a modal is open, directly below toasts (R8).
+                .children(floating_approval)
                 .children(self.toast_stack(cx))
                 .children(self.picker_probe(cx))
                 .children(self.markdown_probe(cx))

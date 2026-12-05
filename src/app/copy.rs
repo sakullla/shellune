@@ -8097,9 +8097,9 @@ mcp_strings! {
     approval_tags: "Tags", "标签";
     /// Approval banner field label: content
     approval_content: "Full content to apply", "完整待应用内容";
-    /// Approval banner timeout hint
-    approval_timeout_hint: "Non-blocking: you can keep using terminals while deciding. Auto-cancels after {seconds}s.",
-        "非阻塞提示：审批期间可正常操作终端；{seconds} 秒未处理将自动超时取消。";
+    /// Approval banner non-blocking hint (live countdown chip sits in the header)
+    approval_timeout_hint: "Non-blocking: you can keep using terminals while deciding.",
+        "非阻塞提示：审批期间可正常操作终端。";
     /// Operation label: insert_terminal_text
     op_insert_terminal: "Insert draft text into terminal (no Enter)", "向终端插入草稿文本（不提交执行）";
     /// Operation label: execute_terminal_command
@@ -8204,6 +8204,128 @@ mcp_strings! {
     palette_detail_running: "Listening on {endpoint}", "运行中：{endpoint}";
     /// Command palette detail when stopped
     palette_detail_stopped: "Stopped · loopback 127.0.0.1 only", "已停止 · 仅限本机 127.0.0.1 回环";
+    /// Approval banner dynamic keyboard hint with configured keybinding
+    approval_keyboard_hint_key: "Press {key} to focus Reject here, and again to return.",
+        "按 {key} 将键盘移到此处的“拒绝”，再按返回。";
+    /// Ambient topbar pill label while running
+    topbar_status_running: "MCP", "MCP 运行中";
+    /// Ambient topbar pill label when errored
+    topbar_status_error: "MCP error", "MCP 异常";
+    /// Ambient topbar pill label when approvals are pending
+    topbar_status_pending: "MCP ({count})", "MCP 待审批 ({count})";
+    /// Topbar pill tooltip while running
+    topbar_tooltip_running: "Local MCP Server is running · click for quick actions",
+        "本地 MCP Server 运行中 · 点击查看快捷操作";
+    /// Topbar pill tooltip on error
+    topbar_tooltip_error: "Local MCP Server reported an error · click to inspect",
+        "本地 MCP Server 出现异常 · 点击查看详情";
+    /// Topbar pill tooltip when approvals are pending
+    topbar_tooltip_pending: "{count} MCP approval(s) waiting · click for quick actions",
+        "有 {count} 项 MCP 操作等待审批 · 点击查看";
+    /// Topbar quick popover heading
+    popover_title: "Local MCP Server", "本地 MCP Server";
+    /// Topbar quick popover pending approvals count
+    popover_pending_count: "{count} pending approval(s)", "{count} 项待审批操作";
+    /// Topbar quick popover button to focus approval banner
+    popover_review_approval: "Review approval", "查看审批";
+    /// Topbar quick popover button to open MCP Settings
+    popover_open_settings: "Open MCP Settings", "打开 MCP 设置";
+    /// Topbar quick popover button to stop server
+    popover_stop_server: "Stop server", "停止服务";
+    /// Generic client preset tab label
+    preset_generic: "Generic", "通用";
+    /// Generic preset HTTP transport label
+    preset_transport_http: "Streamable HTTP", "Streamable HTTP（直连）";
+    /// Generic preset stdio transport label
+    preset_transport_stdio: "stdio bridge", "stdio 桥接";
+    /// Copy button for selected client preset
+    preset_copy: "Copy config", "复制配置";
+    /// Config file destination hint for selected preset
+    preset_path_hint: "Paste into {path}", "粘贴至 {path}";
+    /// Toast: selected preset config copied
+    toast_preset_config_copied: "MCP client config copied to clipboard",
+        "已复制 MCP 客户端配置到剪贴板";
+    /// Self-test button in MCP Settings
+    test_endpoint: "Test endpoint", "测试连接";
+    /// Self-test in-progress label
+    test_endpoint_testing: "Testing…", "测试中…";
+    /// Self-test success badge
+    test_endpoint_ok: "Healthy · {ms} ms", "连接正常 · {ms} 毫秒";
+    /// Self-test failure badge
+    test_endpoint_failed: "Self-test failed: {reason}", "自检失败：{reason}";
+    /// Self-test 401 unauthorized reason
+    test_endpoint_unauthorized: "Authentication rejected (401)", "令牌鉴权被拒 (401)";
+    /// Self-test 403 forbidden reason
+    test_endpoint_forbidden: "Origin or Host rejected (403)", "来源或 Host 校验被拒 (403)";
+    /// Self-test timeout reason
+    test_endpoint_timeout: "Timed out after {ms} ms", "请求超时（{ms} 毫秒）";
+    /// Warning when configured loopback port is 0 (ephemeral)
+    port_ephemeral_warning: "Automatic port (0) assigns a new port on every restart, requiring client re-configuration. Set a fixed port in Advanced for stable client configs.",
+        "自动端口 (0) 每次重启都会更换端口，外部客户端需要重新配置。建议在「高级」中设置固定端口。";
+    /// Action button inside ephemeral port 0 warning
+    port_ephemeral_fix: "Set fixed port", "设置固定端口";
+    /// Recent Activity audit section heading
+    audit_label: "Recent activity", "最近调用记录";
+    /// Recent Activity audit section hint
+    audit_hint: "Device-local only (up to 100 calls in this session). Secrets and payloads are never recorded.",
+        "仅留本机内存（最多保留最近 100 条），不记录凭据与原始内容，不参与同步或备份。";
+    /// Recent Activity empty state
+    audit_empty: "No MCP tool calls recorded yet.", "暂无 MCP 工具调用记录。";
+    /// Recent Activity clear button
+    audit_clear: "Clear", "清空";
+    /// Audit outcome chip: read-only allowed
+    audit_outcome_read: "Read", "只读放行";
+    /// Audit outcome chip: approved
+    audit_outcome_approved: "Approved", "已批准";
+    /// Audit outcome chip: denied
+    audit_outcome_denied: "Denied", "已拒绝";
+    /// Audit outcome chip: timed out
+    audit_outcome_timed_out: "Timed out", "已超时";
+    /// Audit outcome chip: failed
+    audit_outcome_failed: "Failed", "失败";
+    /// Audit duration label
+    audit_duration_ms: "{ms} ms", "{ms} 毫秒";
+    /// Approval banner reject-all button when queue has multiple items
+    approval_reject_all: "Reject all ({count})", "全部拒绝 ({count})";
+    /// Toast after rejecting all queued approvals
+    toast_rejected_all: "Rejected {count} MCP requests", "已拒绝 {count} 个 MCP 请求";
+    /// Tooltip for previous queued approval button
+    approval_prev_tip: "Previous pending request", "上一个待审批请求";
+    /// Tooltip for next queued approval button
+    approval_next_tip: "Next pending request", "下一个待审批请求";
+    /// Copy button for approval payload
+    approval_copy: "Copy", "复制";
+    /// Toast after copying approval payload
+    toast_approval_content_copied: "Approval content copied to clipboard",
+        "已复制审批内容到剪贴板";
+    /// Tooltip for clickable terminal session target in approval banner
+    approval_jump_session_tip: "Click to focus target terminal session",
+        "点击跳转到目标终端会话";
+    /// Tooltip for clickable note target in approval banner
+    approval_preview_note_tip: "Click to preview target Runbook note",
+        "点击展开目标运维笔记预览";
+    /// Heading for inline read-only note preview inside approval banner
+    approval_note_preview_heading: "Current note content (read-only)",
+        "目标笔记当前内容（只读预览）";
+    /// Fallback when AppendNote target note was deleted
+    approval_note_preview_missing: "Target note is no longer available.", "目标笔记已不存在。";
+    /// High-risk chip label in approval banner
+    approval_high_risk: "High risk", "高危操作";
+    /// High-risk reason: privilege escalation
+    risk_privilege_escalation: "Privilege escalation (sudo/su/doas)", "提权执行（sudo/su/doas）";
+    /// High-risk reason: destructive filesystem
+    risk_destructive_filesystem: "Destructive file or disk operation", "破坏性文件或磁盘操作";
+    /// High-risk reason: system power control
+    risk_system_power_control: "System reboot or shutdown", "系统重启或关机";
+    /// High-risk reason: service or process disruption
+    risk_service_or_process_disruption: "Service stop or force-kill",
+        "停止服务或强制终止进程";
+    /// High-risk reason: remote pipe to shell
+    risk_remote_pipe_to_shell: "Remote script piped to shell", "远程脚本直接管道执行";
+    /// High-risk reason: destructive SQL
+    risk_destructive_sql: "Destructive SQL statement", "破坏性 SQL 语句";
+    /// High-risk reason: multiline script
+    risk_multiline_script: "Multi-line shell script", "多行 Shell 脚本";
 }
 
 /// The MCP strings of one language.
