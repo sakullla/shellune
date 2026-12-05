@@ -178,13 +178,13 @@ fn scan_quoted(code: &str, start: usize, quote: u8, escape: Option<u8>, multilin
             && b == esc
             && i + 1 < bytes.len()
         {
-            i += 2;
+            i = advance_char(code, i + 1);
             continue;
         }
         if b == quote {
             return i + 1;
         }
-        i += 1;
+        i = advance_char(code, i);
     }
     code.len()
 }
@@ -194,7 +194,7 @@ fn scan_triple_quoted(code: &str, start: usize, quote: u8, allow_escape: bool) -
     let mut i = start + 3;
     while i < bytes.len() {
         if allow_escape && bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            i = advance_char(code, i + 1);
             continue;
         }
         if i + 2 < bytes.len()
@@ -204,7 +204,7 @@ fn scan_triple_quoted(code: &str, start: usize, quote: u8, allow_escape: bool) -
         {
             return i + 3;
         }
-        i += 1;
+        i = advance_char(code, i);
     }
     code.len()
 }
@@ -392,7 +392,7 @@ fn emit_interpolated_double_string(
     while i < bytes.len() {
         let b = bytes[i];
         if b == escape && i + 1 < bytes.len() {
-            i += 2;
+            i = advance_char(code, i + 1);
             continue;
         }
         if b == b'"' {
@@ -564,14 +564,16 @@ fn tokenize_powershell(code: &str, emit: &mut Emitter) {
         let b = bytes[i];
         if b == b'<' && bytes.get(i + 1) == Some(&b'#') {
             let mut end = i + 2;
+            let mut closed = false;
             while end + 1 < bytes.len() {
                 if bytes[end] == b'#' && bytes[end + 1] == b'>' {
                     end += 2;
+                    closed = true;
                     break;
                 }
-                end += 1;
+                end = advance_char(code, end);
             }
-            if end + 1 >= bytes.len() {
+            if !closed {
                 end = code.len();
             }
             emit.push(i, end, SyntaxKind::Comment);
@@ -1187,6 +1189,14 @@ fn tokenize_nginx(code: &str, emit: &mut Emitter) {
             i += 1;
             continue;
         }
+        if b == b'{'
+            && let Some(end) = scan_template_var(code, i)
+        {
+            emit.push(i, end, SyntaxKind::Variable);
+            i = end;
+            expect_directive = false;
+            continue;
+        }
         if matches!(b, b'\n' | b';' | b'{' | b'}') {
             expect_directive = true;
             i += 1;
@@ -1212,14 +1222,6 @@ fn tokenize_nginx(code: &str, emit: &mut Emitter) {
         }
         if b == b'$'
             && let Some(end) = scan_shell_var(code, i)
-        {
-            emit.push(i, end, SyntaxKind::Variable);
-            i = end;
-            expect_directive = false;
-            continue;
-        }
-        if b == b'{'
-            && let Some(end) = scan_template_var(code, i)
         {
             emit.push(i, end, SyntaxKind::Variable);
             i = end;
@@ -1854,6 +1856,21 @@ mod tests {
             assert!(has_token(ps, &spans, "-Force", SyntaxKind::Flag));
             assert!(has_token(ps, &spans, "{{svc}}", SyntaxKind::Variable));
         }
+
+        // Closed PowerShell block comment followed by a single trailing byte at EOF
+        // must not swallow that trailing token.
+        let ps_eof = "<# ok #>1";
+        let spans = assert_spans_cover_entire_input(Some("pwsh"), ps_eof);
+        assert!(has_token(ps_eof, &spans, "<# ok #>", SyntaxKind::Comment));
+        assert!(has_token(ps_eof, &spans, "1", SyntaxKind::Number));
+        let ps_unclosed = "<# unclosed";
+        let spans = assert_spans_cover_entire_input(Some("pwsh"), ps_unclosed);
+        assert!(has_token(
+            ps_unclosed,
+            &spans,
+            "<# unclosed",
+            SyntaxKind::Comment
+        ));
     }
 
     #[test]
@@ -1896,13 +1913,19 @@ mod tests {
         assert!(has_token(sql, &spans, ":uid", SyntaxKind::Variable));
         assert!(has_token(sql, &spans, "10", SyntaxKind::Number));
 
-        let nginx = "server {\n  listen 443 ssl;\n  proxy_pass http://$upstream;\n}";
+        let nginx = "server {\n  listen 443 ssl;\n  proxy_pass http://$upstream/{{backend}};\n}";
         let spans = assert_spans_cover_entire_input(Some("nginx"), nginx);
         assert!(has_token(nginx, &spans, "server", SyntaxKind::Key));
         assert!(has_token(nginx, &spans, "listen", SyntaxKind::Key));
         assert!(has_token(nginx, &spans, "443", SyntaxKind::Number));
         assert!(has_token(nginx, &spans, "ssl", SyntaxKind::Keyword));
         assert!(has_token(nginx, &spans, "$upstream", SyntaxKind::Variable));
+        assert!(has_token(
+            nginx,
+            &spans,
+            "{{backend}}",
+            SyntaxKind::Variable
+        ));
 
         let docker = "FROM rust:1.99 AS builder\nCOPY --from=builder /app /app\nRUN echo $PORT";
         let spans = assert_spans_cover_entire_input(Some("dockerfile"), docker);
@@ -1956,8 +1979,16 @@ mod tests {
         assert_eq!(plain[0].kind, SyntaxKind::Plain);
 
         let weird = "中文 \"unclosed $VAR\n'also unclosed\n/* never closed";
+        let escaped_utf8_cases = [
+            weird,
+            "echo \"C:\\日志\"",
+            "\"\\中文\" \"`中文\" '''\\中文''' \"\"\"\\中文\"\"\"",
+            "\"\\🚀\" \"`🚀\" '\\🚀'",
+        ];
         for lang in [
             Some("sh"),
+            Some("bash"),
+            Some("zsh"),
             Some("pwsh"),
             Some("json"),
             Some("yaml"),
@@ -1971,7 +2002,9 @@ mod tests {
             Some("go"),
             Some("unknown"),
         ] {
-            let _ = assert_spans_cover_entire_input(lang, weird);
+            for sample in escaped_utf8_cases {
+                let _ = assert_spans_cover_entire_input(lang, sample);
+            }
         }
     }
 }
