@@ -930,7 +930,16 @@ impl TextField {
             "home" => self.edit(cx, |model| model.home(shift)),
             "end" => self.edit(cx, |model| model.end(shift)),
             "a" if command => self.edit(cx, LineModel::select_all),
-            "c" if command => self.copy(cx),
+            "c" if command => {
+                if self.hidden() {
+                    // Consume copy on hidden/masked fields without touching the clipboard.
+                } else if self.has_selection() {
+                    self.copy(cx);
+                } else {
+                    // No selection in this field: allow bubble-phase Markdown partial-text copy.
+                    return;
+                }
+            }
             "x" if command => self.cut(cx),
             "v" if command => self.paste(cx),
             "insert" if modifiers.control => self.copy(cx),

@@ -65458,9 +65458,10 @@ fn an_ai_reply_draws_markdown_with_each_code_block_once_and_copies_whole(cx: &mu
             shellune_core::MdBlock::Heading { inlines, .. }
             | shellune_core::MdBlock::Paragraph(inlines)
             | shellune_core::MdBlock::Quote(inlines)
-            | shellune_core::MdBlock::ListItem { inlines, .. } => {
-                inlines.iter().map(shellune_core::MdInline::plain_text).collect()
-            }
+            | shellune_core::MdBlock::ListItem { inlines, .. } => inlines
+                .iter()
+                .map(shellune_core::MdInline::plain_text)
+                .collect(),
             _ => String::new(),
         };
         assert!(
@@ -68879,7 +68880,11 @@ fn t4_ai_notes_side_panel_docks_at_760_resizes_resets_and_persists_width(cx: &mu
     let start = divider.center();
     let end = gpui::point(start.x - px(80.0), start.y);
     cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
-    cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::default());
+    cx.simulate_mouse_move(
+        end,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
     cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
     cx.run_until_parked();
 
@@ -69008,7 +69013,10 @@ fn t4_keymap_function_keys_and_command_palette_notes_and_mcp(cx: &mut TestAppCon
             "mcp.approval_focus",
             "mcp.approval_focus_prev",
         ] {
-            assert!(km.keystroke(id).is_some(), "{id} has default on {platform:?}");
+            assert!(
+                km.keystroke(id).is_some(),
+                "{id} has default on {platform:?}"
+            );
         }
     }
 
@@ -69169,4 +69177,253 @@ systemctl reload nginx --no-pager && echo very-long-unbroken-line-for-horizontal
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some("deprecated".to_owned())
     );
+}
+
+#[gpui::test]
+fn t4_markdown_copy_never_hijacks_other_fields_or_stale_selection(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-md-copy-bubble");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::Assistant,
+                "Check nginx upstream timeout",
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let select_all_key = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+
+    // Select a Markdown substring while the AI composer holds focus.
+    cx.update(|_window, app| {
+        let sel = view.read(app).markdown_selection_for_test();
+        sel.set_for_test("ai.msg.0.md.0", "Check nginx upstream timeout", 6..11);
+    });
+    cx.run_until_parked();
+
+    // Typing and selecting inside the AI composer must copy the composer's selection,
+    // never the Markdown selection.
+    type_here(cx, "composer draft");
+    cx.simulate_keystrokes(select_all_key);
+    cx.simulate_keystrokes(copy_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("composer draft".to_owned())
+    );
+
+    // Collapsing the composer selection lets Cmd/Ctrl+C bubble up and copy Markdown.
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes(copy_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("nginx".to_owned())
+    );
+
+    // Opening Command Palette clears stale Markdown selection and copies palette input normally.
+    cx.update(|window, app| view.update(app, |view, cx| view.toggle_palette(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).markdown_selection_for_test().selected_text()),
+        None,
+        "stale Markdown selection is cleared once another overlay hides the Markdown surface"
+    );
+    type_here(cx, "palette text");
+    cx.simulate_keystrokes(select_all_key);
+    cx.simulate_keystrokes(copy_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("palette text".to_owned())
+    );
+}
+
+#[gpui::test]
+fn t4_ai_notes_side_panel_segmented_header_stays_within_bounds_at_min_width_and_115(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+
+    // English 100% at exact minimum dock width (760px -> clamped side panel ~334px) and
+    // dragged all the way down to SIDE_PANEL_MIN_WIDTH (300px).
+    cx.simulate_resize(size(px(760.0), px(600.0)));
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let divider = bounds_of(cx, "side_panel.divider");
+    let start = divider.center();
+    let end = gpui::point(start.x + px(120.0), start.y);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(
+        end,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let assert_header_no_overflow = |cx: &mut VisualTestContext, label: &str| {
+        let panel = bounds_of(cx, "ai.side_panel");
+        let segmented = bounds_of(cx, "side_panel.segmented");
+        let pop_out = bounds_of(cx, "ai.side.pop_out");
+        let close = bounds_of(cx, "ai.side.close");
+        assert!(
+            segmented.right() <= pop_out.left() + px(0.5),
+            "{label}: segmented {segmented:?} overlaps pop_out {pop_out:?}"
+        );
+        assert!(
+            pop_out.right() <= close.left() + px(0.5),
+            "{label}: pop_out {pop_out:?} overlaps close {close:?}"
+        );
+        assert!(
+            close.right() <= panel.right() + px(0.5),
+            "{label}: close {close:?} overflows panel {panel:?}"
+        );
+    };
+    assert_header_no_overflow(cx, "en 100% at 300px min width");
+
+    // 115% text size in English and Chinese at minimum docked width for 115% (880px).
+    cx.simulate_resize(size(px(880.0), px(600.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_header_no_overflow(cx, "en 115% at min width");
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(Locale::Chinese, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_header_no_overflow(cx, "zh 115% at min width");
+}
+
+#[gpui::test]
+fn t4_open_mcp_settings_respects_note_and_ai_provider_draft_guards(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-mcp-settings-guards");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // 1. Unsaved Note draft in Tool::Notes modal must ask before navigating to MCP settings.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+    type_here(cx, "Unsaved runbook title");
+    cx.update(|window, app| view.update(app, |view, cx| view.open_mcp_settings(window, cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::CloseTool)
+    );
+    assert_ne!(destination_of(&view, cx), Destination::Settings);
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+
+    // 2. Unsaved AI Provider draft in Settings must ask before switching to mcp-server.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_provider_settings(cx)));
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_ai_provider(cx)));
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Draft Provider",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                "https://api.openai.com/v1",
+                "gpt-4.1",
+                "",
+                cx,
+            );
+            view.open_mcp_settings(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id()),
+        ("workspace", "ai-providers"),
+        "unsaved provider draft blocks switching straight to mcp-server"
+    );
+    assert!(
+        cx.debug_bounds("settings.ai.editor.discard_guard")
+            .is_some()
+    );
+
+    // Discarding the provider draft lets OpenMcpSettings reach ("workspace", "mcp-server").
+    click(cx, "settings.ai.editor.discard");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id()),
+        ("workspace", "mcp-server")
+    );
+}
+
+#[gpui::test]
+fn t4_escape_closes_floating_session_menu_before_ai_notes_side_panel_and_toggle_closes_popped_modal(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let _session = live_remote(cx, &view);
+
+    // 1. Open docked AI side panel, then open floating session.more menu over it.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    let more = bounds_of(cx, "session.more");
+    cx.simulate_mouse_down(
+        more.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        more.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).session_more_open()));
+
+    // First Escape closes the floating session.more menu, leaving AI side panel intact.
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    // 2. Pop out AI side panel to modal over active session -> AiTogglePanel closes modal.
+    click(cx, "ai.side.pop_out");
+    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    // 3. Open Notes side panel, pop out to modal -> NotesTogglePanel closes modal.
+    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    cx.run_until_parked();
+    click(cx, "notes.side.pop_out");
+    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
 }

@@ -252,8 +252,10 @@ impl ShelluneView {
             self.session_side_panel = None;
             self.drop_ai_pickers();
             self.ai_panel.pending_clear = false;
+            self.markdown_selection.clear();
             cx.notify();
         } else {
+            self.markdown_selection.clear();
             self.open_ai_panel(cx);
         }
     }
@@ -1850,12 +1852,7 @@ impl ShelluneView {
             .child(hint)
     }
 
-    fn render_ai_message(
-        &self,
-        idx: usize,
-        msg: &AiHistoryMessage,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_ai_message(&self, idx: usize, msg: &AiHistoryMessage, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
@@ -2175,6 +2172,10 @@ impl ShelluneView {
         self.tool = None;
         self.settings_nav
             .select_item(super::settings::Item::AiProviders);
+        self.settings_reveal_item(
+            super::settings::Category::Workspace,
+            super::settings::Item::AiProviders,
+        );
         self.workspace.select(Destination::Settings);
         cx.notify();
     }

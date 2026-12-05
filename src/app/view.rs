@@ -17087,30 +17087,18 @@ impl ShelluneView {
         {
             return true;
         }
-        // Inline confirmation bars in AI/Notes cancel on Escape before closing anything (R2).
-        let side_escape_eligible = self.tool.is_none()
-            && (!self.side_panel_dock_capable() || !self.active_pane_owns_focus(window, cx));
-        if self.ai_panel.pending_clear
-            && (self.tool == Some(shell::Tool::Ai)
-                || (side_escape_eligible && self.ai_side_panel_drawn()))
-        {
+        // Modal inline confirmation bars and note editor answer Escape before closing the tool (R2).
+        if self.tool == Some(shell::Tool::Ai) && self.ai_panel.pending_clear {
             self.ai_panel.pending_clear = false;
             cx.notify();
             return true;
         }
-        if self.notes_panel.pending_delete.is_some()
-            && (self.tool == Some(shell::Tool::Notes)
-                || (side_escape_eligible && self.notes_side_panel_drawn()))
-        {
+        if self.tool == Some(shell::Tool::Notes) && self.notes_panel.pending_delete.is_some() {
             self.notes_panel.pending_delete = None;
             cx.notify();
             return true;
         }
-        // An edited note asks before its draft is dropped in both modal and side panel (R2, ADR-5).
-        if (self.tool == Some(shell::Tool::Notes)
-            || (side_escape_eligible && self.notes_side_panel_drawn()))
-            && self.notes_panel.editor.is_some()
-        {
+        if self.tool == Some(shell::Tool::Notes) && self.notes_panel.editor.is_some() {
             self.notes_escape_editor(cx);
             return true;
         }
@@ -17126,6 +17114,7 @@ impl ShelluneView {
                 self.drop_ai_pickers();
             }
             self.tool = None;
+            self.markdown_selection.clear();
             self.remember_tool_focus_pending = false;
             self.forwards.close_editor();
             self.pending_exposure = None;
@@ -17135,28 +17124,6 @@ impl ShelluneView {
             self.restore_focus_pending = true;
             cx.notify();
             return true;
-        }
-        // Close the AI/Notes side panel on Escape when keyboard focus is not inside the
-        // terminal (or when the side panel took the full width on a narrow window) (R2).
-        if side_escape_eligible && let Some(panel) = self.session_side_panel {
-            match panel {
-                SessionSidePanel::Notes if self.notes_side_panel_drawn() => {
-                    self.notes_close_side_panel(cx);
-                    if self.session_side_panel.is_none() {
-                        self.pane_focus_pending = self.active;
-                    }
-                    return true;
-                }
-                SessionSidePanel::Ai if self.ai_side_panel_drawn() => {
-                    self.session_side_panel = None;
-                    self.drop_ai_pickers();
-                    self.ai_panel.pending_clear = false;
-                    self.pane_focus_pending = self.active;
-                    cx.notify();
-                    return true;
-                }
-                _ => {}
-            }
         }
         if self.tab_list_open {
             self.close_tab_list(window, cx);
@@ -17177,6 +17144,53 @@ impl ShelluneView {
         if self.shell_menu_open {
             self.close_shell_menu(cx);
             return true;
+        }
+        // Docked AI/Notes side-panel layers sit below floating session/tab menus:
+        // cancel inline confirmations, step out of an editor draft, then close the panel
+        // when keyboard focus is not in the terminal (or on narrow full-width fallback) (R2).
+        let side_escape_eligible = self.tool.is_none()
+            && (!self.side_panel_dock_capable() || !self.active_pane_owns_focus(window, cx));
+        if side_escape_eligible && self.ai_side_panel_drawn() && self.ai_panel.pending_clear {
+            self.ai_panel.pending_clear = false;
+            cx.notify();
+            return true;
+        }
+        if side_escape_eligible
+            && self.notes_side_panel_drawn()
+            && self.notes_panel.pending_delete.is_some()
+        {
+            self.notes_panel.pending_delete = None;
+            cx.notify();
+            return true;
+        }
+        if side_escape_eligible
+            && self.notes_side_panel_drawn()
+            && self.notes_panel.editor.is_some()
+        {
+            self.notes_escape_editor(cx);
+            return true;
+        }
+        if side_escape_eligible && let Some(panel) = self.session_side_panel {
+            match panel {
+                SessionSidePanel::Notes if self.notes_side_panel_drawn() => {
+                    self.notes_close_side_panel(cx);
+                    if self.session_side_panel.is_none() {
+                        self.markdown_selection.clear();
+                        self.pane_focus_pending = self.active;
+                    }
+                    return true;
+                }
+                SessionSidePanel::Ai if self.ai_side_panel_drawn() => {
+                    self.session_side_panel = None;
+                    self.drop_ai_pickers();
+                    self.ai_panel.pending_clear = false;
+                    self.markdown_selection.clear();
+                    self.pane_focus_pending = self.active;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
         }
         // A file view's question is inline rather than floating, so it is the last
         // thing Escape closes: the column it asked about takes the keys back (R4).
@@ -18750,11 +18764,7 @@ impl ShelluneView {
 
     /// Pops the active session side panel out into its standalone modal dialog while
     /// preserving the active conversation or note draft (R1).
-    pub(super) fn pop_out_side_panel(
-        &mut self,
-        active: SessionSidePanel,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn pop_out_side_panel(&mut self, active: SessionSidePanel, cx: &mut Context<Self>) {
         self.session_side_panel = None;
         match active {
             SessionSidePanel::Ai if self.ai_enabled => {
@@ -18840,6 +18850,9 @@ impl ShelluneView {
                         }
                     })
                     .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .px(metrics.scale(spacing::TIGHT))
@@ -18847,17 +18860,21 @@ impl ShelluneView {
                     .rounded(px(radius::SMALL))
                     .text_size(metrics.caption_size())
                     .cursor_pointer()
-                    .child(icons::icon(
-                        Icon::Sparkle,
-                        metrics.small_icon_size(),
-                        if ai_active {
-                            theme::swatch(palette::ACCENT)
-                        } else {
-                            theme::swatch(palette::TEXT_MUTED)
-                        },
-                    ))
+                    .child(
+                        icons::icon(
+                            Icon::Sparkle,
+                            metrics.small_icon_size(),
+                            if ai_active {
+                                theme::swatch(palette::ACCENT)
+                            } else {
+                                theme::swatch(palette::TEXT_MUTED)
+                            },
+                        )
+                        .flex_none(),
+                    )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .child(ai_strings.panel_title),
@@ -18897,6 +18914,9 @@ impl ShelluneView {
                         }
                     })
                     .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .px(metrics.scale(spacing::TIGHT))
@@ -18904,17 +18924,21 @@ impl ShelluneView {
                     .rounded(px(radius::SMALL))
                     .text_size(metrics.caption_size())
                     .cursor_pointer()
-                    .child(icons::icon(
-                        Icon::File,
-                        metrics.small_icon_size(),
-                        if notes_active {
-                            theme::swatch(palette::ACCENT)
-                        } else {
-                            theme::swatch(palette::TEXT_MUTED)
-                        },
-                    ))
+                    .child(
+                        icons::icon(
+                            Icon::File,
+                            metrics.small_icon_size(),
+                            if notes_active {
+                                theme::swatch(palette::ACCENT)
+                            } else {
+                                theme::swatch(palette::TEXT_MUTED)
+                            },
+                        )
+                        .flex_none(),
+                    )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .child(notes_strings.title),
@@ -18943,12 +18967,15 @@ impl ShelluneView {
                 .flex()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .min_w_0()
+                        .max_w_full()
+                        .overflow_hidden()
                         .gap(metrics.scale(spacing::HAIRLINE))
                         .p(metrics.scale(spacing::HAIRLINE))
                         .rounded(px(radius::MEDIUM))
@@ -19014,6 +19041,7 @@ impl ShelluneView {
             .child(leading)
             .child(
                 components::icon_only_button(Icon::Maximize, metrics)
+                    .flex_none()
                     .id(pop_out_id)
                     .debug_selector(move || pop_out_id.to_owned())
                     .tooltip(components::tooltip(shared.pop_out_hint))
@@ -19023,6 +19051,7 @@ impl ShelluneView {
             )
             .child(
                 components::icon_only_button(Icon::Close, metrics)
+                    .flex_none()
                     .id(close_id)
                     .debug_selector(move || close_id.to_owned())
                     .on_click(cx.listener(move |this, _event, _window, cx| match active {
@@ -19030,6 +19059,7 @@ impl ShelluneView {
                             this.session_side_panel = None;
                             this.drop_ai_pickers();
                             this.ai_panel.pending_clear = false;
+                            this.markdown_selection.clear();
                             cx.notify();
                         }
                         SessionSidePanel::Notes => {
@@ -19076,9 +19106,9 @@ impl ShelluneView {
 
     /// Whether `key` is currently showing transient "Copied" feedback.
     pub(super) fn is_copied_feedback(&self, key: &str) -> bool {
-        self.copied_feedback
-            .as_ref()
-            .is_some_and(|(active, at)| active.as_ref() == key && at.elapsed() <= COPY_FEEDBACK_DURATION)
+        self.copied_feedback.as_ref().is_some_and(|(active, at)| {
+            active.as_ref() == key && at.elapsed() <= COPY_FEEDBACK_DURATION
+        })
     }
 
     /// Copies `text` to the clipboard, shows a toast, and marks transient checkmark
@@ -19101,40 +19131,50 @@ impl ShelluneView {
                 .is_some_and(|pane| pane.read(cx).focus_handle().is_focused(window))
     }
 
-    /// Whether any focused text input in AI or Notes currently holds a non-empty text
-    /// selection (so Cmd/Ctrl+C copies from that input instead of Markdown text).
-    fn focused_input_has_selection(&self, window: &Window, cx: &gpui::App) -> bool {
-        if let Some(prompt) = self.ai_panel.prompt.as_ref() {
-            let area = prompt.read(cx);
-            if area.focus_handle().is_focused(window) && area.has_selection() {
-                return true;
-            }
+    /// Whether a Markdown-bearing surface is currently visible and unobstructed by
+    /// another modal or overlay (R3).
+    fn markdown_surface_visible(&self, cx: &gpui::App) -> bool {
+        if self.palette.is_some()
+            || self.host_fields.is_some()
+            || self.protocol_fields.is_some()
+            || self.hosts.group_editor().is_some()
+            || self.security_dialog_open()
+            || self.backup.is_some()
+            || self.quick_open
+            || self.import.is_open()
+            || self.custom_shell_open
+            || self.tab_rename.is_some()
+            || self.batch.view().is_open()
+            || self.paste_prompt_open(cx)
+        {
+            return false;
         }
-        if let Some(search) = self.notes_panel.search.as_ref() {
-            let field = search.read(cx);
-            if field.focus_handle().is_focused(window) && field.has_selection() {
-                return true;
-            }
+        #[cfg(test)]
+        if self.markdown_probe.is_some() {
+            return true;
         }
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            let title = editor.title.read(cx);
-            if title.focus_handle().is_focused(window) && title.has_selection() {
-                return true;
-            }
-            let tags = editor.tags.read(cx);
-            if tags.focus_handle().is_focused(window) && tags.has_selection() {
-                return true;
-            }
-            let body = editor.body.read(cx);
-            if body.focus_handle().is_focused(window) && body.has_selection() {
-                return true;
-            }
+        if self.tool == Some(shell::Tool::Ai) && self.ai_enabled {
+            return true;
+        }
+        if self.tool == Some(shell::Tool::Notes)
+            && self.notes_enabled
+            && self.notes_panel.editor.is_none()
+        {
+            return true;
+        }
+        if self.tool.is_none()
+            && (self.ai_side_panel_drawn()
+                || (self.notes_side_panel_drawn() && self.notes_panel.editor.is_none()))
+        {
+            return true;
         }
         false
     }
 
     #[cfg(test)]
-    pub(crate) fn markdown_selection_for_test(&self) -> crate::app::markdown::MarkdownSelectionHandle {
+    pub(crate) fn markdown_selection_for_test(
+        &self,
+    ) -> crate::app::markdown::MarkdownSelectionHandle {
         self.markdown_selection.clone()
     }
 
@@ -26210,6 +26250,9 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
+        if !self.markdown_surface_visible(cx) && self.markdown_selection.has_selection() {
+            self.markdown_selection.clear();
+        }
         self.retired_overlay_focus
             .retain(|weak| weak.upgrade().is_some());
         let batch_open = self.batch.view().is_open();
@@ -26444,8 +26487,15 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
-                // Cmd/Ctrl+C copies an active partial Markdown text selection whenever no
-                // terminal pane holds focus and no focused text input has its own selection (R3).
+                if this.home_group_key(event, window, cx) || this.hosts_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Bubble-phase Cmd/Ctrl+C for partial Markdown selection (R3): runs ONLY
+                // when no focused TextField/TextArea consumed the shortcut (e.g. a field with
+                // its own selection or a masked password field), a Markdown surface is
+                // actively visible, and the terminal pane does not hold focus.
                 let is_copy_shortcut = event.keystroke.key == "c"
                     && !event.keystroke.modifiers.shift
                     && !event.keystroke.modifiers.alt
@@ -26455,17 +26505,13 @@ impl Render for ShelluneView {
                         event.keystroke.modifiers.control && !event.keystroke.modifiers.platform
                     };
                 if is_copy_shortcut
+                    && this.markdown_surface_visible(cx)
                     && !this.active_pane_owns_focus(window, cx)
-                    && !this.focused_input_has_selection(window, cx)
                     && let Some(selected) = this.markdown_selection.selected_text()
                 {
                     this.copy_text(selected, cx);
                     cx.stop_propagation();
                     window.prevent_default();
-                    return;
-                }
-                if this.home_group_key(event, window, cx) || this.hosts_key(event, window, cx) {
-                    cx.stop_propagation();
                 }
             }))
             .on_action(
@@ -26613,14 +26659,16 @@ impl Render for ShelluneView {
                     cx.propagate();
                     return;
                 }
-                if this.shows_terminal(this.workspace.destination()) && this.active.is_some() {
-                    this.toggle_ai_side_panel(cx);
-                } else if this.tool == Some(shell::Tool::Ai) {
+                if this.tool == Some(shell::Tool::Ai) {
                     this.tool = None;
                     this.ai_panel.pending_clear = false;
                     this.drop_ai_pickers();
+                    this.markdown_selection.clear();
                     this.restore_focus_pending = true;
                     cx.notify();
+                } else if this.shows_terminal(this.workspace.destination()) && this.active.is_some()
+                {
+                    this.toggle_ai_side_panel(cx);
                 } else {
                     this.open_ai_panel(cx);
                 }
@@ -26637,17 +26685,19 @@ impl Render for ShelluneView {
                     cx.propagate();
                     return;
                 }
-                if this.shows_terminal(this.workspace.destination()) && this.active.is_some() {
-                    this.toggle_notes_side_panel(cx);
-                } else if this.tool == Some(shell::Tool::Notes) {
+                if this.tool == Some(shell::Tool::Notes) {
                     if this.notes_panel.editor.is_some() {
                         this.notes_leave_editor(crate::app::notes::LeaveEditor::CloseTool, cx);
                     } else {
                         this.tool = None;
                         this.notes_panel.reset_transient();
+                        this.markdown_selection.clear();
                         this.restore_focus_pending = true;
                         cx.notify();
                     }
+                } else if this.shows_terminal(this.workspace.destination()) && this.active.is_some()
+                {
+                    this.toggle_notes_side_panel(cx);
                 } else {
                     this.open_notes_tool(cx);
                 }

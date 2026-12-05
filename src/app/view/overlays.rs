@@ -1379,7 +1379,7 @@ impl ShelluneView {
             Command::ToggleNotesPanel => self.toggle_notes_side_panel(cx),
             Command::OpenAiAssistant => self.open_ai_panel(cx),
             Command::AskAiWithSelection => self.ai_attach_active_selection(cx),
-            Command::OpenMcpSettings => self.open_mcp_settings(cx),
+            Command::OpenMcpSettings => self.open_mcp_settings(window, cx),
             Command::ToggleMcpServer => self.set_mcp_enabled(!self.mcp.is_running(), cx),
             Command::CopyMcpConfig => self.mcp_copy_active_config_or_warn(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
@@ -1513,9 +1513,9 @@ impl ShelluneView {
                         group_label(group, strings, self.workspace.locale()),
                         metrics,
                     )
-                        .px(metrics.scale(spacing::TIGHT))
-                        .pt(metrics.scale(spacing::TIGHT + 2.0))
-                        .pb(metrics.scale(spacing::HAIRLINE)),
+                    .px(metrics.scale(spacing::TIGHT))
+                    .pt(metrics.scale(spacing::TIGHT + 2.0))
+                    .pb(metrics.scale(spacing::HAIRLINE)),
                 ),
                 Row::Item(index) => {
                     let entry = &results[index];

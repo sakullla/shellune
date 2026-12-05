@@ -491,16 +491,14 @@ fn table_block(
             .py(metrics.scale(spacing::NARROW))
             .child(selectable_inlines(cell_id, inlines, options));
         if col > 0 {
-            cell = cell.border_l_1().border_color(theme::swatch(palette::BORDER));
+            cell = cell
+                .border_l_1()
+                .border_color(theme::swatch(palette::BORDER));
         }
         header_row = header_row.child(cell_align(col, cell));
     }
 
-    let mut table_inner = div()
-        .flex()
-        .flex_col()
-        .min_w_full()
-        .child(header_row);
+    let mut table_inner = div().flex().flex_col().min_w_full().child(header_row);
 
     for (row_idx, row) in rows.iter().enumerate() {
         let mut tr = div()
@@ -523,7 +521,9 @@ fn table_block(
                 .py(metrics.scale(spacing::NARROW))
                 .child(selectable_inlines(cell_id, inlines, options));
             if col > 0 {
-                cell = cell.border_l_1().border_color(theme::swatch(palette::BORDER));
+                cell = cell
+                    .border_l_1()
+                    .border_color(theme::swatch(palette::BORDER));
             }
             tr = tr.child(cell_align(col, cell));
         }
@@ -623,7 +623,10 @@ fn flatten_inlines(
                 next.strike = true;
                 flatten_inlines(children, next, out_text, out_spans, out_links);
             }
-            MdInline::Link { inlines: children, url } => {
+            MdInline::Link {
+                inlines: children,
+                url,
+            } => {
                 let safe = is_safe_url(url);
                 let start = out_text.len();
                 let mut next = mark;
@@ -651,7 +654,13 @@ fn selectable_inlines(
     let mut text = String::new();
     let mut spans = Vec::new();
     let mut links = Vec::new();
-    flatten_inlines(inlines, InlineMark::default(), &mut text, &mut spans, &mut links);
+    flatten_inlines(
+        inlines,
+        InlineMark::default(),
+        &mut text,
+        &mut spans,
+        &mut links,
+    );
     SelectableTextElement::new(
         block_id,
         text,
@@ -823,15 +832,12 @@ impl SelectableTextElement {
     }
 
     fn link_at_index(&self, index: usize) -> Option<usize> {
-        self.links.iter().position(|link| link.range.contains(&index))
+        self.links
+            .iter()
+            .position(|link| link.range.contains(&index))
     }
 
-    fn paint_selection(
-        &self,
-        bounds: Bounds<Pixels>,
-        range: Range<usize>,
-        window: &mut Window,
-    ) {
+    fn paint_selection(&self, bounds: Bounds<Pixels>, range: Range<usize>, window: &mut Window) {
         let layout = self.styled.layout();
         let line_height = layout.line_height();
         let Some(start_pos) = layout.position_for_index(range.start) else {
@@ -861,14 +867,20 @@ impl SelectableTextElement {
         }
         let mut y = start_pos.y + line_height;
         while y + half_line < end_pos.y {
-            let rect = Bounds::new(point(bounds.left(), y), size(bounds.size.width, line_height));
+            let rect = Bounds::new(
+                point(bounds.left(), y),
+                size(bounds.size.width, line_height),
+            );
             window.paint_quad(gpui::fill(rect, fill_color));
             y += line_height;
         }
         let last_width = (end_pos.x - bounds.left()).max(px(0.0));
         if last_width > px(0.0) {
             window.paint_quad(gpui::fill(
-                Bounds::new(point(bounds.left(), end_pos.y), size(last_width, line_height)),
+                Bounds::new(
+                    point(bounds.left(), end_pos.y),
+                    size(last_width, line_height),
+                ),
                 fill_color,
             ));
         }
@@ -896,7 +908,8 @@ impl Element for SelectableTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         if !self.plain_text.is_empty() {
             let runs = self.build_runs(window);
-            self.styled = StyledText::new(SharedString::from(self.plain_text.clone())).with_runs(runs);
+            self.styled =
+                StyledText::new(SharedString::from(self.plain_text.clone())).with_runs(runs);
         }
         self.styled.request_layout(None, inspector_id, window, cx)
     }
@@ -1056,7 +1069,9 @@ impl Element for SelectableTextElement {
                             .is_hovered(window)
                             .then(|| layout.index_for_position(event.position).ok())
                             .flatten()
-                            .and_then(|idx| links.iter().position(|link| link.range.contains(&idx)));
+                            .and_then(|idx| {
+                                links.iter().position(|link| link.range.contains(&idx))
+                            });
                         if hovered_link.get() != next_link {
                             hovered_link.set(next_link);
                             cx.notify(current_view);
@@ -1201,7 +1216,8 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         });
     if let Some(actions) = options.actions.as_ref() {
         let copy_selector = format!("{prefix}.code.copy.{index}");
-        let copied = options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
+        let copied =
+            options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
         header = header
             .child(code_button(
                 CodeAction::Copy,
@@ -1384,7 +1400,13 @@ mod tests {
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut links = Vec::new();
-        flatten_inlines(&inlines, InlineMark::default(), &mut text, &mut spans, &mut links);
+        flatten_inlines(
+            &inlines,
+            InlineMark::default(),
+            &mut text,
+            &mut spans,
+            &mut links,
+        );
         assert_eq!(text, "bold cmd old safe unsafe");
         let total_len: usize = spans.iter().map(|s| s.len).sum();
         assert_eq!(total_len, text.len());

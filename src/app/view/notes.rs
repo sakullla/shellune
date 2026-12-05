@@ -623,9 +623,7 @@ impl ShelluneView {
             let tags_prev = tags_field.downgrade();
             body_area.update(cx, |area, _cx| {
                 area.on_tab(move |shift, window, app| {
-                    if shift
-                        && let Some(target) = tags_prev.upgrade()
-                    {
+                    if shift && let Some(target) = tags_prev.upgrade() {
                         let handle = target.read(app).focus_handle().clone();
                         window.focus(&handle);
                         return true;
@@ -656,6 +654,7 @@ impl ShelluneView {
             body: body_area.read(cx).text().to_owned(),
         };
         self.notes_panel.pending_delete = None;
+        self.markdown_selection.clear();
         self.notes_panel.editor = Some(NoteEditor {
             id,
             title: title_field,
@@ -754,12 +753,14 @@ impl ShelluneView {
                     self.remember_tool_focus_pending = false;
                     self.restore_focus_pending = true;
                 }
+                self.markdown_selection.clear();
                 self.notes_panel.reset_transient();
             }
             LeaveEditor::CloseSidePanel => {
                 if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
                     self.session_side_panel = None;
                 }
+                self.markdown_selection.clear();
                 self.notes_panel.reset_transient();
             }
             LeaveEditor::RevealNote(note) => {

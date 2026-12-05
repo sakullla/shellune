@@ -9315,12 +9315,8 @@ impl TerminalPane {
                             );
                         }
                     } else {
-                        panel = panel.child(self.block_detail_actions_row(
-                            id,
-                            &labels,
-                            metrics,
-                            cx,
-                        ));
+                        panel =
+                            panel.child(self.block_detail_actions_row(id, &labels, metrics, cx));
                     }
                     if let Some(output) = self.block_details_output_view(&block, metrics, strings) {
                         panel.child(output)

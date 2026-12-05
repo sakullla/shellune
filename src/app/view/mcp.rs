@@ -639,13 +639,52 @@ impl ShelluneView {
         }
     }
 
-    /// Navigates directly to Settings -> Workspace -> Local MCP Server (R2, R7).
-    pub fn open_mcp_settings(&mut self, cx: &mut Context<Self>) {
-        self.tool = None;
-        self.settings_nav
-            .select_item(super::settings::Item::McpServer);
-        self.workspace
-            .select(crate::app::nav::Destination::Settings);
+    /// Navigates directly to Settings -> Workspace -> Local MCP Server while honoring
+    /// unsaved Runbook Note and AI Provider editor draft guards (R2, R7).
+    pub fn open_mcp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool == Some(super::shell::Tool::Notes)
+            && self
+                .notes_panel
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_dirty(cx))
+        {
+            self.notes_leave_editor(crate::app::notes::LeaveEditor::CloseTool, cx);
+            return;
+        }
+        if self.notes_hold_destination(crate::app::nav::Destination::Settings, cx) {
+            return;
+        }
+        let mcp_index = super::settings::Category::Workspace
+            .items()
+            .iter()
+            .position(|item| *item == super::settings::Item::McpServer)
+            .unwrap_or(2);
+        if self.workspace.destination() == crate::app::nav::Destination::Settings
+            && self.settings_nav.current() != super::settings::Item::McpServer
+        {
+            self.remember_ai_provider_editor_focus(window, cx);
+            self.settings_select_item(super::settings::Category::Workspace, mcp_index, cx);
+            if self.settings_nav.current() == super::settings::Item::McpServer {
+                self.tool = None;
+                self.markdown_selection.clear();
+            }
+            cx.notify();
+            return;
+        }
+        if self.tool.is_some() {
+            if self.tool == Some(super::shell::Tool::Notes) {
+                self.notes_panel.editor = None;
+                self.notes_panel.reset_transient();
+            }
+            self.tool = None;
+            self.remember_tool_focus_pending = false;
+            self.markdown_selection.clear();
+        }
+        self.select(crate::app::nav::Destination::Settings, window, cx);
+        if self.workspace.destination() == crate::app::nav::Destination::Settings {
+            self.settings_select_item(super::settings::Category::Workspace, mcp_index, cx);
+        }
         cx.notify();
     }
 

@@ -403,7 +403,14 @@ impl TextArea {
                 self.edit(cx, |model| line_go(model, end, shift));
             }
             "a" if command => self.edit(cx, LineModel::select_all),
-            "c" if command => self.copy(cx),
+            "c" if command => {
+                if self.has_selection() {
+                    self.copy(cx);
+                } else {
+                    // No selection in this area: allow bubble-phase Markdown partial-text copy.
+                    return;
+                }
+            }
             "x" if command => self.cut(cx),
             "v" if command => self.paste(cx),
             _ => return,

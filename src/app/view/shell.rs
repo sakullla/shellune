@@ -1560,7 +1560,9 @@ impl ShelluneView {
     ) -> (Div, Option<Div>) {
         let metrics = self.metrics();
         let lead = icon.map(|icon| components::modal_icon(icon, None, metrics));
-        self.modal_header_lead_with_trailing(lead, title, subtitle, None, trailing, close_id, cx, close)
+        self.modal_header_lead_with_trailing(
+            lead, title, subtitle, None, trailing, close_id, cx, close,
+        )
     }
 
     /// [`Self::modal_header`] with a badge under the title.
@@ -1600,7 +1602,9 @@ impl ShelluneView {
         cx: &mut Context<Self>,
         close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> (Div, Option<Div>) {
-        self.modal_header_lead_with_trailing(lead, title, subtitle, badge, None, close_id, cx, close)
+        self.modal_header_lead_with_trailing(
+            lead, title, subtitle, badge, None, close_id, cx, close,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
