@@ -757,9 +757,15 @@ impl ShelluneView {
             let Some(editor) = this.notes_panel.editor.as_mut() else {
                 return;
             };
-            if editor.title == field && editor.title_problem.is_some() {
+            if editor.title != field {
+                return;
+            }
+            if editor.title_problem.is_some() {
                 editor.title_problem = None;
                 field.update(cx, |field, cx| field.set_invalid(false, cx));
+                cx.notify();
+            } else if editor.mode != NoteEditorMode::Edit {
+                // Refresh live preview so duplicate leading `# H1` suppression updates immediately.
                 cx.notify();
             }
         })
@@ -778,10 +784,11 @@ impl ShelluneView {
             }
             if raw.contains([',', '，']) {
                 let mut parts: Vec<&str> = raw.split([',', '，']).collect();
-                let trailing = parts.pop().unwrap_or_default().to_owned();
+                let trailing = parts.pop().unwrap_or_default();
                 let locale = this.workspace.locale();
                 let mut had_error = false;
-                for piece in parts {
+                let mut remaining: Vec<&str> = Vec::new();
+                for (idx, piece) in parts.iter().enumerate() {
                     let trimmed = piece.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -789,15 +796,29 @@ impl ShelluneView {
                     if let Err(problem) = add_tag_chip(&mut editor.tag_chips, trimmed) {
                         editor.tags_problem = Some(copy::note_problem_text(&problem, locale));
                         had_error = true;
+                        remaining.push(trimmed);
+                        for rest in &parts[idx + 1..] {
+                            let r = rest.trim();
+                            if !r.is_empty() {
+                                remaining.push(r);
+                            }
+                        }
+                        let t = trailing.trim();
+                        if !t.is_empty() {
+                            remaining.push(t);
+                        }
                         break;
                     }
                 }
-                if !had_error {
+                let next_text = if had_error {
+                    remaining.join(", ")
+                } else {
                     editor.tags_problem = None;
-                }
-                last_tags = trailing.clone();
+                    trailing.to_owned()
+                };
+                last_tags = next_text.clone();
                 field.update(cx, |f, cx| {
-                    f.set_text(trailing, cx);
+                    f.set_text(next_text, cx);
                     f.set_invalid(had_error, cx);
                 });
                 cx.notify();
@@ -1410,8 +1431,11 @@ impl ShelluneView {
                         window.focus(&handle);
                         return false;
                     }
-                    let _ = view.update(app, |this, cx| {
-                        this.confirm_note_template_fill(cx);
+                    let view = view.clone();
+                    app.defer(move |app| {
+                        let _ = view.update(app, |this, cx| {
+                            this.confirm_note_template_fill(cx);
+                        });
                     });
                     false
                 });
@@ -4393,6 +4417,15 @@ impl ShelluneView {
                 .tags
                 .update(cx, |field, cx| field.set_text(text.to_owned(), cx));
         }
+    }
+
+    /// Reads the editor's current uncommitted tag input text, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_tags_input_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.notes_panel
+            .editor
+            .as_ref()
+            .map(|editor| editor.tags.read(cx).text().to_owned())
     }
 
     /// Focuses the editor's tag input field, for a test.

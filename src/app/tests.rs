@@ -71115,3 +71115,150 @@ fn t6_notes_interactive_checklist_persistence_rollback_and_parameterized_templat
     assert!(!rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
     assert!(rcx.update(|_window, app| rview.read(app).notes_side_panel_open_for_test()));
 }
+
+#[gpui::test]
+fn t6_notes_template_enter_submit_comma_invalid_tag_and_split_title_refresh(
+    cx: &mut TestAppContext,
+) {
+    // 1. Enter submission inside multi-var and single-var {{var}} template-fill dialogs
+    //    must advance focus on non-last fields and confirm via deferred update on the final
+    //    (or sole) field without panicking on re-entrant TextField borrows.
+    let (rview, rcx) = remote_view(cx);
+    let session = live_remote(rcx, &rview);
+    rcx.simulate_resize(design_window());
+    rcx.run_until_parked();
+
+    let (multi_id, single_id) = rcx.update(|_window, app| {
+        rview.update(app, |view, cx| {
+            let multi = view
+                .notes_create_for_test(
+                    "Multi Var",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "```sh\nsystemctl restart {{service}} && journalctl -u {{service}} -n {{lines}}\n```",
+                    cx,
+                )
+                .expect("multi note");
+            let single = view
+                .notes_create_for_test(
+                    "Single Var",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "```sh\necho {{target}}\n```",
+                    cx,
+                )
+                .expect("single note");
+            view.toggle_notes_side_panel(cx);
+            view.notes_select_for_test(multi, cx);
+            (multi, single)
+        })
+    });
+    rcx.run_until_parked();
+
+    // Multi-var: Enter on blank field 0 advances to field 1; Enter on blank field 1 validates
+    // and keeps the dialog open with inline error (no re-entrant panic).
+    let before_multi = snippet_sent(rcx, &rview, session);
+    click(rcx, "notes.code.insert.0");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    press_key(rcx, "enter"); // field 0 -> field 1
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    press_key(rcx, "enter"); // field 1 (last, blank) -> deferred validation, no panic
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    assert!(rcx.debug_bounds("notes.template_fill.problem").is_some());
+    assert_eq!(snippet_sent(rcx, &rview, session), before_multi);
+
+    // Shift+Tab back to field 0, type "caddy", Enter advances to field 1, type "100", Enter confirms!
+    press_key(rcx, "shift-tab");
+    type_here(rcx, "caddy");
+    press_key(rcx, "enter");
+    type_here(rcx, "100");
+    press_key(rcx, "enter");
+    assert!(
+        !rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()),
+        "Enter on final filled parameter field must confirm and close dialog"
+    );
+    let after_multi = snippet_sent(rcx, &rview, session);
+    assert_eq!(
+        String::from_utf8_lossy(&after_multi[before_multi.len()..]),
+        "systemctl restart caddy && journalctl -u caddy -n 100"
+    );
+
+    // Single-var: Enter on sole blank field validates without panicking; typing & Enter confirms.
+    rcx.update(|_window, app| {
+        rview.update(app, |view, cx| view.notes_select_for_test(single_id, cx));
+    });
+    rcx.run_until_parked();
+    let before_single = snippet_sent(rcx, &rview, session);
+    click(rcx, "notes.code.insert.0");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    press_key(rcx, "enter");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    assert!(rcx.debug_bounds("notes.template_fill.problem").is_some());
+    assert_eq!(snippet_sent(rcx, &rview, session), before_single);
+
+    type_here(rcx, "prod-api");
+    press_key(rcx, "enter");
+    assert!(!rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    let after_single = snippet_sent(rcx, &rview, session);
+    assert_eq!(
+        String::from_utf8_lossy(&after_single[before_single.len()..]),
+        "echo prod-api"
+    );
+    let _ = multi_id;
+
+    // 2. Comma-parsing an invalid tag commits valid earlier tags, shows inline error, and
+    //    preserves the failing tag text in the input box so the user can fix it.
+    let dir = TempDir::new("t6-notes-comma-and-split-title");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+
+    let too_long = "this_tag_exceeds_thirty_two_characters_limit";
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_tags_input_for_test(&format!("good,{too_long},"), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec!["good".to_owned()]),
+        "valid tag before comma should still commit"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tags_input_for_test(app)),
+        Some(too_long.to_owned()),
+        "failing tag text before comma must be retained for editing"
+    );
+    assert!(cx.debug_bounds("notes.editor.tags_problem").is_some());
+
+    // 3. In wide Split mode, editing the title to match a leading `# H1` immediately refreshes
+    //    the live Markdown preview to suppress the duplicate H1.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_title_for_test("Other Title", cx);
+            view.notes_set_editor_body_for_test("# Live Heading\n\nBody paragraph.", cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "notes.editor.mode.split");
+    let first_block_height_with_h1 = bounds_of(cx, "notes.preview.md.0").size.height;
+
+    // Now edit ONLY the title to match `# Live Heading` (no body edit or click):
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_title_for_test("Live Heading", cx);
+        });
+    });
+    cx.run_until_parked();
+    let first_block_height_without_h1 = bounds_of(cx, "notes.preview.md.0").size.height;
+    assert!(
+        first_block_height_without_h1 < first_block_height_with_h1,
+        "title edit in Split mode must immediately refresh preview and suppress duplicate H1 ({first_block_height_without_h1:?} < {first_block_height_with_h1:?})"
+    );
+}
