@@ -7752,6 +7752,109 @@ ai_strings! {
     /// Third example prompt of the empty conversation
     example_three: "Explain the output of systemctl status nginx",
         "解释 systemctl status nginx 的输出含义";
+    /// Start a new conversation thread in the current scope (R4)
+    new_chat: "New chat", "新建对话";
+    /// Tooltip for the conversation thread picker
+    thread_picker_hint: "Switch conversation thread", "切换对话线程";
+    /// Rename the active conversation thread
+    rename_thread: "Rename thread", "重命名对话";
+    /// Placeholder for the thread title input
+    rename_thread_placeholder: "Thread title (blank for auto)", "对话标题（留空则自动生成）";
+    /// Delete the active conversation thread
+    delete_thread: "Delete thread", "删除对话";
+    /// Inline confirmation question before deleting a thread
+    delete_thread_prompt: "Delete this conversation thread? Its local messages will be removed.",
+        "确认删除当前对话线程？该线程的本机消息将被移除。";
+    /// Confirm button for deleting a thread
+    delete_thread_confirm: "Delete thread", "确认删除对话";
+    /// Detail showing message count on a thread picker row
+    thread_message_count: "{count} messages", "{count} 条消息";
+    /// Save button for inline edits (such as renaming a thread)
+    save: "Save", "保存";
+    /// Toast shown after deleting a conversation thread
+    toast_thread_deleted: "Conversation thread deleted", "已删除对话线程";
+    /// Regenerate a completed assistant reply
+    regenerate: "Regenerate", "重新生成";
+    /// Edit a user message and resend from that turn
+    edit_and_resend: "Edit & resend", "编辑并重发";
+    /// Inline notice shown while editing an earlier user message
+    editing_turn_notice: "Editing message — resending replaces this turn and later replies.",
+        "正在编辑消息——重新发送将替换该轮及之后的回复。";
+    /// Inline confirmation question before clearing all local AI history in Settings
+    clear_all_history_prompt: "Clear all local AI conversation history across every thread? This cannot be undone.",
+        "确认清空本机全部 AI 对话历史？所有线程记录将被永久移除且无法撤销。";
+    /// Confirm button for clearing all local AI history
+    clear_all_history_confirm: "Clear all", "确认清空";
+    /// Jump to the session/thread that is currently streaming
+    jump_to_active_chat: "Jump to active chat", "跳转至生成中会话";
+    /// Stop the stream running in another session/thread
+    stop_stream: "Stop stream", "停止生成";
+    /// Slash command description: /explain
+    slash_explain_desc: "Explain an error or terminal output", "解释报错原因或终端输出";
+    /// Slash command prompt template: /explain
+    slash_explain_prompt: "Explain the error or output below, including the root cause and key details:\n",
+        "解释下面的报错或终端输出，说明根因及关键信息含义：\n";
+    /// Slash command description: /command
+    slash_command_desc: "Generate a safe shell command", "生成安全的 Shell 命令";
+    /// Slash command prompt template: /command
+    slash_command_prompt: "Write a safe shell command for the following task and briefly explain each flag:\n",
+        "编写一条安全的 Shell 命令来完成以下任务，并简要说明各参数作用：\n";
+    /// Slash command description: /troubleshoot
+    slash_troubleshoot_desc: "Step-by-step troubleshooting checklist", "给出分步排障思路与诊断命令";
+    /// Slash command prompt template: /troubleshoot
+    slash_troubleshoot_prompt: "Provide step-by-step troubleshooting checks and diagnostic commands for:\n",
+        "针对以下问题给出分步排障检查项和诊断命令：\n";
+    /// Slash command description: /runbook
+    slash_runbook_desc: "Turn steps into a Markdown Runbook", "整理为结构化 Markdown 运维 Runbook";
+    /// Slash command prompt template: /runbook
+    slash_runbook_prompt: "Organize the following into a concise Markdown Runbook with prerequisites, steps, and checks:\n",
+        "将以下内容整理为简洁的 Markdown 运维 Runbook（包含前置条件、执行步骤和验证清单）：\n";
+    /// Slash command description: /summarize
+    slash_summarize_desc: "Summarize logs or conversation", "总结日志或当前排障进展";
+    /// Slash command prompt template: /summarize
+    slash_summarize_prompt: "Summarize the key findings, errors, and next actions from:\n",
+        "总结以下内容中的关键发现、异常点和后续行动项：\n";
+    /// Toggle send-key mode in AI more menu (R4)
+    send_on_enter_toggle: "Enter to send (Shift+Enter for new line)", "按 Enter 发送（Shift+Enter 换行）";
+    /// Composer hint for slash commands
+    slash_hint: "/ commands", "/ 快捷指令";
+    /// Attach menu group header: terminal context
+    attach_group_terminal: "Terminal", "终端";
+    /// Attach menu group header: recent command blocks
+    attach_group_commands: "Recent commands", "最近命令";
+    /// Attach menu group header: Runbook notes
+    attach_group_notes: "Runbook notes", "运维笔记";
+    /// Disabled tooltip when terminal context is unavailable (e.g. standalone modal)
+    attach_requires_terminal: "Open an active terminal session to attach terminal context.",
+        "需要打开活跃终端会话后才能附带终端上下文。";
+    /// Placeholder when no Runbook notes exist in the attach menu
+    no_notes_to_attach: "No Runbook notes available yet.", "暂无可附带的运维笔记。";
+    /// Size metadata shown on the inline chip preview card
+    chip_preview_size: "{chars} chars · {lines} lines", "{chars} 字符 · {lines} 行";
+    /// Tooltip on an attached context chip
+    chip_preview_hint: "Click to preview attached content", "点击预览已附带内容";
+    /// Toast when the user tries to attach a duplicate context chip
+    chip_already_attached: "Context is already attached", "该上下文已附带，无需重复添加";
+    /// Provider editor preset row label (R5)
+    field_preset: "Preset", "厂商预设";
+    /// Provider preset: OpenAI
+    preset_openai: "OpenAI", "OpenAI 官方";
+    /// Provider preset: Anthropic
+    preset_anthropic: "Anthropic", "Anthropic 官方";
+    /// Provider preset: DeepSeek
+    preset_deepseek: "DeepSeek", "DeepSeek 深度求索";
+    /// Provider preset: Ollama
+    preset_ollama: "Ollama (local)", "Ollama（本地）";
+    /// Provider preset: Custom
+    preset_custom: "Custom", "自定义";
+    /// Test connection button in provider editor (R5)
+    test_connection: "Test connection", "测试连接";
+    /// Testing connection status label
+    testing_connection: "Testing…", "测试中…";
+    /// Cancel in-flight connection test button
+    cancel_test: "Cancel test", "取消测试";
+    /// Connection test succeeded banner
+    test_connection_ok: "Connection verified ({ms} ms)", "连接测试成功（{ms} 毫秒）";
 }
 
 /// The AI strings of one language.
@@ -8427,7 +8530,9 @@ mod ux_tests {
         for (en, zh) in english.iter().zip(chinese.iter()) {
             assert!(!en.trim().is_empty() && !zh.trim().is_empty());
             assert_ne!(en, zh, "{en} is not translated");
-            for name in ["{host}", "{max}", "{reason}"] {
+            for name in [
+                "{host}", "{max}", "{reason}", "{code}", "{count}", "{chars}", "{lines}", "{ms}",
+            ] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
         }

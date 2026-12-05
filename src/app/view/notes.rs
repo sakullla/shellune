@@ -409,7 +409,76 @@ impl ShelluneView {
         }
     }
 
+    /// Opens the Note Editor pre-filled with an AI reply (suggested title, `"ai"` tag,
+    /// current session scope or Global, and Markdown body) so the user can review and
+    /// adjust before saving (R5).
+    pub fn open_ai_reply_as_note_draft(
+        &mut self,
+        title: String,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.notes_enabled {
+            return;
+        }
+        let in_side_panel = self.tool != Some(Tool::Ai)
+            && self.shows_terminal(self.workspace.destination())
+            && self.active.is_some();
+        if self.notes_draft_dirty(cx) {
+            if in_side_panel {
+                self.notes_close_files_for_side_panel(cx);
+                self.ensure_notes_search_field(cx);
+                self.session_side_panel = Some(super::SessionSidePanel::Notes);
+            } else {
+                self.open_tool(Tool::Notes, cx);
+            }
+            self.notes_ask_before(
+                LeaveEditor::PrefillAiNote {
+                    title,
+                    body,
+                    in_side_panel,
+                },
+                cx,
+            );
+            return;
+        }
+        self.open_ai_reply_as_note_draft_now(title, body, in_side_panel, cx);
+    }
+
+    fn open_ai_reply_as_note_draft_now(
+        &mut self,
+        title: String,
+        body: String,
+        in_side_panel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.workspace.locale();
+        let scope = self.default_scope_for_active_session();
+        let clean_title: String = if title.trim().is_empty() {
+            copy::notes_for(locale).title.to_owned()
+        } else {
+            title
+                .trim()
+                .chars()
+                .take(shellune_core::MAX_NOTE_TITLE_CHARS)
+                .collect()
+        };
+        self.ensure_notes_search_field(cx);
+        self.start_note_editor(None, scope, &clean_title, "ai", &body, cx);
+        if in_side_panel {
+            self.notes_close_files_for_side_panel(cx);
+            if self.tool == Some(Tool::Ai) || self.tool == Some(Tool::Notes) {
+                self.tool = None;
+            }
+            self.session_side_panel = Some(super::SessionSidePanel::Notes);
+        } else {
+            self.open_tool(Tool::Notes, cx);
+        }
+        cx.notify();
+    }
+
     /// Creates a new note from an AI reply and opens it in the notes panel (R3).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_ai_reply_as_note(
         &mut self,
         title: String,
@@ -793,6 +862,13 @@ impl ShelluneView {
                 if let Some(window) = window {
                     self.select(destination, window, cx);
                 }
+            }
+            LeaveEditor::PrefillAiNote {
+                title,
+                body,
+                in_side_panel,
+            } => {
+                self.open_ai_reply_as_note_draft_now(title, body, in_side_panel, cx);
             }
         }
         cx.notify();
@@ -2449,7 +2525,7 @@ impl ShelluneView {
                     })),
             );
 
-        let leave_question = editor.confirm_leave.map(|to| {
+        let leave_question = editor.confirm_leave.as_ref().map(|to| {
             let prompt = match to {
                 LeaveEditor::ActivateSession(_) => strings.discard_prompt_session,
                 LeaveEditor::OpenAi => strings.discard_prompt_ai,
@@ -2717,7 +2793,7 @@ impl ShelluneView {
         self.notes_panel
             .editor
             .as_ref()
-            .and_then(|editor| editor.confirm_leave)
+            .and_then(|editor| editor.confirm_leave.clone())
     }
 
     /// The editor's body text, for a test.
@@ -2805,6 +2881,20 @@ impl ShelluneView {
             .filter_map(|row| scroll.bounds_for_item(row))
             .collect();
         Some((scroll.bounds(), rows, scroll.offset()))
+    }
+
+    /// The open note editor's current `(title, tags, body)`, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_values_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(String, String, String)> {
+        let editor = self.notes_panel.editor.as_ref()?;
+        Some((
+            editor.title.read(cx).text().to_owned(),
+            editor.tags.read(cx).text().to_owned(),
+            editor.body.read(cx).text().to_owned(),
+        ))
     }
 }
 

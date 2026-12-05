@@ -69427,3 +69427,680 @@ fn t4_escape_closes_floating_session_menu_before_ai_notes_side_panel_and_toggle_
     assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
 }
+
+#[gpui::test]
+fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t5-ai-multi-thread");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let note_id = view
+                .notes_create_for_test(
+                    "Nginx Runbook",
+                    vec!["nginx".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Check `nginx -t`.",
+                    cx,
+                )
+                .expect("note");
+            view.attach_note_to_ai(note_id, cx);
+            note_id
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.thread_bar").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // Send turn in first thread with an attached note chip -> records timestamp + context pill.
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Thread one answer."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("First thread ask", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    let thread1 = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let msgs1 = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&thread1));
+    assert_eq!(msgs1.len(), 2);
+    assert!(msgs1[0].created_unix > 0);
+    assert_eq!(
+        msgs1[0].context_labels,
+        vec!["Note: Nginx Runbook".to_owned()]
+    );
+    assert!(cx.debug_bounds("ai.msg.0.time").is_some());
+    assert!(cx.debug_bounds("ai.msg.0.ctx.0").is_some());
+
+    // Create a second thread via + New chat and send an independent prompt.
+    click(cx, "ai.thread.new");
+    let thread2 = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    assert_ne!(thread1, thread2, "New chat allocates a distinct thread id");
+    assert!(cx.debug_bounds("ai.empty_chat").is_some());
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Thread two answer."],
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("Second thread ask", cx)
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    // Rename thread 2 inline and verify persistence.
+    click(cx, "ai.thread.rename");
+    assert!(cx.debug_bounds("ai.thread.rename_bar").is_some());
+    press_key(cx, "secondary-a");
+    type_here(cx, "Database Investigation");
+    click(cx, "ai.thread.rename.save");
+    let threads = cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test());
+    assert_eq!(threads.len(), 2);
+    assert!(
+        threads
+            .iter()
+            .any(|(id, title)| id == &thread2 && title.as_deref() == Some("Database Investigation")),
+        "renamed title persisted: {threads:?}"
+    );
+
+    // Switch back to thread 1 via thread switcher dropdown.
+    click(cx, "ai.thread.trigger");
+    click(cx, "ai.thread.pick.1");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        thread1
+    );
+
+    // Switch back to thread 2, verify Delete asks confirmation first, then deletes only thread 2.
+    click(cx, "ai.thread.trigger");
+    click(cx, "ai.thread.pick.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        thread2
+    );
+    click(cx, "ai.thread.delete");
+    assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_some());
+    click(cx, "ai.thread.delete.cancel");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test().len()),
+        2
+    );
+    click(cx, "ai.thread.delete");
+    click(cx, "ai.thread.delete.confirm");
+    let remaining =
+        cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test());
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, thread1);
+    let _ = note_id;
+}
+
+#[gpui::test]
+fn t5_ai_regenerate_edit_resend_and_retry_without_duplicating(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-retry-regen-edit");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("check memory pressure", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Failing turn followed by Retry must NOT duplicate the user turn in history.
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"temporary upstream failure"}}"#.to_owned(),
+    });
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Run `free -h`."],
+    ));
+    click(cx, "ai.retry");
+    wait_for_ai_stream(cx, &view);
+
+    let conv_id = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Retry must reuse the failed user turn instead of duplicating it: {msgs:?}"
+    );
+    assert_eq!(msgs[0].role, shellune_storage::AiMessageRole::User);
+    assert_eq!(msgs[0].content, "check memory pressure");
+    assert_eq!(msgs[1].content, "Run `free -h`.");
+
+    // 2. Regenerate replaces the completed assistant reply without duplicating the user turn.
+    assert!(cx.debug_bounds("ai.msg.1.regenerate").is_some());
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Inspect `/proc/meminfo` and `vmstat 1`."],
+    ));
+    click(cx, "ai.msg.1.regenerate");
+    wait_for_ai_stream(cx, &view);
+
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Regenerate keeps single user turn + new reply"
+    );
+    assert_eq!(msgs[0].content, "check memory pressure");
+    assert_eq!(msgs[1].content, "Inspect `/proc/meminfo` and `vmstat 1`.");
+
+    // 3. Edit & Resend loads the user turn into composer, Escape cancels, and resend truncates.
+    assert!(cx.debug_bounds("ai.msg.0.edit").is_some());
+    click(cx, "ai.msg.0.edit");
+    assert!(cx.debug_bounds("ai.editing_banner").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("check memory pressure".to_owned())
+    );
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(String::new())
+    );
+    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+
+    click(cx, "ai.msg.0.edit");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("check swap usage instead", cx);
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Run `swapon --show`."],
+    ));
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+
+    let msgs = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        msgs.len(),
+        2,
+        "Edit & Resend replaces turn 0 and subsequent replies"
+    );
+    assert_eq!(msgs[0].content, "check swap usage instead");
+    assert_eq!(msgs[1].content, "Run `swapon --show`.");
+}
+
+#[gpui::test]
+fn t5_ai_settings_clear_all_confirm_and_streaming_elsewhere_jump_stop(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-clear-and-elsewhere");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, asking), (second, _other)) = two_ai_conversations(cx, &dir, &server);
+
+    // Seed history and test Settings -> Clear all history requires inline confirmation.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "remember me",
+                cx,
+            );
+            view.open_ai_provider_settings(cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.clear_history");
+    assert!(
+        cx.debug_bounds("settings.ai.clear_history.confirm_bar")
+            .is_some()
+    );
+    assert!(cx.update(|_window, app| view.read(app).ai_pending_clear_all_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global").len()),
+        1,
+        "clicking Clear all history must NOT delete before confirmation"
+    );
+    click(cx, "settings.ai.clear_history.cancel");
+    assert!(!cx.update(|_window, app| view.read(app).ai_pending_clear_all_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global").len()),
+        1
+    );
+    click(cx, "settings.ai.clear_history");
+    click(cx, "settings.ai.clear_history.confirm");
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .ai_history_messages_for_test("global")
+            .is_empty()
+    }));
+    // Let the "History cleared" toast expire so it does not sit over the bottom-right Send button.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+
+    // Cross-session streaming banner offers Jump to active chat and Stop stream.
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("stream slowly on host 1", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(&server, "Still investigating host 1. ", 15);
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+
+    show_remote_terminal(cx, &view, second);
+    assert!(cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(cx.debug_bounds("ai.streaming_elsewhere").is_some());
+    assert!(cx.debug_bounds("ai.streaming_elsewhere.jump").is_some());
+    assert!(cx.debug_bounds("ai.streaming_elsewhere.stop").is_some());
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    assert_fits_inside(
+        bounds_of(cx, "ai.streaming_elsewhere.jump"),
+        viewport,
+        "ai.streaming_elsewhere.jump",
+    );
+    assert_fits_inside(
+        bounds_of(cx, "ai.streaming_elsewhere.stop"),
+        viewport,
+        "ai.streaming_elsewhere.stop",
+    );
+
+    // Jump returns directly to the streaming session.
+    click(cx, "ai.streaming_elsewhere.jump");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        asking
+    );
+    assert!(cx.update(|_window, app| view.read(app).ai_streaming_shown_for_test()));
+
+    // Switch back and click Stop stream from the elsewhere banner.
+    show_remote_terminal(cx, &view, second);
+    click(cx, "ai.streaming_elsewhere.stop");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+}
+
+#[gpui::test]
+fn t5_ai_slash_commands_and_send_on_enter_preference(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-slash-send-mode");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.focus_ai_prompt_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Typing `/` opens all 5 slash commands.
+    type_here(cx, "/");
+    assert!(cx.debug_bounds("ai.slash_menu").is_some());
+    for sel in [
+        "ai.slash.explain",
+        "ai.slash.command",
+        "ai.slash.troubleshoot",
+        "ai.slash.runbook",
+        "ai.slash.summarize",
+    ] {
+        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
+    }
+
+    // Escape dismisses slash menu without closing the AI modal.
+    press_key(cx, "escape");
+    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+
+    // Typing `/trouble` narrows and Enter applies the troubleshoot template.
+    type_here(cx, "trouble");
+    assert!(cx.debug_bounds("ai.slash.troubleshoot").is_some());
+    press_key(cx, "enter");
+    let filled = cx
+        .update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+        .unwrap_or_default();
+    assert!(
+        filled.contains("troubleshooting"),
+        "expected troubleshoot prompt template, got: {filled:?}"
+    );
+
+    // Toggle send-on-Enter preference from AI More menu and verify persistence.
+    assert!(!cx.update(|_window, app| view.read(app).ai_send_on_enter_for_test()));
+    click(cx, "ai.more");
+    click(cx, "ai.more.send_on_enter");
+    assert!(cx.update(|_window, app| view.read(app).ai_send_on_enter_for_test()));
+    let saved_prefs = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    assert_eq!(saved_prefs.ai_send_on_enter, Some(true));
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&saved_prefs).expect("save preferences");
+    let on_disk = pref_store.load();
+    assert_eq!(on_disk.ai_send_on_enter, Some(true));
+
+    // In send-on-Enter mode, Shift+Enter inserts a newline and plain Enter sends.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("line one", cx);
+            view.focus_ai_prompt_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    press_key(cx, "shift-enter");
+    type_here(cx, "line two");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("line one\nline two".to_owned())
+    );
+    assert!(server.recorded_requests().is_empty());
+
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Sent on Enter."],
+    ));
+    press_key(cx, "enter");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(server.recorded_requests().len(), 1);
+}
+
+#[gpui::test]
+fn t5_ai_grouped_attach_dedup_chip_preview_and_note_review_flow(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-attach-notes-preview");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Redis Failover Runbook",
+                vec!["redis".to_owned(), "prod".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check `redis-cli info replication` before failover.",
+                cx,
+            )
+            .expect("note 1");
+            view.notes_create_for_test(
+                "Nginx 502 Checklist",
+                vec!["nginx".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check upstream socket.",
+                cx,
+            )
+            .expect("note 2");
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::Assistant,
+                "# Disk Cleanup\n\nRun `journalctl --vacuum-time=7d`.",
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Standalone modal mode (no active terminal): + Attach is grouped, searchable,
+    // disables terminal items, and attaches searched Runbook notes.
+    click(cx, "ai.attach.trigger");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("attach picker open");
+    assert!(
+        searchable,
+        "+ Attach picker should always support searching notes"
+    );
+    assert!(rows.iter().any(|r| r == "ai.attach.selection"));
+    assert!(rows.iter().any(|r| r == "ai.attach.host"));
+    assert!(rows.iter().any(|r| r.starts_with("ai.attach.note.")));
+
+    // Clicking disabled terminal item in standalone modal mode does NOT attach anything.
+    click(cx, "ai.attach.selection");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+
+    // Reopen + Attach so search input holds focus, search for Redis note, and attach it.
+    press_key(cx, "escape");
+    click(cx, "ai.attach.trigger");
+    type_here(cx, "redis");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // Attaching the exact same note again deduplicates (count stays 1).
+    click(cx, "ai.attach.trigger");
+    type_here(cx, "redis");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1,
+        "duplicate note attachment must be deduplicated"
+    );
+
+    // Clicking the chip opens the inline content/size preview card; Escape closes it.
+    click(cx, "ai.chip.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_preview_chip_for_test()),
+        Some(0)
+    );
+    assert!(cx.debug_bounds("ai.chip.preview_card").is_some());
+    assert!(cx.debug_bounds("ai.chip.preview.size").is_some());
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_preview_chip_for_test()),
+        None
+    );
+    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+
+    // Save as note opens the pre-filled Note Editor for review before saving.
+    let notes_before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
+    click(cx, "ai.msg.0.save_note");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+    let (title, tags, body) = cx
+        .update(|_window, app| view.read(app).notes_editor_values_for_test(app))
+        .expect("Note Editor should be pre-filled for review");
+    assert_eq!(title, "Disk Cleanup");
+    assert_eq!(tags, "ai");
+    assert!(body.contains("journalctl --vacuum-time=7d"));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
+        notes_before,
+        "Save as note waits for user confirmation in the Note Editor"
+    );
+}
+
+#[gpui::test]
+fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-provider-presets-test");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.ai-providers");
+    click(cx, "settings.ai.add");
+    assert!(cx.debug_bounds("settings.ai.presets").is_some());
+    assert!(cx.debug_bounds("settings.ai.editor.test").is_some());
+
+    // Opening the editor auto-focuses Name, and Tab / Shift+Tab cycle the full 4-field ring.
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("name")
+    );
+    press_key(cx, "tab");
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("base_url")
+    );
+    press_key(cx, "tab");
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("model")
+    );
+    press_key(cx, "tab");
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("api_key")
+    );
+    press_key(cx, "tab");
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("name")
+    );
+    press_key(cx, "shift-tab");
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("api_key")
+    );
+
+    // Presets populate protocol, Base URL, and default name.
+    click(cx, "settings.ai.preset.anthropic");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_protocol_for_test()),
+        Some(shellune_core::AiProtocol::Anthropic)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_values_for_test(app))
+            .map(|(n, u, _)| (n, u)),
+        Some((
+            "Anthropic".to_owned(),
+            "https://api.anthropic.com/v1".to_owned()
+        ))
+    );
+
+    click(cx, "settings.ai.preset.ollama");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_values_for_test(app))
+            .map(|(n, u, _)| (n, u)),
+        Some(("Ollama".to_owned(), "http://127.0.0.1:11434/v1".to_owned()))
+    );
+
+    // Protocol-linked default URL updates when URL is still a protocol default,
+    // and leaves user-customized URLs untouched.
+    click(cx, "settings.ai.preset.openai");
+    click(cx, "settings.ai.protocol.anthropic");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_values_for_test(app))
+            .map(|(_, u, _)| u),
+        Some("https://api.anthropic.com/v1".to_owned())
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Custom Gateway",
+                shellune_core::AiProtocol::Anthropic,
+                "https://gateway.example.invalid/v1",
+                "claude-sonnet-4-20250514",
+                "",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.protocol.openai");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_provider_editor_values_for_test(app))
+            .map(|(_, u, _)| u),
+        Some("https://gateway.example.invalid/v1".to_owned()),
+        "custom Base URL must not be overwritten when switching protocol"
+    );
+
+    // Test connection succeeds against loopback MockAiServer.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_provider_form_for_test(
+                "Loopback Mock",
+                shellune_core::AiProtocol::OpenAiCompatible,
+                &server.base_url("/v1"),
+                "mock-model",
+                "sk-super-secret-t5-probe",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "mock-model",
+        &["ok"],
+    ));
+    click(cx, "settings.ai.editor.test");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if let Some(state) =
+            cx.update(|_window, app| view.read(app).ai_provider_test_state_for_test())
+            && state != "running"
+        {
+            assert!(state.starts_with("ok:"), "expected ok result, got {state}");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(cx.debug_bounds("settings.ai.editor.test.ok").is_some());
+
+    // Failed auth probe must redact the API key from UI error state.
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 401,
+        headers: Vec::new(),
+        body: r#"{"error":{"message":"invalid key sk-super-secret-t5-probe"}}"#.to_owned(),
+    });
+    click(cx, "settings.ai.editor.test");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut final_state = None;
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if let Some(state) =
+            cx.update(|_window, app| view.read(app).ai_provider_test_state_for_test())
+            && state != "running"
+        {
+            final_state = Some(state);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let err_state = final_state.expect("test connection finished with error");
+    assert!(err_state.starts_with("err:"), "{err_state}");
+    assert!(
+        !err_state.contains("sk-super-secret-t5-probe"),
+        "API key leaked into test connection error: {err_state}"
+    );
+    assert!(cx.debug_bounds("settings.ai.editor.test.err").is_some());
+}

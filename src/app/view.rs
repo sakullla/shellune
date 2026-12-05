@@ -882,6 +882,8 @@ pub struct ShelluneView {
     notes: NoteLibrary,
     /// UI state for the Runbook notes modal and session side panel.
     notes_panel: NotesPanelState,
+    /// Device-local preference: send AI prompt on Enter (Shift+Enter inserts newline) (R4).
+    ai_send_on_enter: bool,
     /// Saved non-secret AI model provider configurations (`ai_providers.json`, R5).
     ai_providers: AiProviderLibrary,
     /// Device-local AI conversation history (`ai_history.json`, R5, R11).
@@ -898,6 +900,8 @@ pub struct ShelluneView {
     ai_provider_save_generation: Option<(u64, Option<shellune_core::AiProviderId>)>,
     /// Monotonic identity for each provider editor opening.
     next_ai_provider_generation: u64,
+    /// Monotonic identity for AI provider connection test probes.
+    next_ai_provider_test_id: u64,
     /// AI provider awaiting delete confirmation in Settings.
     ai_provider_delete: Option<shellune_core::AiProviderId>,
     /// Currently open session right-side context panel (Notes or AI).
@@ -912,6 +916,9 @@ pub struct ShelluneView {
     /// The first field of a dialog that just opened, which takes the keyboard on the next
     /// draw (the backup and sync dialogs are opened without a window at hand).
     field_focus_pending: Option<FocusHandle>,
+    /// Inline AI input (thread rename or Settings provider editor) waiting for focus
+    /// on the next draw without touching the outer modal return-focus stack.
+    ai_inline_focus_pending: Option<FocusHandle>,
     /// WebDAV sync: its settings, the job running in the background, the conflict
     /// question and the marker (R7, R8, R10).
     sync: sync::SyncCenter,
@@ -3362,6 +3369,7 @@ impl ShelluneView {
             snippet_panel: SnippetsPanel::new(),
             notes_enabled: true,
             ai_enabled: true,
+            ai_send_on_enter: false,
             notes: NoteLibrary::load(note_store),
             notes_panel: NotesPanelState::new(),
             ai_providers: AiProviderLibrary::load(ai_provider_store),
@@ -3372,11 +3380,13 @@ impl ShelluneView {
             ai_provider_last_focus: None,
             ai_provider_save_generation: None,
             next_ai_provider_generation: 1,
+            next_ai_provider_test_id: 1,
             ai_provider_delete: None,
             session_side_panel: None,
             mcp: mcp_controller,
             snippet_focus_pending: None,
             field_focus_pending: None,
+            ai_inline_focus_pending: None,
             sync: sync_center,
             // A capture draws offline, so it never has an updater to call.
             update: update::UpdateCenter::new(if online {
@@ -3706,9 +3716,10 @@ impl ShelluneView {
                 .long_command_secs
                 .unwrap_or(crate::app::workspace::DEFAULT_LONG_COMMAND_SECS),
         );
-        // R1 independent module toggles & device-local side panel width (absent = default).
+        // R1 independent module toggles & device-local UI preferences (absent = default).
         self.notes_enabled = saved.notes_enabled();
         self.ai_enabled = saved.ai_enabled();
+        self.ai_send_on_enter = saved.ai_send_on_enter.unwrap_or(false);
         self.side_panel_width = saved
             .side_panel_width
             .filter(|width| width.is_finite() && *width >= SIDE_PANEL_MIN_WIDTH);
@@ -3821,10 +3832,7 @@ impl ShelluneView {
             notes_enabled: Some(self.notes_enabled),
             ai_enabled: Some(self.ai_enabled),
             side_panel_width: self.side_panel_width,
-            ai_send_on_enter: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.ai_send_on_enter),
+            ai_send_on_enter: Some(self.ai_send_on_enter),
             notes_sort: self
                 .saved_preferences
                 .as_ref()
@@ -5999,6 +6007,11 @@ impl ShelluneView {
         if let Some(prompt) = self.ai_panel.prompt.as_ref() {
             prompt.update(cx, |area, cx| {
                 area.set_placeholder(ai_strings.prompt_placeholder, cx);
+            });
+        }
+        if let Some((_, rename_field)) = self.ai_panel.renaming_thread.as_ref() {
+            rename_field.update(cx, |field, cx| {
+                field.set_placeholder(ai_strings.rename_thread_placeholder, cx);
             });
         }
         self.relabel_mcp_fields(cx);
@@ -17087,10 +17100,9 @@ impl ShelluneView {
         {
             return true;
         }
-        // Modal inline confirmation bars and note editor answer Escape before closing the tool (R2).
-        if self.tool == Some(shell::Tool::Ai) && self.ai_panel.pending_clear {
-            self.ai_panel.pending_clear = false;
-            cx.notify();
+        // Modal inline confirmation bars, slash menu, chip preview, edit/rename bars,
+        // and note editor answer Escape before closing the tool (R2, R4).
+        if self.tool == Some(shell::Tool::Ai) && self.ai_handle_escape_layer(window, cx) {
             return true;
         }
         if self.tool == Some(shell::Tool::Notes) && self.notes_panel.pending_delete.is_some() {
@@ -17110,7 +17122,7 @@ impl ShelluneView {
                 self.notes_panel.pending_delete = None;
             }
             if self.tool == Some(shell::Tool::Ai) {
-                self.ai_panel.pending_clear = false;
+                self.ai_reset_transient_ui();
                 self.drop_ai_pickers();
             }
             self.tool = None;
@@ -17150,9 +17162,10 @@ impl ShelluneView {
         // when keyboard focus is not in the terminal (or on narrow full-width fallback) (R2).
         let side_escape_eligible = self.tool.is_none()
             && (!self.side_panel_dock_capable() || !self.active_pane_owns_focus(window, cx));
-        if side_escape_eligible && self.ai_side_panel_drawn() && self.ai_panel.pending_clear {
-            self.ai_panel.pending_clear = false;
-            cx.notify();
+        if side_escape_eligible
+            && self.ai_side_panel_drawn()
+            && self.ai_handle_escape_layer(window, cx)
+        {
             return true;
         }
         if side_escape_eligible
@@ -17183,7 +17196,7 @@ impl ShelluneView {
                 SessionSidePanel::Ai if self.ai_side_panel_drawn() => {
                     self.session_side_panel = None;
                     self.drop_ai_pickers();
-                    self.ai_panel.pending_clear = false;
+                    self.ai_reset_transient_ui();
                     self.markdown_selection.clear();
                     self.pane_focus_pending = self.active;
                     cx.notify();
@@ -17243,6 +17256,9 @@ impl ShelluneView {
             return true;
         }
         if self.is_security_keys_surface_visible() && self.security_close_detail(cx) {
+            return true;
+        }
+        if self.ai_settings_handle_escape(window, cx) {
             return true;
         }
         false
@@ -26264,6 +26280,12 @@ impl Render for ShelluneView {
         // A command editor that was just opened takes the keyboard in its first field, so
         // the dialog can be written without touching the pointer.
         if let Some(handle) = self.snippet_focus_pending.take()
+            && !handle.is_focused(window)
+        {
+            window.focus(&handle);
+        }
+        if let Some(handle) = self.ai_inline_focus_pending.take()
+            && self.palette.is_none()
             && !handle.is_focused(window)
         {
             window.focus(&handle);

@@ -292,7 +292,7 @@ pub struct EditorSnapshot {
 /// Where the note editor is being left for. While its draft holds unsaved changes the
 /// way out waits behind an inline question; only the first way out asked for waits,
 /// so a second click never replaces what "Discard" would do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaveEditor {
     /// Back to the notes list and the note's detail.
     ToList,
@@ -314,6 +314,12 @@ pub enum LeaveEditor {
     /// Go to another page or tool of the main navigation, which would hide the
     /// editor.
     Destination(Destination),
+    /// Pre-fill the Note Editor with an AI reply for review before saving (R5).
+    PrefillAiNote {
+        title: String,
+        body: String,
+        in_side_panel: bool,
+    },
 }
 
 /// Which notes list an entry point opens once an edited draft is out of the way.

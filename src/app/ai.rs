@@ -4,6 +4,7 @@
 //!
 //! Deliberately contains zero external MCP Client state or configuration (R9).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +12,7 @@ use gpui::{Entity, FocusHandle, Pixels, ScrollHandle, px};
 
 use shellune_ai::{ContextChip, ExplicitContext};
 use shellune_core::{
-    AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem,
+    AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem, SessionId,
 };
 use shellune_storage::{
     AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiProviderStore,
@@ -225,10 +226,64 @@ impl AiHistoryLibrary {
         }
     }
 
-    /// Looks up one conversation by key (`"global"`, `"host:<uuid>"`, etc.).
+    /// Looks up one conversation by key (`"global"`, `"host:<uuid>"`, `"thread:<uuid>"`, etc.).
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&AiConversation> {
         self.book.get(id)
+    }
+
+    /// Lists all conversation threads belonging to `scope`, newest-updated first (R4).
+    #[must_use]
+    pub fn threads_for_scope(&self, scope: &str) -> Vec<&AiConversation> {
+        self.book.threads_for_scope(scope)
+    }
+
+    /// Creates a new empty conversation thread in `scope` and persists locally (R4).
+    pub fn create_thread(&mut self, scope: impl Into<String>, now_unix: u64) -> String {
+        let mut next = self.book.clone();
+        let id = next.create_thread(scope, now_unix);
+        self.commit(next);
+        id
+    }
+
+    /// Renames a conversation thread and persists locally (R4).
+    pub fn rename_thread(&mut self, id: &str, title: impl Into<String>) -> bool {
+        let mut next = self.book.clone();
+        if !next.rename_thread(id, title) {
+            return false;
+        }
+        self.commit(next);
+        true
+    }
+
+    /// Deletes one conversation thread by id and persists locally (R4).
+    pub fn delete_thread(&mut self, id: &str) -> bool {
+        let mut next = self.book.clone();
+        if !next.delete_thread(id) {
+            return false;
+        }
+        self.commit(next);
+        true
+    }
+
+    /// Truncates messages in `conversation_id` from `index` onward (Edit & Resend / Regenerate, R4).
+    pub fn truncate_from(&mut self, conversation_id: &str, index: usize) -> bool {
+        let mut next = self.book.clone();
+        if !next.truncate_from(conversation_id, index) {
+            return false;
+        }
+        self.commit(next);
+        true
+    }
+
+    /// Pops a trailing cancelled assistant stub from `conversation_id`, if present (R4).
+    pub fn pop_trailing_cancelled_assistant(&mut self, conversation_id: &str) -> bool {
+        let mut next = self.book.clone();
+        if !next.pop_trailing_cancelled_assistant(conversation_id) {
+            return false;
+        }
+        self.commit(next);
+        true
     }
 
     /// Whether no local history is stored.
@@ -250,6 +305,7 @@ impl AiHistoryLibrary {
     }
 
     /// Appends a message to a conversation and persists locally.
+    #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
     pub fn push_message(
         &mut self,
         conversation_id: impl Into<String>,
@@ -258,6 +314,33 @@ impl AiHistoryLibrary {
     ) {
         let mut next = self.book.clone();
         next.push_message(conversation_id, provider_id, message);
+        self.commit(next);
+    }
+
+    /// Appends a message to a conversation in `scope` and persists locally (R4).
+    pub fn push_message_in_scope(
+        &mut self,
+        conversation_id: impl Into<String>,
+        scope: Option<String>,
+        provider_id: Option<AiProviderId>,
+        message: AiHistoryMessage,
+    ) {
+        let mut next = self.book.clone();
+        next.push_message_in_scope(conversation_id, scope, provider_id, message);
+        self.commit(next);
+    }
+
+    /// Ensures the final turn in `conversation_id` is `message` without duplicating
+    /// on Retry or Regenerate, and persists locally (R4).
+    pub fn ensure_last_user_turn(
+        &mut self,
+        conversation_id: impl Into<String>,
+        scope: Option<String>,
+        provider_id: Option<AiProviderId>,
+        message: AiHistoryMessage,
+    ) {
+        let mut next = self.book.clone();
+        next.ensure_last_user_turn(conversation_id, scope, provider_id, message);
         self.commit(next);
     }
 
@@ -293,6 +376,165 @@ impl AiHistoryLibrary {
     }
 }
 
+/// Default base URL for OpenAI Chat Completions and Responses APIs.
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Default base URL for Anthropic Messages API.
+pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
+
+/// Default base URL for DeepSeek OpenAI-compatible API.
+pub const DEEPSEEK_DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
+
+/// Default loopback base URL for local Ollama OpenAI-compatible API.
+pub const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+
+/// Protocol-linked default base URL used when switching protocol on an uncustomized URL (R5).
+#[must_use]
+pub const fn default_base_url_for_protocol(protocol: AiProtocol) -> &'static str {
+    match protocol {
+        AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => OPENAI_DEFAULT_BASE_URL,
+        AiProtocol::Anthropic => ANTHROPIC_DEFAULT_BASE_URL,
+    }
+}
+
+/// Whether `url` is empty or still equals a protocol's built-in default URL.
+#[must_use]
+pub fn is_protocol_default_base_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty()
+        || trimmed == OPENAI_DEFAULT_BASE_URL
+        || trimmed == ANTHROPIC_DEFAULT_BASE_URL
+}
+
+/// Quick-fill vendor presets offered in the AI provider editor (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiProviderPreset {
+    OpenAi,
+    Anthropic,
+    DeepSeek,
+    Ollama,
+    Custom,
+}
+
+impl AiProviderPreset {
+    /// All presets in display order.
+    pub const ALL: [Self; 5] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::DeepSeek,
+        Self::Ollama,
+        Self::Custom,
+    ];
+
+    /// Protocol associated with this preset.
+    #[must_use]
+    pub const fn protocol(self) -> AiProtocol {
+        match self {
+            Self::Anthropic => AiProtocol::Anthropic,
+            Self::OpenAi | Self::DeepSeek | Self::Ollama | Self::Custom => {
+                AiProtocol::OpenAiCompatible
+            }
+        }
+    }
+
+    /// Default Base URL for this preset (`None` for Custom).
+    #[must_use]
+    pub const fn base_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some(OPENAI_DEFAULT_BASE_URL),
+            Self::Anthropic => Some(ANTHROPIC_DEFAULT_BASE_URL),
+            Self::DeepSeek => Some(DEEPSEEK_DEFAULT_BASE_URL),
+            Self::Ollama => Some(OLLAMA_DEFAULT_BASE_URL),
+            Self::Custom => None,
+        }
+    }
+
+    /// Suggested default display name for this preset (`None` for Custom).
+    #[must_use]
+    pub const fn default_name(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("OpenAI"),
+            Self::Anthropic => Some("Anthropic"),
+            Self::DeepSeek => Some("DeepSeek"),
+            Self::Ollama => Some("Ollama"),
+            Self::Custom => None,
+        }
+    }
+
+    /// Example model placeholder hint for this preset (`None` uses the localized generic hint).
+    #[must_use]
+    pub const fn model_placeholder(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("gpt-4.1"),
+            Self::Anthropic => Some("claude-sonnet-4-20250514"),
+            Self::DeepSeek => Some("deepseek-chat"),
+            Self::Ollama => Some("qwen2.5-coder:7b"),
+            Self::Custom => None,
+        }
+    }
+
+    /// Whether `name` matches one of the built-in preset default names.
+    #[must_use]
+    pub fn is_default_name(name: &str) -> bool {
+        let trimmed = name.trim();
+        trimmed.is_empty()
+            || Self::ALL
+                .into_iter()
+                .filter_map(Self::default_name)
+                .any(|preset_name| preset_name.eq_ignore_ascii_case(trimmed))
+    }
+
+    /// Debug selector suffix for this preset chip.
+    #[must_use]
+    pub const fn selector(self) -> &'static str {
+        match self {
+            Self::OpenAi => "settings.ai.preset.openai",
+            Self::Anthropic => "settings.ai.preset.anthropic",
+            Self::DeepSeek => "settings.ai.preset.deepseek",
+            Self::Ollama => "settings.ai.preset.ollama",
+            Self::Custom => "settings.ai.preset.custom",
+        }
+    }
+
+    /// Infers the matching preset from an existing provider's protocol and base URL.
+    #[must_use]
+    pub fn infer(protocol: AiProtocol, base_url: &str) -> Self {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if trimmed == ANTHROPIC_DEFAULT_BASE_URL && protocol == AiProtocol::Anthropic {
+            Self::Anthropic
+        } else if trimmed == DEEPSEEK_DEFAULT_BASE_URL && protocol == AiProtocol::OpenAiCompatible {
+            Self::DeepSeek
+        } else if trimmed == OLLAMA_DEFAULT_BASE_URL && protocol == AiProtocol::OpenAiCompatible {
+            Self::Ollama
+        } else if trimmed == OPENAI_DEFAULT_BASE_URL
+            && matches!(
+                protocol,
+                AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses
+            )
+        {
+            Self::OpenAi
+        } else {
+            Self::Custom
+        }
+    }
+}
+
+/// Transient connection-probe state inside the AI provider editor (R5).
+#[derive(Clone, Debug)]
+pub enum AiConnectionTestState {
+    /// A probe request is currently running in a background thread.
+    Running {
+        request_id: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Probe succeeded in `elapsed_ms` milliseconds.
+    Succeeded { elapsed_ms: u64 },
+    /// Probe failed with a secret-redacted diagnostic message.
+    Failed { message: String },
+    /// Testing this existing provider's stored API key requires unlocking the Vault first.
+    VaultLocked,
+}
+
 /// Editor form state for adding or editing an AI provider in Settings (R5).
 /// Non-secret values an AI provider editor started with. The typed key is never
 /// included: dirty tracking only asks whether a new secret was entered.
@@ -311,6 +553,8 @@ pub struct AiProviderEditor {
     pub id: Option<AiProviderId>,
     /// Identity of this particular opening, including repeated edits of one provider.
     pub generation: u64,
+    /// Currently selected vendor preset chip (for visual highlight and placeholder guidance).
+    pub preset: AiProviderPreset,
     /// Display name field.
     pub name: Entity<TextField>,
     /// Wire protocol (`OpenAiCompatible`, `OpenAiResponses`, or `Anthropic`).
@@ -335,6 +579,8 @@ pub struct AiProviderEditor {
     pub model_problem: Option<String>,
     /// Inline persistence error, or a validation error with no single field.
     pub problem: Option<String>,
+    /// Transient connection test result or running probe handle (never affects `is_dirty`).
+    pub test_state: Option<AiConnectionTestState>,
 }
 
 impl AiProviderEditor {
@@ -348,16 +594,27 @@ impl AiProviderEditor {
             || self.allow_insecure_http != self.original.allow_insecure_http
             || !self.api_key.read(cx).text().is_empty()
     }
+
+    /// Cancels any running connection test probe immediately.
+    pub fn cancel_test(&mut self) {
+        if let Some(AiConnectionTestState::Running { cancel, .. }) = self.test_state.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
-/// Active streaming AI request state (R1, R5).
+/// Active streaming AI request state (R1, R4, R5).
 pub struct AiStreamState {
     /// Monotonic request identifier to ignore stale events after cancellation.
     pub request_id: u64,
     /// Cooperative cancellation flag shared with the background SSE reader.
     pub cancel: Arc<AtomicBool>,
-    /// Conversation key receiving the response.
+    /// Conversation thread key receiving the response.
     pub conversation_id: String,
+    /// Scope key (`"global"`, `"host:<uuid>"`, or `"session:<uuid>"`) owning this thread.
+    pub scope: String,
+    /// Active session id where this stream was started, if any (for Jump to active chat).
+    pub session_id: Option<SessionId>,
     /// Provider used for this turn.
     pub provider_id: AiProviderId,
     /// Accumulated assistant text received so far.
@@ -390,12 +647,28 @@ pub struct AiLastRequest {
 /// in pixels; anything smaller is layout rounding.
 const SCROLL_MOVED: f32 = 0.5;
 
-/// Interactive state of the Built-in AI Assistant panel (R5, R6).
+/// Interactive state of the Built-in AI Assistant panel (R4, R5, R6).
 pub struct AiPanelState {
     /// User-selected provider override (falls back to default provider when `None`).
     pub selected_provider: Option<AiProviderId>,
+    /// Active conversation thread id per scope (`"global"`, `"host:<uuid>"`, `"session:<uuid>"`, R4).
+    pub active_threads: HashMap<String, String>,
+    /// Inline rename editor for a thread `(thread_id, input_field)` (R4).
+    pub renaming_thread: Option<(String, Entity<TextField>)>,
+    /// Thread id awaiting inline delete confirmation (R4).
+    pub pending_delete_thread: Option<String>,
+    /// Whether Settings "Clear all local history" is awaiting inline confirmation (R4).
+    pub pending_clear_all: bool,
+    /// User message being edited for Edit & Resend: `(conversation_id, message_index)` (R4).
+    pub editing_turn: Option<(String, usize)>,
     /// Explicitly attached context chips (empty by default — R6).
     pub context: ExplicitContext,
+    /// Index of the attached context chip whose inline preview card is currently expanded (R5).
+    pub preview_chip: Option<usize>,
+    /// Highlighted row inside the `/` slash command popover (R4).
+    pub slash_highlight: usize,
+    /// Composer text for which the user explicitly dismissed the `/` slash menu with Escape.
+    pub slash_dismissed_text: Option<String>,
     /// Multi-line prompt composer (lazily created with GPUI context).
     pub prompt: Option<Entity<TextArea>>,
     /// In-flight streaming request, if any.
@@ -445,7 +718,15 @@ impl AiPanelState {
     pub fn new() -> Self {
         Self {
             selected_provider: None,
+            active_threads: HashMap::new(),
+            renaming_thread: None,
+            pending_delete_thread: None,
+            pending_clear_all: false,
+            editing_turn: None,
             context: ExplicitContext::new(),
+            preview_chip: None,
+            slash_highlight: 0,
+            slash_dismissed_text: None,
             prompt: None,
             stream: None,
             next_request_id: 1,
@@ -461,6 +742,36 @@ impl AiPanelState {
             transcript_focus: None,
             last_scroll_offset: px(0.0),
         }
+    }
+
+    /// Attaches `chip` only if no semantically identical chip is already attached (R5).
+    /// Returns `true` when added, `false` when deduplicated.
+    pub fn push_context_chip_dedup(&mut self, chip: ContextChip) -> bool {
+        let duplicate = self
+            .context
+            .chips()
+            .iter()
+            .any(|existing| chips_same_identity(existing, &chip));
+        if duplicate {
+            return false;
+        }
+        self.context.push(chip);
+        true
+    }
+
+    /// Removes the chip at `index`, keeping `preview_chip` in bounds (R5).
+    pub fn remove_context_chip(&mut self, index: usize) -> bool {
+        if self.context.remove(index).is_none() {
+            return false;
+        }
+        if let Some(preview) = self.preview_chip {
+            if preview == index {
+                self.preview_chip = None;
+            } else if preview > index {
+                self.preview_chip = Some(preview - 1);
+            }
+        }
+        true
     }
 
     /// Records why a turn in `conversation` could not start.
@@ -535,7 +846,11 @@ impl AiPanelState {
     /// Strips any attached Runbook note chips from the pending explicit context and
     /// from the turn kept for "Retry" (R1: disabling Notes stops AI access).
     pub fn strip_note_chips(&mut self) {
+        let before = self.context.len();
         strip_notes(&mut self.context);
+        if self.context.len() != before {
+            self.preview_chip = None;
+        }
         if let Some(last) = self.last_request.as_mut() {
             strip_notes(&mut last.chips);
         }
@@ -642,6 +957,29 @@ pub enum AiCaptureState {
     ScrolledUp,
     /// The stored conversation whose last question failed, offering Retry.
     Failure,
+}
+
+/// Whether two attached context chips represent the same semantic item (R5).
+fn chips_same_identity(a: &ContextChip, b: &ContextChip) -> bool {
+    match (a, b) {
+        (ContextChip::HostMetadata(x), ContextChip::HostMetadata(y)) => {
+            x.name == y.name
+                && x.protocol == y.protocol
+                && x.address == y.address
+                && x.port == y.port
+        }
+        (ContextChip::Note(x), ContextChip::Note(y)) => {
+            x.title == y.title && x.tags == y.tags && x.body == y.body
+        }
+        (ContextChip::CommandBlock(x), ContextChip::CommandBlock(y)) => {
+            x.command == y.command && x.output == y.output && x.exit_code == y.exit_code
+        }
+        (
+            ContextChip::SelectedTerminalText { text: x, .. },
+            ContextChip::SelectedTerminalText { text: y, .. },
+        ) => x == y,
+        _ => false,
+    }
 }
 
 /// Removes every note chip of `context`.

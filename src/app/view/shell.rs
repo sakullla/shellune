@@ -3496,6 +3496,8 @@ const PICKER_ROWS: f32 = 8.0;
 pub(crate) enum PickerKind {
     /// The AI panel's provider.
     AiProvider,
+    /// The AI panel's conversation thread switcher.
+    AiThread,
     /// The AI panel's "+ Attach" menu.
     AiAttach,
     /// The AI panel's more-actions menu: provider settings, clear the chat.
@@ -3533,6 +3535,10 @@ pub(crate) struct PickerItem {
     pub chosen: bool,
     /// Whether the choice can be taken now.
     pub enabled: bool,
+    /// Optional section heading drawn above the first visible item of a group.
+    pub group: Option<SharedString>,
+    /// Optional tooltip shown on hover (for disabled explanations or extra context).
+    pub tooltip: Option<SharedString>,
 }
 
 // The builders are used as the panels adopt the picker.
@@ -3548,6 +3554,8 @@ impl PickerItem {
             badge: None,
             chosen: false,
             enabled: true,
+            group: None,
+            tooltip: None,
         }
     }
 
@@ -3585,10 +3593,24 @@ impl PickerItem {
         self.enabled = enabled;
         self
     }
+
+    /// Places this choice under section heading `group`.
+    #[must_use]
+    pub fn group(mut self, group: impl Into<SharedString>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Attaches a hover tooltip explaining this choice (or why it is disabled).
+    #[must_use]
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
 }
 
 /// The choices of `items` a search keeps, as indices in order: every word of the
-/// search has to be in the label or the detail, ignoring case.
+/// search has to be in the label, detail, badge, or group, ignoring case.
 #[must_use]
 pub(crate) fn picker_matches(items: &[PickerItem], query: &str) -> Vec<usize> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -3603,6 +3625,14 @@ pub(crate) fn picker_matches(items: &[PickerItem], query: &str) -> Vec<usize> {
             if let Some(detail) = &item.detail {
                 haystack.push(' ');
                 haystack.push_str(&detail.to_lowercase());
+            }
+            if let Some((badge, _)) = &item.badge {
+                haystack.push(' ');
+                haystack.push_str(&badge.to_lowercase());
+            }
+            if let Some(group) = &item.group {
+                haystack.push(' ');
+                haystack.push_str(&group.to_lowercase());
             }
             words.iter().all(|word| haystack.contains(word.as_str()))
         })
@@ -3698,7 +3728,7 @@ impl ShelluneView {
         })
         .detach();
         let focus = cx.focus_handle();
-        if count >= PICKER_SEARCH_FROM {
+        if count >= PICKER_SEARCH_FROM || kind == PickerKind::AiAttach {
             window.focus(query.read(cx).focus_handle());
         } else {
             window.focus(&focus);
@@ -3850,7 +3880,7 @@ impl ShelluneView {
         let strings = copy::shared_for(self.workspace.locale());
         let on_pick: PickHandler = Rc::new(on_pick);
         let items = Rc::new(items);
-        let searchable = items.len() >= PICKER_SEARCH_FROM;
+        let searchable = items.len() >= PICKER_SEARCH_FROM || kind == PickerKind::AiAttach;
         let query = picker.query.read(cx).text().to_owned();
         let visible = picker_matches(&items, &query);
         #[cfg(test)]
@@ -3873,8 +3903,37 @@ impl ShelluneView {
             .max_h(row_height * PICKER_ROWS + px(components::HAIRLINE_WIDTH) * (PICKER_ROWS - 1.0))
             .overflow_y_scroll()
             .track_scroll(&picker.scroll);
+        let mut last_group: Option<&SharedString> = None;
         for (row, &index) in visible.iter().enumerate() {
             let item = &items[index];
+            if item.group.as_ref() != last_group {
+                if let Some(group) = item.group.as_ref() {
+                    let group_label = group.clone();
+                    list = list.child(
+                        div()
+                            .debug_selector(move || format!("picker.group.{row}"))
+                            .flex_none()
+                            .px(metrics.scale(spacing::TIGHT))
+                            .pt(metrics.scale(if row == 0 {
+                                spacing::HALF
+                            } else {
+                                spacing::TIGHT
+                            }))
+                            .pb(metrics.scale(spacing::HALF))
+                            .when(row > 0, |header| {
+                                header
+                                    .mt(metrics.scale(spacing::HALF))
+                                    .border_t_1()
+                                    .border_color(theme::swatch(palette::BORDER))
+                            })
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(group_label),
+                    );
+                }
+                last_group = item.group.as_ref();
+            }
             let selected = row == marked;
             let enabled = item.enabled;
             let hover = theme::swatch(palette::SURFACE_HOVER);
@@ -3896,11 +3955,14 @@ impl ShelluneView {
                 .rounded(px(radius::SMALL))
                 .text_size(metrics.label_size())
                 .text_color(ink)
-                .when(selected, |entry| {
+                .when(selected && enabled, |entry| {
                     entry.bg(theme::swatch(palette::SURFACE_SELECTED))
                 })
                 .when(enabled && !selected, |entry| {
                     entry.hover(move |style| style.bg(hover))
+                })
+                .when_some(item.tooltip.clone(), |entry, tip| {
+                    entry.tooltip(components::tooltip(tip))
                 })
                 .children(
                     item.icon
