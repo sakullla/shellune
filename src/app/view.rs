@@ -7051,9 +7051,17 @@ impl ShelluneView {
     /// lost and the next shortcut would land on the terminal that was just hidden.
     pub fn activate_in(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_ai_provider_editor_focus(window, cx);
+        // An unsaved provider or note draft asks first. The tab strip may already have
+        // moved its selection; it goes back to the session still shown.
         if !self
             .request_ai_provider_editor_leave(ai::AiProviderLeaveIntent::ActivateSession(id), cx)
+            || self.notes_hold_session_switch(id, cx)
         {
+            if let Some(current) = self.active
+                && current != id
+            {
+                self.workspace.layout_mut().focus_session(current);
+            }
             return;
         }
         self.activate(id, cx);
@@ -16991,7 +16999,17 @@ impl ShelluneView {
             self.notes_escape_editor(cx);
             return true;
         }
+        // The question over a draft in the notes side panel is answered "Keep editing".
+        if self.tool.is_none() && self.notes_side_panel_drawn() && self.notes_keep_draft(cx) {
+            return true;
+        }
         if self.tool.is_some() {
+            // Another dialog closing leaves a note draft kept out of sight alone.
+            if self.tool == Some(shell::Tool::Notes) {
+                self.notes_panel.reset_transient();
+            } else {
+                self.notes_panel.pending_delete = None;
+            }
             self.tool = None;
             self.remember_tool_focus_pending = false;
             self.forwards.close_editor();
@@ -16999,7 +17017,6 @@ impl ShelluneView {
             self.forward_confirm = None;
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
-            self.notes_panel.reset_transient();
             self.restore_focus_pending = true;
             cx.notify();
             return true;

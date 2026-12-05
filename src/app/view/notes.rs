@@ -22,7 +22,7 @@ use crate::app::copy;
 use crate::app::icons::{self, Icon};
 use crate::app::markdown::{MarkdownOptions, render_markdown};
 use crate::app::notes::{
-    EditorSnapshot, LeaveEditor, NoteEditor, NotesFilter, format_tags_input, now_unix,
+    EditorSnapshot, LeaveEditor, NoteEditor, NotesEntry, NotesFilter, format_tags_input, now_unix,
     parse_tags_input,
 };
 use crate::app::terminal::SnippetOffer;
@@ -30,8 +30,20 @@ use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
 
-/// Maximum height of the Markdown body editor before scrolling, before zoom.
-const NOTE_BODY_MAX_HEIGHT: f32 = 200.0;
+/// The least height of the Markdown body editor, before zoom: the body takes what
+/// the editor leaves it and scrolls inside, and the fields above it give way first.
+const NOTE_BODY_MIN_HEIGHT: f32 = 96.0;
+
+/// The most height the note editor takes in the notes dialog, before zoom.
+const NOTES_EDITOR_HEIGHT: f32 = 560.0;
+
+/// The least height the note editor takes in the notes dialog, before zoom; a
+/// shorter window scrolls the dialog's body instead.
+const NOTES_EDITOR_MIN_HEIGHT: f32 = 240.0;
+
+/// What the notes dialog draws around the editor - the margins, its header, its
+/// footer with Save and Cancel, the body's padding - before zoom.
+const NOTES_EDITOR_CHROME: f32 = 184.0;
 
 /// Maximum height of the notes list when it sits above the detail, before zoom.
 const NOTE_LIST_MAX_HEIGHT: f32 = 240.0;
@@ -64,6 +76,15 @@ const NOTE_HEADING_MIN_WIDTH: f32 = 160.0;
 
 /// How many tags a list row shows before it says how many more there are.
 const ROW_TAGS: usize = 3;
+
+/// The widest one tag gets in a list row before it ends in an ellipsis, before zoom.
+const ROW_TAG_MAX_WIDTH: f32 = 96.0;
+
+/// The width of the mark at the start of the selected list row, before zoom.
+const ROW_MARKER_WIDTH: f32 = 3.0;
+
+/// How much of a search an empty list repeats, in characters.
+const QUERY_ECHO_CHARS: usize = 40;
 
 /// The longest excerpt of a note's body a list row keeps, in characters.
 const EXCERPT_CHARS: usize = 140;
@@ -115,15 +136,99 @@ impl ShelluneView {
     }
 
     /// Opens the standalone Runbook notes modal tool (R2).
+    ///
+    /// An edited draft is not dropped for a fresh list: it is shown with the
+    /// question, and the list opens once the draft is discarded (ADR-5).
     pub fn open_notes_tool(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled {
             return;
         }
+        if self.notes_ask_before(LeaveEditor::OpenList(NotesEntry::Tool), cx) {
+            return;
+        }
+        self.open_notes_list_now(NotesEntry::Tool, cx);
+    }
+
+    /// Opens a notes list fresh, dropping whatever editor or question was open.
+    fn open_notes_list_now(&mut self, entry: NotesEntry, cx: &mut Context<Self>) {
         self.ensure_notes_search_field(cx);
-        self.notes_panel.scope_filter = NotesFilter::All;
         self.notes_panel.reset_transient();
-        self.ensure_selected_note();
-        self.open_tool(Tool::Notes, cx);
+        match entry {
+            NotesEntry::Tool | NotesEntry::Host(_) => {
+                self.notes_panel.scope_filter = match entry {
+                    NotesEntry::Host(host_id) => NotesFilter::Host(host_id),
+                    _ => NotesFilter::All,
+                };
+                self.ensure_selected_note();
+                self.open_tool(Tool::Notes, cx);
+            }
+            NotesEntry::SidePanel => {
+                self.notes_close_files_for_side_panel(cx);
+                self.notes_panel.scope_filter = NotesFilter::Session;
+                self.ensure_selected_note();
+                self.session_side_panel = Some(super::SessionSidePanel::Notes);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The files view and the notes side panel share the session's side: the files
+    /// close for the notes.
+    fn notes_close_files_for_side_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active
+            && self.files.is_open(session_id)
+        {
+            self.toggle_files(session_id, cx);
+        }
+    }
+
+    /// Whether the note editor is on screen: in the notes dialog, or in the session's
+    /// notes side panel as it is drawn now.
+    pub(super) fn notes_editor_shown(&self) -> bool {
+        self.notes_panel.editor.is_some()
+            && (self.tool == Some(Tool::Notes) || self.notes_side_panel_drawn())
+    }
+
+    /// Whether the note editor holds unsaved changes.
+    pub(super) fn notes_draft_dirty(&self, cx: &App) -> bool {
+        self.notes_panel
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty(cx))
+    }
+
+    /// Asks before `to` would drop an edited draft: the draft is brought back on
+    /// screen - into the notes dialog when nothing shows it - with the inline
+    /// question, and `to` waits for "Discard". The first way out asked for is the
+    /// one that waits. Returns whether the caller must stop here.
+    pub(super) fn notes_ask_before(&mut self, to: LeaveEditor, cx: &mut Context<Self>) -> bool {
+        if !self.notes_draft_dirty(cx) {
+            return false;
+        }
+        if !self.notes_editor_shown() {
+            self.ensure_notes_search_field(cx);
+            self.open_tool(Tool::Notes, cx);
+        }
+        if let Some(editor) = self.notes_panel.editor.as_mut()
+            && editor.confirm_leave.is_none()
+        {
+            editor.confirm_leave = Some(to);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Before another session is shown: an edited draft asks first, and the session
+    /// changes once it is discarded. Returns whether the switch must wait.
+    pub(super) fn notes_hold_session_switch(
+        &mut self,
+        id: shellune_core::SessionId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active == Some(id) {
+            return false;
+        }
+        self.notes_ask_before(LeaveEditor::ActivateSession(id), cx)
     }
 
     /// Whether the session's notes side panel is on screen now: no dialog over it,
@@ -141,11 +246,11 @@ impl ShelluneView {
         if !self.notes_enabled {
             return;
         }
-        self.ensure_notes_search_field(cx);
-        self.notes_panel.scope_filter = NotesFilter::Host(host_id);
-        self.notes_panel.reset_transient();
-        self.ensure_selected_note();
-        self.open_tool(Tool::Notes, cx);
+        let entry = NotesEntry::Host(host_id);
+        if self.notes_ask_before(LeaveEditor::OpenList(entry), cx) {
+            return;
+        }
+        self.open_notes_list_now(entry, cx);
     }
 
     /// Opens the Runbook notes manager directly on a blank new-note editor (R2).
@@ -153,6 +258,13 @@ impl ShelluneView {
         if !self.notes_enabled {
             return;
         }
+        if self.notes_ask_before(LeaveEditor::NewNote, cx) {
+            return;
+        }
+        self.open_new_note_now(cx);
+    }
+
+    fn open_new_note_now(&mut self, cx: &mut Context<Self>) {
         self.ensure_notes_search_field(cx);
         let default_scope = self.default_scope_for_active_session();
         self.start_note_editor(None, default_scope, "", "", "", cx);
@@ -160,6 +272,9 @@ impl ShelluneView {
     }
 
     /// Opens or closes the Runbook notes session side panel (R2).
+    ///
+    /// Coming from the AI panel with an edited draft kept behind it, the panel shows
+    /// that draft and asks before a fresh list replaces it (ADR-5).
     pub fn toggle_notes_side_panel(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled {
             return;
@@ -167,19 +282,15 @@ impl ShelluneView {
         if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
             self.notes_close_side_panel(cx);
             return;
-        } else {
-            if let Some(session_id) = self.active
-                && self.files.is_open(session_id)
-            {
-                self.toggle_files(session_id, cx);
-            }
-            self.ensure_notes_search_field(cx);
-            self.notes_panel.scope_filter = NotesFilter::Session;
-            self.notes_panel.reset_transient();
-            self.ensure_selected_note();
-            self.session_side_panel = Some(super::SessionSidePanel::Notes);
         }
-        cx.notify();
+        if self.notes_draft_dirty(cx) {
+            self.notes_close_files_for_side_panel(cx);
+            self.ensure_notes_search_field(cx);
+            self.session_side_panel = Some(super::SessionSidePanel::Notes);
+            self.notes_ask_before(LeaveEditor::OpenList(NotesEntry::SidePanel), cx);
+            return;
+        }
+        self.open_notes_list_now(NotesEntry::SidePanel, cx);
     }
 
     /// Stages a Runbook or AI command block into the active live terminal (R3, R6).
@@ -432,12 +543,15 @@ impl ShelluneView {
     ) {
         let strings = copy::notes_for(self.workspace.locale());
         let metrics = self.metrics();
+        let least = metrics.scale(NOTE_BODY_MIN_HEIGHT);
         let title_field =
             cx.new(|cx| TextField::with_text(strings.field_title_placeholder, title, cx));
         let tags_field =
             cx.new(|cx| TextField::with_text(strings.field_tags_placeholder, tags, cx));
         let body_area = cx.new(|cx| {
-            let mut area = TextArea::new(body, metrics.scale(NOTE_BODY_MAX_HEIGHT), cx);
+            // The body takes the height the editor leaves it and scrolls inside.
+            let mut area = TextArea::new(body, least, cx);
+            area.set_fills_height(true, cx);
             area.set_placeholder(strings.field_body_placeholder, cx);
             area
         });
@@ -481,15 +595,49 @@ impl ShelluneView {
     /// the way out waits behind "Discard" in an inline question (ADR-5).
     pub(super) fn notes_leave_editor(&mut self, to: LeaveEditor, cx: &mut Context<Self>) {
         let Some(editor) = self.notes_panel.editor.as_mut() else {
-            self.notes_leave_editor_now(to, cx);
+            self.notes_leave_editor_now(to, None, cx);
             return;
         };
         if editor.is_dirty(cx) {
-            editor.confirm_leave = Some(to);
+            // The way out asked for first is the one that waits.
+            if editor.confirm_leave.is_none() {
+                editor.confirm_leave = Some(to);
+            }
             cx.notify();
             return;
         }
-        self.notes_leave_editor_now(to, cx);
+        self.notes_leave_editor_now(to, None, cx);
+    }
+
+    /// "Discard" on the inline question: drops the draft and goes where was asked.
+    pub(super) fn notes_discard_draft(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let to = self
+            .notes_panel
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.confirm_leave.take());
+        if let Some(to) = to {
+            self.notes_leave_editor_now(to, window, cx);
+        }
+    }
+
+    /// "Keep editing" on the inline question: the draft, its fields and the page
+    /// stay as they are.
+    pub(super) fn notes_keep_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let kept = self
+            .notes_panel
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.confirm_leave.take())
+            .is_some();
+        if kept {
+            cx.notify();
+        }
+        kept
     }
 
     /// Escape on the note editor: a pending question is answered "Keep editing";
@@ -504,8 +652,14 @@ impl ShelluneView {
         self.notes_leave_editor(LeaveEditor::ToList, cx);
     }
 
-    /// Leaves the editor for `to` without asking, dropping the draft.
-    fn notes_leave_editor_now(&mut self, to: LeaveEditor, cx: &mut Context<Self>) {
+    /// Leaves the editor for `to` without asking, dropping the draft. `window` gives
+    /// the keyboard to a session that is switched to, when there is one.
+    fn notes_leave_editor_now(
+        &mut self,
+        to: LeaveEditor,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.notes_panel.editor = None;
         if self.picker_is_open(PickerKind::NotesEditorScope) {
             self.open_picker = None;
@@ -529,6 +683,13 @@ impl ShelluneView {
             LeaveEditor::RevealNote(note) => {
                 self.reveal_note(note, cx);
             }
+            LeaveEditor::OpenList(entry) => self.open_notes_list_now(entry, cx),
+            LeaveEditor::NewNote => self.open_new_note_now(cx),
+            LeaveEditor::OpenAi => self.open_ai_panel(cx),
+            LeaveEditor::ActivateSession(id) => match window {
+                Some(window) => self.activate_in(id, window, cx),
+                None => self.activate(id, cx),
+            },
         }
         cx.notify();
     }
@@ -769,15 +930,36 @@ impl ShelluneView {
                 close(this, cx);
             }
         };
+        // While a note is edited the dialog's height goes to the body; the line about
+        // what notes are is for the list.
+        let editing = self.notes_panel.editor.as_ref();
         let (header, subtitle) = self.modal_header(
             Some(Icon::File),
             strings.title.to_owned(),
-            Some(strings.subtitle.to_owned()),
+            editing.is_none().then(|| strings.subtitle.to_owned()),
             "notes.close",
             cx,
             guarded,
         );
-        let content = self.notes_body(false, self.notes_split_height(window), cx);
+        let content = self.notes_body(
+            false,
+            self.notes_split_height(window),
+            Some(self.notes_editor_height(window)),
+            cx,
+        );
+        // Save and Cancel, and the question before a draft is dropped, stay at the
+        // dialog's foot outside anything that scrolls.
+        let footer = editing.map(|editor| {
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::LOOSE))
+                .py(metrics.scale(spacing::SNUG))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .child(self.notes_editor_footer(editor, cx))
+        });
         let dismiss = cx.listener(move |this, _event, _window, cx| guarded(this, cx));
         self.modal_with(
             window,
@@ -791,9 +973,12 @@ impl ShelluneView {
                     .min_w_0()
                     .px(metrics.scale(spacing::LOOSE))
                     .pb(metrics.scale(spacing::LOOSE))
+                    .when(editing.is_some(), |body| {
+                        body.pt(metrics.scale(spacing::TIGHT))
+                    })
                     .child(content)
                     .into_any_element(),
-                footer: None,
+                footer,
             },
             ModalBehaviour {
                 dismiss: Some(Box::new(dismiss)),
@@ -820,6 +1005,17 @@ impl ShelluneView {
                     .max(metrics.scale(NOTES_SPLIT_MIN_HEIGHT)),
             )
         })
+    }
+
+    /// The height of the note editor in the notes dialog: what the window leaves
+    /// under the dialog's header and above its footer, within a comfortable range.
+    /// Below the least the dialog's body scrolls and the footer stays.
+    fn notes_editor_height(&self, window: &Window) -> Pixels {
+        let metrics = self.metrics();
+        let viewport = window.viewport_size();
+        (viewport.height - metrics.scale(NOTES_EDITOR_CHROME))
+            .min(metrics.scale(NOTES_EDITOR_HEIGHT))
+            .max(metrics.scale(NOTES_EDITOR_MIN_HEIGHT))
     }
 
     /// Renders the Runbook notes session right-side docked panel (`SessionSidePanel::Notes`).
@@ -889,7 +1085,7 @@ impl ShelluneView {
                     .min_h_0()
                     .overflow_hidden()
                     .p(metrics.scale(spacing::SNUG))
-                    .child(self.notes_body(true, None, cx)),
+                    .child(self.notes_body(true, None, None, cx)),
             )
     }
 
@@ -899,6 +1095,7 @@ impl ShelluneView {
         &self,
         in_side_panel: bool,
         split: Option<Pixels>,
+        editor_height: Option<Pixels>,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -959,7 +1156,7 @@ impl ShelluneView {
 
         // If editor is open, draw editor view.
         if let Some(editor) = self.notes_panel.editor.as_ref() {
-            return root.child(self.notes_editor_view(editor, cx));
+            return root.child(self.notes_editor_view(editor, editor_height, cx));
         }
 
         // Up and Down walk the list whether the search or the list has the keyboard.
@@ -1324,6 +1521,17 @@ impl ShelluneView {
                     }),
             );
         }
+        // Each condition clears on its own; one button clears them all at once.
+        if self.notes_narrowed() {
+            bar = bar.child(
+                components::compact_button(strings.filter_clear_all, Variant::Ghost, metrics)
+                    .id("notes.filter.clear_all")
+                    .debug_selector(|| "notes.filter.clear_all".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_clear_filters(cx);
+                    })),
+            );
+        }
         bar
     }
 
@@ -1349,8 +1557,30 @@ impl ShelluneView {
                 action,
                 metrics,
             )
+        } else if self.notes_only_searching() {
+            // Only the search hides them: the words are said back, and the search is
+            // what is cleared.
+            let query = self.notes_panel.query.trim();
+            let mut echo: String = query.chars().take(QUERY_ECHO_CHARS).collect();
+            if query.chars().count() > QUERY_ECHO_CHARS {
+                echo.push('…');
+            }
+            let action = components::button(strings.clear_search, Variant::Secondary, metrics)
+                .id("notes.empty.clear_search")
+                .debug_selector(|| "notes.empty.clear_search".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.notes_clear_filters(cx);
+                }))
+                .into_any_element();
+            components::empty_state(
+                Icon::Search,
+                copy::fill(strings.empty_query, &[("query", echo.as_str())]),
+                Some(SharedString::from(strings.empty_query_body)),
+                Some(action),
+                metrics,
+            )
         } else {
-            let action = components::button(strings.filter_clear, Variant::Secondary, metrics)
+            let action = components::button(strings.filter_clear_all, Variant::Secondary, metrics)
                 .id("notes.empty.clear")
                 .debug_selector(|| "notes.empty.clear".to_owned())
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1365,11 +1595,41 @@ impl ShelluneView {
                 metrics,
             )
         };
+        let kind = if self.notes.notes().is_empty() {
+            "library"
+        } else if self.notes_only_searching() {
+            "search"
+        } else {
+            "filter"
+        };
         div()
             .w_full()
             .min_w_0()
             .debug_selector(|| "notes.empty".to_owned())
-            .child(state)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(move || format!("notes.empty.{kind}"))
+                    .child(state),
+            )
+    }
+
+    /// Whether a search is all that narrows the list: every scope, no tag.
+    fn notes_only_searching(&self) -> bool {
+        !self.notes_panel.query.trim().is_empty()
+            && self.notes_panel.tag_filter.is_none()
+            && self.notes_panel.scope_filter == NotesFilter::All
+    }
+
+    /// Whether anything beyond the scope the surface opens with narrows the list.
+    fn notes_narrowed(&self) -> bool {
+        !self.notes_panel.query.trim().is_empty()
+            || self.notes_panel.tag_filter.is_some()
+            || !matches!(
+                self.notes_panel.scope_filter,
+                NotesFilter::All | NotesFilter::Session
+            )
     }
 
     /// The visible notes as rows.
@@ -1421,8 +1681,14 @@ impl ShelluneView {
             .min_w_0()
             .overflow_hidden()
             .child(components::chip_within(scope_label, scope_tone, metrics));
+        // A long tag ends in an ellipsis at its own width, so the count of the rest
+        // stays in the row.
         for tag in note.tags().iter().take(ROW_TAGS) {
-            marks = marks.child(components::tag(format!("#{tag}"), metrics).flex_none());
+            marks = marks.child(
+                components::tag(format!("#{tag}"), metrics)
+                    .flex_shrink()
+                    .max_w(metrics.scale(ROW_TAG_MAX_WIDTH)),
+            );
         }
         let more = note.tags().len().saturating_sub(ROW_TAGS);
         if more > 0 {
@@ -1433,9 +1699,14 @@ impl ShelluneView {
             );
         }
 
+        // A row is a line of the list, not a card of its own: only the selected one
+        // is filled, edged, and marked at its start; the others light up under the
+        // pointer.
+        let hover = theme::swatch(palette::RAISED);
         div()
             .id(("notes.row", idx))
             .debug_selector(move || format!("notes.row.{idx}"))
+            .relative()
             .flex()
             .flex_none()
             .flex_col()
@@ -1446,17 +1717,27 @@ impl ShelluneView {
             .py(metrics.scale(spacing::NARROW))
             .rounded(px(radius::MEDIUM))
             .cursor_pointer()
-            .bg(theme::swatch(if selected {
-                palette::ACCENT_TINT
-            } else {
-                palette::RAISED
-            }))
             .border_1()
-            .border_color(theme::swatch(if selected {
-                palette::ACCENT
-            } else {
-                palette::BORDER
-            }))
+            .map(|row| {
+                if selected {
+                    row.bg(theme::swatch(palette::ACCENT_TINT))
+                        .border_color(theme::swatch(palette::ACCENT))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("notes.row.{idx}.marker"))
+                                .absolute()
+                                .left(px(0.0))
+                                .top(metrics.scale(spacing::NARROW))
+                                .bottom(metrics.scale(spacing::NARROW))
+                                .w(metrics.scale(ROW_MARKER_WIDTH))
+                                .rounded_full()
+                                .bg(theme::swatch(palette::ACCENT)),
+                        )
+                } else {
+                    row.border_color(gpui::transparent_black())
+                        .hover(move |style| style.bg(hover))
+                }
+            })
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.notes_panel.selected = Some(id);
                 this.notes_panel.pending_delete = None;
@@ -1787,7 +2068,19 @@ impl ShelluneView {
         )
     }
 
-    fn notes_editor_view(&self, editor: &NoteEditor, cx: &mut Context<Self>) -> Div {
+    /// The note editor: the plain-text warning, the title, tags and scope, then the
+    /// body taking the height that is left and scrolling inside it.
+    ///
+    /// In the notes dialog the editor is `height` tall and its footer is drawn in the
+    /// dialog's footer; in the side panel it fills the panel and draws its own footer
+    /// at the bottom. When the height is short the fields above the body scroll, so
+    /// the body keeps room and Save stays reachable (ADR-5).
+    fn notes_editor_view(
+        &self,
+        editor: &NoteEditor,
+        height: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
 
@@ -1832,12 +2125,111 @@ impl ShelluneView {
                 )
             });
 
+        // R2: the notes are plain text; one line says so while the editor is open.
+        let warning = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::NARROW))
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "notes.plaintext_warning".to_owned())
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(icons::icon(
+                Icon::Info,
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(strings.plaintext_warning),
+            );
+
+        // The fields above the body give way first: they scroll when the editor is
+        // too short for them and a usable body.
+        let fields = div()
+            .id("notes.editor.fields")
+            .debug_selector(|| "notes.editor.fields".to_owned())
+            .flex()
+            .flex_col()
+            .flex_shrink()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .overflow_y_scroll()
+            .child(components::field_row(strings.field_title, metrics).child(title_cell))
+            .child(components::field_row(strings.field_tags, metrics).child(editor.tags.clone()))
+            .child(
+                components::field_row(strings.field_scope, metrics)
+                    .child(div().flex_1().min_w_0().child(scope_control)),
+            );
+
+        // The body: its label over it, and the area filling the rest of the height.
+        let body = div()
+            .debug_selector(|| "notes.editor.body".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(metrics.scale(NOTE_BODY_MIN_HEIGHT))
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HALF))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(strings.field_body),
+            )
+            .child(editor.body.clone());
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "notes.editor".to_owned())
+            .map(|column| match height {
+                Some(height) => column.flex_none().h(height),
+                None => column.flex_1().min_h_0(),
+            })
+            // Cmd/Ctrl+S and Cmd/Ctrl+Enter save from any field of the editor.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let modifiers = &event.keystroke.modifiers;
+                let key = event.keystroke.key.as_str();
+                if (key == "s" || key == "enter")
+                    && modifiers.number_of_modifiers() == 1
+                    && modifiers.secondary()
+                {
+                    cx.stop_propagation();
+                    this.save_note_editor(cx);
+                }
+            }))
+            .child(warning)
+            .child(fields)
+            .child(body)
+            .when(height.is_none(), |column| {
+                column.child(self.notes_editor_footer(editor, cx))
+            })
+    }
+
+    /// Under the editor: a refused save, the question before the draft is dropped,
+    /// then the save shortcut, Cancel and Save. It never scrolls with the body.
+    fn notes_editor_footer(&self, editor: &NoteEditor, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
         let save_keys = if cfg!(target_os = "macos") {
             "⌘S"
         } else {
             "Ctrl+S"
         };
-        let footer = div()
+        let actions = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1874,7 +2266,12 @@ impl ShelluneView {
                     })),
             );
 
-        let leave_question = editor.confirm_leave.map(|_| {
+        let leave_question = editor.confirm_leave.map(|to| {
+            let prompt = match to {
+                LeaveEditor::ActivateSession(_) => strings.discard_prompt_session,
+                LeaveEditor::OpenAi => strings.discard_prompt_ai,
+                _ => strings.discard_prompt,
+            };
             components::banner(Tone::Warning, metrics)
                 .debug_selector(|| "notes.discard_confirm_bar".to_owned())
                 .flex_wrap()
@@ -1886,21 +2283,14 @@ impl ShelluneView {
                         .min_w_0()
                         .text_size(metrics.caption_size())
                         .whitespace_normal()
-                        .child(strings.discard_prompt),
+                        .child(prompt),
                 )
                 .child(
                     components::compact_button(strings.discard_confirm, Variant::Danger, metrics)
                         .id("notes.discard.confirm")
                         .debug_selector(|| "notes.discard.confirm".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            let to = this
-                                .notes_panel
-                                .editor
-                                .as_mut()
-                                .and_then(|editor| editor.confirm_leave.take());
-                            if let Some(to) = to {
-                                this.notes_leave_editor_now(to, cx);
-                            }
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.notes_discard_draft(Some(window), cx);
                         })),
                 )
                 .child(
@@ -1908,10 +2298,7 @@ impl ShelluneView {
                         .id("notes.discard.keep")
                         .debug_selector(|| "notes.discard.keep".to_owned())
                         .on_click(cx.listener(|this, _event, _window, cx| {
-                            if let Some(editor) = this.notes_panel.editor.as_mut() {
-                                editor.confirm_leave = None;
-                            }
-                            cx.notify();
+                            this.notes_keep_draft(cx);
                         })),
                 )
         });
@@ -1919,53 +2306,11 @@ impl ShelluneView {
         div()
             .flex()
             .flex_col()
+            .flex_none()
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "notes.editor".to_owned())
-            // Cmd/Ctrl+S and Cmd/Ctrl+Enter save from any field of the editor.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                let modifiers = &event.keystroke.modifiers;
-                let key = event.keystroke.key.as_str();
-                if (key == "s" || key == "enter")
-                    && modifiers.number_of_modifiers() == 1
-                    && modifiers.secondary()
-                {
-                    cx.stop_propagation();
-                    this.save_note_editor(cx);
-                }
-            }))
-            // R2: the notes are plain text; one line says so while the editor is open.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(|| "notes.plaintext_warning".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(icons::icon(
-                        Icon::Info,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(strings.plaintext_warning),
-                    ),
-            )
-            .child(components::field_row(strings.field_title, metrics).child(title_cell))
-            .child(components::field_row(strings.field_tags, metrics).child(editor.tags.clone()))
-            .child(
-                components::field_row(strings.field_scope, metrics)
-                    .child(div().flex_1().min_w_0().child(scope_control)),
-            )
-            .child(components::field_row(strings.field_body, metrics).child(editor.body.clone()))
+            .debug_selector(|| "notes.editor.footer".to_owned())
             .when_some(editor.problem.as_ref(), |col, problem| {
                 col.child(
                     components::banner(Tone::Danger, metrics)
@@ -1981,7 +2326,7 @@ impl ShelluneView {
                 )
             })
             .children(leave_question)
-            .child(footer)
+            .child(actions)
     }
 
     /// Opens one static Runbook state without saving or executing anything.
@@ -2161,6 +2506,28 @@ impl ShelluneView {
             .editor
             .as_ref()
             .map(|editor| editor.body.read(cx).text().to_owned())
+    }
+
+    /// Replaces the editor's body, as typing it would, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_set_editor_body_for_test(&self, text: &str, cx: &mut Context<Self>) {
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            editor
+                .body
+                .update(cx, |body, cx| body.set_text_for_test(text, cx));
+        }
+    }
+
+    /// The editor body's scroll offset, how far it scrolls, and its viewport, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_body_scroll_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(Pixels, Pixels, gpui::Bounds<Pixels>)> {
+        self.notes_panel
+            .editor
+            .as_ref()
+            .map(|editor| editor.body.read(cx).scroll_for_test())
     }
 
     /// Gives the keyboard to the editor's body, for a test.

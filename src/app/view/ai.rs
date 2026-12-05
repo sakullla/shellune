@@ -201,6 +201,13 @@ impl ShelluneView {
         if !self.ai_enabled {
             return;
         }
+        // The AI takes the place of the notes: an edited note draft on screen asks
+        // first, and the AI opens once the draft is discarded (ADR-5).
+        if self.notes_editor_shown()
+            && self.notes_ask_before(crate::app::notes::LeaveEditor::OpenAi, cx)
+        {
+            return;
+        }
         self.ensure_ai_prompt_field(cx);
         let slack = self.metrics().scale(AI_FOLLOW_SLACK);
         let conversation = self.ai_conversation_id();

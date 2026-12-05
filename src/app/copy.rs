@@ -7400,7 +7400,17 @@ notes_strings! {
     empty_body: "Write a runbook once and run its commands from any session.",
         "把排障步骤写成笔记，之后可在任意会话中直接运行其中的命令。";
     /// Line under an empty filtered list
-    empty_search_body: "Try another search, or clear the filters.", "换个关键字试试，或清除筛选条件。";
+    empty_search_body: "The scope or tag hides every note here. Clear the conditions to see them all.",
+        "当前作用域或标签筛选隐藏了所有笔记，清除条件即可查看全部。";
+    /// An empty list when only the search hides the notes
+    empty_query: "No notes match \u{201c}{query}\u{201d}", "没有笔记匹配\u{201c}{query}\u{201d}";
+    /// Line under a list emptied by the search alone
+    empty_query_body: "Check the spelling, or search by a title, a tag or a command in the body.",
+        "检查拼写，或改用标题、标签或正文中的命令搜索。";
+    /// Button that clears the search of an empty list
+    clear_search: "Clear search", "清除搜索";
+    /// Button that clears the search, the scope and the tag at once
+    filter_clear_all: "Clear all", "清除全部条件";
     /// When a note was last changed, in its detail header
     updated: "Updated {time}", "更新于 {time}";
     /// A note without body text in the list
@@ -7409,6 +7419,12 @@ notes_strings! {
     delete_hint: "Delete this note", "删除此笔记";
     /// Inline question before an edited note is left
     discard_prompt: "Discard your unsaved changes?", "放弃未保存的修改？";
+    /// Inline question before an edited note is left for another session
+    discard_prompt_session: "Discard your unsaved changes and switch sessions?",
+        "放弃未保存的修改并切换会话？";
+    /// Inline question before an edited note is left for the AI assistant
+    discard_prompt_ai: "Discard your unsaved changes and open the AI assistant?",
+        "放弃未保存的修改并打开 AI 助手？";
     /// Button that leaves the editor and drops its changes
     discard_confirm: "Discard", "放弃";
     /// Button that stays in the editor

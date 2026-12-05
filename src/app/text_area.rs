@@ -71,6 +71,9 @@ pub struct TextArea {
     scroll: ScrollHandle,
     /// The tallest the box grows before it scrolls.
     max_height: Pixels,
+    /// Whether the box fills the height its parent gives it instead of growing with
+    /// its text up to `max_height`; it scrolls inside either way.
+    fills_height: bool,
     /// The lines as they were last drawn, to map the pointer and the arrows.
     layout: Rc<RefCell<Option<AreaLayout>>>,
 }
@@ -162,7 +165,17 @@ impl TextArea {
             reveal: true,
             scroll: ScrollHandle::new(),
             max_height,
+            fills_height: false,
             layout: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// Lets the box take the height its flex parent leaves it, scrolling inside,
+    /// instead of stopping at the `max_height` it was made with. Off by default.
+    pub fn set_fills_height(&mut self, fills: bool, cx: &mut Context<Self>) {
+        if self.fills_height != fills {
+            self.fills_height = fills;
+            cx.notify();
         }
     }
 
@@ -234,6 +247,16 @@ impl TextArea {
     #[cfg(test)]
     pub fn set_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.replace_all(text, cx);
+    }
+
+    /// The box's scroll offset, how far it can scroll, and its viewport, for a test.
+    #[cfg(test)]
+    pub fn scroll_for_test(&self) -> (Pixels, Pixels, gpui::Bounds<Pixels>) {
+        (
+            self.scroll.offset().y,
+            self.scroll.max_offset().height,
+            self.scroll.bounds(),
+        )
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LineModel)) {
@@ -602,11 +625,19 @@ impl Render for TextArea {
         let danger = theme::swatch(palette::DANGER);
         let invalid = self.invalid;
         let scrollbar_id = SharedString::from(format!("{}.scrollbar", self.id));
+        let fills = self.fills_height;
+        let max_height = self.max_height;
         let box_view = div()
             .id(self.id.clone())
             .w_full()
             .min_w_0()
-            .max_h(self.max_height)
+            .map(|area| {
+                if fills {
+                    area.flex_1().min_h_0()
+                } else {
+                    area.max_h(max_height)
+                }
+            })
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .rounded(px(radius::MEDIUM))
@@ -677,6 +708,7 @@ impl Render for TextArea {
             .relative()
             .w_full()
             .min_w_0()
+            .when(fills, |root| root.flex().flex_col().flex_1().min_h_0())
             .child(box_view)
             .child(scrollbar::bar(scrollbar_id, self.scroll.clone()))
             .children(self.menu(window, cx))
@@ -1085,6 +1117,68 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().flex().w(px(360.0)).child(self.area.clone())
         }
+    }
+
+    /// An area in a column of fixed height, as a form or an editor would hold it.
+    struct ColumnHolder {
+        area: Entity<TextArea>,
+    }
+
+    impl Render for ColumnHolder {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(360.0))
+                .h(px(300.0))
+                .child(self.area.clone())
+        }
+    }
+
+    fn column_with(fills: bool, cx: &mut gpui::TestAppContext) -> gpui::Bounds<Pixels> {
+        let text = (0..60)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (view, cx) = cx.add_window_view(move |_window, cx| {
+            let area = cx.new(|cx| {
+                let mut area = TextArea::new(text, px(120.0), cx);
+                area.set_fills_height(fills, cx);
+                area
+            });
+            ColumnHolder { area }
+        });
+        cx.run_until_parked();
+        // The caret starts at the end of the text: the box scrolls inside to show it.
+        cx.update(|_window, app| {
+            let area = view.read(app).area.read(app);
+            assert!(
+                area.scroll.offset().y < px(0.0),
+                "the box scrolled inside to the caret (fills: {fills})"
+            );
+            assert!(area.scroll.max_offset().height > px(0.0));
+            area.scroll.bounds()
+        })
+    }
+
+    #[gpui::test]
+    fn by_default_the_box_stops_at_its_max_height(cx: &mut gpui::TestAppContext) {
+        let viewport = column_with(false, cx);
+        assert!(
+            viewport.size.height <= px(120.5),
+            "the default box keeps its cap: {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_filling_box_takes_the_height_it_is_given_and_scrolls_inside(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let viewport = column_with(true, cx);
+        assert!(
+            viewport.size.height > px(290.0) && viewport.size.height <= px(300.5),
+            "the box fills the column past the cap: {viewport:?}"
+        );
     }
 
     #[gpui::test]

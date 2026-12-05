@@ -11,7 +11,7 @@
 
 use gpui::{App, Entity, FocusHandle, ScrollHandle};
 
-use shellune_core::{GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope};
+use shellune_core::{GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope, SessionId};
 use shellune_storage::NoteStore;
 
 use crate::app::copy::{self, Locale};
@@ -289,7 +289,8 @@ pub struct EditorSnapshot {
 }
 
 /// Where the note editor is being left for. While its draft holds unsaved changes the
-/// way out waits behind an inline question.
+/// way out waits behind an inline question; only the first way out asked for waits,
+/// so a second click never replaces what "Discard" would do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaveEditor {
     /// Back to the notes list and the note's detail.
@@ -300,6 +301,26 @@ pub enum LeaveEditor {
     CloseSidePanel,
     /// Show another note, as a toast's "Open note" asks.
     RevealNote(NoteId),
+    /// Open the notes list fresh: the dialog (narrowed to a host when one is given)
+    /// or, from the AI panel, the session's notes side panel.
+    OpenList(NotesEntry),
+    /// Start a blank note in the notes dialog.
+    NewNote,
+    /// Swap the notes for the AI assistant.
+    OpenAi,
+    /// Show another session's terminal.
+    ActivateSession(SessionId),
+}
+
+/// Which notes list an entry point opens once an edited draft is out of the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotesEntry {
+    /// The notes dialog with every note.
+    Tool,
+    /// The notes dialog narrowed to one saved host.
+    Host(HostId),
+    /// The session's notes side panel, narrowed to the session.
+    SidePanel,
 }
 
 /// Draft editor state for creating or editing a Runbook note.

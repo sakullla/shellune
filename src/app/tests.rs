@@ -66767,7 +66767,7 @@ fn a_dangling_note_is_rebound_to_one_of_twenty_hosts_through_the_search(cx: &mut
 }
 
 #[gpui::test]
-fn opening_a_note_from_a_toast_brings_back_a_draft_left_behind_the_ai_panel(
+fn switching_an_edited_note_to_the_ai_asks_first_and_keep_stays_on_the_draft(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
@@ -66796,10 +66796,116 @@ fn opening_a_note_from_a_toast_brings_back_a_draft_left_behind_the_ai_panel(
     });
     cx.run_until_parked();
     type_here(cx, "half a runbook");
-    click(cx, "notes.side.switch_ai");
-    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    let draft = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+    };
 
-    // The draft moves into the notes dialog with the question on screen.
+    // Note -> AI asks first; the notes stay on screen with the draft.
+    click(cx, "notes.side.switch_ai");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::OpenAi)
+    );
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+    assert!(cx.debug_bounds("ai.side_panel").is_none());
+
+    // A second way out does not replace the first question.
+    cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::OpenAi),
+        "the first way out is the one that waits"
+    );
+
+    // Keep editing leaves everything where it was.
+    click(cx, "notes.discard.keep");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        None
+    );
+    assert_eq!(draft(cx).as_deref(), Some("half a runbook"));
+    assert!(cx.debug_bounds("notes.side_panel").is_some());
+
+    // Discard drops the draft and then opens the AI, as was asked.
+    click(cx, "notes.side.switch_ai");
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(cx.debug_bounds("ai.side_panel").is_some());
+    assert!(cx.update(|_window, app| view.read(app).notes_book_for_test().len()) == 1);
+}
+
+#[gpui::test]
+fn a_draft_left_behind_the_ai_panel_comes_back_when_the_notes_are_opened_from_it(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let answers = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(answers), cx);
+        });
+    });
+    cx.run_until_parked();
+    let target = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let target = view
+                .notes_create_for_test(
+                    "Target",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "t",
+                    cx,
+                )
+                .expect("note created");
+            view.toggle_notes_side_panel(cx);
+            target
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.new");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, "half a runbook");
+
+    // The files take the side; the AI then takes it from them. The draft is kept
+    // out of sight, not dropped.
+    click(cx, "session.files");
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.side_panel").is_some());
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+
+    // AI -> Note brings the draft back with the question instead of a fresh list.
+    click(cx, "ai.side.switch_notes");
+    assert!(cx.debug_bounds("notes.side_panel").is_some());
+    assert!(cx.debug_bounds("notes.editor").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::OpenList(
+            crate::app::notes::NotesEntry::SidePanel
+        ))
+    );
+    click(cx, "notes.discard.keep");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+            .as_deref(),
+        Some("half a runbook"),
+        "the draft is where it was left"
+    );
+    assert!(cx.debug_bounds("notes.editor").is_some());
+
+    // Hidden once more, a toast's Open note brings it into the dialog with one
+    // question, and Discard then shows the note.
+    click(cx, "session.files");
+    cx.run_until_parked();
     cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
     cx.run_until_parked();
     assert_eq!(
@@ -66816,6 +66922,455 @@ fn opening_a_note_from_a_toast_brings_back_a_draft_left_behind_the_ai_panel(
     assert_eq!(
         cx.update(|_window, app| view.read(app).shown_note_for_test()),
         Some(target)
+    );
+}
+
+#[gpui::test]
+fn switching_sessions_with_an_edited_note_asks_and_keep_stays_on_the_session(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    cx.run_until_parked();
+    click(cx, "notes.new");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, "steps for the first host");
+    let second_tab = cx
+        .update(|_window, app| view.read(app).open_tabs())
+        .iter()
+        .position(|tab| *tab == second)
+        .expect("the second session has a tab");
+    let selector: &'static str = Box::leak(format!("session.tab.{second_tab}").into_boxed_str());
+
+    // The switch waits behind the question; the shown session and its tab stay.
+    click(cx, selector);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(first)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().active_session()),
+        Some(first),
+        "the tab strip keeps the session that is shown"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::ActivateSession(second))
+    );
+    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+
+    // Keep editing stays on the first session with the draft.
+    click(cx, "notes.discard.keep");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(first)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+            .as_deref(),
+        Some("steps for the first host")
+    );
+
+    // Discard drops the draft, then shows the session that was asked for.
+    click(cx, selector);
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(second)
+    );
+
+    // A clean editor never asks: the switch is immediate.
+    click(cx, "notes.new");
+    show_remote_terminal(cx, &view, first);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        None
+    );
+}
+
+#[gpui::test]
+fn opening_notes_or_a_new_note_from_elsewhere_keeps_an_edited_draft(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-entry-dirty");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, "unsaved");
+
+    // A palette entry that would start a fresh list or a blank note asks first.
+    for (new_note, expected) in [
+        (
+            false,
+            crate::app::notes::LeaveEditor::OpenList(crate::app::notes::NotesEntry::Tool),
+        ),
+        (true, crate::app::notes::LeaveEditor::NewNote),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                if new_note {
+                    view.open_new_note_tool(cx);
+                } else {
+                    view.open_notes_tool(cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            Some(expected)
+        );
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+                .as_deref(),
+            Some("unsaved")
+        );
+        // Escape answers the question with Keep editing.
+        press_key(cx, "escape");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            None
+        );
+    }
+
+    // Another dialog taking the place of the notes and closing on Escape leaves the
+    // draft that was kept out of sight.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(false, cx)));
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+            .as_deref(),
+        Some("unsaved")
+    );
+
+    // Discard on "New note" gives a blank editor.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes),
+        "the hidden draft is brought back with its question"
+    );
+    click(cx, "notes.discard.confirm");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[gpui::test]
+fn a_long_note_body_fills_the_editor_and_save_stays_reachable(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-long-body");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let body = (1..=200)
+        .map(|line| format!("Step {line}: check the upstream and reload nginx."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Long runbook",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    &body,
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(id, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.detail.edit");
+    cx.run_until_parked();
+
+    let check = |cx: &mut VisualTestContext, what: &str| {
+        let window = cx.update(|window, _app| window.viewport_size());
+        let dialog = bounds_of(cx, "tool.notes");
+        let editor = bounds_of(cx, "notes.editor");
+        let section = bounds_of(cx, "notes.editor.body");
+        let save = bounds_of(cx, "notes.editor.save");
+        let cancel = bounds_of(cx, "notes.editor.cancel");
+        assert!(cx.debug_bounds("notes.plaintext_warning").is_some());
+        assert_inside_bounds(save, dialog, "notes.editor.save");
+        assert_inside_bounds(cancel, dialog, "notes.editor.cancel");
+        assert!(
+            save.bottom() <= window.height && save.right() <= window.width,
+            "{what}: Save is inside the window: {save:?}"
+        );
+        assert!(
+            section.bottom() <= save.top(),
+            "{what}: the body ends above the footer: {section:?} / {save:?}"
+        );
+        assert!(
+            section.bottom() <= editor.bottom() + px(1.0),
+            "{what}: the body stays in the editor: {section:?} / {editor:?}"
+        );
+        let (_, max, viewport) = cx
+            .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
+            .expect("the editor is open");
+        assert!(max > px(0.0), "{what}: a long body scrolls inside its box");
+        assert!(
+            viewport.bottom() <= section.bottom() + px(1.0),
+            "{what}: the box is inside its section: {viewport:?} / {section:?}"
+        );
+        viewport
+    };
+
+    // In the regular window the body is far taller than the old 200px cap.
+    let viewport = check(cx, "regular window");
+    assert!(
+        viewport.size.height > px(300.0),
+        "the body takes the dialog's height: {viewport:?}"
+    );
+
+    // Typing at the end of the long body keeps the caret in view by scrolling inside.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    type_here(cx, " done");
+    let (offset, _, _) = cx
+        .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
+        .expect("the editor is open");
+    assert!(
+        offset < px(0.0),
+        "the box scrolled inside to the caret: {offset:?}"
+    );
+
+    // In the narrow window the fields give way; the body keeps room and Save stays.
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    let viewport = check(cx, "narrow window");
+    assert!(viewport.size.height >= px(80.0), "{viewport:?}");
+}
+
+#[gpui::test]
+fn the_side_panel_editor_keeps_save_reachable_in_a_narrow_chinese_window(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(crate::app::copy::Locale::Chinese, cx);
+            view.toggle_notes_side_panel(cx);
+        });
+    });
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    click(cx, "notes.new");
+    let body = (1..=120)
+        .map(|line| format!("步骤 {line}：检查 nginx 配置并重新加载服务。"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test(&body, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let side = bounds_of(cx, "notes.side_panel");
+    let section = bounds_of(cx, "notes.editor.body");
+    let save = bounds_of(cx, "notes.editor.save");
+    assert_inside_bounds(save, side, "notes.editor.save");
+    assert_inside_bounds(
+        bounds_of(cx, "notes.editor.cancel"),
+        side,
+        "notes.editor.cancel",
+    );
+    assert!(save.bottom() <= narrow_window().height);
+    assert!(section.bottom() <= save.top(), "{section:?} / {save:?}");
+    assert!(cx.debug_bounds("notes.plaintext_warning").is_some());
+    let (_, max, viewport) = cx
+        .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
+        .expect("the editor is open");
+    assert!(max > px(0.0), "the long body scrolls inside");
+    assert!(viewport.size.height >= px(80.0), "{viewport:?}");
+
+    // The draft's question is reachable in the panel too.
+    click(cx, "notes.side.close");
+    let question = bounds_of(cx, "notes.discard.confirm");
+    assert_inside_bounds(question, side, "notes.discard.confirm");
+}
+
+#[gpui::test]
+fn each_empty_notes_list_says_why_and_offers_its_own_way_back(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-empty-kinds");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_notes_tool(cx)));
+    cx.run_until_parked();
+
+    // No notes at all: start one.
+    assert!(cx.debug_bounds("notes.empty.library").is_some());
+    assert!(cx.debug_bounds("notes.empty.new").is_some());
+    assert!(cx.debug_bounds("notes.filter.clear_all").is_none());
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Nginx reload",
+                vec!["nginx".to_owned()],
+                shellune_core::NoteScope::Host {
+                    host_id: shellune_core::HostId::new(),
+                },
+                "systemctl reload nginx",
+                cx,
+            )
+            .expect("note created");
+        })
+    });
+    cx.run_until_parked();
+
+    // Only the search hides it: the words are said back and the search is cleared.
+    cx.update(|_window, app| view.update(app, |view, cx| view.notes_search_for_test("zzz", cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("notes.empty.search").is_some());
+    assert!(cx.debug_bounds("notes.filter.clear_all").is_some());
+    click(cx, "notes.empty.clear_search");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_search_text_for_test(app)),
+        Some(String::new())
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).drawn_note_for_test())
+            .is_some(),
+        "the note is listed again"
+    );
+
+    // A scope hides it: the conditions are cleared together.
+    click(cx, "notes.filter.global");
+    assert!(cx.debug_bounds("notes.empty.filter").is_some());
+    assert!(cx.debug_bounds("notes.empty.clear").is_some());
+    cx.update(|_window, app| view.update(app, |view, cx| view.notes_search_for_test("nginx", cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.empty.filter").is_some(),
+        "a search inside a scope is a filtered list, not a plain search"
+    );
+    click(cx, "notes.filter.clear_all");
+    assert!(
+        cx.update(|_window, app| view.read(app).drawn_note_for_test())
+            .is_some(),
+        "clearing everything lists the note again"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_search_text_for_test(app)),
+        Some(String::new())
+    );
+}
+
+#[gpui::test]
+fn the_selected_note_scrolls_into_the_list_and_long_tags_keep_the_row(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-arrow-viewport");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let long_tag = |n: usize| format!("{n}-{}", "x".repeat(shellune_core::MAX_NOTE_TAG_CHARS - 2));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for index in 0..30 {
+                view.notes_create_for_test(
+                    &format!("Runbook {index:02}"),
+                    (0..5).map(long_tag).collect(),
+                    shellune_core::NoteScope::Global,
+                    "Words.",
+                    cx,
+                )
+                .expect("note created");
+            }
+            view.open_notes_tool(cx);
+        })
+    });
+    cx.run_until_parked();
+
+    // Long tags end in an ellipsis; the count of the rest stays inside the row.
+    let row = bounds_of(cx, "notes.row.0");
+    let more = bounds_of(cx, "notes.row.0.more_tags");
+    assert_inside_bounds(more, row, "notes.row.0.more_tags");
+    assert!(cx.debug_bounds("notes.row.0.updated").is_some());
+
+    click(cx, "notes.row.0");
+    for _ in 0..25 {
+        press_key(cx, "down");
+    }
+    let list = bounds_of(cx, "notes.list");
+    let selected = bounds_of(cx, "notes.row.25");
+    assert!(
+        selected.top() >= list.top() - px(1.0) && selected.bottom() <= list.bottom() + px(1.0),
+        "the selected row is inside the list's viewport: {selected:?} / {list:?}"
+    );
+    assert!(cx.debug_bounds("notes.row.25.marker").is_some());
+    assert!(cx.debug_bounds("notes.row.0.marker").is_none());
+    for _ in 0..25 {
+        press_key(cx, "up");
+    }
+    let list = bounds_of(cx, "notes.list");
+    let selected = bounds_of(cx, "notes.row.0");
+    assert!(
+        selected.top() >= list.top() - px(1.0) && selected.bottom() <= list.bottom() + px(1.0),
+        "back at the top the first row is in view: {selected:?} / {list:?}"
+    );
+}
+
+#[gpui::test]
+fn running_a_note_command_writes_nothing_before_it_is_confirmed(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Reload",
+                Vec::new(),
+                shellune_core::NoteScope::Global,
+                "Reload it.\n\n```sh\nsystemctl reload nginx\n```",
+                cx,
+            )
+            .expect("note created");
+            view.toggle_notes_side_panel(cx);
+        })
+    });
+    cx.run_until_parked();
+    let before = snippet_sent(cx, &view, session);
+    click(cx, "notes.code.run.0");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(session).cloned())
+        .expect("the session has a terminal");
+    assert!(cx.update(|_window, app| pane.read(app).awaits_paste_confirmation()));
+    assert!(cx.update(|_window, app| pane.read(app).pending_paste_runs()));
+    assert_eq!(
+        snippet_sent(cx, &view, session),
+        before,
+        "nothing reaches the shell before the confirmation"
+    );
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.cancel_paste(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        snippet_sent(cx, &view, session),
+        before,
+        "cancelling writes nothing"
     );
 }
 
