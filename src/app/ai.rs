@@ -381,6 +381,10 @@ pub struct AiLastRequest {
     pub chips: ExplicitContext,
 }
 
+/// The least change of the transcript offset that counts as the reader scrolling,
+/// in pixels; anything smaller is layout rounding.
+const SCROLL_MOVED: f32 = 0.5;
+
 /// Interactive state of the Built-in AI Assistant panel (R5, R6).
 pub struct AiPanelState {
     /// User-selected provider override (falls back to default provider when `None`).
@@ -412,6 +416,9 @@ pub struct AiPanelState {
     pub transcript_conversation: Option<String>,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
+    /// Last offset observed while deciding whether the reader follows the end.
+    /// A layout-only height change leaves this unchanged and must not look like a scroll.
+    pub last_scroll_offset: Pixels,
 }
 
 impl Default for AiPanelState {
@@ -438,6 +445,7 @@ impl AiPanelState {
             unread_while_scrolled: false,
             transcript_conversation: None,
             scroll: ScrollHandle::new(),
+            last_scroll_offset: px(0.0),
         }
     }
 
@@ -476,8 +484,17 @@ impl AiPanelState {
     }
 
     /// Re-derives following from the handle's real offset without moving it.
+    ///
+    /// Only a real offset change counts as the reader's scroll. The viewport can
+    /// shrink while the reader stays at the end (an input grows, a chip appears, the
+    /// window resizes); a layout change moves `max_offset` without moving `offset`,
+    /// and must not silently stop following the stream (R2).
     pub fn sync_follow(&mut self, slack: Pixels) {
-        self.follow_bottom = self.at_end(slack);
+        let offset = self.scroll.offset().y;
+        if (offset - self.last_scroll_offset).abs() > px(SCROLL_MOVED) {
+            self.follow_bottom = self.at_end(slack);
+        }
+        self.last_scroll_offset = offset;
         if self.follow_bottom {
             self.unread_while_scrolled = false;
         }
@@ -487,6 +504,7 @@ impl AiPanelState {
     /// the reader to whatever they can now see.
     pub fn note_user_scroll(&mut self, next: Pixels, slack: Pixels) {
         let max = self.scroll.max_offset().height;
+        self.last_scroll_offset = next;
         self.follow_bottom = max + next <= slack;
         if self.follow_bottom {
             self.unread_while_scrolled = false;
@@ -503,6 +521,25 @@ impl AiPanelState {
             self.unread_while_scrolled = true;
             false
         }
+    }
+
+    /// The reply streaming into `conversation`, if one is. A reply for another
+    /// conversation is neither drawn nor scrolled there (R2).
+    #[must_use]
+    pub fn partial_for(&self, conversation: &str) -> Option<&str> {
+        self.stream
+            .as_ref()
+            .filter(|stream| stream.conversation_id == conversation)
+            .map(|stream| stream.partial.as_str())
+    }
+
+    /// Whether the transcript of `conversation` offers the way back to its end, and
+    /// if so whether it says text arrived unseen. `None` while the reader is at the end.
+    #[must_use]
+    pub fn way_down(&self, conversation: &str, slack: Pixels) -> Option<bool> {
+        let tracked = self.transcript_conversation.as_deref() == Some(conversation);
+        let away = tracked && (!self.follow_bottom || !self.at_end(slack));
+        away.then_some(self.unread_while_scrolled)
     }
 
     /// Sends the reader back to the end, following again and clearing the mark.

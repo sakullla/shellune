@@ -2181,7 +2181,7 @@ impl ShelluneView {
     }
 
     /// Port forwarding or transfers, opened from a host or a session.
-    pub(super) fn tool_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn tool_overlay(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let tool = self.tool?;
         let metrics = self.metrics();
         let ux = copy::ux();

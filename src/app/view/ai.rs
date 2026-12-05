@@ -425,6 +425,7 @@ impl ShelluneView {
     pub fn ai_cancel_stream(&mut self, cx: &mut Context<Self>) {
         if let Some(active) = self.ai_panel.cancel_active() {
             self.ai_panel.retryable = true;
+            let visible = active.conversation_id == self.ai_conversation_id();
             if !active.partial.trim().is_empty() {
                 self.ai_history.push_message(
                     active.conversation_id,
@@ -438,9 +439,11 @@ impl ShelluneView {
                 );
             }
             let slack = self.metrics().scale(AI_FOLLOW_SLACK);
-            let conversation = self.ai_conversation_id();
-            self.ai_panel.sync_transcript(&conversation, slack);
-            let _ = self.ai_panel.new_content();
+            if visible {
+                let conversation = self.ai_conversation_id();
+                self.ai_panel.sync_transcript(&conversation, slack);
+                let _ = self.ai_panel.new_content();
+            }
             cx.notify();
         }
     }
@@ -698,13 +701,16 @@ impl ShelluneView {
         if active.request_id != request_id {
             return false;
         }
+        let visible = active.conversation_id == conversation;
         match msg {
             AiStreamMsg::Delta(delta) => {
                 active.partial.push_str(&delta);
                 // A scroll of any kind since the last chunk counts before this one lands.
-                self.ai_panel.sync_transcript(&conversation, slack);
-                let _ = self.ai_panel.new_content();
-                cx.notify();
+                if visible {
+                    self.ai_panel.sync_transcript(&conversation, slack);
+                    let _ = self.ai_panel.new_content();
+                    cx.notify();
+                }
                 true
             }
             AiStreamMsg::Finished(result) => {
@@ -764,8 +770,12 @@ impl ShelluneView {
                         self.ai_panel.retryable = true;
                     }
                 }
-                self.ai_panel.sync_transcript(&conversation, slack);
-                let _ = self.ai_panel.new_content();
+                // The reply lands in its own conversation; another one on screen keeps
+                // its position and marks, but Send and Stop still change state.
+                if visible {
+                    self.ai_panel.sync_transcript(&conversation, slack);
+                    let _ = self.ai_panel.new_content();
+                }
                 cx.notify();
                 false
             }
@@ -774,7 +784,7 @@ impl ShelluneView {
 
     /// Renders the standalone AI Assistant modal dialog (`Tool::Ai`).
     pub(super) fn ai_tool(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
         close: fn(&mut Self, &mut Context<Self>),
@@ -790,6 +800,7 @@ impl ShelluneView {
             close,
         );
         let dismiss = cx.listener(move |this, _event, _window, cx| close(this, cx));
+        let body = self.ai_panel_body(false, cx);
         self.modal_with(
             window,
             "tool.ai",
@@ -804,7 +815,7 @@ impl ShelluneView {
                     .min_w_0()
                     .px(metrics.scale(spacing::LOOSE))
                     .pb(metrics.scale(spacing::LOOSE))
-                    .child(self.ai_panel_body(false, cx))
+                    .child(body)
                     .into_any_element(),
                 footer: None,
             },
@@ -816,7 +827,7 @@ impl ShelluneView {
     }
 
     /// Renders the Built-in AI Assistant session right-side docked panel (`SessionSidePanel::Ai`).
-    pub(super) fn ai_side_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn ai_side_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let header = div()
@@ -891,11 +902,13 @@ impl ShelluneView {
             )
     }
 
-    fn ai_panel_body(&self, in_side_panel: bool, cx: &mut Context<Self>) -> Div {
+    fn ai_panel_body(&mut self, in_side_panel: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
-        let active_provider = self.active_ai_provider();
+        let active_provider = self.active_ai_provider().cloned();
         let conv_id = self.ai_conversation_id();
+        self.ai_panel
+            .sync_transcript(&conv_id, metrics.scale(AI_FOLLOW_SLACK));
         let messages = self
             .ai_history
             .get(&conv_id)
@@ -955,7 +968,7 @@ impl ShelluneView {
         }
 
         // Vault locked guidance when selected provider requires an encrypted API key (R5).
-        if let Some(provider) = active_provider
+        if let Some(ref provider) = active_provider
             && provider.has_api_key()
             && self.vault_locked()
         {
@@ -1001,10 +1014,7 @@ impl ShelluneView {
         // whole width; it scrolls on its own and follows new text down until the reader
         // scrolls away from its end (R1, R2, R8).
         let slack = metrics.scale(AI_FOLLOW_SLACK);
-        let at_end = self.ai_panel.at_end(slack);
-        let tracked = self.ai_panel.transcript_conversation.as_deref() == Some(conv_id.as_str());
-        let unread = tracked && self.ai_panel.unread_while_scrolled;
-        let away = tracked && (!self.ai_panel.follow_bottom || !at_end);
+        let way_down = self.ai_panel.way_down(&conv_id, slack);
 
         let mut lines = div()
             .id("ai.transcript.lines")
@@ -1022,11 +1032,31 @@ impl ShelluneView {
                     .overflow_y_scroll()
             })
             .track_scroll(&self.ai_panel.scroll)
+            .focusable()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let max = this.ai_panel.scroll.max_offset().height;
+                let page = this.ai_panel.scroll.bounds().size.height;
+                let offset = this.ai_panel.scroll.offset().y;
+                let next = match event.keystroke.key.as_str() {
+                    "home" => px(0.0),
+                    "end" => -max,
+                    "pageup" => (offset + page).min(px(0.0)),
+                    "pagedown" => (offset - page).max(-max),
+                    _ => return,
+                };
+                this.ai_panel.scroll.set_offset(gpui::point(px(0.0), next));
+                let slack = this.metrics().scale(AI_FOLLOW_SLACK);
+                this.ai_panel.sync_follow(slack);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, _cx| {
                 this.ai_note_scroll(event, window);
             }));
 
-        if messages.is_empty() && self.ai_panel.stream.is_none() {
+        // A reply streaming into another conversation is not drawn here (R2).
+        let partial = self.ai_panel.partial_for(&conv_id);
+        if messages.is_empty() && partial.is_none() {
             lines = lines.child(self.ai_empty_state(cx));
         } else {
             let actions = self.markdown_code_actions(cx);
@@ -1034,8 +1064,8 @@ impl ShelluneView {
                 lines = lines.child(self.render_ai_message(idx, msg, &actions, cx));
             }
         }
-        if let Some(stream) = self.ai_panel.stream.as_ref() {
-            lines = lines.child(self.ai_streaming_bubble(&stream.partial));
+        if let Some(partial) = partial {
+            lines = lines.child(self.ai_streaming_bubble(partial));
         }
         root = root.child(
             div()
@@ -1048,7 +1078,13 @@ impl ShelluneView {
                 .bg(theme::swatch(palette::CANVAS))
                 .when(in_side_panel, |d| d.flex_1().min_h_0())
                 .child(lines)
-                .when(away, |panel| {
+                // Dragging the bar moves only the handle; the render-time sync above
+                // reads the new offset into following and the unread mark (R2).
+                .child(crate::app::scrollbar::bar(
+                    "ai.transcript.scrollbar",
+                    self.ai_panel.scroll.clone(),
+                ))
+                .when_some(way_down, |panel, unread| {
                     panel.child(self.ai_scroll_affordance(unread, cx))
                 }),
         );
@@ -3315,17 +3351,37 @@ impl ShelluneView {
         )
     }
 
-    /// Scrolls the transcript by hand, as a wheel, the keyboard or a dragged scrollbar
-    /// would, for a test.
+    /// Whether the transcript on screen offers the way back to its end, and whether it
+    /// says text arrived unseen, as the last frame drew it, for a test. The test window
+    /// keeps the bounds of an element it no longer draws, so they cannot say this.
     #[cfg(test)]
-    pub(crate) fn ai_scroll_transcript_for_test(&mut self, offset_y: f32) {
+    pub(crate) fn ai_way_down_for_test(&self) -> Option<bool> {
         let slack = self.metrics().scale(AI_FOLLOW_SLACK);
-        let conversation = self.ai_conversation_id();
-        self.ai_panel.sync_transcript(&conversation, slack);
+        self.ai_panel.way_down(&self.ai_conversation_id(), slack)
+    }
+
+    /// Whether the transcript on screen draws a streaming reply, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_streaming_shown_for_test(&self) -> bool {
         self.ai_panel
-            .scroll
-            .set_offset(gpui::point(px(0.0), px(offset_y)));
-        self.ai_panel.sync_follow(slack);
+            .partial_for(&self.ai_conversation_id())
+            .is_some()
+    }
+
+    /// The conversation the panel shows now, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_conversation_id_for_test(&self) -> String {
+        self.ai_conversation_id()
+    }
+
+    /// The conversation a running reply belongs to and how much of it has arrived,
+    /// for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_stream_for_test(&self) -> Option<(String, usize)> {
+        self.ai_panel
+            .stream
+            .as_ref()
+            .map(|stream| (stream.conversation_id.clone(), stream.partial.len()))
     }
 
     /// The provider the panel sends to, for a test.

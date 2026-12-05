@@ -17898,7 +17898,7 @@ impl ShelluneView {
             && self.viewport_width >= self.metrics().scale(SESSION_SHEET_FROM_WIDTH)
     }
 
-    fn destination_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn destination_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let destination = self.workspace.destination();
         if destination == Destination::Settings {
             // The settings sit on the same inset sheet as the hosts and the sessions.
@@ -17985,7 +17985,7 @@ impl ShelluneView {
     ///
     /// The terminal fills the panel edge to edge with the bar of its session on top,
     /// so the name, the state and the actions are read in the same place as the output.
-    fn terminal_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         if self.workspace.layout().active_tab().is_some() {
             return self.layout_terminal(window, cx);
         }
@@ -25889,7 +25889,10 @@ impl Render for ShelluneView {
                     .children(header)
                     .children(notice)
                     .children(self.mcp_approval_banner(cx))
-                    .child(self.page_entrance(self.destination_panel(window, cx))),
+                    .child({
+                        let page = self.destination_panel(window, cx);
+                        self.page_entrance(page)
+                    }),
             );
         // Floating layers, drawn after the page and so above it, the later the
         // higher. They are plain layers rather than deferred draws, so a field

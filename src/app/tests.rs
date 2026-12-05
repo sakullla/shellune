@@ -64967,10 +64967,8 @@ fn a_transcript_scrolled_up_holds_its_position_marks_new_text_and_jumps_back(
         "following sits at the end: {offset} of {max}"
     );
 
-    // The reader scrolls up to the top: nothing below moves them again.
-    cx.update(|_window, app| {
-        view.update(app, |view, _cx| view.ai_scroll_transcript_for_test(0.0));
-    });
+    // The reader wheels up to the top: nothing below moves them again.
+    wheel_ai_transcript(cx, 1000.0);
     let (offset, max_at_scroll, follow, unread) =
         cx.update(|_window, app| view.read(app).ai_transcript_for_test());
     assert_eq!(offset, 0.0, "the transcript is at its top");
@@ -65036,6 +65034,335 @@ fn a_transcript_scrolled_up_holds_its_position_marks_new_text_and_jumps_back(
         cx.update(|_window, app| view.read(app).ai_transcript_for_test());
     assert!(follow && !unread);
     assert!((offset + max).abs() < 1.0);
+}
+
+/// Queues a reply that arrives as `chunks` slow copies of `line`, then ends.
+fn enqueue_slow_ai_reply(server: &shellune_ai::testing::MockAiServer, line: &str, chunks: usize) {
+    let mut frames: Vec<shellune_ai::testing::SseFrame> =
+        (0..chunks).map(|_| openai_chunk_frame(line)).collect();
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"model\":\"Local-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    ));
+    frames.push(shellune_ai::testing::SseFrame::immediate(
+        "data: [DONE]\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+}
+
+/// Turns the mouse wheel over the transcript; a positive `lines` scrolls up.
+fn wheel_ai_transcript(cx: &mut VisualTestContext, lines: f32) {
+    let center = bounds_of(cx, "ai.transcript.lines").center();
+    cx.simulate_event(ScrollWheelEvent {
+        position: center,
+        delta: ScrollDelta::Lines(point(0.0, lines)),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+    });
+    cx.run_until_parked();
+}
+
+/// Waits until the running reply has more than `len` bytes.
+fn wait_for_ai_stream_past(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, len: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        match cx.update(|_window, app| view.read(app).ai_stream_for_test()) {
+            Some((_, arrived)) if arrived > len => return,
+            None => panic!("the reply ended before {len} bytes arrived"),
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no more than {len} bytes of the reply arrived");
+}
+
+/// Opens the dialog on a long global conversation, sends, wheels up to the top while
+/// the reply streams and lets the reply end there: the transcript is left away from
+/// its end with text it never showed, the state a reader comes back from.
+fn ai_transcript_left_unread<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+) -> (
+    Entity<ShelluneView>,
+    &'a mut VisualTestContext,
+    TempDir,
+    shellune_ai::testing::MockAiServer,
+) {
+    let dir = TempDir::new(name);
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let earlier = "An earlier answer about the same outage. ".repeat(30);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for _ in 0..3 {
+                view.ai_push_history_for_test(
+                    "global",
+                    shellune_storage::AiMessageRole::Assistant,
+                    &earlier,
+                    cx,
+                );
+            }
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("what broke", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(
+        &server,
+        "The answer keeps going with more detail about the failing service. ",
+        4,
+    );
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+
+    wheel_ai_transcript(cx, 1000.0);
+    let (offset, _, follow, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(offset, 0.0, "the wheel reached the top");
+    assert!(!follow, "a wheel away from the end stops following");
+    wait_for_ai_stream(cx, &view);
+
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(offset, 0.0, "the rest of the reply left the reader alone");
+    assert!(max > 1.0, "the transcript overflows: {max}");
+    assert!(!follow && unread, "the reply arrived unseen");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_way_down_for_test()),
+        Some(true),
+        "the way back down says new text arrived"
+    );
+    (view, cx, dir, server)
+}
+
+#[gpui::test]
+fn the_keyboard_brings_the_transcript_back_and_clears_the_unread_mark(cx: &mut TestAppContext) {
+    let (view, cx, _dir, _server) = ai_transcript_left_unread(cx, "ai-scroll-keys");
+
+    // The reply has ended, so no later chunk can tidy the marks: only the keys can.
+    click(cx, "ai.transcript.lines");
+    cx.simulate_keystrokes("end");
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(
+        (offset + max).abs() < 1.0,
+        "End reaches the end: {offset} of {max}"
+    );
+    assert!(follow, "reaching the end by keyboard follows again");
+    assert!(!unread, "the text is seen");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_way_down_for_test()),
+        None,
+        "nothing is left to jump to"
+    );
+
+    cx.simulate_keystrokes("pageup");
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(
+        offset > -max + 1.0,
+        "Page Up leaves the end: {offset} of {max}"
+    );
+    assert!(!follow, "a page up away from the end stops following");
+    assert!(!unread, "no text arrived since");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_way_down_for_test()),
+        Some(false),
+        "the way back down, with nothing new"
+    );
+
+    cx.simulate_keystrokes("pagedown end home");
+    let (offset, _, follow, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(offset, 0.0, "Home reaches the top");
+    assert!(!follow);
+}
+
+#[gpui::test]
+fn dragging_the_transcript_bar_to_the_end_follows_and_clears_the_unread_mark(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _dir, _server) = ai_transcript_left_unread(cx, "ai-scroll-drag");
+
+    // The bar runs down the transcript's right edge; its thumb sits at the top.
+    let lines = bounds_of(cx, "ai.transcript.lines");
+    let x = lines.right() - px(3.0);
+    let grab = point(x, lines.top() + px(10.0));
+    let drag = |cx: &mut VisualTestContext, to: gpui::Point<Pixels>| {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: grab,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: to,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: to,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+
+    // Dragged past the end: no key handler and no later chunk sees this, only the
+    // frame drawn after it.
+    drag(cx, point(x, lines.bottom() + px(200.0)));
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(
+        (offset + max).abs() < 1.0,
+        "the drag reached the end: {offset} of {max}"
+    );
+    assert!(follow, "dragging back to the end follows again");
+    assert!(!unread, "the text is seen");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_way_down_for_test()),
+        None,
+        "nothing is left to jump to"
+    );
+}
+
+#[gpui::test]
+fn a_reply_streams_only_into_its_own_conversation(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-stream-switch");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web", "10.0.0.5", 22, "deploy", None),
+            stored_host("db", "10.0.0.6", 22, "deploy", None),
+        ],
+    );
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let first = live_remote(cx, &view);
+    let second = live_remote_other(cx, &view, first, "hosts.connect.1");
+
+    // The second host's conversation is long enough to scroll.
+    show_remote_terminal(cx, &view, second);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let other = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let earlier = "An earlier answer about the database. ".repeat(30);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for _ in 0..3 {
+                view.ai_push_history_for_test(
+                    &other,
+                    shellune_storage::AiMessageRole::Assistant,
+                    &earlier,
+                    cx,
+                );
+            }
+        });
+    });
+    cx.run_until_parked();
+
+    // The first host asks; its reply streams slowly.
+    show_remote_terminal(cx, &view, first);
+    let asking = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    assert_ne!(asking, other, "the two hosts hold two conversations");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("why is web slow", cx)
+        });
+    });
+    cx.run_until_parked();
+    // Each chunk is long enough to wrap onto new lines wherever it is drawn.
+    enqueue_slow_ai_reply(
+        &server,
+        "The web tier waits on the database pool while every request holds its connection for the whole render, so the queue keeps growing. ",
+        6,
+    );
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+    assert!(
+        cx.debug_bounds("ai.streaming").is_some(),
+        "the asking conversation shows the reply as it streams"
+    );
+
+    // Switching away mid-reply: the other conversation shows none of it.
+    show_remote_terminal(cx, &view, second);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        other
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_streaming_shown_for_test()),
+        "another conversation's reply is not drawn here"
+    );
+    wheel_ai_transcript(cx, 1000.0);
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(
+        offset, 0.0,
+        "the reader wheeled to the top: {offset} of {max}"
+    );
+    assert!(max > 1.0, "this conversation overflows: {max}");
+    assert!(!follow && !unread);
+
+    // Later chunks of the other reply neither move this transcript nor mark it.
+    let (_, arrived) = cx
+        .update(|_window, app| view.read(app).ai_stream_for_test())
+        .expect("the reply is still streaming");
+    wait_for_ai_stream_past(cx, &view, arrived);
+    cx.update(|window, _app| window.refresh());
+    cx.run_until_parked();
+    let (offset, later_max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(
+        offset, 0.0,
+        "another conversation's chunk does not scroll this one"
+    );
+    assert_eq!(
+        later_max, max,
+        "another conversation's chunk adds nothing to this transcript"
+    );
+    assert!(!follow);
+    assert!(
+        !unread,
+        "another conversation's chunk is not unread text here"
+    );
+    assert!(!cx.update(|_window, app| view.read(app).ai_streaming_shown_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_way_down_for_test()),
+        Some(false),
+        "the way back down is offered, with nothing marked new"
+    );
+
+    // The reply lands in the conversation that asked, and only there.
+    wait_for_ai_stream(cx, &view);
+    let (offset, _, _, unread) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert_eq!(
+        offset, 0.0,
+        "the end of the other reply leaves this one alone"
+    );
+    assert!(!unread);
+    let here = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other));
+    assert_eq!(here.len(), 3, "nothing was added to this conversation");
+    let there = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&asking));
+    assert_eq!(there.len(), 2, "one question and its reply");
+    assert_eq!(
+        there[1].content.matches("The web tier waits").count(),
+        6,
+        "every chunk lands once in the asking conversation"
+    );
 }
 
 #[gpui::test]

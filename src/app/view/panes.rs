@@ -723,7 +723,11 @@ impl ShelluneView {
     }
 
     /// The active tab, or the pending layout, drawn as a tree.
-    pub(super) fn layout_terminal(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn layout_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let metrics = self.metrics();
         let mut column = div()
             .flex()
