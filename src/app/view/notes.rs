@@ -587,6 +587,8 @@ impl ShelluneView {
             original,
             title_missing: false,
             confirm_leave: None,
+            fields_scroll: gpui::ScrollHandle::new(),
+            fields_revealed: std::rc::Rc::new(std::cell::Cell::new(None)),
         });
         cx.notify();
     }
@@ -1893,41 +1895,42 @@ impl ShelluneView {
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.detail_scroll);
 
-        // The title, where it belongs and when it changed; the main actions beside it
-        // and Delete, quieter, at the end.
-        let heading = div()
+        let title_text = gpui::StyledText::new(SharedString::from(note_title.clone()));
+        #[cfg(test)]
+        self.notes_panel
+            .detail_title_layout
+            .replace(Some(title_text.layout().clone()));
+        // The title on its own line across the reader, then where the note belongs and
+        // when it changed with the main actions beside them and Delete, quieter, at the
+        // end. The title used to share a wrapping row with the actions; there a
+        // dangling note's title was shaped at no width and drawn one letter a line
+        // over the notice under it (R1).
+        let title = div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .text_size(metrics.emphasis_size())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+            .debug_selector(|| "notes.detail.title".to_owned())
+            .child(title_text);
+        let heading = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
             .flex_1()
             .min_w(metrics.scale(NOTE_HEADING_MIN_WIDTH))
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(components::chip_within(scope_label, scope_tone, metrics))
             .child(
                 div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.emphasis_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "notes.detail.title".to_owned())
-                    .child(SharedString::from(note_title.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .min_w_0()
-                    .child(components::chip_within(scope_label, scope_tone, metrics))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "notes.detail.updated".to_owned())
-                            .child(SharedString::from(updated)),
-                    ),
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "notes.detail.updated".to_owned())
+                    .child(SharedString::from(updated)),
             );
         let mut actions = div()
             .flex()
@@ -1963,11 +1966,11 @@ impl ShelluneView {
                         cx.notify();
                     })),
             );
-        detail = detail.child(
+        detail = detail.child(title).child(
             div()
                 .flex()
                 .flex_wrap()
-                .items_start()
+                .items_center()
                 .gap(metrics.scale(spacing::TIGHT))
                 .w_full()
                 .min_w_0()
@@ -2206,11 +2209,45 @@ impl ShelluneView {
                     .child(strings.plaintext_warning),
             );
 
-        // The fields above the body give way first: they scroll when the editor is
-        // too short for them and a usable body.
+        // The fields above the body keep their height down to the smallest window at
+        // the largest text (720×480 at 115%), where the body takes what is left. Only a
+        // shorter editor makes them give way: then they scroll under a visible bar, and
+        // the row with the keyboard focus or the open scope picker is brought into view.
+        let title_focus = editor.title.read(cx).focus_handle().clone();
+        let tags_focus = editor.tags.read(cx).focus_handle().clone();
+        let scope_open = self.picker_is_open(PickerKind::NotesEditorScope);
+        let fields_scroll = editor.fields_scroll.clone();
+        let revealed = editor.fields_revealed.clone();
+        let reveal_focus = gpui::canvas(
+            move |_bounds, window, cx| {
+                let row = if title_focus.contains_focused(window, cx) {
+                    Some(0)
+                } else if tags_focus.contains_focused(window, cx) {
+                    Some(1)
+                } else if scope_open {
+                    Some(2)
+                } else {
+                    None
+                };
+                if row != revealed.get() {
+                    revealed.set(row);
+                    if let Some(row) = row {
+                        // The scroll applies when the rows lay out again; a refresh
+                        // asked for while drawing is dropped, so the next frame asks.
+                        fields_scroll.scroll_to_item(row);
+                        window.on_next_frame(|window, _cx| window.refresh());
+                    }
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .size_0();
         let fields = div()
             .id("notes.editor.fields")
             .debug_selector(|| "notes.editor.fields".to_owned())
+            .track_scroll(&editor.fields_scroll)
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink()
@@ -2224,7 +2261,12 @@ impl ShelluneView {
             .child(
                 components::field_row(strings.field_scope, metrics)
                     .child(div().flex_1().min_w_0().child(scope_control)),
-            );
+            )
+            .child(reveal_focus)
+            .child(crate::app::scrollbar::bar(
+                "notes.editor.fields.scrollbar",
+                editor.fields_scroll.clone(),
+            ));
 
         // The body: its label over it, and the area filling the rest of the height.
         let body = div()
@@ -2645,7 +2687,59 @@ impl ShelluneView {
             window.focus(editor.body.read(cx).focus_handle());
         }
     }
+
+    /// The reader title's text as last drawn, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_detail_title_layout_for_test(&self) -> Option<gpui::TextLayout> {
+        self.notes_panel.detail_title_layout.borrow().clone()
+    }
+
+    /// Gives the keyboard to the editor's title field, for a test.
+    #[cfg(test)]
+    pub(crate) fn focus_notes_editor_title_for_test(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            window.focus(editor.title.read(cx).focus_handle());
+        }
+    }
+
+    /// Opens the editor's scope picker as a press on its trigger does, for a test.
+    #[cfg(test)]
+    pub(crate) fn open_notes_editor_scope_picker_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = copy::notes_for(self.workspace.locale());
+        let count = self
+            .notes_scope_choices("notes.editor.scope", strings.scope_global, None)
+            .0
+            .len();
+        self.toggle_picker(PickerKind::NotesEditorScope, count, window, cx);
+    }
+
+    /// The editor's field rows as laid out before scrolling, the region they scroll
+    /// in, and its offset, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_editor_fields_for_test(&self) -> Option<NotesEditorFieldsForTest> {
+        let scroll = &self.notes_panel.editor.as_ref()?.fields_scroll;
+        let rows = (0..3)
+            .filter_map(|row| scroll.bounds_for_item(row))
+            .collect();
+        Some((scroll.bounds(), rows, scroll.offset()))
+    }
 }
+
+/// The editor's field-scroll region, its rows before scrolling, and its offset.
+#[cfg(test)]
+pub(crate) type NotesEditorFieldsForTest = (
+    gpui::Bounds<Pixels>,
+    Vec<gpui::Bounds<Pixels>>,
+    gpui::Point<Pixels>,
+);
 
 /// How the list and the open note share the space they are drawn in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

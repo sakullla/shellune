@@ -68225,11 +68225,9 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         "ai-failure",
         "mcp-approval-long",
         "notes-long-edit",
-        "ai-history-narrow",
         "ai-long-reply-narrow",
         "ai-side-narrow",
         "mcp-configuration-narrow",
-        "mcp-approval-narrow",
         "mcp-approval-long-narrow",
         "notes-master-detail-narrow",
         "notes-long-edit-narrow",
@@ -68291,4 +68289,442 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
             );
         }
     }
+}
+
+/// The folded settings item picker is one row in every window: a narrow one scrolls it
+/// sideways and keeps the chosen item in view, so the page under it never covers the
+/// chosen item. A wrapping row was measured one line tall by the real window font while
+/// it painted two, and "本地 MCP Server" sat under the MCP page at 720×480 and 115% (R1).
+#[gpui::test]
+async fn the_folded_settings_item_picker_stays_one_row_and_shows_the_chosen_item(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(narrow_window());
+    focus_root(&view, cx);
+    cx.dispatch_action(ToggleLanguage);
+    cx.dispatch_action(CycleTextSize);
+    cx.dispatch_action(crate::app::actions::GoToSettings);
+    cx.run_until_parked();
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    // 720 is the required window; the narrower ones force what the window font does
+    // there with the test font: the three items no longer fit on one line.
+    for width in [720.0, 480.0, 400.0] {
+        cx.simulate_resize(size(px(width), px(480.0)));
+        cx.run_until_parked();
+        // The frame the row scrolls on.
+        cx.update(|window, _app| window.refresh());
+        cx.run_until_parked();
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        let picker = bounds_of(cx, "settings.picker.item");
+        let chosen = bounds_of(cx, "settings.item.mcp-server");
+        let first = bounds_of(cx, "settings.item.modules");
+        let page = bounds_of(cx, "settings.scroll");
+        assert!(
+            (picker.size.height - first.size.height).abs() <= px(1.0),
+            "{width}: the item picker is one row tall: {picker:?} for a {first:?} item"
+        );
+        assert!(
+            chosen.left() >= picker.left() - px(0.5)
+                && chosen.right() <= picker.right() + px(0.5)
+                && chosen.top() >= picker.top() - px(0.5)
+                && chosen.bottom() <= picker.bottom() + px(0.5),
+            "{width}: the chosen item {chosen:?} is inside the picker {picker:?}"
+        );
+        assert!(
+            picker.bottom() <= page.top() + px(0.5),
+            "{width}: the page {page:?} starts under the picker {picker:?}"
+        );
+        assert_within_width(picker, viewport, "settings.picker.item");
+    }
+}
+
+/// Opens a fresh note editor in the notes dialog or the session's side panel at
+/// 720×480 and 115% text in `locale`.
+fn open_narrow_note_editor(
+    cx: &mut TestAppContext,
+    locale: Locale,
+    side_panel: bool,
+    height: f32,
+) -> (Entity<ShelluneView>, &mut VisualTestContext) {
+    let (view, cx) = remote_view(cx);
+    live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(locale, cx);
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(size(px(720.0), px(height)));
+    cx.run_until_parked();
+    if side_panel {
+        cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+        cx.run_until_parked();
+        click(cx, "notes.new");
+    } else {
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    }
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test(
+                &(1..=80)
+                    .map(|step| format!("{step}. Check upstream pool {step} and record it."))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                cx,
+            );
+        });
+    });
+    for _ in 0..3 {
+        cx.update(|window, _app| window.refresh());
+        cx.run_until_parked();
+    }
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    (view, cx)
+}
+
+/// At 720×480 and 115% text the note editor shows its title, tags and scope whole, in
+/// English and Chinese, in the dialog and the side panel; the body takes what is left
+/// and Save stays in the window. A shrinking field block used to cut the scope row in
+/// half with nothing to say more was there (R1).
+#[gpui::test]
+fn the_note_editor_fields_stay_whole_in_the_narrow_large_text_window(cx: &mut TestAppContext) {
+    for locale in [Locale::English, Locale::Chinese] {
+        for side_panel in [false, true] {
+            let what = format!("{locale:?} side panel {side_panel}");
+            let (_view, cx) = open_narrow_note_editor(cx, locale, side_panel, 480.0);
+            let viewport = cx.update(|window, _app| window.viewport_size());
+            let fields = bounds_of(cx, "notes.editor.fields");
+            let scope = bounds_of(cx, "notes.editor.scope.trigger");
+            assert!(
+                scope.top() >= fields.top() - px(0.5)
+                    && scope.bottom() <= fields.bottom() + px(0.5),
+                "{what}: the scope trigger {scope:?} is whole inside the fields {fields:?}"
+            );
+            let body = bounds_of(cx, "notes.editor.body");
+            assert!(
+                body.top() >= fields.bottom() - px(0.5),
+                "{what}: the body {body:?} starts under the fields {fields:?}"
+            );
+            for selector in ["notes.editor.save", "notes.editor.cancel"] {
+                assert_fits_inside(
+                    bounds_of(cx, selector),
+                    viewport,
+                    &format!("{what}: {selector}"),
+                );
+            }
+        }
+    }
+}
+
+/// In an editor too short for its fields, the field rows scroll under a bar, and the
+/// row the keyboard moves to - or the scope row when its picker opens - comes into
+/// view (R1).
+#[gpui::test]
+fn a_short_note_editor_brings_the_focused_field_row_into_view(cx: &mut TestAppContext) {
+    let (view, cx) = open_narrow_note_editor(cx, Locale::English, true, 420.0);
+    let row_visible = |cx: &mut VisualTestContext, row: usize| {
+        let (area, rows, offset) = cx
+            .update(|_window, app| view.read(app).notes_editor_fields_for_test())
+            .expect("the editor is open");
+        let bounds = rows[row];
+        bounds.top() + offset.y >= area.top() - px(0.5)
+            && bounds.bottom() + offset.y <= area.bottom() + px(0.5)
+    };
+    let (area, rows, _) = cx
+        .update(|_window, app| view.read(app).notes_editor_fields_for_test())
+        .expect("the editor is open");
+    assert!(
+        rows[2].bottom() > area.bottom() + px(1.0),
+        "the short editor scrolls its fields: rows {rows:?} in {area:?}"
+    );
+    assert!(!row_visible(cx, 2), "the scope row starts out of view");
+
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.open_notes_editor_scope_picker_for_test(window, cx)
+        })
+    });
+    for _ in 0..2 {
+        cx.update(|window, _app| window.refresh());
+        cx.run_until_parked();
+    }
+    assert!(
+        row_visible(cx, 2),
+        "opening the scope picker brings its row into view"
+    );
+
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.close_picker(window, cx);
+            view.focus_notes_editor_title_for_test(window, cx);
+        })
+    });
+    for _ in 0..2 {
+        cx.update(|window, _app| window.refresh());
+        cx.run_until_parked();
+    }
+    assert!(
+        row_visible(cx, 0),
+        "the focused title row comes back into view"
+    );
+}
+
+/// A dangling note's title reads as words across the reader. It shared a wrapping row
+/// with the actions, was shaped at no width and drawn one letter a line over the
+/// dangling notice; the a45dd5c baseline shows the same (R1).
+#[gpui::test]
+fn a_dangling_notes_title_is_drawn_as_words_above_its_notice(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-dangling-title");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let title = "Retired host recovery";
+    for dangling in [true, false] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                let scope = if dangling {
+                    shellune_core::NoteScope::Host {
+                        host_id: shellune_core::HostId::new(),
+                    }
+                } else {
+                    shellune_core::NoteScope::Global
+                };
+                let id = view
+                    .notes_create_for_test(title, vec!["archive".to_owned()], scope, "Body.", cx)
+                    .expect("note created");
+                view.open_notes_tool(cx);
+                view.notes_select_for_test(id, cx);
+            });
+        });
+        for _ in 0..3 {
+            cx.update(|window, _app| window.refresh());
+            cx.run_until_parked();
+        }
+        let (wrapped, drawn, line_height) = cx.update(|_window, app| {
+            let layout = view
+                .read(app)
+                .notes_detail_title_layout_for_test()
+                .expect("the reader shows the note");
+            (layout.wrapped_text(), layout.bounds(), layout.line_height())
+        });
+        assert_eq!(
+            wrapped, title,
+            "dangling {dangling}: the title is one line of words in a wide reader"
+        );
+        let laid_out = bounds_of(cx, "notes.detail.title");
+        assert!(
+            drawn.size.width >= laid_out.size.width - px(0.5)
+                && drawn.size.height <= line_height + px(0.5),
+            "dangling {dangling}: the title is drawn in its own box: {drawn:?} in {laid_out:?}"
+        );
+        if dangling {
+            let notice = bounds_of(cx, "notes.dangling_notice");
+            assert!(
+                laid_out.bottom() <= notice.top() + px(0.5),
+                "the title {laid_out:?} ends above the notice {notice:?}"
+            );
+        }
+    }
+}
+
+/// Draws the window in dark and light at 90, 100 and 115% text and checks, each time,
+/// that the `fits` boxes are wholly inside the window and the `within_width` boxes (on
+/// pages that scroll down) do not cross its sides. The palette and the text size are
+/// put back to dark and 100% afterwards.
+fn check_every_theme_and_text_size(
+    view: &Entity<ShelluneView>,
+    cx: &mut VisualTestContext,
+    surface: &str,
+    fits: &[&'static str],
+    within_width: &[&'static str],
+) {
+    for appearance in [theme::Appearance::Dark, theme::Appearance::Light] {
+        for zoom in [Zoom::Compact, Zoom::Regular, Zoom::Comfortable] {
+            theme::set_appearance(appearance);
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_zoom(zoom);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            redraw(cx);
+            cx.run_until_parked();
+            let viewport = cx.update(|window, _app| window.viewport_size());
+            let what = format!("{surface} {appearance:?} {zoom:?}");
+            for selector in fits {
+                assert_fits_inside(
+                    bounds_of(cx, selector),
+                    viewport,
+                    &format!("{what}: {selector}"),
+                );
+            }
+            for selector in within_width {
+                assert_within_width(
+                    bounds_of(cx, selector),
+                    viewport,
+                    &format!("{what}: {selector}"),
+                );
+            }
+        }
+    }
+    theme::set_appearance(theme::Appearance::Dark);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_zoom(Zoom::Regular);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// The screenshots cover the regular window in dark only; this covers light and the
+/// 90 and 115% text sizes. In the regular window the MCP settings card, a long unfolded
+/// approval, the AI dialog with a long reply and a note editor with a long body keep
+/// their main actions inside the window in both palettes at every text size (R1).
+#[gpui::test]
+fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-mcp-notes-theme-zoom");
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // MCP settings: the page scrolls down, so only its sides are measured.
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "MCP settings",
+        &[],
+        &[
+            "settings.card.mcp-server",
+            "settings.mcp.status.label",
+            "settings.mcp.enabled",
+        ],
+    );
+
+    // A long note a client asks to create, unfolded.
+    let body = (1..=120)
+        .map(|step| {
+            format!("Step {step}: check the nginx configuration and record the rollback point.")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (pending, _call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "A long runbook title that has to wrap in the approval banner ".repeat(2),
+            tags: vec!["nginx".to_owned(), "rollback".to_owned()],
+            scope: "global".to_owned(),
+            body,
+        },
+        120,
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "mcp.approval.expand");
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "MCP approval",
+        &[
+            "mcp.approval.banner",
+            "mcp.approval.operation",
+            "mcp.approval.footer",
+            "mcp.approval.deny",
+            "mcp.approval.approve",
+        ],
+        &[],
+    );
+    click(cx, "mcp.approval.deny");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0
+    );
+
+    // The AI dialog with a long Markdown reply and an unbroken code line.
+    click(cx, "nav.hosts");
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let reply = format!(
+        "# Where the 502 comes from\n\n{}\n\n```sh\ncurl -sS https://status.example.invalid/health?probe={}\n```\n",
+        "Check the upstream first, then compare the gateway timeout with its latency. ".repeat(20),
+        "x".repeat(300),
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::User,
+                "Why does the gateway return 502?",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::Assistant,
+                &reply,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "AI dialog",
+        &[
+            "tool.ai",
+            "ai.transcript",
+            "ai.composer",
+            "ai.input",
+            "ai.send",
+        ],
+        &["ai.transcript.lines"],
+    );
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+
+    // A new note with a long body in the notes dialog.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test(
+                &(1..=80)
+                    .map(|step| format!("{step}. Check upstream pool {step} and record it."))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    check_every_theme_and_text_size(
+        &view,
+        cx,
+        "Note editor",
+        &[
+            "notes.editor.fields",
+            "notes.editor.scope.trigger",
+            "notes.editor.body",
+            "notes.editor.save",
+            "notes.editor.cancel",
+        ],
+        &[],
+    );
 }

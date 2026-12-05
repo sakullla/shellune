@@ -398,6 +398,13 @@ pub(super) struct SettingsNav {
     /// a keyboard dead end: Escape hands the keyboard to the column, the arrows walk it,
     /// and Enter opens the page the cursor is on (R16, R8).
     nav_focus: bool,
+    /// The folded item picker's horizontal scroll: the row never wraps, so a narrow
+    /// window scrolls it instead of growing it under the page (R1).
+    item_scroll: gpui::ScrollHandle,
+    /// The category, item and window width the item picker last brought the chosen
+    /// item into view for, so the reveal happens once per change and a reader's own
+    /// scroll is left alone.
+    item_revealed: std::rc::Rc<std::cell::Cell<Option<(Category, usize, gpui::Pixels)>>>,
 }
 
 impl SettingsNav {
@@ -411,6 +418,8 @@ impl SettingsNav {
             item: [0; Category::ALL.len()],
             scope: None,
             nav_focus: false,
+            item_scroll: gpui::ScrollHandle::new(),
+            item_revealed: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
@@ -1004,25 +1013,51 @@ impl ShelluneView {
                     })),
             );
         }
+        // The item row is one line that scrolls sideways when it is wider than the
+        // window. A wrapping row was measured one line tall by the header in the real
+        // window font while it painted two, and the page covered the chosen item (R1).
+        // The chosen item is brought into view whenever it, its category or the
+        // window width changes. The ask is made once the row is laid out at the new
+        // width, and the row scrolls on the frame after; a reader's own scroll in
+        // between is left alone.
+        let picked_index = self.settings_nav.item_of(category);
+        let reveal = (category, picked_index, self.viewport_width);
+        let revealed = self.settings_nav.item_revealed.clone();
+        let item_scroll = self.settings_nav.item_scroll.clone();
+        let reveal_chosen = gpui::canvas(
+            move |_bounds, window, _cx| {
+                if revealed.get() != Some(reveal) {
+                    revealed.set(Some(reveal));
+                    item_scroll.scroll_to_item(picked_index);
+                    // The row scrolls when it lays out again; a refresh asked for
+                    // while drawing is dropped, so the next frame asks for it.
+                    window.on_next_frame(|window, _cx| window.refresh());
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .size_0();
         let mut items = div()
+            .id("settings.picker.item")
+            .track_scroll(&self.settings_nav.item_scroll)
             .flex()
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
             .w_full()
             .min_w_0()
+            .overflow_x_scroll()
             .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(|| "settings.picker.item".to_owned());
         for (index, item) in category.items().iter().enumerate() {
-            let picked = index == self.settings_nav.item_of(category);
+            let picked = index == picked_index;
             let selector = format!("settings.item.{}", item.id());
             let reserved = components::segment_reserved_width(item.label(locale), metrics);
             items = items.child(
                 components::segment(item.label(locale), picked, metrics)
                     .min_w(reserved)
-                    .max_w_full()
-                    .flex_shrink()
-                    .whitespace_normal()
-                    .h(gpui::auto())
+                    .flex_none()
+                    .whitespace_nowrap()
                     .min_h(metrics.compact_control_height())
                     .id(SharedString::from(selector.clone()))
                     .debug_selector({
@@ -1035,6 +1070,7 @@ impl ShelluneView {
                     })),
             );
         }
+        let items = items.child(reveal_chosen);
         div()
             .flex()
             .flex_col()

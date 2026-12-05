@@ -7,6 +7,11 @@ and visual state. It is not evidence of streaming, approval timing, performance 
 compatibility with real clients. Only the Windows DirectX readback path was used, with this
 machine's fonts.
 
+This is a minimal representative set, not a full matrix: one dark shot per meaningful
+state in the regular window, and the smallest-window, largest-text, Chinese combination
+for each surface. The light theme and the 90% and 115% text sizes are covered by GPUI
+layout tests instead (see "Coverage").
+
 `before-after-manifest.json` pairs every after shot with its before shot. It records the
 CRC32 of both shots and, where no before shot exists, the reason.
 
@@ -14,38 +19,48 @@ CRC32 of both shots and, where no before shot exists, the reason.
 
 | Directory | Side | Source | What it holds |
 | --- | --- | --- | --- |
-| `baseline-en/`, `baseline-zh/` | before | T0 captures stored at commit `a45dd5c` | 11 scenarios at 1120×720 and 100% text, dark and light |
-| `before-zoom-en/` | before | captured in T6 from a `git archive` of `a45dd5c` | the same 11 scenarios, dark, English, at 90% and 115% |
-| `before-narrow-en/`, `before-narrow-zh/` | before | captured in T6 from a `git archive` of `a45dd5c` | `ai-history`, `mcp-configuration`, `mcp-approval` and `notes-master-detail` at 720×480 and 115% |
-| `final-en/`, `final-zh/` | after | T6 tree | all 25 `ai-*`, `mcp-*` and `notes-*` scenarios at their own size, dark and light (the delivery `capture-en`/`capture-zh` commands) |
-| `final-zoom-en/` | after | T6 tree | the 16 regular-size scenarios, dark, English, at 90% and 115% |
+| `baseline-en/` | before | T0 captures stored at commit `a45dd5c` | the 8 dark shots that pair with a kept after shot: `ai-empty`, `ai-provider`, `mcp-configuration`, `mcp-error`, `notes-empty`, `notes-master-detail`, `notes-dirty`, `notes-dangling` |
+| `final-en/` | after | T6 tree | 13 states, dark, English, 1120×720, 100% text |
+| `final-zh/` | after | T6 tree | 7 surfaces, dark, Chinese, 720×480, 115% text |
 
-The `a45dd5c` archive was changed in only two ways, both in the capture tool. It got the
-`--zoom` option, and it got four `*-narrow` registry entries, each of which reuses an
-unchanged `a45dd5c` fixture. No product code was changed, so these before shots show the T0
-interface.
+20 after shots and 8 before shots. No before shot was captured again in T6.
 
 Commands used for the after side:
 
 ```text
-cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mcp-notes/final-en --theme both --language en --only ai-*,mcp-*,notes-*
-cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mcp-notes/final-zh --theme both --language zh --only ai-*,mcp-*,notes-*
-cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mcp-notes/final-zoom-en --theme dark --language en --zoom 90 --zoom 115 --size 1120x720 --only ai-*,mcp-*,notes-*
+cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mcp-notes/final-en --theme dark --language en --size 1120x720 --only ai-empty,ai-long-reply,ai-scrolled-up,ai-failure,ai-provider,mcp-configuration,mcp-approval-long,mcp-error,notes-empty,notes-master-detail,notes-long-edit,notes-dirty,notes-dangling
+cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mcp-notes/final-zh --theme dark --language zh --size 720x480 --only ai-long-reply-narrow,ai-side-narrow,mcp-configuration-narrow,mcp-approval-long-narrow,notes-master-detail-narrow,notes-long-edit-narrow,notes-side-narrow
 ```
 
 ## Coverage
 
-- Regular window (1120×720): dark and light, English and Chinese at 100% (`final-en`, `final-zh`).
-  Dark English at 90% and 115% (`final-zoom-en`).
-- Combined case, Chinese at 115% in a 720×480 window (`final-zh/*-narrow-*`): the AI dialog
-  (`ai-history-narrow`, `ai-long-reply-narrow`) and side panel (`ai-side-narrow`), MCP
-  settings (`mcp-configuration-narrow`) and approval (`mcp-approval-narrow`,
-  `mcp-approval-long-narrow`), and the notes dialog (`notes-master-detail-narrow`,
-  `notes-long-edit-narrow`) and side panel (`notes-side-narrow`). The same shots in
-  English are in `final-en`.
-- States: AI empty, history, long reply, scrolled up with unseen text, failure with Retry,
-  and the provider editor. MCP configuration, long approval (unfolded) and error. Notes
-  empty library, master-detail, edit, long edit, dirty draft and dangling scope.
+- Regular window (`final-en/`): AI empty, long reply, scrolled up with unseen text, failure
+  with Retry, and the provider editor. MCP configuration, long approval (unfolded) and
+  error. Notes empty library, master-detail, long edit, dirty draft and dangling scope.
+- Combined case, Chinese at 115% in a 720×480 window (`final-zh/`): the AI dialog
+  (`ai-long-reply-narrow`) and side panel (`ai-side-narrow`), MCP settings
+  (`mcp-configuration-narrow`) and approval (`mcp-approval-long-narrow`), and the notes
+  dialog (`notes-master-detail-narrow`, `notes-long-edit-narrow`) and side panel
+  (`notes-side-narrow`).
+- Light theme and text sizes, by GPUI layout tests in `src/app/tests.rs` (no screenshots):
+  - `ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size`: dark and
+    light at 90, 100 and 115% in the regular window, for the MCP settings card, a long
+    unfolded approval, the AI dialog with a long reply and a note editor with a long body.
+  - `the_ai_dialog_and_side_panel_fit_the_narrow_chinese_large_text_window`: AI dialog and
+    side panel at 720×480, Chinese, 115%.
+  - `mcp_long_note_approval_keeps_its_decision_footer_in_the_narrow_window` and
+    `the_held_open_advanced_section_says_why_and_fits_the_narrow_large_text_window`: MCP
+    approval and settings at 720×480, Chinese, 115%.
+  - `the_folded_settings_item_picker_stays_one_row_and_shows_the_chosen_item`: the folded
+    settings picker at 720×480 and 115%.
+  - `the_note_editor_fields_stay_whole_in_the_narrow_large_text_window`,
+    `a_short_note_editor_brings_the_focused_field_row_into_view` and
+    `the_side_panel_editor_keeps_save_reachable_in_a_narrow_chinese_window`: note editor
+    in the dialog and side panel at 720×480 and 115%, English and Chinese.
+  - `a_dangling_notes_title_is_drawn_as_words_above_its_notice`: the reader title.
+  - `ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states` (feature
+    `ui-capture`): every fixture above reaches its view state, and the narrow ones keep
+    their main actions in the window.
 
 ## Fixture notes
 
@@ -57,13 +72,12 @@ cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mc
   it, read from the top of the transcript and marked unseen.
 - `ai-failure` marks the last question failed in memory with a fixture HTTP 503 reason.
   Nothing was sent.
-- `mcp-approval*` hold one live in-process approval whose countdown is frozen at 90 s.
-  Nothing is decided or executed.
-- Fifty after shots have no before shot (see `reason` in the manifest). They are the T6
-  fixtures `ai-long-reply`, `ai-scrolled-up`, `ai-failure`, `mcp-approval-long`,
-  `notes-long-edit` and their narrow or side-panel variants. Their states rely on
-  behaviour added after `a45dd5c` (the T3 follow and unseen marks, the per-conversation
-  Retry, the T5 editor), so no matching fixture exists at the baseline.
+- `mcp-approval-long*` hold one live in-process approval whose countdown is frozen at
+  90 s. Nothing is decided or executed.
+- Twelve after shots have no before shot (see `reason` in the manifest). Five are the T6
+  fixtures `ai-long-reply`, `ai-scrolled-up`, `ai-failure`, `mcp-approval-long` and
+  `notes-long-edit`, whose states rely on behaviour added after `a45dd5c`. The seven
+  narrow Chinese shots have none because T0 stored no 720×480, 115% or Chinese captures.
 
 ## Findings from these shots
 
@@ -74,11 +88,18 @@ cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mc
   shrinkable label in a wrapping row was laid out at zero width. Covered by
   `mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section` and
   `the_held_open_advanced_section_says_why_and_fits_the_narrow_large_text_window`.
-- Limitation, not changed: in Chinese at 115% and 720×480, the folded settings item
-  picker wraps "本地 MCP Server" onto a second line that the picker header does not grow
-  for. The selected chip is partly covered by the page (`final-zh/mcp-configuration-narrow-*`).
-  The settings navigation code dates from before this work. The GPUI test font fits the
-  row on one line, so a test cannot reproduce the problem.
-- Foreground: the `before-zoom-en` run recorded that another application took the
-  foreground while it ran. The hidden capture window was never shown, and its manifest
-  says so.
+- Fixed in T6: the folded settings item picker wrapped "本地 MCP Server" onto a second
+  line that the header did not grow for, so the page covered the chosen item at 720×480
+  and 115%. The item row is now one line that scrolls sideways and brings the chosen item
+  into view (`final-zh/mcp-configuration-narrow-*`).
+- Fixed in T6: at 720×480 and 115% the note editor's field block shrank and cut the scope
+  row. The fields keep their height there, and in a shorter editor they scroll under a
+  visible bar with the focused row or open scope picker brought into view. The tags label
+  is now one word, with the comma rule in its placeholder (`final-zh/notes-long-edit-*`,
+  `final-zh/notes-side-*`).
+- Fixed in T6: a dangling note's reader title was laid out at zero width and drawn one
+  letter per line over the dangling notice. The `a45dd5c` baseline already shows this
+  defect (`baseline-en/notes-dangling-1120x720-dark.png`). The title now has its own line
+  (`final-en/notes-dangling-1120x720-dark.png`).
+- Foreground: the `final-zh` run recorded that another application took the foreground
+  while it ran. The hidden capture window was never shown, and its manifest says so.

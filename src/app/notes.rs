@@ -343,6 +343,11 @@ pub struct NoteEditor {
     pub title_missing: bool,
     /// The way out that waits for "Discard" while the draft has unsaved changes.
     pub confirm_leave: Option<LeaveEditor>,
+    /// Scroll of the title, tags and scope rows when the editor is too short for them.
+    pub fields_scroll: ScrollHandle,
+    /// The field row last brought into view for the keyboard focus or an open scope
+    /// picker, so the reveal happens once per change.
+    pub fields_revealed: std::rc::Rc<std::cell::Cell<Option<usize>>>,
 }
 
 impl NoteEditor {
@@ -402,6 +407,9 @@ pub struct NotesPanelState {
     pub list_scroll: ScrollHandle,
     /// Reader scroll handle.
     pub detail_scroll: ScrollHandle,
+    /// The reader title's text as last drawn, for a test to read its wrapped lines.
+    #[cfg(test)]
+    pub detail_title_layout: std::cell::RefCell<Option<gpui::TextLayout>>,
 }
 
 impl NotesPanelState {

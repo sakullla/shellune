@@ -5058,17 +5058,6 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
-        id: "ai-history-narrow",
-        title: "AI · 历史对话（窄窗口大字号）",
-        category: Category::Overlay,
-        fixture: "the ai-history fixture at 720×480 and 115% text",
-        evidence: "shows the dialog's transcript and composer in the smallest window; static text only",
-        start: || page(Destination::Hosts),
-        prepare: seed_ai_history,
-        install: show_ai_empty,
-        ready: |view, cx| view.capture_ai_ready(Some(2), cx),
-    },
-    Scenario {
         id: "ai-long-reply-narrow",
         title: "AI · 长回复（窄窗口大字号）",
         category: Category::Overlay,
@@ -5104,17 +5093,6 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_mcp_settings,
         ready: |view, _cx| view.capture_mcp_ready(false, false),
-    },
-    Scenario {
-        id: "mcp-approval-narrow",
-        title: "MCP · 命令审批（窄窗口大字号）",
-        category: Category::Overlay,
-        fixture: "the mcp-approval fixture at 720×480 and 115% text",
-        evidence: "shows the banner head, target and decision footer in the smallest window; nothing is decided or executed",
-        start: || page(Destination::Hosts),
-        prepare: nothing,
-        install: show_mcp_approval,
-        ready: |view, _cx| view.capture_mcp_ready(true, false),
     },
     Scenario {
         id: "mcp-approval-long-narrow",
@@ -6562,11 +6540,9 @@ mod ai_mcp_notes_registry_tests {
     #[test]
     fn the_narrow_ai_mcp_and_notes_states_take_the_smallest_window_at_large_text() {
         let narrow = [
-            "ai-history-narrow",
             "ai-long-reply-narrow",
             "ai-side-narrow",
             "mcp-configuration-narrow",
-            "mcp-approval-narrow",
             "mcp-approval-long-narrow",
             "notes-master-detail-narrow",
             "notes-long-edit-narrow",

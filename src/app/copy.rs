@@ -7308,9 +7308,10 @@ notes_strings! {
     /// Field: title placeholder
     field_title_placeholder: "e.g. Nginx 502 triage checklist", "例如：Nginx 502 排障步骤";
     /// Field: tags
-    field_tags: "Tags (comma-separated)", "标签（逗号分隔）";
-    /// Field: tags placeholder
-    field_tags_placeholder: "ops, nginx, prod", "运维, nginx, 生产";
+    field_tags: "Tags", "标签";
+    /// Field: tags placeholder. It carries the comma rule so the label stays one word
+    /// that fits its column at the largest text.
+    field_tags_placeholder: "Comma-separated: ops, nginx, prod", "用逗号分隔：运维, nginx, 生产";
     /// Field: scope
     field_scope: "Scope", "关联作用域";
     /// Field: body
