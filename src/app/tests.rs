@@ -60779,7 +60779,7 @@ fn builtin_ai_provider_http_guard_vault_keys_and_streaming_sse(cx: &mut TestAppC
             view.ai_send_prompt(cx);
         });
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
     while std::time::Instant::now() < deadline {
         cx.run_until_parked();
         if !cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()) {
@@ -65386,9 +65386,14 @@ fn seed_plain_ai_providers(
     ids
 }
 
+/// How long a test waits on the mock AI stream. Each wait returns as soon as its
+/// condition holds; the bound only has to outlast a loaded CI runner, where the
+/// 200 ms-per-chunk mock replies took longer than five seconds on macOS.
+const AI_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Waits for the AI panel's streaming request to end.
 fn wait_for_ai_stream(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
     while std::time::Instant::now() < deadline {
         cx.run_until_parked();
         if !cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()) {
@@ -65873,7 +65878,7 @@ fn a_transcript_scrolled_up_holds_its_position_marks_new_text_and_jumps_back(
     assert!(!unread, "nothing arrived unseen yet");
 
     // A later chunk leaves that position alone and says so.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
     let mut arrived = false;
     let mut seen = (0.0, 0.0, true, false, 0);
     while std::time::Instant::now() < deadline {
@@ -65964,7 +65969,7 @@ fn wheel_ai_transcript(cx: &mut VisualTestContext, lines: f32) {
 
 /// Waits until the running reply has more than `len` bytes.
 fn wait_for_ai_stream_past(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, len: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
     while std::time::Instant::now() < deadline {
         cx.run_until_parked();
         match cx.update(|_window, app| view.read(app).ai_stream_for_test()) {
