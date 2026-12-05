@@ -29,6 +29,7 @@ mod note;
 mod session;
 mod shell;
 mod snippet;
+mod syntax;
 mod task;
 mod vault;
 mod workspace;
@@ -80,12 +81,15 @@ pub use ids::{
     AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
     TransferId,
 };
-pub use markdown::{MdBlock, MdInline, inline_plain_text, parse_inlines, parse_markdown};
+pub use markdown::{
+    MdBlock, MdInline, TableAlign, inline_plain_text, parse_inlines, parse_markdown,
+};
 pub use note::{
     MAX_NOTE_BODY_CHARS, MAX_NOTE_TAG_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS,
     NOTES_FORMAT_VERSION, Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope,
     check_body as check_note_body, check_tag as check_note_tag, check_title as check_note_title,
-    extract_code_blocks,
+    extract_code_blocks, extract_template_vars, substitute_template_vars,
+    toggle_markdown_task_line,
 };
 pub use session::{
     Capability, EventTag, Session, SessionCapabilities, SessionFailure, SessionKind, SessionState,
@@ -96,6 +100,7 @@ pub use snippet::{
     MAX_SNIPPET_BODY_CHARS, MAX_SNIPPET_NAME_CHARS, SNIPPETS_FORMAT_VERSION, Snippet, SnippetBook,
     SnippetId, SnippetProblem, check_body as check_snippet_body, check_name as check_snippet_name,
 };
+pub use syntax::{SyntaxKind, SyntaxSpan, highlight_code};
 pub use task::{
     OverwriteChoice, PARTIAL_PREFIX, PartialRecord, ResumeHint, ResumeRefusal, Transfer,
     TransferDirection, TransferEvent, TransferFailure, TransferProtocol, TransferQueue,

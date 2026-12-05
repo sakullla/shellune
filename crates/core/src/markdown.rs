@@ -2,9 +2,10 @@
 //!
 //! The application draws assistant replies and note bodies from the blocks this
 //! module returns. It understands the subset people actually write in those places -
-//! headings, paragraphs, bullet and numbered lists, quotes, rules, fenced code and the
-//! common inline marks (code, strong, emphasis, links) - and leaves everything else as
-//! the text it was. Two promises hold for every input:
+//! headings, paragraphs, bullet/numbered/task lists, GFM tables, quotes, rules, fenced
+//! code and common inline marks (code, strong, emphasis, strikethrough, links, including
+//! nested inline formatting) - and leaves everything else as the text it was. Two
+//! promises hold for every input:
 //!
 //! * fenced code is found with exactly the rules of [`extract_code_blocks`], so a
 //!   [`MdBlock::Code`] carries the same [`NoteCodeBlock::index`] the rest of the
@@ -15,7 +16,26 @@
 //!
 //! [`extract_code_blocks`]: crate::extract_code_blocks
 
-use crate::note::{NoteCodeBlock, is_closing_fence, parse_opening_fence, strip_up_to_three_spaces};
+use crate::note::{
+    NoteCodeBlock, find_task_checkbox_byte_offset, is_closing_fence, parse_opening_fence,
+    strip_up_to_three_spaces,
+};
+
+/// Maximum nesting depth for recursive inline formatting so adversarial input
+/// cannot overflow the stack.
+const MAX_INLINE_DEPTH: usize = 8;
+
+/// Horizontal alignment of a GFM table column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableAlign {
+    /// Left-aligned (`---` or `:---`).
+    #[default]
+    Left,
+    /// Center-aligned (`:---:`).
+    Center,
+    /// Right-aligned (`---:`).
+    Right,
+}
 
 /// One run of inline text inside a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,27 +44,43 @@ pub enum MdInline {
     Text(String),
     /// `` `code` ``: drawn in the code face.
     Code(String),
-    /// `**strong**` or `__strong__`.
-    Strong(String),
-    /// `*emphasis*` or `_emphasis_`.
-    Emphasis(String),
-    /// `[text](url)`: only the text is drawn; the address is kept but never opened.
+    /// `**strong**` or `__strong__`, which may hold nested inline marks.
+    Strong(Vec<MdInline>),
+    /// `*emphasis*` or `_emphasis_`, which may hold nested inline marks.
+    Emphasis(Vec<MdInline>),
+    /// `~~strikethrough~~`, which may hold nested inline marks.
+    Strike(Vec<MdInline>),
+    /// `[text](url)`: formatted label inlines and target address.
     Link {
-        /// The words of the link.
-        text: String,
+        /// The formatted words of the link.
+        inlines: Vec<MdInline>,
         /// Where the link points.
         url: String,
     },
 }
 
 impl MdInline {
-    /// The words this run draws.
-    #[must_use]
-    pub fn text(&self) -> &str {
+    /// Appends the plain words of this inline (without Markdown marks) to `out`.
+    pub fn append_plain_text(&self, out: &mut String) {
         match self {
-            Self::Text(text) | Self::Code(text) | Self::Strong(text) | Self::Emphasis(text) => text,
-            Self::Link { text, .. } => text,
+            Self::Text(text) | Self::Code(text) => out.push_str(text),
+            Self::Strong(inlines)
+            | Self::Emphasis(inlines)
+            | Self::Strike(inlines)
+            | Self::Link { inlines, .. } => {
+                for child in inlines {
+                    child.append_plain_text(out);
+                }
+            }
         }
+    }
+
+    /// The plain words this inline draws, without Markdown marks.
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        self.append_plain_text(&mut out);
+        out
     }
 }
 
@@ -60,7 +96,7 @@ pub enum MdBlock {
     },
     /// Consecutive lines of text; line breaks inside are kept as `\n`.
     Paragraph(Vec<MdInline>),
-    /// One item of a bullet (`-`, `*`, `+`) or numbered (`1.`, `1)`) list.
+    /// One item of a bullet (`-`, `*`, `+`), numbered (`1.`, `1)`), or task (`- [ ]`/`- [x]`) list.
     ListItem {
         /// Whether the item is numbered.
         ordered: bool,
@@ -68,11 +104,24 @@ pub enum MdBlock {
         number: Option<u64>,
         /// Nesting depth, 0 for an item at the left edge.
         depth: usize,
+        /// Task checkbox state when this item is a GFM task list item.
+        task: Option<bool>,
+        /// Zero-based source line index in the original Markdown text when `task.is_some()`.
+        task_line: Option<usize>,
         /// The item's words.
         inlines: Vec<MdInline>,
     },
     /// Consecutive `>` lines.
     Quote(Vec<MdInline>),
+    /// A GFM pipe table.
+    Table {
+        /// Parsed header cells, one per column.
+        headers: Vec<Vec<MdInline>>,
+        /// Column alignments matching `headers.len()`.
+        alignments: Vec<TableAlign>,
+        /// Parsed body rows, each padded/normalized to `headers.len()` cells.
+        rows: Vec<Vec<Vec<MdInline>>>,
+    },
     /// `---`, `***` or `___`.
     Rule,
     /// A fenced code block, with the same index [`crate::extract_code_blocks`] gives it.
@@ -89,6 +138,25 @@ impl MdBlock {
             | Self::Paragraph(inlines)
             | Self::ListItem { inlines, .. }
             | Self::Quote(inlines) => inline_plain_text(inlines),
+            Self::Table { headers, rows, .. } => {
+                let mut lines = Vec::with_capacity(1 + rows.len());
+                lines.push(
+                    headers
+                        .iter()
+                        .map(|cell| inline_plain_text(cell))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+                for row in rows {
+                    lines.push(
+                        row.iter()
+                            .map(|cell| inline_plain_text(cell))
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                }
+                lines.join("\n")
+            }
             Self::Rule => String::new(),
             Self::Code(block) => block.code.clone(),
         }
@@ -98,10 +166,14 @@ impl MdBlock {
 /// The words of a run of inlines, without marks.
 #[must_use]
 pub fn inline_plain_text(inlines: &[MdInline]) -> String {
-    inlines.iter().map(MdInline::text).collect()
+    let mut out = String::new();
+    for inline in inlines {
+        inline.append_plain_text(&mut out);
+    }
+    out
 }
 
-/// A paragraph, quote or list item being collected line by line.
+/// A paragraph, quote, list item, or table being collected line by line.
 enum Open {
     Paragraph(Vec<String>),
     Quote(Vec<String>),
@@ -109,7 +181,14 @@ enum Open {
         ordered: bool,
         number: Option<u64>,
         depth: usize,
+        task: Option<bool>,
+        task_line: Option<usize>,
         lines: Vec<String>,
+    },
+    Table {
+        headers: Vec<Vec<MdInline>>,
+        alignments: Vec<TableAlign>,
+        rows: Vec<Vec<Vec<MdInline>>>,
     },
 }
 
@@ -125,9 +204,9 @@ struct OpenFence {
 #[must_use]
 pub fn parse_markdown(markdown: &str) -> Vec<MdBlock> {
     let mut parser = Parser::default();
-    for raw_line in markdown.split('\n') {
+    for (line_index, raw_line) in markdown.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        parser.line(line);
+        parser.line(line, line_index);
     }
     parser.finish()
 }
@@ -143,7 +222,7 @@ struct Parser {
 }
 
 impl Parser {
-    fn line(&mut self, line: &str) {
+    fn line(&mut self, line: &str, line_index: usize) {
         if let Some(fence) = self.fence.as_mut() {
             if is_closing_fence(line, fence.fence_char, fence.fence_len) {
                 self.close_fence();
@@ -164,6 +243,26 @@ impl Parser {
         }
         if line.trim().is_empty() {
             self.flush();
+            return;
+        }
+        // Check for a GFM table delimiter row right after a paragraph line.
+        if let Some(Open::Paragraph(lines)) = self.open.as_ref()
+            && let Some(header_line) = lines.last()
+            && let Some((headers, alignments)) = parse_table_header_and_delimiter(header_line, line)
+        {
+            if let Some(Open::Paragraph(mut prev_lines)) = self.open.take() {
+                prev_lines.pop();
+                if !prev_lines.is_empty() {
+                    self.blocks
+                        .push(MdBlock::Paragraph(parse_inlines(&prev_lines.join("\n"))));
+                }
+            }
+            self.list_indents.clear();
+            self.open = Some(Open::Table {
+                headers,
+                alignments,
+                rows: Vec::new(),
+            });
             return;
         }
         if let Some(level) = setext_level(line)
@@ -206,13 +305,28 @@ impl Parser {
         if let Some(item) = list_marker(line) {
             self.flush();
             let depth = self.list_depth(item.indent);
+            let lines = if item.content.is_empty() {
+                Vec::new()
+            } else {
+                vec![item.content.to_owned()]
+            };
             self.open = Some(Open::Item {
                 ordered: item.ordered,
                 number: item.number,
                 depth,
-                lines: vec![item.content.to_owned()],
+                task: item.task,
+                task_line: item.task.map(|_| line_index),
+                lines,
             });
             return;
+        }
+        if let Some(Open::Table { headers, rows, .. }) = self.open.as_mut() {
+            if line.contains('|') {
+                let col_count = headers.len();
+                rows.push(parse_table_row(line, col_count));
+                return;
+            }
+            self.flush();
         }
         match self.open.as_mut() {
             // A line right under a list item or a quote continues it, as CommonMark's
@@ -220,6 +334,7 @@ impl Parser {
             Some(Open::Item { lines, .. }) => lines.push(line.trim().to_owned()),
             Some(Open::Quote(lines)) => lines.push(line.trim().to_owned()),
             Some(Open::Paragraph(lines)) => lines.push(line.trim_end().to_owned()),
+            Some(Open::Table { .. }) => unreachable!("table handled above"),
             None => {
                 self.list_indents.clear();
                 self.open = Some(Open::Paragraph(vec![line.trim_end().to_owned()]));
@@ -250,12 +365,25 @@ impl Parser {
                 ordered,
                 number,
                 depth,
+                task,
+                task_line,
                 lines,
             } => MdBlock::ListItem {
                 ordered,
                 number,
                 depth,
+                task,
+                task_line,
                 inlines: parse_inlines(&lines.join("\n")),
+            },
+            Open::Table {
+                headers,
+                alignments,
+                rows,
+            } => MdBlock::Table {
+                headers,
+                alignments,
+                rows,
             },
         });
     }
@@ -284,6 +412,161 @@ impl Parser {
         self.flush();
         self.blocks
     }
+}
+
+/// Checks whether `header_line` and `delimiter_line` form a GFM table header + separator.
+fn parse_table_header_and_delimiter(
+    header_line: &str,
+    delimiter_line: &str,
+) -> Option<(Vec<Vec<MdInline>>, Vec<TableAlign>)> {
+    // At least one of the two rows must contain a pipe so plain setext `Title\n---`
+    // is never mistaken for a 1-column table.
+    if !header_line.contains('|') && !delimiter_line.contains('|') {
+        return None;
+    }
+    let delim_cells = split_table_cells(delimiter_line);
+    if delim_cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(delim_cells.len());
+    for cell in &delim_cells {
+        alignments.push(parse_table_alignment(cell)?);
+    }
+    let header_cells = split_table_cells(header_line);
+    if header_cells.len() != alignments.len() {
+        return None;
+    }
+    let headers = header_cells
+        .into_iter()
+        .map(|cell| parse_inlines(&cell))
+        .collect();
+    Some((headers, alignments))
+}
+
+fn parse_table_alignment(cell: &str) -> Option<TableAlign> {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let left_colon = trimmed.starts_with(':');
+    let right_colon = trimmed.ends_with(':');
+    let start = usize::from(left_colon);
+    let end = trimmed.len().saturating_sub(usize::from(right_colon));
+    if start >= end {
+        return None;
+    }
+    let core = &trimmed[start..end];
+    if !core.bytes().all(|b| b == b'-') {
+        return None;
+    }
+    Some(match (left_colon, right_colon) {
+        (true, true) => TableAlign::Center,
+        (false, true) => TableAlign::Right,
+        _ => TableAlign::Left,
+    })
+}
+
+fn parse_table_row(line: &str, col_count: usize) -> Vec<Vec<MdInline>> {
+    let mut raw_cells = split_table_cells(line);
+    if raw_cells.len() > col_count && col_count > 0 {
+        let extra = raw_cells.split_off(col_count);
+        if let Some(last) = raw_cells.last_mut() {
+            for cell in extra {
+                if !last.is_empty() {
+                    last.push_str(" | ");
+                }
+                last.push_str(&cell);
+            }
+        }
+    }
+    let mut cells: Vec<Vec<MdInline>> = raw_cells
+        .into_iter()
+        .map(|cell| parse_inlines(&cell))
+        .collect();
+    while cells.len() < col_count {
+        cells.push(Vec::new());
+    }
+    cells
+}
+
+fn strip_trailing_unescaped_pipe(s: &str) -> &str {
+    let Some(before) = s.strip_suffix('|') else {
+        return s;
+    };
+    let backslashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+    if backslashes.is_multiple_of(2) {
+        before
+    } else {
+        s
+    }
+}
+
+fn has_matching_backticks(rest: &str, run: usize) -> bool {
+    let mut search = 0;
+    while search < rest.len() {
+        let Some(offset) = rest[search..].find('`') else {
+            return false;
+        };
+        let at = search + offset;
+        let closing = rest[at..].chars().take_while(|&c| c == '`').count();
+        if closing == run {
+            return true;
+        }
+        search = at + closing;
+    }
+    false
+}
+
+/// Splits one GFM table row into trimmed cell strings, respecting backtick code
+/// spans and `\|` escapes.
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let s = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let s = strip_trailing_unescaped_pipe(s);
+    let bytes = s.as_bytes();
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    let mut in_code: Option<usize> = None;
+
+    while i < s.len() {
+        let rest = &s[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '`' {
+            let run = rest.chars().take_while(|&c| c == '`').count();
+            match in_code {
+                None => {
+                    if has_matching_backticks(&s[i + run..], run) {
+                        in_code = Some(run);
+                    }
+                }
+                Some(open_run) if open_run == run => {
+                    in_code = None;
+                }
+                Some(_) => {}
+            }
+            current.push_str(&rest[..run]);
+            i += run;
+            continue;
+        }
+        if in_code.is_none() && ch == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            current.push('|');
+            i += 2;
+            continue;
+        }
+        if in_code.is_none() && ch == '|' {
+            cells.push(current.trim().to_owned());
+            current.clear();
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        i += ch.len_utf8();
+    }
+    cells.push(current.trim().to_owned());
+    cells
 }
 
 /// `===` (level 1) or `---` (level 2) under a paragraph.
@@ -354,10 +637,12 @@ struct ListMarker<'a> {
     indent: usize,
     ordered: bool,
     number: Option<u64>,
+    task: Option<bool>,
     content: &'a str,
 }
 
-/// A list item's marker: `-`, `*`, `+`, `1.` or `1)` followed by a space.
+/// A list item's marker: `-`, `*`, `+`, `1.` or `1)` followed by a space, plus
+/// an optional GFM task checkbox (`[ ]`, `[x]`, `[X]`).
 fn list_marker(line: &str) -> Option<ListMarker<'_>> {
     let mut indent = 0;
     let mut start = 0;
@@ -390,6 +675,16 @@ fn list_marker(line: &str) -> Option<ListMarker<'_>> {
     if !after.starts_with([' ', '\t']) {
         return None;
     }
+    if let Some((box_char_offset, checked)) = find_task_checkbox_byte_offset(line) {
+        let after_bracket = &line[box_char_offset + 2..];
+        return Some(ListMarker {
+            indent,
+            ordered,
+            number,
+            task: Some(checked),
+            content: after_bracket.trim(),
+        });
+    }
     let content = after.trim();
     if content.is_empty() {
         return None;
@@ -398,6 +693,7 @@ fn list_marker(line: &str) -> Option<ListMarker<'_>> {
         indent,
         ordered,
         number,
+        task: None,
         content,
     })
 }
@@ -405,11 +701,23 @@ fn list_marker(line: &str) -> Option<ListMarker<'_>> {
 /// Reads the inline marks of one block's text.
 ///
 /// Recognised: `` `code` `` (any backtick run length), `**strong**`/`__strong__`,
-/// `*emphasis*`/`_emphasis_` and `[text](url)`. An underscore inside a word is never a
-/// mark, so `snake_case_names` stay as written. A backslash keeps the character after
-/// it from being read as a mark, and both stay in the text.
+/// `*emphasis*`/`_emphasis_`, `~~strikethrough~~`, nested inline combinations, and
+/// `[text](url)`. An underscore inside a word is never a mark, so `snake_case_names`
+/// stay as written. A backslash keeps the character after it from being read as a
+/// mark, and both stay in the text.
 #[must_use]
 pub fn parse_inlines(text: &str) -> Vec<MdInline> {
+    parse_inlines_inner(text, 0, false)
+}
+
+fn parse_inlines_inner(text: &str, depth: usize, in_link: bool) -> Vec<MdInline> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if depth >= MAX_INLINE_DEPTH {
+        return vec![MdInline::Text(text.to_owned())];
+    }
+
     let mut out: Vec<MdInline> = Vec::new();
     let mut buf = String::new();
     let mut i = 0;
@@ -441,7 +749,7 @@ pub fn parse_inlines(text: &str) -> Vec<MdInline> {
             }
             '*' | '_' => {
                 let run = rest.chars().take_while(|&c| c == ch).count();
-                if let Some((inline, end)) = delimited(text, i, ch, run) {
+                if let Some((inline, end)) = delimited(text, i, ch, run, depth, in_link) {
                     push_inline(&mut out, &mut buf, inline);
                     i = end;
                 } else {
@@ -449,8 +757,20 @@ pub fn parse_inlines(text: &str) -> Vec<MdInline> {
                     i += run;
                 }
             }
-            '[' => {
-                if let Some((link, end)) = link(text, i) {
+            '~' => {
+                let run = rest.chars().take_while(|&c| c == '~').count();
+                if run == 2
+                    && let Some((inline, end)) = delimited_strike(text, i, depth, in_link)
+                {
+                    push_inline(&mut out, &mut buf, inline);
+                    i = end;
+                } else {
+                    buf.push_str(&rest[..run]);
+                    i += run;
+                }
+            }
+            '[' if !in_link => {
+                if let Some((link, end)) = link(text, i, depth) {
                     push_inline(&mut out, &mut buf, link);
                     i = end;
                 } else {
@@ -506,47 +826,134 @@ fn code_span(text: &str, start: usize, run: usize) -> Option<(String, usize)> {
     None
 }
 
-/// `**strong**` or `*emphasis*` (or the underscore forms) opened at `start`.
-fn delimited(text: &str, start: usize, mark: char, run: usize) -> Option<(MdInline, usize)> {
+/// Scans `text[inner_start..]` for a closing run of `mark` with exact length `width`,
+/// skipping backslash-escaped punctuation and inline code spans.
+fn find_closing_delimiter(
+    text: &str,
+    inner_start: usize,
+    mark: char,
+    width: usize,
+) -> Option<usize> {
+    let mut i = inner_start;
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            i += 1;
+            if let Some(next) = text[i..].chars().next()
+                && next.is_ascii_punctuation()
+            {
+                i += next.len_utf8();
+            }
+            continue;
+        }
+        if ch == '`' {
+            let run = rest.chars().take_while(|&c| c == '`').count();
+            if let Some((_, end)) = code_span(text, i, run) {
+                i = end;
+            } else {
+                i += run;
+            }
+            continue;
+        }
+        if ch == mark {
+            let closing = rest.chars().take_while(|&c| c == mark).count();
+            let inner = &text[inner_start..i];
+            let last_inner = inner.chars().next_back();
+            let after = text[i + closing..].chars().next();
+            let fits = closing == width
+                && !inner.is_empty()
+                && last_inner.is_some_and(|c| !c.is_whitespace())
+                && (mark != '_' || underscore_may_close(after));
+            if fits {
+                return Some(i);
+            }
+            i += closing;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// `**strong**`, `*emphasis*`, or `***strong emphasis***` (and the underscore forms)
+/// opened at `start`.
+fn delimited(
+    text: &str,
+    start: usize,
+    mark: char,
+    run: usize,
+    depth: usize,
+    in_link: bool,
+) -> Option<(MdInline, usize)> {
     let before = text[..start].chars().next_back();
     // An underscore inside a word is part of the word.
     if mark == '_' && before.is_some_and(char::is_alphanumeric) {
         return None;
     }
-    let width = match run {
-        1 => 1,
-        2 => 2,
-        _ => return None,
-    };
+    match run {
+        1 => delimited_with_width(text, start, mark, 1, depth, in_link),
+        2 => delimited_with_width(text, start, mark, 2, depth, in_link),
+        3 => {
+            if let Some((inner_end, end)) = match_delimited_span(text, start, mark, 3) {
+                let inner = &text[start + 3..inner_end];
+                let children = parse_inlines_inner(inner, depth + 1, in_link);
+                return Some((MdInline::Strong(vec![MdInline::Emphasis(children)]), end));
+            }
+            delimited_with_width(text, start, mark, 2, depth, in_link)
+                .or_else(|| delimited_with_width(text, start, mark, 1, depth, in_link))
+        }
+        _ => None,
+    }
+}
+
+fn match_delimited_span(
+    text: &str,
+    start: usize,
+    mark: char,
+    width: usize,
+) -> Option<(usize, usize)> {
     let inner_start = start + width;
     let first_inner = text[inner_start..].chars().next()?;
     if first_inner.is_whitespace() {
         return None;
     }
-    let mut search = inner_start;
-    while search < text.len() {
-        let offset = text[search..].find(mark)?;
-        let at = search + offset;
-        let closing = text[at..].chars().take_while(|&c| c == mark).count();
-        let inner = &text[inner_start..at];
-        let last_inner = inner.chars().next_back();
-        let after = text[at + closing..].chars().next();
-        let fits = closing == width
-            && !inner.is_empty()
-            && last_inner.is_some_and(|c| !c.is_whitespace())
-            && (mark != '_' || underscore_may_close(after));
-        if fits {
-            let inner = inner.to_owned();
-            let inline = if width == 2 {
-                MdInline::Strong(inner)
-            } else {
-                MdInline::Emphasis(inner)
-            };
-            return Some((inline, at + closing));
-        }
-        search = at + closing;
-    }
-    None
+    let at = find_closing_delimiter(text, inner_start, mark, width)?;
+    Some((at, at + width))
+}
+
+fn delimited_with_width(
+    text: &str,
+    start: usize,
+    mark: char,
+    width: usize,
+    depth: usize,
+    in_link: bool,
+) -> Option<(MdInline, usize)> {
+    let (at, end) = match_delimited_span(text, start, mark, width)?;
+    let inner = &text[start + width..at];
+    let children = parse_inlines_inner(inner, depth + 1, in_link);
+    let inline = if width == 2 {
+        MdInline::Strong(children)
+    } else {
+        MdInline::Emphasis(children)
+    };
+    Some((inline, end))
+}
+
+/// `~~strikethrough~~` opened at `start`.
+fn delimited_strike(
+    text: &str,
+    start: usize,
+    depth: usize,
+    in_link: bool,
+) -> Option<(MdInline, usize)> {
+    let (at, end) = match_delimited_span(text, start, '~', 2)?;
+    let inner = &text[start + 2..at];
+    let children = parse_inlines_inner(inner, depth + 1, in_link);
+    Some((MdInline::Strike(children), end))
 }
 
 /// Whether an underscore run followed by `after` may close: only before the end, a
@@ -555,11 +962,43 @@ fn underscore_may_close(after: Option<char>) -> bool {
     after.is_none_or(|c| c.is_whitespace() || ",;:!?)]'\"".contains(c))
 }
 
-/// `[text](url)` opened at `start`.
-fn link(text: &str, start: usize) -> Option<(MdInline, usize)> {
+/// `[text](url)` opened at `start`, supporting nested inline formatting in the
+/// label and balanced parentheses in the URL.
+fn link(text: &str, start: usize, depth: usize) -> Option<(MdInline, usize)> {
     let label_start = start + 1;
-    let label_len = text[label_start..].find([']', '[', '\n'])?;
-    let label_end = label_start + label_len;
+    let mut i = label_start;
+    let mut label_end = None;
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        match ch {
+            '\\' => {
+                i += 1;
+                if let Some(next) = text[i..].chars().next()
+                    && next.is_ascii_punctuation()
+                {
+                    i += next.len_utf8();
+                }
+            }
+            '`' => {
+                let run = rest.chars().take_while(|&c| c == '`').count();
+                if let Some((_, end)) = code_span(text, i, run) {
+                    i = end;
+                } else {
+                    i += run;
+                }
+            }
+            '[' | '\n' => return None,
+            ']' => {
+                label_end = Some(i);
+                break;
+            }
+            _ => i += ch.len_utf8(),
+        }
+    }
+    let label_end = label_end?;
     if !text[label_end..].starts_with("](") {
         return None;
     }
@@ -568,14 +1007,37 @@ fn link(text: &str, start: usize) -> Option<(MdInline, usize)> {
         return None;
     }
     let url_start = label_end + 2;
-    let url_len = text[url_start..].find([')', ' ', '\t', '\n'])?;
-    let url_end = url_start + url_len;
-    if !text[url_end..].starts_with(')') || url_len == 0 {
+    let mut j = url_start;
+    let mut paren_depth = 0usize;
+    let mut url_end = None;
+    while j < text.len() {
+        let Some(ch) = text[j..].chars().next() else {
+            break;
+        };
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => return None,
+            '(' => {
+                paren_depth += 1;
+                j += 1;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    url_end = Some(j);
+                    break;
+                }
+                paren_depth -= 1;
+                j += 1;
+            }
+            _ => j += ch.len_utf8(),
+        }
+    }
+    let url_end = url_end?;
+    if url_end == url_start {
         return None;
     }
     Some((
         MdInline::Link {
-            text: label.to_owned(),
+            inlines: parse_inlines_inner(label, depth + 1, true),
             url: text[url_start..url_end].to_owned(),
         },
         url_end + 1,
@@ -586,35 +1048,59 @@ fn link(text: &str, start: usize) -> Option<(MdInline, usize)> {
 mod tests {
     use super::*;
     use crate::extract_code_blocks;
+    use crate::note::toggle_markdown_task_line;
 
     fn text(value: &str) -> MdInline {
         MdInline::Text(value.to_owned())
+    }
+
+    fn collect_inline_kept(inlines: &[MdInline], kept: &mut String) {
+        for inline in inlines {
+            match inline {
+                MdInline::Text(s) | MdInline::Code(s) => kept.push_str(s),
+                MdInline::Strong(children)
+                | MdInline::Emphasis(children)
+                | MdInline::Strike(children) => collect_inline_kept(children, kept),
+                MdInline::Link { inlines, url } => {
+                    collect_inline_kept(inlines, kept);
+                    kept.push_str(url);
+                }
+            }
+        }
     }
 
     /// Every alphanumeric character a document keeps, wherever it is kept, sorted: what
     /// must equal the source's alphanumeric characters for nothing visible to be lost.
     fn kept_characters(blocks: &[MdBlock]) -> Vec<char> {
         let mut kept = String::new();
-        let inline_text = |inlines: &[MdInline], kept: &mut String| {
-            for inline in inlines {
-                kept.push_str(inline.text());
-                if let MdInline::Link { url, .. } = inline {
-                    kept.push_str(url);
-                }
-            }
-        };
         for block in blocks {
             match block {
                 MdBlock::Heading { inlines, .. }
                 | MdBlock::Paragraph(inlines)
-                | MdBlock::Quote(inlines) => inline_text(inlines, &mut kept),
+                | MdBlock::Quote(inlines) => collect_inline_kept(inlines, &mut kept),
                 MdBlock::ListItem {
-                    number, inlines, ..
+                    number,
+                    task,
+                    inlines,
+                    ..
                 } => {
                     if let Some(number) = number {
                         kept.push_str(&number.to_string());
                     }
-                    inline_text(inlines, &mut kept);
+                    if *task == Some(true) {
+                        kept.push('x');
+                    }
+                    collect_inline_kept(inlines, &mut kept);
+                }
+                MdBlock::Table { headers, rows, .. } => {
+                    for cell in headers {
+                        collect_inline_kept(cell, &mut kept);
+                    }
+                    for row in rows {
+                        for cell in row {
+                            collect_inline_kept(cell, &mut kept);
+                        }
+                    }
                 }
                 MdBlock::Rule => {}
                 MdBlock::Code(block) => {
@@ -683,34 +1169,158 @@ mod tests {
                     ordered: false,
                     number: None,
                     depth: 0,
+                    task: None,
+                    task_line: None,
                     inlines: vec![text("one")]
                 },
                 MdBlock::ListItem {
                     ordered: false,
                     number: None,
                     depth: 1,
+                    task: None,
+                    task_line: None,
                     inlines: vec![text("nested\ncontinued")]
                 },
                 MdBlock::ListItem {
                     ordered: false,
                     number: None,
                     depth: 0,
+                    task: None,
+                    task_line: None,
                     inlines: vec![text("two")]
                 },
                 MdBlock::ListItem {
                     ordered: true,
                     number: Some(3),
                     depth: 0,
+                    task: None,
+                    task_line: None,
                     inlines: vec![text("third")]
                 },
                 MdBlock::ListItem {
                     ordered: true,
                     number: Some(4),
                     depth: 0,
+                    task: None,
+                    task_line: None,
                     inlines: vec![text("fourth")]
                 },
             ]
         );
+    }
+
+    #[test]
+    fn task_list_items_capture_state_and_exact_source_line_indices() {
+        let source = "# Runbook\n\n- [ ] Check disk\n  - [x] Verify **nginx**\n1. [X] Reload service\n- regular item";
+        let blocks = parse_markdown(source);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Heading {
+                    level: 1,
+                    inlines: vec![text("Runbook")],
+                },
+                MdBlock::ListItem {
+                    ordered: false,
+                    number: None,
+                    depth: 0,
+                    task: Some(false),
+                    task_line: Some(2),
+                    inlines: vec![text("Check disk")],
+                },
+                MdBlock::ListItem {
+                    ordered: false,
+                    number: None,
+                    depth: 1,
+                    task: Some(true),
+                    task_line: Some(3),
+                    inlines: vec![text("Verify "), MdInline::Strong(vec![text("nginx")])],
+                },
+                MdBlock::ListItem {
+                    ordered: true,
+                    number: Some(1),
+                    depth: 0,
+                    task: Some(true),
+                    task_line: Some(4),
+                    inlines: vec![text("Reload service")],
+                },
+                MdBlock::ListItem {
+                    ordered: false,
+                    number: None,
+                    depth: 0,
+                    task: None,
+                    task_line: None,
+                    inlines: vec![text("regular item")],
+                },
+            ]
+        );
+
+        // Round-trip with toggle_markdown_task_line using the parsed task_line index.
+        let MdBlock::ListItem {
+            task: Some(false),
+            task_line: Some(line_idx),
+            ..
+        } = &blocks[1]
+        else {
+            panic!("expected unchecked task at block 1");
+        };
+        let toggled = toggle_markdown_task_line(source, *line_idx).expect("toggled");
+        let reparsed = parse_markdown(&toggled);
+        assert!(matches!(
+            &reparsed[1],
+            MdBlock::ListItem {
+                task: Some(true),
+                task_line: Some(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn gfm_tables_parse_alignments_escaped_pipes_inline_code_and_ragged_rows() {
+        let source = "\
+Intro line
+| Service | Command | Port |
+| :--- | :---: | ---: |
+| **nginx** | `nginx -t | head` | 443 |
+| app \\| api | ~~old~~ | 8080 | extra |
+| db | `pg_isready` |
+
+After table";
+        let blocks = parse_markdown(source);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Paragraph(vec![text("Intro line")]),
+                MdBlock::Table {
+                    headers: vec![
+                        vec![text("Service")],
+                        vec![text("Command")],
+                        vec![text("Port")]
+                    ],
+                    alignments: vec![TableAlign::Left, TableAlign::Center, TableAlign::Right],
+                    rows: vec![
+                        vec![
+                            vec![MdInline::Strong(vec![text("nginx")])],
+                            vec![MdInline::Code("nginx -t | head".to_owned())],
+                            vec![text("443")],
+                        ],
+                        vec![
+                            vec![text("app | api")],
+                            vec![MdInline::Strike(vec![text("old")])],
+                            vec![text("8080 | extra")],
+                        ],
+                        vec![
+                            vec![text("db")],
+                            vec![MdInline::Code("pg_isready".to_owned())],
+                            vec![],
+                        ],
+                    ],
+                },
+                MdBlock::Paragraph(vec![text("After table")]),
+            ]
+        );
+        assert_eq!(kept_characters(&blocks), alphanumerics(source));
     }
 
     #[test]
@@ -727,9 +1337,9 @@ mod tests {
     }
 
     #[test]
-    fn inline_code_strong_emphasis_and_links() {
+    fn inline_code_strong_emphasis_strike_nested_and_links() {
         let inlines = parse_inlines(
-            "Run `df -h` then **check** the *disk* via [docs](https://example.com) or ``a`b``.",
+            "Run `df -h` then **check *disk* and `df`** ~~old~~ via [**docs**](https://en.wikipedia.org/wiki/Rust_(lang)) or ``a`b``.",
         );
         assert_eq!(
             inlines,
@@ -737,13 +1347,18 @@ mod tests {
                 text("Run "),
                 MdInline::Code("df -h".to_owned()),
                 text(" then "),
-                MdInline::Strong("check".to_owned()),
-                text(" the "),
-                MdInline::Emphasis("disk".to_owned()),
+                MdInline::Strong(vec![
+                    text("check "),
+                    MdInline::Emphasis(vec![text("disk")]),
+                    text(" and "),
+                    MdInline::Code("df".to_owned()),
+                ]),
+                text(" "),
+                MdInline::Strike(vec![text("old")]),
                 text(" via "),
                 MdInline::Link {
-                    text: "docs".to_owned(),
-                    url: "https://example.com".to_owned()
+                    inlines: vec![MdInline::Strong(vec![text("docs")])],
+                    url: "https://en.wikipedia.org/wiki/Rust_(lang)".to_owned(),
                 },
                 text(" or "),
                 MdInline::Code("a`b".to_owned()),
@@ -752,8 +1367,20 @@ mod tests {
         );
         assert_eq!(
             inline_plain_text(&inlines),
-            "Run df -h then check the disk via docs or a`b."
+            "Run df -h then check disk and df old via docs or a`b."
         );
+
+        // Triple asterisks and nested strikethrough.
+        assert_eq!(
+            parse_inlines("***both*** and ~~**bold strike**~~"),
+            vec![
+                MdInline::Strong(vec![MdInline::Emphasis(vec![text("both")])]),
+                text(" and "),
+                MdInline::Strike(vec![MdInline::Strong(vec![text("bold strike")])]),
+            ]
+        );
+        // Single tilde stays literal (common for ~/path and ~50ms).
+        assert_eq!(parse_inlines("~/logs ~50ms"), vec![text("~/logs ~50ms")]);
     }
 
     #[test]
@@ -762,7 +1389,7 @@ mod tests {
             "rm *.log and *.tmp",
             "my_snake_case_name and __init__.py",
             "a ** b ** c",
-            "unclosed `tick and **bold",
+            "unclosed `tick and **bold and ~~strike",
             "[not a link] and [also](not a link)",
             "escaped \\*star\\* stays",
             "2 * 3 = 6",
@@ -784,7 +1411,7 @@ mod tests {
 
     #[test]
     fn code_blocks_take_the_same_indices_as_extract_code_blocks() {
-        let source = "# Steps\n\n```sh\ndf -h\n```\n\nText between.\n\n~~~\n\n~~~\n- item\n````bash\necho `a`\n```\nstill code\n````\n> quote\n```python\nprint(1)";
+        let source = "# Steps\n\n| K | V |\n| - | - |\n| a | b |\n\n```sh\ndf -h\n```\n\n- [ ] Check\n\n~~~\n\n~~~\n- item\n````bash\necho `a`\n```\nstill code\n````\n> quote\n```python\nprint(1)";
         let blocks = parse_markdown(source);
         let from_blocks: Vec<NoteCodeBlock> = blocks
             .iter()
@@ -837,11 +1464,12 @@ mod tests {
     fn no_visible_character_is_lost() {
         for source in [
             "# Restart nginx\n\nFirst **check** the `config`:\n\n```sh\nnginx -t\n```\n\n1. Reload with *care*\n2. See [the docs](https://nginx.org/docs)\n\n> Note: keep a_b_c\n\n---\nDone.",
-            "Mixed ** unmatched * marks _ and ` ticks [brackets] (parens) # not heading",
+            "Mixed ** unmatched * marks _ and ` ticks ~~tilde [brackets] (parens) # not heading",
             "* item one\n* item two\n  continued line\n10. ten\n\n```\nunclosed fence body",
             "Title\n===\ntext\r\nwith crlf\r\n",
-            "中文 **粗体** 与 `代码` 和 [链接](https://例子.cn)",
+            "中文 **粗体 *斜体*** 与 `代码` 和 ~~删除线~~ 和 [链接](https://例子.cn)",
             "\\_escaped\\_ and \\`tick\\`",
+            "| A | B |\n| :--- | ---: |\n| 1 | **2** |\n| 3 | 4 | 5 |\n\n- [ ] todo\n- [x] done",
         ] {
             let blocks = parse_markdown(source);
             assert_eq!(kept_characters(&blocks), alphanumerics(source), "{source}");
@@ -851,8 +1479,10 @@ mod tests {
     #[test]
     fn crlf_line_endings_are_read_like_lf() {
         assert_eq!(
-            parse_markdown("# Head\r\n\r\n- item\r\n"),
-            parse_markdown("# Head\n\n- item\n")
+            parse_markdown(
+                "# Head\r\n\r\n- [ ] item\r\n\r\n| A | B |\r\n| - | - |\r\n| 1 | 2 |\r\n"
+            ),
+            parse_markdown("# Head\n\n- [ ] item\n\n| A | B |\n| - | - |\n| 1 | 2 |\n")
         );
     }
 }

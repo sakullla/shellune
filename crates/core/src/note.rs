@@ -5,7 +5,7 @@
 //! deliberately carries no field for a password, passphrase, private key or token,
 //! and every record is strictly validated on create, edit and load.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -330,6 +330,189 @@ fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Result<Vec<String>,
     Ok(out)
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Finds the byte offset of the checkbox status character (`' '`, `'x'`, or `'X'`)
+/// inside a GFM task list line, returning `(byte_offset, is_checked)`.
+///
+/// Matches optional leading indentation, a bullet (`-`, `*`, `+`) or ordered
+/// (`1.`, `1)`) list marker followed by horizontal whitespace, then `[ ]`, `[x]`,
+/// or `[X]` followed by horizontal whitespace or end-of-line.
+pub(crate) fn find_task_checkbox_byte_offset(line: &str) -> Option<(usize, bool)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let rest = &line[i..];
+    let first = rest.as_bytes().first().copied()?;
+    let after_marker = if matches!(first, b'-' | b'*' | b'+') {
+        i + 1
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let delim = *rest.as_bytes().get(digits)?;
+        if delim != b'.' && delim != b')' {
+            return None;
+        }
+        i + digits + 1
+    };
+    if !matches!(bytes.get(after_marker), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let mut box_start = after_marker;
+    while box_start < bytes.len() && matches!(bytes[box_start], b' ' | b'\t') {
+        box_start += 1;
+    }
+    if bytes.get(box_start) != Some(&b'[') || bytes.get(box_start + 2) != Some(&b']') {
+        return None;
+    }
+    let checked = match bytes.get(box_start + 1).copied()? {
+        b' ' => false,
+        b'x' | b'X' => true,
+        _ => return None,
+    };
+    // GFM requires whitespace or end-of-line after `]`.
+    if !matches!(bytes.get(box_start + 3), None | Some(b' ' | b'\t')) {
+        return None;
+    }
+    Some((box_start + 1, checked))
+}
+
+/// Flips the Markdown task checkbox (`- [ ]` <-> `- [x]`) on 0-based `line_index`.
+///
+/// Preserves all other lines, indentation, markers, and `\r\n` vs `\n` line endings.
+/// Returns `None` if `line_index` is out of range, lies inside a fenced code block,
+/// or is not a task list item.
+#[must_use]
+pub fn toggle_markdown_task_line(body: &str, line_index: usize) -> Option<String> {
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut offset = 0usize;
+
+    for (idx, segment) in body.split_inclusive('\n').enumerate() {
+        let content = segment
+            .strip_suffix('\n')
+            .unwrap_or(segment)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| segment.strip_suffix('\n').unwrap_or(segment));
+
+        let in_fence = if let Some((fence_char, fence_len)) = open_fence {
+            if is_closing_fence(content, fence_char, fence_len) {
+                open_fence = None;
+            }
+            true
+        } else if let Some((fence_char, fence_len, _)) = parse_opening_fence(content) {
+            open_fence = Some((fence_char, fence_len));
+            true
+        } else {
+            false
+        };
+
+        if idx == line_index {
+            if in_fence {
+                return None;
+            }
+            let (rel_offset, checked) = find_task_checkbox_byte_offset(content)?;
+            let abs_offset = offset + rel_offset;
+            let replacement = if checked { ' ' } else { 'x' };
+            let mut updated = String::with_capacity(body.len());
+            updated.push_str(&body[..abs_offset]);
+            updated.push(replacement);
+            updated.push_str(&body[abs_offset + 1..]);
+            return Some(updated);
+        }
+
+        offset += segment.len();
+    }
+
+    None
+}
+
+fn is_template_var_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Parses a `{{name}}` placeholder starting at `start` (`&code[start..]` starts with `{{`),
+/// returning `(name, end_offset)` when `name` matches `[A-Za-z0-9_-]+`.
+fn parse_template_var(code: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = code.as_bytes();
+    if bytes.get(start) != Some(&b'{') || bytes.get(start + 1) != Some(&b'{') {
+        return None;
+    }
+    let name_start = start + 2;
+    let mut cursor = name_start;
+    while cursor < bytes.len() && is_template_var_byte(bytes[cursor]) {
+        cursor += 1;
+    }
+    if cursor == name_start {
+        return None;
+    }
+    if bytes.get(cursor) == Some(&b'}') && bytes.get(cursor + 1) == Some(&b'}') {
+        Some((&code[name_start..cursor], cursor + 2))
+    } else {
+        None
+    }
+}
+
+/// Extracts unique `{{var}}` placeholder names from `code` in first-appearance order.
+///
+/// Variable names match `[A-Za-z0-9_-]+`.
+#[must_use]
+pub fn extract_template_vars(code: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'{'
+            && bytes[i + 1] == b'{'
+            && let Some((name, end)) = parse_template_var(code, i)
+        {
+            if seen.insert(name) {
+                vars.push(name.to_owned());
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    vars
+}
+
+/// Performs single-pass literal substitution of `{{var}}` placeholders in `code`.
+///
+/// Placeholders present in `values` are replaced with their literal value without
+/// re-scanning the substituted text; placeholders absent from `values` are left intact.
+#[must_use]
+pub fn substitute_template_vars(code: &str, values: &HashMap<String, String>) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'{'
+            && bytes[i + 1] == b'{'
+            && let Some((name, end)) = parse_template_var(code, i)
+        {
+            if let Some(value) = values.get(name) {
+                out.push_str(&code[last..i]);
+                out.push_str(value);
+                last = end;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&code[last..]);
+    out
+}
+
 /// One saved Runbook note (R2, R3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -344,6 +527,8 @@ pub struct Note {
     body: String,
     #[serde(default)]
     updated_unix: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pinned: bool,
 }
 
 impl Note {
@@ -371,6 +556,7 @@ impl Note {
             scope,
             body,
             updated_unix,
+            pinned: false,
         })
     }
 
@@ -408,6 +594,12 @@ impl Note {
     #[must_use]
     pub fn updated_unix(&self) -> u64 {
         self.updated_unix
+    }
+
+    /// Whether this note is pinned to the top of note lists (R6).
+    #[must_use]
+    pub fn pinned(&self) -> bool {
+        self.pinned
     }
 
     /// Extracts fenced command/code blocks from the Markdown body.
@@ -623,6 +815,64 @@ impl NoteBook {
         note.scope = scope;
         note.updated_unix = updated_unix;
         Ok(())
+    }
+
+    /// Sets whether a note is pinned to the top of lists (R6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem::Unknown`] when `id` is missing.
+    pub fn set_pinned(
+        &mut self,
+        id: NoteId,
+        pinned: bool,
+        updated_unix: u64,
+    ) -> Result<(), NoteProblem> {
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        note.pinned = pinned;
+        note.updated_unix = updated_unix;
+        Ok(())
+    }
+
+    /// Flips a note's pinned state, returning the new value (R6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem::Unknown`] when `id` is missing.
+    pub fn toggle_pinned(&mut self, id: NoteId, updated_unix: u64) -> Result<bool, NoteProblem> {
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        note.pinned = !note.pinned;
+        note.updated_unix = updated_unix;
+        Ok(note.pinned)
+    }
+
+    /// Flips the Markdown task checkbox on `line_index` inside note `id`, returning
+    /// `Ok(true)` when toggled or `Ok(false)` when that line is not a task item (R6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem::Unknown`] when `id` is missing or
+    /// [`NoteProblem::BodyTooLong`] if the updated body would exceed the limit.
+    pub fn toggle_task_line(
+        &mut self,
+        id: NoteId,
+        line_index: usize,
+        updated_unix: u64,
+    ) -> Result<bool, NoteProblem> {
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        let Some(updated) = toggle_markdown_task_line(&note.body, line_index) else {
+            return Ok(false);
+        };
+        check_body(&updated)?;
+        note.body = updated;
+        note.updated_unix = updated_unix;
+        Ok(true)
     }
 
     /// Updates group-scoped notes whose group path is `from` or lies under `from`
@@ -1040,5 +1290,125 @@ SELECT 1;
         );
         let book: NoteBook = serde_json::from_str(dup).expect("decodes");
         assert!(book.validate().is_err());
+    }
+
+    #[test]
+    fn pinned_is_backward_compatible_with_v0_4_56_json_and_omitted_when_false() {
+        // Legacy v0.4.56 note without `pinned` loads as unpinned.
+        let legacy = concat!(
+            r#"{"version":1,"notes":[{"#,
+            r#""id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","#,
+            r#""title":"Legacy Note","#,
+            r#""tags":["ops"],"#,
+            r#""scope":{"kind":"global"},"#,
+            r#""body":"echo ok","#,
+            r#""updated_unix":100}]}"#
+        );
+        let mut book: NoteBook = serde_json::from_str(legacy).expect("decodes legacy");
+        assert_eq!(book.validate(), Ok(()));
+        let id = book.notes()[0].id();
+        assert!(!book.get(id).expect("exists").pinned());
+
+        // Re-serializing an unpinned note omits `pinned` for downgrade compatibility.
+        let unpinned_json = serde_json::to_string(&book).expect("encodes");
+        assert!(!unpinned_json.contains("pinned"), "{unpinned_json}");
+
+        // Pinning sets `pinned: true` and survives update & JSON round-trip.
+        assert!(book.toggle_pinned(id, 110).expect("toggled"));
+        assert!(book.get(id).expect("exists").pinned());
+        book.update(
+            id,
+            "Legacy Note Updated",
+            ["ops".to_owned()],
+            NoteScope::Global,
+            "echo ok",
+            120,
+        )
+        .expect("updated");
+        assert!(book.get(id).expect("exists").pinned());
+
+        let pinned_json = serde_json::to_string(&book).expect("encodes");
+        assert!(pinned_json.contains(r#""pinned":true"#), "{pinned_json}");
+        let round_trip: NoteBook = serde_json::from_str(&pinned_json).expect("decodes");
+        assert_eq!(round_trip, book);
+
+        // Unpinning omits `pinned` again.
+        book.set_pinned(id, false, 130).expect("unpinned");
+        assert!(!book.get(id).expect("exists").pinned());
+        let unpinned_again = serde_json::to_string(&book).expect("encodes");
+        assert!(!unpinned_again.contains("pinned"), "{unpinned_again}");
+    }
+
+    #[test]
+    fn toggle_markdown_task_line_handles_markers_crlf_fences_and_bounds() {
+        let body = "# Checklist\r\n- [ ] Check nginx\r\n  * [X] Verify TLS\r\n1. [ ] Reload\r\n```md\r\n- [ ] inside fence\r\n```\r\n- plain item";
+        let toggled0 = toggle_markdown_task_line(body, 1).expect("line 1 toggled");
+        assert!(toggled0.contains("- [x] Check nginx\r\n"), "{toggled0}");
+        // Re-toggling restores original byte-for-byte.
+        assert_eq!(
+            toggle_markdown_task_line(&toggled0, 1).as_deref(),
+            Some(body)
+        );
+
+        // Uppercase [X] flips to [ ].
+        let toggled2 = toggle_markdown_task_line(body, 2).expect("line 2 toggled");
+        assert!(toggled2.contains("  * [ ] Verify TLS\r\n"), "{toggled2}");
+
+        // Ordered list task flips cleanly.
+        let toggled3 = toggle_markdown_task_line(body, 3).expect("line 3 toggled");
+        assert!(toggled3.contains("1. [x] Reload\r\n"), "{toggled3}");
+
+        // Fenced code block, heading, plain list item, and out-of-range return None.
+        assert_eq!(toggle_markdown_task_line(body, 0), None);
+        assert_eq!(toggle_markdown_task_line(body, 5), None);
+        assert_eq!(toggle_markdown_task_line(body, 7), None);
+        assert_eq!(toggle_markdown_task_line(body, 99), None);
+
+        // Bare checkbox with no trailing text works too.
+        assert_eq!(
+            toggle_markdown_task_line("- [ ]", 0).as_deref(),
+            Some("- [x]")
+        );
+        // Missing space after `]` is not a GFM task item.
+        assert_eq!(toggle_markdown_task_line("- [ ]tight", 0), None);
+
+        // NoteBook::toggle_task_line persists body and updates timestamp.
+        let mut book = NoteBook::new();
+        let id = book
+            .create("Tasks", [], NoteScope::Global, "- [ ] Step 1", 10)
+            .expect("created");
+        assert!(book.toggle_task_line(id, 0, 20).expect("toggled"));
+        assert_eq!(book.get(id).expect("exists").body(), "- [x] Step 1");
+        assert_eq!(book.get(id).expect("exists").updated_unix(), 20);
+        assert!(!book.toggle_task_line(id, 5, 30).expect("noop"));
+        assert_eq!(book.get(id).expect("exists").updated_unix(), 20);
+    }
+
+    #[test]
+    fn template_var_extraction_and_single_pass_substitution() {
+        let cmd = "ssh {{user}}@{{host-1}} 'systemctl restart {{service_name}} && echo {{user}}'";
+        assert_eq!(
+            extract_template_vars(cmd),
+            vec!["user", "host-1", "service_name"]
+        );
+
+        // Invalid syntax is ignored.
+        assert!(extract_template_vars("echo {{}} {{ bad }} {{a.b}} {single}").is_empty());
+
+        // Single-pass substitution never re-expands substituted values and leaves missing vars intact.
+        let mut values = HashMap::new();
+        values.insert("user".to_owned(), "{{host-1}}".to_owned());
+        values.insert("host-1".to_owned(), "prod.example.com".to_owned());
+        let resolved = substitute_template_vars(cmd, &values);
+        assert_eq!(
+            resolved,
+            "ssh {{host-1}}@prod.example.com 'systemctl restart {{service_name}} && echo {{host-1}}'"
+        );
+
+        // Triple braces extract and substitute the inner `{{var}}`.
+        assert_eq!(extract_template_vars("{{{svc}}}"), vec!["svc"]);
+        let mut svc_map = HashMap::new();
+        svc_map.insert("svc".to_owned(), "nginx".to_owned());
+        assert_eq!(substitute_template_vars("{{{svc}}}", &svc_map), "{nginx}");
     }
 }

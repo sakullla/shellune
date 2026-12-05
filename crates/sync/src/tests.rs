@@ -3208,6 +3208,13 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
             .expect("provider");
         state.preferences.notes_enabled = Some(false);
         state.preferences.ai_enabled = Some(false);
+        state.preferences.side_panel_width = Some(480.0);
+        state.preferences.ai_send_on_enter = Some(true);
+        state.preferences.notes_sort = Some("title".to_owned());
+        state
+            .notes
+            .set_pinned(note_a_id, true, 105)
+            .expect("pinned");
     });
 
     // Save Vault v4 with AI API key on machine A.
@@ -3225,14 +3232,18 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
 
     // Device-local state on A that MUST NOT sync.
     let mut hist = AiHistoryBook::new();
-    hist.push_message(
-        "global",
+    let thread_id = hist.create_thread("global", 100);
+    hist.rename_thread(&thread_id, "Private Thread");
+    hist.push_message_in_scope(
+        &thread_id,
+        Some("global".to_owned()),
         Some(provider_id),
         AiHistoryMessage {
             role: AiMessageRole::User,
             content: "private-local-chat".to_owned(),
             created_unix: 100,
             cancelled: false,
+            context_labels: vec!["Host: prod-web".to_owned()],
         },
     );
     AiHistoryStore::at(&a.root).save(&hist).expect("history");
@@ -3266,11 +3277,28 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
     );
     assert!(!remote_json.contains("notes_enabled"), "R1 toggle excluded");
     assert!(!remote_json.contains("ai_enabled"), "R1 toggle excluded");
+    assert!(
+        !remote_json.contains("side_panel_width"),
+        "side_panel_width excluded"
+    );
+    assert!(
+        !remote_json.contains("ai_send_on_enter"),
+        "ai_send_on_enter excluded"
+    );
+    assert!(!remote_json.contains("notes_sort"), "notes_sort excluded");
+    assert!(
+        !remote_json.contains("Private Thread"),
+        "thread title excluded"
+    );
+    assert!(remote_json.contains("\"pinned\": true"), "pinned syncs");
 
-    // B sets its own local R1 toggles & MCP settings before pulling.
+    // B sets its own local R1 toggles, UI prefs & MCP settings before pulling.
     b.edit(|state| {
         state.preferences.notes_enabled = Some(true);
         state.preferences.ai_enabled = Some(true);
+        state.preferences.side_panel_width = Some(340.0);
+        state.preferences.ai_send_on_enter = Some(false);
+        state.preferences.notes_sort = Some("updated".to_owned());
     });
     McpSettingsStore::at(&b.root)
         .save(&McpSettings::new(false, 0))
@@ -3285,6 +3313,7 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
         b_state.notes.get(note_a_id).expect("note synced").title(),
         "Deploy Checklist"
     );
+    assert!(b_state.notes.get(note_a_id).expect("note synced").pinned());
     assert_eq!(
         b_state
             .ai_providers
@@ -3295,6 +3324,9 @@ fn webdav_v2_syncs_notes_ai_providers_and_vault_v4_api_keys_while_excluding_devi
     );
     assert_eq!(b_state.preferences.notes_enabled, Some(true));
     assert_eq!(b_state.preferences.ai_enabled, Some(true));
+    assert_eq!(b_state.preferences.side_panel_width, Some(340.0));
+    assert_eq!(b_state.preferences.ai_send_on_enter, Some(false));
+    assert_eq!(b_state.preferences.notes_sort.as_deref(), Some("updated"));
     assert!(
         AiHistoryStore::at(&b.root)
             .load()
@@ -3556,4 +3588,65 @@ fn webdav_v2_resolves_concurrent_note_scope_rebind_and_ai_http_provider_conflict
         }
         other => panic!("expected clean merged outcome, got {other:?}"),
     }
+}
+
+#[test]
+fn webdav_v2_three_way_merges_note_pinned_and_task_checkbox_edits_cleanly() {
+    use shellune_core::NoteScope;
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("note-pin-a", Platform::Linux);
+    let b = Machine::new("note-pin-b", Platform::Macos);
+    a.connect(&server);
+    b.connect(&server);
+
+    let mut note_id = shellune_core::NoteId::new();
+    a.edit(|state| {
+        note_id = state
+            .notes
+            .create(
+                "Incident Checklist",
+                ["ops".to_owned()],
+                NoteScope::Global,
+                "- [ ] Check disk\n- [ ] Reload nginx",
+                100,
+            )
+            .expect("note");
+    });
+    expect_uploaded(a.service.sync());
+    expect_pulled(b.service.sync());
+
+    // Machine A pins the note and uploads.
+    a.edit(|state| {
+        state.notes.set_pinned(note_id, true, 120).expect("pinned");
+    });
+    expect_uploaded(a.service.sync());
+
+    // Machine B concurrently checks the first task checkbox and syncs.
+    b.edit(|state| {
+        assert!(
+            state
+                .notes
+                .toggle_task_line(note_id, 0, 125)
+                .expect("toggled")
+        );
+    });
+    match b.service.sync().expect("syncs cleanly") {
+        SyncOutcome::Merged(report) => {
+            let note = report.state.notes.get(note_id).expect("note");
+            assert!(note.pinned(), "pin from A preserved");
+            assert_eq!(
+                note.body(),
+                "- [x] Check disk\n- [ ] Reload nginx",
+                "task checkbox toggle from B preserved"
+            );
+        }
+        other => panic!("expected auto-merge without conflict, got {other:?}"),
+    }
+
+    // Machine A pulls the merged state and sees both changes.
+    expect_pulled(a.service.sync());
+    let a_note = a.load().notes.get(note_id).expect("note").clone();
+    assert!(a_note.pinned());
+    assert_eq!(a_note.body(), "- [x] Check disk\n- [ ] Reload nginx");
 }

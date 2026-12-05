@@ -1798,18 +1798,30 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
         .expect("provider");
     fixture.state.preferences.notes_enabled = Some(false);
     fixture.state.preferences.ai_enabled = Some(false);
+    fixture.state.preferences.side_panel_width = Some(460.0);
+    fixture.state.preferences.ai_send_on_enter = Some(true);
+    fixture.state.preferences.notes_sort = Some("title".to_owned());
+    fixture
+        .state
+        .notes
+        .set_pinned(note_id, true, 1_700_000_510)
+        .expect("pinned");
     save_state(&src, &fixture.state);
 
     // Write device-local files on src that MUST NOT travel in ShelluneData.
     let mut history = AiHistoryBook::new();
-    history.push_message(
-        "global",
+    let thread_id = history.create_thread("global", 100);
+    history.rename_thread(&thread_id, "Local Triage");
+    history.push_message_in_scope(
+        &thread_id,
+        Some("global".to_owned()),
         Some(provider_id),
         AiHistoryMessage {
             role: AiMessageRole::User,
             content: "local-only prompt".to_owned(),
             created_unix: 100,
             cancelled: false,
+            context_labels: vec!["Host: web".to_owned()],
         },
     );
     AiHistoryStore::at(&src).save(&history).expect("history");
@@ -1830,15 +1842,32 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
     );
     assert!(json.contains("openai_responses"), "{json}");
     assert!(!json.contains("local-only prompt"), "history excluded");
+    assert!(!json.contains("Local Triage"), "thread title excluded");
     assert!(!json.contains("39444"), "mcp config excluded");
     assert!(!json.contains("notes_enabled"), "R1 toggle excluded");
     assert!(!json.contains("ai_enabled"), "R1 toggle excluded");
+    assert!(
+        !json.contains("side_panel_width"),
+        "side_panel_width excluded"
+    );
+    assert!(
+        !json.contains("ai_send_on_enter"),
+        "ai_send_on_enter excluded"
+    );
+    assert!(!json.contains("notes_sort"), "notes_sort excluded");
+    assert!(
+        json.contains("\"pinned\": true"),
+        "pinned travels in portable backup"
+    );
 
     // Pre-seed device-local settings on dst and verify import preserves them.
     PreferencesStore::at(&dst)
         .save(&Preferences {
             notes_enabled: Some(true),
             ai_enabled: Some(true),
+            side_panel_width: Some(330.0),
+            ai_send_on_enter: Some(false),
+            notes_sort: Some("updated".to_owned()),
             ..Preferences::default()
         })
         .expect("dst prefs");
@@ -1858,6 +1887,7 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
         applied.state.notes.get(note_id).expect("note").title(),
         "Nginx Runbook"
     );
+    assert!(applied.state.notes.get(note_id).expect("note").pinned());
     assert_eq!(
         applied
             .state
@@ -1867,9 +1897,15 @@ fn notes_and_ai_providers_round_trip_through_portable_backup_excluding_device_lo
             .protocol(),
         AiProtocol::OpenAiResponses
     );
-    // R1 toggles on dst were preserved.
+    // Device-local preferences on dst were preserved.
     assert_eq!(applied.state.preferences.notes_enabled, Some(true));
     assert_eq!(applied.state.preferences.ai_enabled, Some(true));
+    assert_eq!(applied.state.preferences.side_panel_width, Some(330.0));
+    assert_eq!(applied.state.preferences.ai_send_on_enter, Some(false));
+    assert_eq!(
+        applied.state.preferences.notes_sort.as_deref(),
+        Some("updated")
+    );
     // Device-local history & mcp on dst were untouched.
     assert!(AiHistoryStore::at(&dst).load().expect("loads").is_empty());
     assert!(!McpSettingsStore::at(&dst).load().expect("loads").enabled);
@@ -1939,4 +1975,33 @@ fn portable_rejects_corrupt_higher_version_and_secret_keys_in_notes_and_ai_provi
         .to_string();
     assert!(err.contains("token"), "{err}");
     assert!(!err.contains("sk-do-not-leak"), "{err}");
+}
+
+#[test]
+fn v0_4_56_portable_backup_without_note_pinned_imports_cleanly() {
+    let fixture = windows_machine();
+    let base =
+        ShelluneData::export_from_vault(&fixture.state, &options(Platform::Linux), None, None)
+            .expect("exports")
+            .document;
+    let mut legacy_val: serde_json::Value =
+        serde_json::from_slice(&base.to_json().expect("json")).expect("value");
+    legacy_val["source_app_version"] = serde_json::json!("0.4.56");
+    legacy_val["shared"]["notes"] = serde_json::json!({
+        "version": 1,
+        "notes": [{
+            "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+            "title": "v0.4.56 Runbook",
+            "tags": ["ops"],
+            "scope": { "kind": "global" },
+            "body": "- [ ] Check disk",
+            "updated_unix": 1_700_000_000
+        }]
+    });
+    let doc = ShelluneData::from_json(&serde_json::to_vec(&legacy_val).expect("json"))
+        .expect("loads v0.4.56 backup");
+    assert_eq!(doc.shared().notes().len(), 1);
+    let note = &doc.shared().notes().notes()[0];
+    assert_eq!(note.title(), "v0.4.56 Runbook");
+    assert!(!note.pinned());
 }

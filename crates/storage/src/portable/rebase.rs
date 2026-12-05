@@ -518,8 +518,10 @@ pub(super) fn is_tagged_enum_mismatch(
 }
 
 /// Ensures every note inside a serialized `NoteBook` carries an explicit
-/// `"tags": []` array before three-way merging so removing the last tag on one
-/// side while adding a tag on the other set-merges cleanly.
+/// `"tags": []` array and `"pinned": false` default before three-way merging so
+/// removing the last tag on one side while adding a tag on the other, or
+/// toggling `pinned` concurrently with other fields (including against v0.4.56
+/// documents that omit `pinned`), merges cleanly.
 pub(super) fn normalize_note_tags(book: &mut Value) {
     let Some(notes) = book.get_mut("notes").and_then(Value::as_array_mut) else {
         return;
@@ -529,6 +531,9 @@ pub(super) fn normalize_note_tags(book: &mut Value) {
             object
                 .entry("tags".to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
+            object
+                .entry("pinned".to_owned())
+                .or_insert_with(|| Value::Bool(false));
         }
     }
 }

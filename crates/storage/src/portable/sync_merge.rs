@@ -1032,4 +1032,97 @@ mod tests {
         assert_eq!(note.tags(), &["linux"]);
         assert_eq!(note.updated_unix(), 205);
     }
+
+    #[test]
+    fn concurrent_note_pin_and_body_edit_auto_merge_in_three_way_merge() {
+        use shellune_core::{NoteBook, NoteScope};
+
+        let mut base_notes = NoteBook::new();
+        let id = base_notes
+            .create(
+                "Checklist",
+                ["ops".to_owned()],
+                NoteScope::Global,
+                "- [ ] step 1",
+                100,
+            )
+            .expect("created");
+
+        let mut local_notes = base_notes.clone();
+        local_notes.set_pinned(id, true, 150).expect("local pins");
+
+        let mut remote_notes = base_notes.clone();
+        remote_notes
+            .toggle_task_line(id, 0, 160)
+            .expect("remote toggles task");
+
+        let base = document_from_state(LocalState {
+            notes: base_notes,
+            ..LocalState::default()
+        });
+        let local = document_from_state(LocalState {
+            notes: local_notes,
+            ..LocalState::default()
+        });
+        let remote = document_from_state(LocalState {
+            notes: remote_notes,
+            ..LocalState::default()
+        });
+
+        let merge = merge_documents(&base, &local, &remote, Platform::Linux, &BTreeMap::new())
+            .expect("merges");
+        assert!(merge.conflicts.is_empty(), "{:?}", merge.conflicts);
+        let merged = merge.document.expect("auto-merged");
+        let note = merged.shared().notes().get(id).expect("note");
+        assert!(note.pinned());
+        assert_eq!(note.body(), "- [x] step 1");
+        assert_eq!(note.updated_unix(), 160);
+
+        // Unpinning on local while renaming title on remote also merges cleanly.
+        let mut pinned_base = merged.shared().notes().clone();
+        let mut local_unpin = pinned_base.clone();
+        local_unpin.set_pinned(id, false, 200).expect("unpinned");
+        let mut remote_rename = pinned_base.clone();
+        remote_rename
+            .update(
+                id,
+                "Checklist v2",
+                ["ops".to_owned()],
+                NoteScope::Global,
+                "- [x] step 1",
+                210,
+            )
+            .expect("renamed");
+        let _ = &mut pinned_base;
+
+        let merge2 = merge_documents(
+            &document_from_state(LocalState {
+                notes: pinned_base,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                notes: local_unpin,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                notes: remote_rename,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("merges unpin");
+        assert!(merge2.conflicts.is_empty(), "{:?}", merge2.conflicts);
+        let note2 = merge2
+            .document
+            .expect("merged2")
+            .shared()
+            .notes()
+            .get(id)
+            .expect("note")
+            .clone();
+        assert!(!note2.pinned());
+        assert_eq!(note2.title(), "Checklist v2");
+        assert_eq!(note2.updated_unix(), 210);
+    }
 }

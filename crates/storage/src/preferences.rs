@@ -198,6 +198,21 @@ pub struct Preferences {
     /// Local to this computer: excluded from portable backups and WebDAV sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_enabled: Option<bool>,
+    /// Custom width in logical pixels of the docked AI/Notes side panel (R1).
+    /// Absent means the default width (360px). Local to this computer: excluded
+    /// from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_panel_width: Option<f32>,
+    /// Whether `Enter` sends AI messages (`Shift+Enter` for newline) instead of
+    /// `Cmd/Ctrl+Enter` (R4). Absent means `false`. Local to this computer: excluded
+    /// from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_send_on_enter: Option<bool>,
+    /// Runbook Notes list sort order (`"updated"` default, or `"title"`) (R6).
+    /// Absent means `"updated"`. Local to this computer: excluded from portable
+    /// backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_sort: Option<String>,
 }
 
 impl Preferences {
@@ -211,6 +226,18 @@ impl Preferences {
     #[must_use]
     pub fn ai_enabled(&self) -> bool {
         self.ai_enabled.unwrap_or(true)
+    }
+
+    /// Whether `Enter` sends in the AI composer (defaults to `false`: `Cmd/Ctrl+Enter` sends).
+    #[must_use]
+    pub fn ai_send_on_enter(&self) -> bool {
+        self.ai_send_on_enter.unwrap_or(false)
+    }
+
+    /// Runbook Notes sort key (defaults to `"updated"`).
+    #[must_use]
+    pub fn notes_sort(&self) -> &str {
+        self.notes_sort.as_deref().unwrap_or("updated")
     }
 }
 
@@ -329,6 +356,9 @@ mod tests {
             long_command_secs: Some(45),
             notes_enabled: Some(false),
             ai_enabled: Some(false),
+            side_panel_width: Some(420.0),
+            ai_send_on_enter: Some(true),
+            notes_sort: Some("title".to_owned()),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);
@@ -364,6 +394,55 @@ mod tests {
             assert_eq!(applied.theme.as_deref(), Some("dark"));
             assert_eq!(applied.notes_enabled, Some(false));
             assert_eq!(applied.ai_enabled, Some(false));
+        }
+    }
+
+    #[test]
+    fn side_panel_width_ai_send_on_enter_and_notes_sort_default_and_stay_device_local() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.side_panel_width, None);
+        assert!(!defaults.ai_send_on_enter());
+        assert_eq!(defaults.notes_sort(), "updated");
+
+        let local = Preferences {
+            theme: Some("light".to_owned()),
+            side_panel_width: Some(440.0),
+            ai_send_on_enter: Some(true),
+            notes_sort: Some("title".to_owned()),
+            ..Preferences::default()
+        };
+        let remote = Preferences {
+            theme: Some("dark".to_owned()),
+            side_panel_width: Some(320.0),
+            ai_send_on_enter: Some(false),
+            notes_sort: Some("updated".to_owned()),
+            ..Preferences::default()
+        };
+        let shared = crate::portable::SharedPreferences::from_preferences(&remote);
+        let shared_json = serde_json::to_string(&shared).expect("encodes shared");
+        assert!(!shared_json.contains("side_panel_width"), "{shared_json}");
+        assert!(!shared_json.contains("ai_send_on_enter"), "{shared_json}");
+        assert!(!shared_json.contains("notes_sort"), "{shared_json}");
+
+        let platform = crate::portable::PlatformData::default();
+        let platform_json = serde_json::to_string(&platform).expect("encodes platform");
+        assert!(
+            !platform_json.contains("side_panel_width"),
+            "{platform_json}"
+        );
+        assert!(
+            !platform_json.contains("ai_send_on_enter"),
+            "{platform_json}"
+        );
+        assert!(!platform_json.contains("notes_sort"), "{platform_json}");
+
+        for only_set in [true, false] {
+            let mut applied = local.clone();
+            shared.apply_to(&mut applied, only_set);
+            assert_eq!(applied.theme.as_deref(), Some("dark"));
+            assert_eq!(applied.side_panel_width, Some(440.0));
+            assert_eq!(applied.ai_send_on_enter, Some(true));
+            assert_eq!(applied.notes_sort.as_deref(), Some("title"));
         }
     }
 
