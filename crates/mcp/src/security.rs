@@ -173,6 +173,33 @@ pub fn is_loopback_http_url(url: &str) -> bool {
     is_loopback_authority(authority)
 }
 
+/// Checks whether `url` strictly targets IPv4 loopback `http://127.0.0.1[:port][/...]`.
+///
+/// Used by [`crate::probe_local_mcp_endpoint`] so local self-tests never trigger
+/// DNS lookups or transmit the Bearer Token off `127.0.0.1`.
+#[must_use]
+pub fn is_ipv4_loopback_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let rest = &trimmed[7..];
+    if rest.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains(['@', '\\'])
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    match authority.split_once(':') {
+        Some((host, port_str)) => host == "127.0.0.1" && parse_valid_port(port_str),
+        None => authority == "127.0.0.1",
+    }
+}
+
 fn strip_http_scheme(value: &str) -> Option<&str> {
     if value.len() >= 7 && value[..7].eq_ignore_ascii_case("http://") {
         Some(&value[7..])

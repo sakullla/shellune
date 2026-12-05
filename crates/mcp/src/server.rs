@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::approval::ApprovalGate;
+use crate::audit::McpAuditObserver;
 use crate::backend::McpBackend;
 use crate::error::McpServerError;
 use crate::protocol::{DispatchContext, PostOutcome, SessionStore, handle_post_jsonrpc};
@@ -58,12 +59,25 @@ const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Configuration for [`McpServer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct McpServerConfig {
     /// Socket address to bind. Must be `127.0.0.1:<port>` (`0` selects a free port).
     pub bind_addr: SocketAddr,
     /// Timeout waiting for human approval in the Shellune window on write/exec tools.
     pub approval_timeout: Duration,
+    /// Optional observer notified with a bounded, secret-free [`crate::McpAuditEvent`]
+    /// after every `tools/call` invocation (R7, R9).
+    pub audit_observer: Option<McpAuditObserver>,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("approval_timeout", &self.approval_timeout)
+            .field("has_audit_observer", &self.audit_observer.is_some())
+            .finish()
+    }
 }
 
 impl Default for McpServerConfig {
@@ -79,6 +93,7 @@ impl McpServerConfig {
         Self {
             bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            audit_observer: None,
         }
     }
 
@@ -88,19 +103,28 @@ impl McpServerConfig {
         Self {
             bind_addr,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            audit_observer: None,
         }
     }
 
     /// Overrides the interactive approval wait timeout.
     #[must_use]
-    pub const fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = timeout;
+        self
+    }
+
+    /// Attaches an optional observer receiving a bounded, secret-free
+    /// [`crate::McpAuditEvent`] for every MCP tool invocation (R7, R9).
+    #[must_use]
+    pub fn with_audit_observer(mut self, observer: McpAuditObserver) -> Self {
+        self.audit_observer = Some(observer);
         self
     }
 }
 
 struct ServerState {
-    token: RwLock<SecretString>,
+    token: Arc<RwLock<SecretString>>,
     token_epoch_tx: watch::Sender<u64>,
     dispatch: DispatchContext,
 }
@@ -184,14 +208,17 @@ impl McpServer {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (token_epoch_tx, _) = watch::channel(0u64);
+        let active_token = Arc::new(RwLock::new(token));
         let state = Arc::new(ServerState {
-            token: RwLock::new(token),
+            token: Arc::clone(&active_token),
             token_epoch_tx,
             dispatch: DispatchContext {
                 sessions: Arc::new(SessionStore::default()),
                 backend,
                 approval_gate,
                 approval_timeout: config.approval_timeout,
+                audit_observer: config.audit_observer,
+                active_token,
             },
         });
 

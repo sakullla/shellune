@@ -1,14 +1,16 @@
 //! MCP Streamable HTTP JSON-RPC 2.0 session and method dispatcher (R7, R8).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use shellune_core::SecretString;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::approval::{ApprovalGate, McpCallerInfo};
+use crate::audit::McpAuditObserver;
 use crate::backend::McpBackend;
 use crate::tools::{ToolCallOutcome, dispatch_tool_call, tool_catalog};
 
@@ -157,6 +159,8 @@ pub(crate) struct DispatchContext {
     pub(crate) backend: Arc<dyn McpBackend>,
     pub(crate) approval_gate: Arc<dyn ApprovalGate>,
     pub(crate) approval_timeout: Duration,
+    pub(crate) audit_observer: Option<McpAuditObserver>,
+    pub(crate) active_token: Arc<RwLock<SecretString>>,
 }
 
 /// Handles one `POST /mcp` JSON-RPC payload (single message or batch array).
@@ -415,6 +419,8 @@ async fn handle_single_message(
                 ctx.backend.as_ref(),
                 ctx.approval_gate.as_ref(),
                 ctx.approval_timeout,
+                ctx.audit_observer.as_deref(),
+                &ctx.active_token,
                 shutdown_rx,
                 &mut session_closed_rx,
             )

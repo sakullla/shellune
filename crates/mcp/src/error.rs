@@ -170,6 +170,53 @@ pub enum StdioBridgeError {
     },
 }
 
+/// Errors returned by [`crate::probe_local_mcp_endpoint`] during a loopback
+/// `127.0.0.1` health self-test (R7).
+///
+/// No variant ever stores or formats the Bearer Token.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum McpProbeError {
+    /// The probe refused a URL that does not target IPv4 loopback `127.0.0.1`.
+    #[error("local MCP self-test only probes http://127.0.0.1 endpoints; refused '{url}'")]
+    NonLoopbackUrl {
+        /// The rejected endpoint URL.
+        url: String,
+    },
+    /// The supplied Bearer Token was empty or whitespace-only.
+    #[error("local MCP self-test requires a non-empty Bearer Token")]
+    EmptyToken,
+    /// The server rejected the Bearer Token with HTTP `401 Unauthorized`.
+    #[error("local MCP endpoint rejected the Bearer Token (HTTP 401)")]
+    Unauthorized,
+    /// The server rejected the request headers with HTTP `403 Forbidden`.
+    #[error("local MCP endpoint rejected the request origin or host (HTTP 403)")]
+    Forbidden,
+    /// The server returned an unexpected HTTP status code.
+    #[error("local MCP endpoint returned unexpected HTTP {status}")]
+    HttpStatus {
+        /// HTTP status code received.
+        status: u16,
+    },
+    /// The endpoint did not complete `initialize` + `ping` within the probe timeout.
+    #[error("local MCP self-test timed out after {timeout_ms} ms")]
+    TimedOut {
+        /// Timeout budget in milliseconds.
+        timeout_ms: u64,
+    },
+    /// The endpoint could not be reached over `127.0.0.1`.
+    #[error("could not reach local MCP endpoint: {reason}")]
+    Transport {
+        /// Secret-redacted transport error text.
+        reason: String,
+    },
+    /// The endpoint responded with malformed or non-MCP JSON-RPC data.
+    #[error("local MCP endpoint returned an invalid MCP response: {reason}")]
+    InvalidResponse {
+        /// Secret-redacted validation failure description.
+        reason: String,
+    },
+}
+
 /// Replaces any literal occurrence of `secret` inside `text` with `<redacted>`.
 #[must_use]
 pub(crate) fn redact_secret(text: &str, secret: &SecretString) -> String {

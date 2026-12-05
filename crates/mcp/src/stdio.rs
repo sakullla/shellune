@@ -13,14 +13,14 @@
 //!   traffic never leaves the machine.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use shellune_core::SecretString;
 
-use crate::error::{StdioBridgeError, redact_secret};
-use crate::protocol::jsonrpc_error;
-use crate::security::is_loopback_http_url;
+use crate::error::{McpProbeError, StdioBridgeError, redact_secret};
+use crate::protocol::{MCP_PROTOCOL_VERSION, jsonrpc_error};
+use crate::security::{is_ipv4_loopback_http_url, is_loopback_http_url};
 
 /// Default environment variable holding the Bearer Token for `shellune mcp-stdio`.
 pub const DEFAULT_TOKEN_ENV: &str = "SHELLUNE_MCP_TOKEN";
@@ -29,8 +29,14 @@ pub const DEFAULT_TOKEN_ENV: &str = "SHELLUNE_MCP_TOKEN";
 /// interactive approval window so pending approvals do not time out prematurely).
 pub const DEFAULT_STDIO_REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// Default total timeout for [`probe_local_mcp_endpoint`] (`initialize` + `ping`).
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Maximum response body size read from the local MCP endpoint (4 MiB).
 const MAX_BRIDGE_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum response body size accepted during a health probe (256 KiB).
+const MAX_PROBE_RESPONSE_BYTES: u64 = 256 * 1024;
 
 /// Configuration for [`run_stdio_bridge`].
 #[derive(Clone, Debug)]
@@ -488,4 +494,391 @@ pub fn stdio_client_config_json(
         }
     });
     serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Supported external MCP client configuration presets (R7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum McpClientPreset {
+    /// Claude Code (`.mcp.json` / `~/.claude.json` Streamable HTTP).
+    ClaudeCode,
+    /// Cursor (`.cursor/mcp.json` Streamable HTTP).
+    Cursor,
+    /// Claude Desktop (`claude_desktop_config.json` via `shellune mcp-stdio`).
+    ClaudeDesktop,
+    /// OpenAI Codex (`~/.codex/config.toml` Streamable HTTP).
+    Codex,
+    /// Generic Streamable HTTP JSON (`mcpServers` schema).
+    GenericHttp,
+    /// Generic `stdio` bridge JSON (`mcpServers` schema).
+    GenericStdio,
+}
+
+impl McpClientPreset {
+    /// All supported client presets in UI display order.
+    pub const ALL: &'static [Self] = &[
+        Self::ClaudeCode,
+        Self::Cursor,
+        Self::ClaudeDesktop,
+        Self::Codex,
+        Self::GenericHttp,
+        Self::GenericStdio,
+    ];
+
+    /// Whether this preset connects through `shellune mcp-stdio` rather than direct HTTP.
+    #[must_use]
+    pub const fn uses_stdio_bridge(self) -> bool {
+        matches!(self, Self::ClaudeDesktop | Self::GenericStdio)
+    }
+
+    /// Output syntax identifier (`"json"` or `"toml"`).
+    #[must_use]
+    pub const fn format_label(self) -> &'static str {
+        match self {
+            Self::Codex => "toml",
+            Self::ClaudeCode
+            | Self::Cursor
+            | Self::ClaudeDesktop
+            | Self::GenericHttp
+            | Self::GenericStdio => "json",
+        }
+    }
+
+    /// Conventional configuration file hint for this client (never contains secrets).
+    #[must_use]
+    pub const fn config_path_hint(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => ".mcp.json",
+            Self::Cursor => ".cursor/mcp.json",
+            Self::ClaudeDesktop => "claude_desktop_config.json",
+            Self::Codex => "~/.codex/config.toml",
+            Self::GenericHttp => "mcp.json (Streamable HTTP)",
+            Self::GenericStdio => "mcp.json (stdio)",
+        }
+    }
+
+    /// Builds a copy-ready configuration snippet for this client preset (R7).
+    ///
+    /// Callers should pass a masked placeholder for on-screen previews and the
+    /// real Bearer Token only when copying to the clipboard. This function is
+    /// pure and never logs or persists the supplied token.
+    #[must_use]
+    pub fn build_snippet(
+        self,
+        binary_path: &str,
+        endpoint_url: &str,
+        bearer_token: &str,
+    ) -> String {
+        match self {
+            Self::ClaudeCode | Self::GenericHttp => {
+                streamable_http_client_config_json(endpoint_url, bearer_token)
+            }
+            Self::Cursor => {
+                let snippet = json!({
+                    "mcpServers": {
+                        "shellune": {
+                            "url": endpoint_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {bearer_token}")
+                            }
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
+            }
+            Self::ClaudeDesktop | Self::GenericStdio => {
+                stdio_client_config_json(binary_path, endpoint_url, bearer_token)
+            }
+            Self::Codex => {
+                let escaped_url = escape_toml_basic_string(endpoint_url);
+                let escaped_auth = escape_toml_basic_string(&format!("Bearer {bearer_token}"));
+                format!(
+                    "[mcp_servers.shellune]\nurl = \"{escaped_url}\"\nhttp_headers = {{ Authorization = \"{escaped_auth}\" }}\n"
+                )
+            }
+        }
+    }
+}
+
+/// Convenience wrapper for [`McpClientPreset::build_snippet`].
+#[must_use]
+pub fn client_config_snippet(
+    preset: McpClientPreset,
+    binary_path: &str,
+    endpoint_url: &str,
+    bearer_token: &str,
+) -> String {
+    preset.build_snippet(binary_path, endpoint_url, bearer_token)
+}
+
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Performs an authenticated loopback health self-test (`initialize` + `ping`)
+/// against a local `http://127.0.0.1` MCP endpoint using [`DEFAULT_PROBE_TIMEOUT`] (3s) (R7).
+///
+/// Returns the elapsed wall-clock round-trip time in milliseconds on success.
+/// Never transmits `token` to a non-`127.0.0.1` host, bypasses environment
+/// proxies, performs best-effort `DELETE` session cleanup, and redacts `token`
+/// from every returned error.
+///
+/// # Errors
+///
+/// Returns [`McpProbeError`] if the URL is non-loopback, the token is empty,
+/// authentication fails, the endpoint is unreachable or times out, or the
+/// server returns invalid MCP JSON-RPC responses.
+pub fn probe_local_mcp_endpoint(
+    endpoint_url: &str,
+    token: &SecretString,
+) -> Result<u64, McpProbeError> {
+    probe_local_mcp_endpoint_with_timeout(endpoint_url, token, DEFAULT_PROBE_TIMEOUT)
+}
+
+/// Variant of [`probe_local_mcp_endpoint`] accepting a custom total timeout.
+///
+/// # Errors
+///
+/// Returns [`McpProbeError`] on validation, authentication, transport, timeout,
+/// or protocol errors.
+pub fn probe_local_mcp_endpoint_with_timeout(
+    endpoint_url: &str,
+    token: &SecretString,
+    timeout: Duration,
+) -> Result<u64, McpProbeError> {
+    let url = endpoint_url.trim();
+    if !is_ipv4_loopback_http_url(url) {
+        return Err(McpProbeError::NonLoopbackUrl {
+            url: redact_secret(url, token),
+        });
+    }
+    if token.expose().trim().is_empty() {
+        return Err(McpProbeError::EmptyToken);
+    }
+
+    let timeout_ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let started = Instant::now();
+    let auth_header = format!("Bearer {}", token.expose());
+
+    // Step 1: Authenticated MCP `initialize` handshake.
+    let init_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "shellune-self-test",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    let (init_body, session_id) = send_probe_jsonrpc(
+        url,
+        &auth_header,
+        None,
+        &init_payload,
+        token,
+        timeout,
+        timeout_ms,
+    )?;
+    let Some(session_id) = session_id else {
+        return Err(McpProbeError::InvalidResponse {
+            reason: "initialize response omitted Mcp-Session-Id header".to_owned(),
+        });
+    };
+    if !init_body
+        .get("result")
+        .and_then(Value::as_object)
+        .is_some_and(|res| res.contains_key("protocolVersion") || res.contains_key("serverInfo"))
+    {
+        return Err(McpProbeError::InvalidResponse {
+            reason: "initialize response missing expected MCP result fields".to_owned(),
+        });
+    }
+
+    // Step 2: Authenticated MCP `ping` on the newly created session.
+    let Some(remaining) = timeout
+        .checked_sub(started.elapsed())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(McpProbeError::TimedOut { timeout_ms });
+    };
+    let ping_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping"
+    });
+    let (ping_body, _) = send_probe_jsonrpc(
+        url,
+        &auth_header,
+        Some(&session_id),
+        &ping_payload,
+        token,
+        remaining,
+        timeout_ms,
+    )?;
+    if ping_body.get("result").is_none() {
+        return Err(McpProbeError::InvalidResponse {
+            reason: "ping response missing JSON-RPC result".to_owned(),
+        });
+    }
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    // Step 3: Best-effort session cleanup so health probes do not accumulate idle sessions.
+    let cleanup_agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_millis(250)))
+        .user_agent(format!("Shellune-MCP-Probe/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let _ = cleanup_agent
+        .delete(url)
+        .header("Authorization", &auth_header)
+        .header("Mcp-Session-Id", &session_id)
+        .call();
+
+    Ok(elapsed_ms)
+}
+
+fn send_probe_jsonrpc(
+    url: &str,
+    auth_header: &str,
+    session_id: Option<&str>,
+    payload: &Value,
+    token: &SecretString,
+    request_timeout: Duration,
+    total_timeout_ms: u64,
+) -> Result<(Value, Option<String>), McpProbeError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(None)
+        .timeout_global(Some(request_timeout))
+        .user_agent(format!("Shellune-MCP-Probe/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+
+    let body_bytes =
+        serde_json::to_vec(payload).map_err(|error| McpProbeError::InvalidResponse {
+            reason: redact_secret(&error.to_string(), token),
+        })?;
+
+    let mut req = agent
+        .post(url)
+        .header("Authorization", auth_header)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+
+    let response = req.send(&body_bytes).map_err(|error| {
+        if matches!(error, ureq::Error::Timeout(_)) {
+            McpProbeError::TimedOut {
+                timeout_ms: total_timeout_ms,
+            }
+        } else {
+            McpProbeError::Transport {
+                reason: redact_secret(&error.to_string(), token),
+            }
+        }
+    })?;
+
+    let status = response.status().as_u16();
+    if status == 401 {
+        return Err(McpProbeError::Unauthorized);
+    }
+    if status == 403 {
+        return Err(McpProbeError::Forbidden);
+    }
+    if status != 200 {
+        return Err(McpProbeError::HttpStatus { status });
+    }
+
+    let resp_session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut raw = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_PROBE_RESPONSE_BYTES)
+        .read_to_end(&mut raw)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                McpProbeError::TimedOut {
+                    timeout_ms: total_timeout_ms,
+                }
+            } else {
+                McpProbeError::Transport {
+                    reason: redact_secret(&error.to_string(), token),
+                }
+            }
+        })?;
+
+    let value: Value = if content_type.contains("text/event-stream") {
+        let Some(first_frame) = parse_sse_data_frames(&raw).into_iter().next() else {
+            return Err(McpProbeError::InvalidResponse {
+                reason: "empty SSE response".to_owned(),
+            });
+        };
+        serde_json::from_str(&first_frame).map_err(|error| McpProbeError::InvalidResponse {
+            reason: redact_secret(&error.to_string(), token),
+        })?
+    } else {
+        serde_json::from_slice(&raw).map_err(|error| McpProbeError::InvalidResponse {
+            reason: redact_secret(&error.to_string(), token),
+        })?
+    };
+
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(McpProbeError::InvalidResponse {
+            reason: "response is not a JSON-RPC 2.0 object".to_owned(),
+        });
+    }
+    if let Some(err_obj) = value.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("JSON-RPC error returned");
+        return Err(McpProbeError::InvalidResponse {
+            reason: redact_secret(msg, token),
+        });
+    }
+
+    Ok((value, resp_session_id))
 }

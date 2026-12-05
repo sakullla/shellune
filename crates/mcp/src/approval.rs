@@ -297,3 +297,861 @@ pub fn approval_channel() -> (ChannelApprovalGate, ApprovalReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
     (ChannelApprovalGate { tx }, ApprovalReceiver { rx })
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic high-risk command classifier (R8, R10).
+// Purely advisory for UI warning prominence — never bypasses human approval.
+// ---------------------------------------------------------------------------
+
+/// Advisory risk level shown alongside an interactive approval prompt (R8).
+///
+/// Even [`Self::Standard`] operations require explicit per-call human approval
+/// in the Shellune window; there is no auto-approve bypass (R10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalRiskLevel {
+    /// Standard interactive approval prompt.
+    Standard,
+    /// Elevated warning highlighting privileged, destructive, remote-script,
+    /// or multi-line command execution.
+    High,
+}
+
+/// Specific deterministic risk pattern matched by [`assess_approval_risk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ApprovalRiskReason {
+    /// Privilege escalation (`sudo`, `su`, `doas`, `pkexec`).
+    PrivilegeEscalation,
+    /// Destructive filesystem or block-device command (`rm -rf`, `mkfs`, `dd`, `shred`, `wipefs`).
+    DestructiveFilesystem,
+    /// Host reboot, shutdown, poweroff, or halt command.
+    SystemPowerControl,
+    /// Stopping/disabling system services or force-killing processes (`systemctl stop`, `kill -9`).
+    ServiceOrProcessDisruption,
+    /// Piping remote content directly into a shell or script interpreter (`curl|sh`, `wget|bash`).
+    RemotePipeToShell,
+    /// Destructive SQL statement (`DROP TABLE/DATABASE/SCHEMA`, `TRUNCATE`).
+    DestructiveSql,
+    /// Multi-line shell script containing embedded line breaks.
+    MultilineScript,
+}
+
+/// Deterministic risk assessment returned by [`assess_approval_risk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRiskAssessment {
+    /// Overall advisory risk level (`High` iff [`Self::reasons`] is non-empty).
+    pub level: ApprovalRiskLevel,
+    /// Deduplicated, deterministically ordered matched risk reasons.
+    pub reasons: Vec<ApprovalRiskReason>,
+}
+
+impl ApprovalRiskAssessment {
+    /// Returns `true` when the operation was classified as high risk.
+    #[must_use]
+    pub const fn is_high(&self) -> bool {
+        matches!(self.level, ApprovalRiskLevel::High)
+    }
+}
+
+/// Deterministically classifies an [`ApprovalOperation`] for elevated UI risk
+/// warnings without introducing any auto-approve bypass (R8, R10).
+///
+/// Only [`ApprovalOperation::ExecuteTerminalCommand`] can be flagged as
+/// [`ApprovalRiskLevel::High`]; draft insertions and Runbook note writes always
+/// assess as [`ApprovalRiskLevel::Standard`] while still requiring explicit
+/// human approval.
+#[must_use]
+pub fn assess_approval_risk(operation: &ApprovalOperation) -> ApprovalRiskAssessment {
+    let ApprovalOperation::ExecuteTerminalCommand { command, .. } = operation else {
+        return ApprovalRiskAssessment {
+            level: ApprovalRiskLevel::Standard,
+            reasons: Vec::new(),
+        };
+    };
+
+    let mut flags = RiskFlags::default();
+    let trimmed = command.trim_end_matches(['\r', '\n']);
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        flags.multiline_script = true;
+    }
+
+    scan_command_risk(trimmed, 0, &mut flags);
+    flags.into_assessment()
+}
+
+#[derive(Default)]
+struct RiskFlags {
+    privilege_escalation: bool,
+    destructive_filesystem: bool,
+    system_power_control: bool,
+    service_or_process_disruption: bool,
+    remote_pipe_to_shell: bool,
+    destructive_sql: bool,
+    multiline_script: bool,
+}
+
+impl RiskFlags {
+    fn into_assessment(self) -> ApprovalRiskAssessment {
+        let mut reasons = Vec::new();
+        if self.privilege_escalation {
+            reasons.push(ApprovalRiskReason::PrivilegeEscalation);
+        }
+        if self.destructive_filesystem {
+            reasons.push(ApprovalRiskReason::DestructiveFilesystem);
+        }
+        if self.system_power_control {
+            reasons.push(ApprovalRiskReason::SystemPowerControl);
+        }
+        if self.service_or_process_disruption {
+            reasons.push(ApprovalRiskReason::ServiceOrProcessDisruption);
+        }
+        if self.remote_pipe_to_shell {
+            reasons.push(ApprovalRiskReason::RemotePipeToShell);
+        }
+        if self.destructive_sql {
+            reasons.push(ApprovalRiskReason::DestructiveSql);
+        }
+        if self.multiline_script {
+            reasons.push(ApprovalRiskReason::MultilineScript);
+        }
+        let level = if reasons.is_empty() {
+            ApprovalRiskLevel::Standard
+        } else {
+            ApprovalRiskLevel::High
+        };
+        ApprovalRiskAssessment { level, reasons }
+    }
+}
+
+const MAX_RISK_SCAN_DEPTH: u8 = 2;
+
+fn scan_command_risk(command: &str, depth: u8, flags: &mut RiskFlags) {
+    if depth > MAX_RISK_SCAN_DEPTH || command.trim().is_empty() {
+        return;
+    }
+
+    let pipelines = split_into_pipelines(command);
+    let mut has_sql_client = false;
+
+    for pipeline in &pipelines {
+        let mut saw_remote_fetcher = false;
+        for stage in pipeline {
+            let tokens = tokenize_shell_words(stage);
+            if tokens.is_empty() {
+                continue;
+            }
+            let (head_opt, is_sql_client) = inspect_stage_tokens(&tokens, depth, flags);
+            if is_sql_client {
+                has_sql_client = true;
+            }
+            if let Some(head) = head_opt {
+                if saw_remote_fetcher && is_script_interpreter(&head) {
+                    flags.remote_pipe_to_shell = true;
+                }
+                if is_remote_fetcher(&head) {
+                    saw_remote_fetcher = true;
+                }
+                if is_script_interpreter(&head) && stage_has_remote_process_substitution(stage) {
+                    flags.remote_pipe_to_shell = true;
+                }
+            }
+        }
+    }
+
+    if contains_destructive_sql(command, has_sql_client) {
+        flags.destructive_sql = true;
+    }
+
+    // Recursively inspect `$(...)` and backtick command substitutions (bounded depth).
+    if depth < MAX_RISK_SCAN_DEPTH {
+        for sub in extract_command_substitutions(command) {
+            scan_command_risk(&sub, depth + 1, flags);
+        }
+    }
+}
+
+/// Splits a shell command into top-level list items (`;`, `&&`, `||`, `\n`, `&`),
+/// where each item is a sequence of pipeline stages separated by unquoted `|`.
+fn split_into_pipelines(input: &str) -> Vec<Vec<String>> {
+    let mut pipelines: Vec<Vec<String>> = Vec::new();
+    let mut current_pipeline: Vec<String> = Vec::new();
+    let mut current_stage = String::new();
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut paren_depth: usize = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            current_stage.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            current_stage.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if !in_single && !in_double {
+            if ch == '(' {
+                paren_depth += 1;
+                current_stage.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == ')' && paren_depth > 0 {
+                paren_depth -= 1;
+                current_stage.push(ch);
+                i += 1;
+                continue;
+            }
+            if paren_depth == 0 {
+                let next = chars.get(i + 1).copied();
+                if ch == '|' && next == Some('|') {
+                    push_stage_and_pipeline(
+                        &mut current_stage,
+                        &mut current_pipeline,
+                        &mut pipelines,
+                    );
+                    i += 2;
+                    continue;
+                }
+                if ch == '&' && next == Some('&') {
+                    push_stage_and_pipeline(
+                        &mut current_stage,
+                        &mut current_pipeline,
+                        &mut pipelines,
+                    );
+                    i += 2;
+                    continue;
+                }
+                if ch == '|' && next == Some('&') {
+                    // `|&` is bash pipe of stdout+stderr.
+                    let trimmed = current_stage.trim();
+                    if !trimmed.is_empty() {
+                        current_pipeline.push(trimmed.to_owned());
+                    }
+                    current_stage.clear();
+                    i += 2;
+                    continue;
+                }
+                if ch == '|' {
+                    let trimmed = current_stage.trim();
+                    if !trimmed.is_empty() {
+                        current_pipeline.push(trimmed.to_owned());
+                    }
+                    current_stage.clear();
+                    i += 1;
+                    continue;
+                }
+                if matches!(ch, ';' | '\n' | '\r' | '&') {
+                    push_stage_and_pipeline(
+                        &mut current_stage,
+                        &mut current_pipeline,
+                        &mut pipelines,
+                    );
+                    i += 1;
+                    continue;
+                }
+                if ch == '#' && current_stage.trim().is_empty() {
+                    // Skip shell comment until newline.
+                    while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        current_stage.push(ch);
+        i += 1;
+    }
+
+    push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
+    pipelines
+}
+
+fn push_stage_and_pipeline(
+    current_stage: &mut String,
+    current_pipeline: &mut Vec<String>,
+    pipelines: &mut Vec<Vec<String>>,
+) {
+    let trimmed = current_stage.trim();
+    if !trimmed.is_empty() {
+        current_pipeline.push(trimmed.to_owned());
+    }
+    current_stage.clear();
+    if !current_pipeline.is_empty() {
+        pipelines.push(std::mem::take(current_pipeline));
+    }
+}
+
+/// Tokenizes one shell pipeline stage into unquoted words.
+fn tokenize_shell_words(stage: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut had_token = false;
+
+    for ch in stage.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            had_token = true;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            had_token = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            had_token = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            had_token = true;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if had_token {
+                words.push(std::mem::take(&mut current));
+                had_token = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        had_token = true;
+    }
+    if had_token {
+        words.push(current);
+    }
+    words
+}
+
+/// Inspects a single stage's tokens, peeling env assignments and transparent
+/// wrappers (`sudo`, `doas`, `env`, `nohup`, `time`, etc.).
+///
+/// Returns `(effective_command_basename, is_sql_client)`.
+fn inspect_stage_tokens(
+    tokens: &[String],
+    depth: u8,
+    flags: &mut RiskFlags,
+) -> (Option<String>, bool) {
+    let mut idx = 0;
+    let mut is_sql_client = false;
+
+    while idx < tokens.len() {
+        let token = tokens[idx].as_str();
+        // Skip leading shell environment assignments (`FOO=bar`).
+        if is_env_assignment(token) {
+            idx += 1;
+            continue;
+        }
+        let cmd = command_basename(token);
+        match cmd.as_str() {
+            "sudo" | "doas" | "pkexec" => {
+                flags.privilege_escalation = true;
+                idx = skip_privilege_wrapper_flags(&cmd, tokens, idx + 1);
+            }
+            "su" => {
+                flags.privilege_escalation = true;
+                if let Some(inline_cmd) = extract_shell_c_argument(&tokens[idx + 1..]) {
+                    scan_command_risk(inline_cmd, depth + 1, flags);
+                }
+                return (Some(cmd), is_sql_client);
+            }
+            "env" | "nohup" | "time" | "command" | "exec" | "builtin" => {
+                idx = skip_generic_wrapper_flags(tokens, idx + 1);
+            }
+            "nice" => {
+                idx = skip_nice_flags(tokens, idx + 1);
+            }
+            "timeout" => {
+                idx = skip_timeout_args(tokens, idx + 1);
+            }
+            "xargs" | "watch" => {
+                idx = skip_generic_wrapper_flags(tokens, idx + 1);
+            }
+            _ => {
+                let args = &tokens[idx + 1..];
+                if is_sql_client_command(&cmd) {
+                    is_sql_client = true;
+                }
+                classify_effective_command(&cmd, args, depth, flags);
+                return (Some(cmd), is_sql_client);
+            }
+        }
+    }
+
+    (None, is_sql_client)
+}
+
+fn classify_effective_command(cmd: &str, args: &[String], depth: u8, flags: &mut RiskFlags) {
+    match cmd {
+        "rm" => {
+            if is_destructive_rm(args) {
+                flags.destructive_filesystem = true;
+            }
+        }
+        "dd" | "shred" | "wipefs" | "fdisk" | "parted" | "sgdisk" | "blkdiscard" => {
+            flags.destructive_filesystem = true;
+        }
+        other if other == "mkfs" || other.starts_with("mkfs.") => {
+            flags.destructive_filesystem = true;
+        }
+        "reboot" | "shutdown" | "poweroff" | "halt" => {
+            flags.system_power_control = true;
+        }
+        "init" | "telinit" => {
+            if args.iter().any(|arg| matches!(arg.as_str(), "0" | "6")) {
+                flags.system_power_control = true;
+            }
+        }
+        "systemctl" => {
+            if let Some(subcmd) = first_systemctl_subcommand(args) {
+                match subcmd {
+                    "reboot" | "poweroff" | "halt" | "kexec" => {
+                        flags.system_power_control = true;
+                    }
+                    "stop" | "disable" | "mask" | "kill" => {
+                        flags.service_or_process_disruption = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "service" => {
+            if args.get(1).is_some_and(|action| action == "stop") {
+                flags.service_or_process_disruption = true;
+            }
+        }
+        "kill" | "killall" | "pkill" => {
+            if has_sigkill_flag(args) {
+                flags.service_or_process_disruption = true;
+            }
+        }
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
+            if let Some(inline_cmd) = extract_shell_c_argument(args) {
+                scan_command_risk(inline_cmd, depth + 1, flags);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+}
+
+fn command_basename(token: &str) -> String {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    base.to_ascii_lowercase()
+}
+
+fn skip_privilege_wrapper_flags(wrapper: &str, tokens: &[String], mut idx: usize) -> usize {
+    while idx < tokens.len() {
+        let arg = tokens[idx].as_str();
+        if arg == "--" {
+            return idx + 1;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        // Options that consume the next argument as a value.
+        let takes_value = match wrapper {
+            "sudo" => matches!(
+                arg,
+                "-u" | "-g"
+                    | "-C"
+                    | "-D"
+                    | "-h"
+                    | "-p"
+                    | "-r"
+                    | "-t"
+                    | "-T"
+                    | "-U"
+                    | "--user"
+                    | "--group"
+                    | "--chdir"
+                    | "--host"
+                    | "--prompt"
+            ),
+            "doas" => matches!(arg, "-u" | "-C"),
+            "pkexec" => matches!(arg, "--user"),
+            _ => false,
+        };
+        idx += if takes_value { 2 } else { 1 };
+    }
+    idx
+}
+
+fn skip_generic_wrapper_flags(tokens: &[String], mut idx: usize) -> usize {
+    while idx < tokens.len() {
+        let arg = tokens[idx].as_str();
+        if arg == "--" {
+            return idx + 1;
+        }
+        if is_env_assignment(arg) || (arg.starts_with('-') && arg != "-") {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn skip_nice_flags(tokens: &[String], mut idx: usize) -> usize {
+    while idx < tokens.len() {
+        let arg = tokens[idx].as_str();
+        if arg == "--" {
+            return idx + 1;
+        }
+        if matches!(arg, "-n" | "--adjustment") {
+            idx += 2;
+        } else if arg.starts_with('-') && arg != "-" {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn skip_timeout_args(tokens: &[String], mut idx: usize) -> usize {
+    while idx < tokens.len() {
+        let arg = tokens[idx].as_str();
+        if arg == "--" {
+            return idx + 1;
+        }
+        if matches!(arg, "-k" | "-s" | "--kill-after" | "--signal") {
+            idx += 2;
+        } else if arg.starts_with('-') && arg != "-" {
+            idx += 1;
+        } else {
+            // Skip the positional DURATION operand before the wrapped command.
+            idx += 1;
+            break;
+        }
+    }
+    idx
+}
+
+fn is_destructive_rm(args: &[String]) -> bool {
+    let mut recursive = false;
+    let mut force = false;
+    let mut no_preserve_root = false;
+    let mut critical_target = false;
+    let mut after_double_dash = false;
+
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with("--") {
+            match arg.as_str() {
+                "--recursive" => recursive = true,
+                "--force" => force = true,
+                "--no-preserve-root" => no_preserve_root = true,
+                _ => {}
+            }
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+            for flag in arg[1..].chars() {
+                match flag {
+                    'r' | 'R' => recursive = true,
+                    'f' => force = true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let target = arg.trim_end_matches('/');
+        if arg == "/"
+            || arg == "/*"
+            || arg == "~"
+            || arg == "~/"
+            || arg == "$HOME"
+            || matches!(
+                target,
+                "" | "/etc"
+                    | "/var"
+                    | "/usr"
+                    | "/boot"
+                    | "/bin"
+                    | "/sbin"
+                    | "/lib"
+                    | "/home"
+                    | "/root"
+            )
+        {
+            critical_target = true;
+        }
+    }
+
+    no_preserve_root || (recursive && (force || critical_target))
+}
+
+fn first_systemctl_subcommand(args: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(
+            arg,
+            "-H" | "--host" | "-M" | "--machine" | "-t" | "--type" | "--root"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn has_sigkill_flag(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-9" || arg.eq_ignore_ascii_case("-kill") || arg.eq_ignore_ascii_case("-sigkill")
+        {
+            return true;
+        }
+        if let Some(sig) = arg
+            .strip_prefix("--signal=")
+            .or_else(|| arg.strip_prefix("-s="))
+            && is_sigkill_value(sig)
+        {
+            return true;
+        }
+        if matches!(arg, "-s" | "--signal")
+            && let Some(next) = args.get(idx + 1)
+            && is_sigkill_value(next)
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn is_sigkill_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed == "9"
+        || trimmed.eq_ignore_ascii_case("kill")
+        || trimmed.eq_ignore_ascii_case("sigkill")
+}
+
+fn is_remote_fetcher(cmd: &str) -> bool {
+    matches!(cmd, "curl" | "wget" | "fetch")
+}
+
+fn is_script_interpreter(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "fish"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+    )
+}
+
+fn is_sql_client_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "clickhouse-client" | "cockroach"
+    )
+}
+
+fn stage_has_remote_process_substitution(stage: &str) -> bool {
+    let mut rest = stage;
+    while let Some(pos) = rest.find("<(") {
+        let inner = rest[pos + 2..].trim_start();
+        let first_word = inner
+            .split(|c: char| c.is_whitespace() || c == ')')
+            .next()
+            .unwrap_or("");
+        if is_remote_fetcher(&command_basename(first_word)) {
+            return true;
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
+fn extract_shell_c_argument(args: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if arg == "-c"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && arg[1..].contains('c'))
+        {
+            return args.get(idx + 1).map(String::as_str);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_command_substitutions(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if ch == '$' && chars.get(i + 1) == Some(&'(') {
+                let start = i + 2;
+                let mut depth = 1usize;
+                let mut j = start;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '(' {
+                        depth += 1;
+                    } else if chars[j] == ')' {
+                        depth -= 1;
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 && j > start {
+                    out.push(chars[start..j].iter().collect());
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if ch == '`' {
+                let start = i + 1;
+                let mut j = start;
+                while j < chars.len() && chars[j] != '`' {
+                    j += 1;
+                }
+                if j < chars.len() && j > start {
+                    out.push(chars[start..j].iter().collect());
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn contains_destructive_sql(command: &str, has_sql_client: bool) -> bool {
+    let tokens: Vec<&str> = command
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for window in tokens.windows(2) {
+        let first = window[0];
+        let second = window[1];
+        if first.eq_ignore_ascii_case("drop") {
+            let target = second.to_ascii_lowercase();
+            if matches!(
+                target.as_str(),
+                "table"
+                    | "database"
+                    | "schema"
+                    | "index"
+                    | "view"
+                    | "user"
+                    | "role"
+                    | "trigger"
+                    | "function"
+                    | "procedure"
+                    | "materialized"
+                    | "extension"
+                    | "sequence"
+            ) {
+                return true;
+            }
+        }
+        if first.eq_ignore_ascii_case("truncate") {
+            if second.eq_ignore_ascii_case("table") {
+                return true;
+            }
+            let second_is_ident = !second.starts_with('-')
+                && second
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+            if second_is_ident && (has_sql_client || first == "TRUNCATE") {
+                return true;
+            }
+        }
+    }
+    false
+}

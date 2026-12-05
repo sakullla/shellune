@@ -17,6 +17,7 @@
 //!   redacted diagnostics on `stderr`) to a loopback Streamable HTTP endpoint.
 
 mod approval;
+mod audit;
 mod backend;
 mod error;
 mod protocol;
@@ -33,7 +34,12 @@ mod tests;
 
 pub use approval::{
     ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalReceiver, ApprovalRequest,
-    BoxFuture, ChannelApprovalGate, McpCallerInfo, PendingApproval, approval_channel,
+    ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRiskReason, BoxFuture, ChannelApprovalGate,
+    McpCallerInfo, PendingApproval, approval_channel, assess_approval_risk,
+};
+pub use audit::{
+    MAX_AUDIT_CALLER_BYTES, MAX_AUDIT_ERROR_BYTES, MAX_AUDIT_TARGET_BYTES,
+    MAX_AUDIT_TOOL_NAME_BYTES, McpAuditEvent, McpAuditObserver, McpAuditOutcome,
 };
 pub use backend::{
     AppendNoteResult, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
@@ -45,16 +51,18 @@ pub use backend::{
     McpNoteDetail, McpNoteSearchResponse, McpNoteSummary, McpSessionSummary, McpTerminalOutput,
     SearchNotesQuery, enforce_bounded_terminal_text, truncate_head_utf8, truncate_tail_utf8,
 };
-pub use error::{ApprovalError, McpBackendError, McpServerError, StdioBridgeError};
+pub use error::{ApprovalError, McpBackendError, McpProbeError, McpServerError, StdioBridgeError};
 pub use protocol::MCP_PROTOCOL_VERSION;
 pub use security::{
     constant_time_token_eq, generate_token, is_allowed_host_header, is_allowed_origin,
-    is_loopback_http_url, validate_loopback_bind, verify_bearer_header,
+    is_ipv4_loopback_http_url, is_loopback_http_url, validate_loopback_bind, verify_bearer_header,
 };
 pub use server::{MCP_ENDPOINT_PATH, McpServer, McpServerConfig, McpServerHandle};
 pub use stdio::{
-    DEFAULT_STDIO_REQUEST_TIMEOUT, DEFAULT_TOKEN_ENV, StdioBridgeConfig, parse_stdio_bridge_args,
-    parse_stdio_bridge_args_with_env, run_stdio_bridge, run_stdio_bridge_with_io,
+    DEFAULT_PROBE_TIMEOUT, DEFAULT_STDIO_REQUEST_TIMEOUT, DEFAULT_TOKEN_ENV, McpClientPreset,
+    StdioBridgeConfig, client_config_snippet, parse_stdio_bridge_args,
+    parse_stdio_bridge_args_with_env, probe_local_mcp_endpoint,
+    probe_local_mcp_endpoint_with_timeout, run_stdio_bridge, run_stdio_bridge_with_io,
     stdio_client_config_json, streamable_http_client_config_json,
 };
 pub use tools::{
