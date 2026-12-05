@@ -373,6 +373,10 @@ pub enum NotesCaptureState {
     Edit,
     Dirty,
     Dangling,
+    /// The longest note open unchanged in the dialog's editor.
+    LongEdit,
+    /// The longest note open unchanged in the session's side panel.
+    SideLongEdit,
 }
 
 /// Interactive UI state for both the Runbook notes modal tool and session side panel.

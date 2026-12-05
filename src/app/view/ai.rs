@@ -54,6 +54,11 @@ const AI_MODAL_CHAT_MAX_HEIGHT: f32 = 360.0;
 /// Minimum height of the AI transcript in modal form, before zoom.
 const AI_MODAL_CHAT_MIN_HEIGHT: f32 = 160.0;
 
+/// What the AI dialog draws around its transcript, before zoom: the window margin,
+/// the dialog's header, the toolbar, the composer with its hint and the padding. The
+/// transcript gets what the window leaves, so the composer stays inside a small window.
+const AI_MODAL_CHAT_CHROME: f32 = 250.0;
+
 /// How many recent command blocks the attach menu offers.
 const AI_ATTACH_BLOCKS: usize = 20;
 
@@ -835,7 +840,8 @@ impl ShelluneView {
             close,
         );
         let dismiss = cx.listener(move |this, _event, _window, cx| close(this, cx));
-        let body = self.ai_panel_body(false, cx);
+        let chat_max = self.ai_modal_chat_max_height(window);
+        let body = self.ai_panel_body(false, chat_max, cx);
         self.modal_with(
             window,
             "tool.ai",
@@ -933,11 +939,28 @@ impl ShelluneView {
                     .min_h_0()
                     .overflow_hidden()
                     .p(metrics.scale(spacing::SNUG))
-                    .child(self.ai_panel_body(true, cx)),
+                    .child(self.ai_panel_body(true, px(0.0), cx)),
             )
     }
 
-    fn ai_panel_body(&mut self, in_side_panel: bool, cx: &mut Context<Self>) -> Div {
+    /// The tallest the dialog's transcript is drawn: its comfortable height, or what
+    /// the window leaves under the dialog's other parts when that is less, but never
+    /// below a few lines.
+    fn ai_modal_chat_max_height(&self, window: &Window) -> gpui::Pixels {
+        let metrics = self.metrics();
+        (window.viewport_size().height - metrics.scale(AI_MODAL_CHAT_CHROME))
+            .min(metrics.scale(AI_MODAL_CHAT_MAX_HEIGHT))
+            .max(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT) * 0.75)
+    }
+
+    /// The panel's body. `modal_chat_max` bounds the dialog's transcript; the side
+    /// panel's fills the panel instead.
+    fn ai_panel_body(
+        &mut self,
+        in_side_panel: bool,
+        modal_chat_max: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let active_provider = self.active_ai_provider().cloned();
@@ -1062,8 +1085,8 @@ impl ShelluneView {
             .py(metrics.scale(spacing::TIGHT))
             .when(in_side_panel, |d| d.flex_1().min_h_0().overflow_y_scroll())
             .when(!in_side_panel, |d| {
-                d.min_h(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT))
-                    .max_h(metrics.scale(AI_MODAL_CHAT_MAX_HEIGHT))
+                d.min_h(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT).min(modal_chat_max))
+                    .max_h(modal_chat_max)
                     .overflow_y_scroll()
             })
             .track_scroll(&self.ai_panel.scroll)
@@ -3175,6 +3198,149 @@ impl ShelluneView {
             .map(AiProviderConfig::id)
             .ok_or_else(|| "the AI provider fixture is empty".to_owned())?;
         self.open_edit_ai_provider(id, cx);
+        Ok(())
+    }
+
+    /// Opens the AI on one static conversation state without contacting a provider.
+    ///
+    /// The surface is the one a person gets here: the dialog away from a session, the
+    /// side panel beside one. A side panel's conversation is its session's, so the
+    /// stored global turn is copied into it in memory. The scrolled-up state holds a
+    /// frozen partial reply with no request behind it, read from the transcript's top.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_state(
+        &mut self,
+        state: crate::app::ai::AiCaptureState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use crate::app::ai::AiCaptureState as State;
+
+        self.open_ai_panel(cx);
+        let conversation = self.ai_conversation_id();
+        if conversation != "global" && self.ai_history.get(&conversation).is_none() {
+            let messages = self
+                .ai_history
+                .get("global")
+                .map(|stored| stored.messages.clone())
+                .unwrap_or_default();
+            for message in messages {
+                self.ai_history
+                    .push_message(conversation.clone(), None, message);
+            }
+        }
+        let last_question = self
+            .ai_history
+            .get(&conversation)
+            .and_then(|stored| {
+                stored
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == AiMessageRole::User)
+                    .map(|message| message.content.clone())
+            })
+            .ok_or_else(|| "the AI fixture has no question".to_owned())?;
+        match state {
+            State::Conversation => {}
+            State::Failure => {
+                self.ai_panel.last_request = Some(AiLastRequest {
+                    conversation_id: conversation,
+                    prompt: last_question,
+                    chips: ExplicitContext::new(),
+                    failure: Some(
+                        "fixture: the provider answered HTTP 503 (service unavailable); \
+                         no request was sent"
+                            .to_owned(),
+                    ),
+                });
+                self.ai_panel.retryable = true;
+            }
+            State::ScrolledUp => {
+                let provider_id = self
+                    .ai_providers
+                    .default_provider_id()
+                    .ok_or_else(|| "the AI provider fixture is empty".to_owned())?;
+                self.ai_panel.stream = Some(AiStreamState {
+                    request_id: 0,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    conversation_id: conversation,
+                    provider_id,
+                    partial: "Static fixture text standing for a reply that is still \
+                              arriving: compare the upstream timeout with the gateway's \
+                              before changing the retry policy, then"
+                        .to_owned(),
+                });
+                // Read from the top, as a reader's wheel leaves it: a fresh handle at
+                // offset zero has no pending jump to the end, and the reader no
+                // longer follows the reply, which is marked as unseen.
+                self.ai_panel.scroll = gpui::ScrollHandle::new();
+                self.ai_panel.last_scroll_offset = px(0.0);
+                self.ai_panel.follow_bottom = false;
+                self.ai_panel.unread_while_scrolled = true;
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Whether the requested static AI conversation state is what the surface draws.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_state_ready(
+        &self,
+        state: crate::app::ai::AiCaptureState,
+        side_panel: bool,
+        min_messages: usize,
+    ) -> Result<(), String> {
+        use crate::app::ai::AiCaptureState as State;
+
+        if side_panel {
+            if self.session_side_panel != Some(super::SessionSidePanel::Ai) {
+                return Err("the AI side panel is not open".to_owned());
+            }
+        } else if self.capture_overlay() != Some("ai") {
+            return Err("the AI dialog is not open".to_owned());
+        }
+        let conversation = self.ai_conversation_id();
+        let stored = self
+            .ai_history
+            .get(&conversation)
+            .map_or(0, |stored| stored.messages.len());
+        if stored < min_messages {
+            return Err(format!(
+                "the AI conversation holds {stored} messages, not {min_messages}"
+            ));
+        }
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        match state {
+            State::Conversation => {
+                if self.ai_panel.is_streaming() {
+                    return Err("the static AI fixture unexpectedly has a reply".to_owned());
+                }
+                if self.ai_panel.way_down(&conversation, slack).is_some() {
+                    return Err("the transcript has not reached its end".to_owned());
+                }
+            }
+            State::Failure => {
+                if self.ai_panel.retry_for(&conversation).is_none() {
+                    return Err("the failed turn does not offer Retry".to_owned());
+                }
+            }
+            State::ScrolledUp => {
+                if self.ai_panel.partial_for(&conversation).is_none() {
+                    return Err("the frozen partial reply is not shown".to_owned());
+                }
+                if self.ai_panel.scroll.max_offset().height <= px(0.0) {
+                    return Err("the transcript does not overflow".to_owned());
+                }
+                if self.ai_panel.scroll.offset().y != px(0.0) {
+                    return Err("the transcript is not at its top yet".to_owned());
+                }
+                if self.ai_panel.way_down(&conversation, slack) != Some(true) {
+                    return Err("the way back down does not mark unseen text".to_owned());
+                }
+            }
+        }
         Ok(())
     }
 

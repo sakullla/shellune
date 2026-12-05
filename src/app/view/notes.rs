@@ -683,15 +683,42 @@ impl ShelluneView {
             LeaveEditor::RevealNote(note) => {
                 self.reveal_note(note, cx);
             }
-            LeaveEditor::OpenList(entry) => self.open_notes_list_now(entry, cx),
+            LeaveEditor::OpenList(entry) => {
+                // The side panel is where the person was going: the dialog that only
+                // came up to ask about the draft does not stay over it.
+                if entry == NotesEntry::SidePanel {
+                    self.notes_close_dialog_for_target();
+                }
+                self.open_notes_list_now(entry, cx);
+            }
             LeaveEditor::NewNote => self.open_new_note_now(cx),
             LeaveEditor::OpenAi => self.open_ai_panel(cx),
-            LeaveEditor::ActivateSession(id) => match window {
-                Some(window) => self.activate_in(id, window, cx),
-                None => self.activate(id, cx),
-            },
+            LeaveEditor::ActivateSession(id) => {
+                // The session asked for is the target; the notes dialog does not
+                // stay over it once the draft is discarded.
+                if self.notes_close_dialog_for_target() {
+                    self.notes_panel.reset_transient();
+                }
+                match window {
+                    Some(window) => self.activate_in(id, window, cx),
+                    None => self.activate(id, cx),
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// Closes the notes dialog under a way out that leads elsewhere (another session,
+    /// the side panel), so the dialog does not stay over where the person went.
+    /// Returns whether the dialog was open.
+    fn notes_close_dialog_for_target(&mut self) -> bool {
+        if self.tool != Some(Tool::Notes) {
+            return false;
+        }
+        self.tool = None;
+        self.remember_tool_focus_pending = false;
+        self.restore_focus_pending = true;
+        true
     }
 
     /// Closes the session's notes side panel, asking first when an edited draft
@@ -1569,7 +1596,7 @@ impl ShelluneView {
                 .id("notes.empty.clear_search")
                 .debug_selector(|| "notes.empty.clear_search".to_owned())
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.notes_clear_filters(cx);
+                    this.notes_clear_search(cx);
                 }))
                 .into_any_element();
             components::empty_state(
@@ -1615,11 +1642,41 @@ impl ShelluneView {
             )
     }
 
-    /// Whether a search is all that narrows the list: every scope, no tag.
+    /// Whether a search is all that narrows the list: no tag, and the scope the
+    /// surface opens with (every note in the dialog, the session in the side panel)
+    /// or every note.
     fn notes_only_searching(&self) -> bool {
         !self.notes_panel.query.trim().is_empty()
             && self.notes_panel.tag_filter.is_none()
-            && self.notes_panel.scope_filter == NotesFilter::All
+            && (self.notes_panel.scope_filter == NotesFilter::All
+                || self.notes_panel.scope_filter == self.notes_base_scope())
+    }
+
+    /// The scope the surface showing the list opens with: the session in the
+    /// session's side panel, every note in the dialog.
+    fn notes_base_scope(&self) -> NotesFilter {
+        if self.tool != Some(Tool::Notes)
+            && self.session_side_panel == Some(super::SessionSidePanel::Notes)
+        {
+            NotesFilter::Session
+        } else {
+            NotesFilter::All
+        }
+    }
+
+    /// Clears the search alone, keeping the scope and the tag: what the empty state
+    /// of a search offers.
+    fn notes_clear_search(&mut self, cx: &mut Context<Self>) {
+        self.notes_panel.query.clear();
+        if let Some(field) = self.notes_panel.search.clone() {
+            field.update(cx, |field, cx| {
+                if !field.text().is_empty() {
+                    field.set_text(String::new(), cx);
+                }
+            });
+        }
+        self.ensure_selected_note();
+        cx.notify();
     }
 
     /// Whether anything beyond the scope the surface opens with narrows the list.
@@ -2200,23 +2257,32 @@ impl ShelluneView {
                 None => column.flex_1().min_h_0(),
             })
             // Cmd/Ctrl+S and Cmd/Ctrl+Enter save from any field of the editor.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                let modifiers = &event.keystroke.modifiers;
-                let key = event.keystroke.key.as_str();
-                if (key == "s" || key == "enter")
-                    && modifiers.number_of_modifiers() == 1
-                    && modifiers.secondary()
-                {
-                    cx.stop_propagation();
-                    this.save_note_editor(cx);
-                }
-            }))
+            .capture_key_down(cx.listener(Self::notes_save_shortcut))
             .child(warning)
             .child(fields)
             .child(body)
             .when(height.is_none(), |column| {
                 column.child(self.notes_editor_footer(editor, cx))
             })
+    }
+
+    /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft. The editor and its footer both
+    /// listen, since in the dialog the footer is drawn outside the editor.
+    fn notes_save_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if (key == "s" || key == "enter")
+            && modifiers.number_of_modifiers() == 1
+            && modifiers.secondary()
+        {
+            cx.stop_propagation();
+            self.save_note_editor(cx);
+        }
     }
 
     /// Under the editor: a refused save, the question before the draft is dropped,
@@ -2311,6 +2377,9 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "notes.editor.footer".to_owned())
+            // With the keyboard on Save, Cancel or the question's buttons, the save
+            // shortcut still saves: in the dialog this footer is outside the editor.
+            .capture_key_down(cx.listener(Self::notes_save_shortcut))
             .when_some(editor.problem.as_ref(), |col, problem| {
                 col.child(
                     components::banner(Tone::Danger, metrics)
@@ -2338,8 +2407,23 @@ impl ShelluneView {
     ) -> Result<(), String> {
         use crate::app::notes::NotesCaptureState as State;
 
-        self.open_notes_tool(cx);
+        if state == State::SideLongEdit {
+            self.toggle_notes_side_panel(cx);
+        } else {
+            self.open_notes_tool(cx);
+        }
         match state {
+            State::LongEdit | State::SideLongEdit => {
+                let id = self
+                    .notes
+                    .notes()
+                    .iter()
+                    .max_by_key(|note| note.body().len())
+                    .map(Note::id)
+                    .ok_or_else(|| "the long note fixture is empty".to_owned())?;
+                self.notes_panel.selected = Some(id);
+                self.open_edit_note(id, cx);
+            }
             State::Empty | State::Browse => {}
             State::Edit | State::Dirty => {
                 let id = self
@@ -2378,10 +2462,24 @@ impl ShelluneView {
     ) -> Result<(), String> {
         use crate::app::notes::NotesCaptureState as State;
 
-        if self.capture_overlay() != Some("notes") {
+        if state == State::SideLongEdit {
+            if !self.notes_side_panel_drawn() {
+                return Err("the Runbook side panel is not on screen".to_owned());
+            }
+        } else if self.capture_overlay() != Some("notes") {
             return Err("the Runbook dialog is not open".to_owned());
         }
         match state {
+            State::LongEdit | State::SideLongEdit => match self.notes_panel.editor.as_ref() {
+                Some(editor) if editor.is_dirty(cx) => {
+                    Err("the long note editor is unexpectedly dirty".to_owned())
+                }
+                Some(editor) if editor.body.read(cx).text().lines().count() < 40 => {
+                    Err("the editor did not load the long note".to_owned())
+                }
+                Some(_) => Ok(()),
+                None => Err("the long note editor is not open".to_owned()),
+            },
             State::Empty if self.notes.notes().is_empty() => Ok(()),
             State::Empty => Err("the empty Runbook fixture contains notes".to_owned()),
             State::Browse if self.filtered_notes().len() >= 3 => Ok(()),
@@ -2482,6 +2580,12 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn notes_side_panel_open_for_test(&self) -> bool {
         self.session_side_panel == Some(super::SessionSidePanel::Notes)
+    }
+
+    /// The scope the notes list is narrowed to, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_scope_filter_for_test(&self) -> NotesFilter {
+        self.notes_panel.scope_filter.clone()
     }
 
     /// Whether the note editor is open, for a test.

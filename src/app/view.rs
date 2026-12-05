@@ -25322,6 +25322,9 @@ impl Render for ShelluneView {
         self.workspace.locale().set_current();
         self.reap_aborted_ephemeral_ssh_secrets();
         self.mcp_reset_reveal_if_hidden();
+        // A banner control that went away under the keyboard hands it back before
+        // this frame is laid out, so no key is spent on a control nobody sees.
+        self.mcp_settle_banner_focus(window, cx);
         if self.persist_preferences() {
             self.note_data_changed(cx);
         }
@@ -25695,6 +25698,21 @@ impl Render for ShelluneView {
                     && this.dismiss_escape_layers(window, cx)
                 {
                     cx.stop_propagation();
+                    return;
+                }
+                // F6 is the region step to a waiting MCP approval and back, and only
+                // that: it lands on Reject and never answers. With no approval on
+                // screen, or one under a dialog, the key goes on to the terminal's
+                // program untouched (R5).
+                if event.keystroke.key == "f6"
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.function
+                    && this.mcp_region_step(window, cx)
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
                     return;
                 }
                 if this.home_group_key(event, window, cx) || this.hosts_key(event, window, cx) {

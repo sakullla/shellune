@@ -631,6 +631,19 @@ impl AiPanelState {
     }
 }
 
+/// Static AI conversation states available to the hidden-window capture tool.
+#[cfg(feature = "ui-capture")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiCaptureState {
+    /// The stored conversation, at its end.
+    Conversation,
+    /// The stored conversation read from its top while a frozen partial reply sits
+    /// at its end, marked as unseen.
+    ScrolledUp,
+    /// The stored conversation whose last question failed, offering Retry.
+    Failure,
+}
+
 /// Removes every note chip of `context`.
 fn strip_notes(context: &mut ExplicitContext) {
     for idx in (0..context.len()).rev() {

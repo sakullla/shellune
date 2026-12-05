@@ -78,6 +78,7 @@ const MANIFEST_FILE: &str = "capture-ui-manifest.json";
 const USAGE: &str = "\
 usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
                              [--theme dark|light|both] [--language en|zh] [--size <width>[x<height>]]
+                             [--zoom 90|100|115]
                              [--only <pattern>[,<pattern>...]]
 
   --list                print the scenarios and their shots as JSON, capture nothing
@@ -88,6 +89,9 @@ usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
   --language <code>     en or zh (default: en)
   --size <width>[x<h>]  keep the shots at this logical width (and height, if given);
                         repeat the flag to keep more than one
+  --zoom <percent>      draw the shots at this text size (90, 100 or 115); repeat the
+                        flag for more than one. A scenario that sets its own text size
+                        (the narrow ones) keeps it and is kept only when it is asked for
   --only <pattern>      keep the scenarios whose id matches (glob: * and ?); repeat or
                         separate with commas
 
@@ -201,6 +205,8 @@ struct Options {
     language: super::copy::Locale,
     /// Logical sizes to keep: a width, and a height when the caller gave one.
     sizes: Vec<(f32, Option<f32>)>,
+    /// Text sizes to draw at. Empty means each scenario's own.
+    zooms: Vec<super::theme::Zoom>,
     /// Scenario id patterns. Empty means every scenario.
     only: Vec<String>,
     /// Where the PNGs and the manifest go.
@@ -215,6 +221,7 @@ impl Default for Options {
             theme: ThemeFilter::Dark,
             language: super::copy::Locale::English,
             sizes: Vec::new(),
+            zooms: Vec::new(),
             only: Vec::new(),
             out: default_out(),
         }
@@ -273,6 +280,17 @@ impl Options {
                         .next()
                         .ok_or_else(|| "--size needs <width> or <width>x<height>".to_owned())?;
                     options.sizes.push(parse_size(value)?);
+                }
+                "--zoom" => {
+                    let zoom = match arguments.next().map(String::as_str) {
+                        Some("90") => super::theme::Zoom::Compact,
+                        Some("100") => super::theme::Zoom::Regular,
+                        Some("115") => super::theme::Zoom::Comfortable,
+                        _ => return Err("--zoom needs 90, 100 or 115".to_owned()),
+                    };
+                    if !options.zooms.contains(&zoom) {
+                        options.zooms.push(zoom);
+                    }
                 }
                 "--only" => {
                     let value = arguments
@@ -365,11 +383,31 @@ fn plan(options: &Options) -> Result<Vec<Shot>, String> {
         if !selected {
             continue;
         }
-        for palette in [Variant::dark(), Variant::light()] {
-            let mut variant = scenario.variant(palette);
-            variant.locale = options.language;
-            if options.theme.keeps(variant.theme) && kept_size(options, variant) {
-                shots.push(Shot { scenario, variant });
+        // A scenario that sets its own text size keeps it: `--zoom` then only says
+        // whether it is wanted.
+        let own_zoom = scenario.variant(Variant::dark()).zoom;
+        let fixed_zoom = own_zoom != super::theme::Zoom::Regular;
+        let zooms: Vec<Option<super::theme::Zoom>> = if options.zooms.is_empty() {
+            vec![None]
+        } else if fixed_zoom {
+            if options.zooms.contains(&own_zoom) {
+                vec![None]
+            } else {
+                Vec::new()
+            }
+        } else {
+            options.zooms.iter().copied().map(Some).collect()
+        };
+        for zoom in zooms {
+            for palette in [Variant::dark(), Variant::light()] {
+                let mut variant = scenario.variant(palette);
+                variant.locale = options.language;
+                if let Some(zoom) = zoom {
+                    variant.zoom = zoom;
+                }
+                if options.theme.keeps(variant.theme) && kept_size(options, variant) {
+                    shots.push(Shot { scenario, variant });
+                }
             }
         }
     }
@@ -1680,6 +1718,41 @@ mod tool_tests {
         );
         assert_eq!(parsed.mode(), "quick");
         assert_eq!(parsed.out, PathBuf::from("somewhere/else"));
+    }
+
+    #[test]
+    fn zoom_draws_regular_shots_at_each_text_size_and_keeps_a_fixed_one() {
+        let shots = plan(&options(&[
+            "--only",
+            "notes-empty,notes-*-narrow",
+            "--theme",
+            "dark",
+            "--zoom",
+            "90",
+            "--zoom",
+            "115",
+        ]))
+        .unwrap();
+        let mut seen: Vec<(&str, u32)> = shots
+            .iter()
+            .map(|shot| (shot.scenario.id, shot.variant.zoom_percent()))
+            .collect();
+        seen.sort_unstable();
+        assert!(seen.contains(&("notes-empty", 90)));
+        assert!(seen.contains(&("notes-empty", 115)));
+        assert!(!seen.contains(&("notes-empty", 100)));
+        for (id, zoom) in &seen {
+            if id.ends_with("-narrow") {
+                assert_eq!(*zoom, 115, "{id} keeps its own text size");
+            }
+        }
+        assert!(seen.iter().any(|(id, _)| id.ends_with("-narrow")));
+        let regular = plan(&options(&["--only", "notes-*-narrow", "--zoom", "90"]));
+        assert!(
+            regular.is_err(),
+            "a fixed 115% scenario is not drawn at 90%"
+        );
+        assert!(Options::parse(&["--zoom".to_owned(), "200".to_owned()]).is_err());
     }
 
     #[test]

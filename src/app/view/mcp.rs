@@ -1282,26 +1282,35 @@ impl ShelluneView {
     /// Whether the advanced port and token section is drawn unfolded: on request, and
     /// always while something in it needs an answer or reports a problem.
     fn mcp_advanced_shown(&self, cx: &gpui::App) -> bool {
-        self.mcp.advanced_open
-            || self.mcp.token_rotate_confirm
+        self.mcp.advanced_open || self.mcp_advanced_held(cx)
+    }
+
+    /// Whether something in the advanced section needs an answer or reports a
+    /// problem, which holds the section open: the heading then says so and is not a
+    /// toggle, since a press could not fold it.
+    fn mcp_advanced_held(&self, cx: &gpui::App) -> bool {
+        self.mcp.token_rotate_confirm
             || self.mcp.token_warning.is_some()
             || self.mcp_port_field_value(cx).is_none()
     }
 
     /// The settings page's stops in Tab order, as they are drawn right now; a disabled
-    /// control is not a stop.
+    /// control is not a stop. The order is the page's visual order: the switch and the
+    /// address's copy button in the head, then the client buttons and previews.
     fn mcp_settings_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
         let mut stops = vec![McpStop::Enabled];
         if self.mcp_running() {
             stops.extend([
+                McpStop::CopyUrl,
                 McpStop::CopyHttp,
                 McpStop::CopyStdio,
-                McpStop::CopyUrl,
                 McpStop::PreviewHttp,
                 McpStop::PreviewStdio,
             ]);
         }
-        stops.push(McpStop::Advanced);
+        if !self.mcp_advanced_held(cx) {
+            stops.push(McpStop::Advanced);
+        }
         if self.mcp_advanced_shown(cx) {
             stops.push(McpStop::Port);
             if self.mcp_port_apply_enabled(cx) {
@@ -1371,33 +1380,102 @@ impl ShelluneView {
                 let handle = self.mcp_focus_handle(stop, cx);
                 window.focus(&handle);
             }
-            None => {
-                self.mcp.approval_key_front = None;
-                self.restore_focus(window, cx);
-            }
+            None => self.mcp_leave_banner(window, cx),
         }
         cx.notify();
     }
 
+    /// The banner stop that holds the keyboard, if one does.
+    fn mcp_focused_banner_stop(&self, window: &Window) -> Option<McpStop> {
+        let handles = self.mcp.focus.get()?;
+        [
+            McpStop::ApprovalExpand,
+            McpStop::ApprovalDeny,
+            McpStop::ApprovalApprove,
+        ]
+        .into_iter()
+        .find(|stop| handles[stop.slot()].is_focused(window))
+    }
+
     /// Gives the banner the keyboard on its safe answer, Reject, and notes which
-    /// request the keyboard is looking at.
+    /// request the keyboard is looking at. Where the keyboard came from is kept, so
+    /// leaving the banner hands it back there.
     fn mcp_focus_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(front) = self.mcp.pending_approvals.front() else {
             return;
         };
+        if self.mcp_focused_banner_stop(window).is_none() {
+            self.mcp.banner_return = window.focused(cx);
+        }
         self.mcp.approval_key_front = Some(front.request_id());
         let deny = self.mcp_focus_handle(McpStop::ApprovalDeny, cx);
         window.focus(&deny);
         cx.notify();
     }
 
+    /// Hands the keyboard back from the banner to the work it came from: the control
+    /// that had it before, or the active terminal or page when that is gone or a
+    /// dialog has come up since.
+    fn mcp_leave_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp.approval_key_front = None;
+        let back = self.mcp.banner_return.take();
+        match back {
+            Some(handle) if !self.has_blocking_modal(cx) && self.palette.is_none() => {
+                window.focus(&handle);
+            }
+            _ => self.restore_focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// The region step between the work and a waiting approval (F6 or Shift+F6):
+    /// from anywhere else it brings the keyboard to the banner's Reject, and from the
+    /// banner it hands the keyboard back. It never answers a request. Returns whether
+    /// the key was used: only while the banner is on screen and not under a dialog,
+    /// so with no request waiting the key reaches the terminal's program unchanged.
+    pub(super) fn mcp_region_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mcp.pending_approvals.is_empty()
+            || self.palette.is_some()
+            || self.has_blocking_modal(cx)
+        {
+            return false;
+        }
+        if self.mcp_focused_banner_stop(window).is_some() {
+            self.mcp_leave_banner(window, cx);
+        } else {
+            self.mcp_focus_banner(window, cx);
+        }
+        true
+    }
+
+    /// Keeps the keyboard from being stranded on a banner control that is no longer
+    /// drawn. Run before each frame: when the banner went away under the keyboard (a
+    /// timeout, a stop or disable, Notes being turned off, a pointer answer) the
+    /// keyboard goes back to the work; when the banner now shows a request that has no
+    /// such control, it lands on that request's Reject without counting it as read.
+    pub(super) fn mcp_settle_banner_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stop) = self.mcp_focused_banner_stop(window) else {
+            return;
+        };
+        if self.mcp_banner_stops().contains(&stop) {
+            return;
+        }
+        if self.mcp.pending_approvals.is_empty() {
+            self.mcp_leave_banner(window, cx);
+        } else {
+            let deny = self.mcp_focus_handle(McpStop::ApprovalDeny, cx);
+            window.focus(&deny);
+        }
+    }
+
     /// A press on Approve or Reject in the banner.
     ///
     /// From the keyboard, a request that took the front after the keyboard arrived is
-    /// never approved by that press: the press only moves the keyboard to Reject so
-    /// the new request is read first. After an answer the keyboard stays on the next
-    /// request's Reject, or goes back to the work when nothing else waits. The pointer
-    /// answers the request it was drawn for and leaves the keyboard alone.
+    /// never answered by that press, Approve or Reject: the press only moves the
+    /// keyboard to Reject so the new request is read first. After an answer the
+    /// keyboard stays on the next request's Reject, or goes back to the work when
+    /// nothing else waits. The pointer answers the request it was drawn for and leaves
+    /// the keyboard alone.
     fn mcp_banner_answer(
         &mut self,
         request_id: Uuid,
@@ -1406,15 +1484,14 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if by_key && approve && self.mcp.approval_key_front != Some(request_id) {
+        if by_key && self.mcp.approval_key_front != Some(request_id) {
             self.mcp_focus_banner(window, cx);
             return;
         }
         self.mcp_decide(request_id, approve, cx);
         if by_key {
             if self.mcp.pending_approvals.is_empty() {
-                self.mcp.approval_key_front = None;
-                self.restore_focus(window, cx);
+                self.mcp_leave_banner(window, cx);
             } else {
                 self.mcp_focus_banner(window, cx);
             }
@@ -1470,9 +1547,7 @@ impl ShelluneView {
                     }
                     "escape" if bare && in_banner => {
                         cx.stop_propagation();
-                        view.mcp.approval_key_front = None;
-                        view.restore_focus(window, cx);
-                        cx.notify();
+                        view.mcp_leave_banner(window, cx);
                     }
                     _ => {}
                 }
@@ -1779,7 +1854,12 @@ impl ShelluneView {
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(timeout_hint)),
+                    .child(SharedString::from(timeout_hint))
+                    .child(
+                        div()
+                            .debug_selector(|| "mcp.approval.keyboard_hint".to_owned())
+                            .child(SharedString::from(strings.approval_keyboard_hint)),
+                    ),
             )
             .child(
                 div()
@@ -2031,9 +2111,13 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::TIGHT))
                     .debug_selector(|| "settings.mcp.status".to_owned())
                     .child(components::status_dot(status_tone, metrics))
+                    // The word keeps its own width: in a wrapping row a shrinkable
+                    // label is laid out at nothing and broken into one letter a line.
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .debug_selector(|| "settings.mcp.status.label".to_owned())
                             .text_size(metrics.body_size())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -2267,6 +2351,49 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let metrics = self.metrics();
         let shown = self.mcp_advanced_shown(cx);
+        // Held open, the heading is not a toggle: a press could not fold it, so it
+        // says why it stays open instead of drawing a chevron that does nothing.
+        let heading = if self.mcp_advanced_held(cx) {
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .debug_selector(|| "settings.mcp.advanced".to_owned())
+                .child(components::section_label(strings.advanced_label, metrics))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "settings.mcp.advanced.held".to_owned())
+                        .child(SharedString::from(strings.advanced_held_open)),
+                )
+        } else {
+            div().w_full().min_w_0().child(
+                self.mcp_control(
+                    McpStop::Advanced,
+                    components::disclosure(
+                        shown,
+                        strings.advanced_label,
+                        strings.advanced_hint,
+                        metrics,
+                    )
+                    .id("settings.mcp.advanced")
+                    .debug_selector(|| "settings.mcp.advanced".to_owned()),
+                    move |view, _by_key, _window, cx| {
+                        view.mcp.advanced_open = !shown;
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            )
+        };
         let mut section = div()
             .flex()
             .flex_col()
@@ -2279,24 +2406,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::BASE))
-                    .child(
-                        self.mcp_control(
-                            McpStop::Advanced,
-                            components::disclosure(
-                                shown,
-                                strings.advanced_label,
-                                strings.advanced_hint,
-                                metrics,
-                            )
-                            .id("settings.mcp.advanced")
-                            .debug_selector(|| "settings.mcp.advanced".to_owned()),
-                            move |view, _by_key, _window, cx| {
-                                view.mcp.advanced_open = !shown;
-                                cx.notify();
-                            },
-                            cx,
-                        ),
-                    ),
+                    .child(heading),
             );
         if !shown {
             return section;
@@ -2627,7 +2737,8 @@ impl ShelluneView {
     // Test Seams
     // -----------------------------------------------------------------------
 
-    /// Shows the stopped MCP configuration with fixture-only token metadata.
+    /// Shows the stopped MCP configuration with fixture-only token metadata and the
+    /// advanced port and token section unfolded, so the shot shows those controls.
     #[cfg(feature = "ui-capture")]
     pub fn capture_mcp_settings(&mut self, error: bool, cx: &mut Context<Self>) {
         self.capture_settings_page(crate::app::view::settings::Item::McpServer, cx);
@@ -2637,6 +2748,7 @@ impl ShelluneView {
         );
         self.mcp.token = Some(SecretString::new("capture-token-not-a-credential"));
         self.mcp.http_preview_open = true;
+        self.mcp.advanced_open = true;
         self.mcp.status_error = error.then(|| {
             "fixture: the requested loopback port is already in use; no listener was started"
                 .to_owned()
@@ -2649,13 +2761,18 @@ impl ShelluneView {
     pub fn capture_mcp_approval(
         &mut self,
         pending: shellune_mcp::PendingApproval,
+        expanded: bool,
         cx: &mut Context<Self>,
     ) {
         let prune_after = self
             .mcp
             .approval_timeout
             .saturating_add(APPROVAL_PRUNE_GRACE);
+        let request_id = pending.request_id();
         self.mcp_enqueue_approval(pending, prune_after, cx);
+        if expanded {
+            self.mcp.approval_expanded = Some(request_id);
+        }
         self.mcp.approval_ticker = None;
         self.mcp.capture_approval_seconds_left = Some(90);
         cx.notify();
@@ -2674,6 +2791,12 @@ impl ShelluneView {
             if self.mcp.capture_approval_seconds_left != Some(90) {
                 return Err("the MCP approval countdown is not frozen".to_owned());
             }
+            if let Some(front) = self.mcp.pending_approvals.front()
+                && approval_content_is_long(front.request().operation.full_content())
+                && self.mcp.approval_expanded != Some(front.request_id())
+            {
+                return Err("the long MCP approval is not unfolded".to_owned());
+            }
             return Ok(());
         }
         if self.settings_page_id() != ("workspace", "mcp-server") {
@@ -2682,6 +2805,9 @@ impl ShelluneView {
         self.capture_settings_item_visible(crate::app::view::settings::Item::McpServer)?;
         if self.mcp.status_error.is_some() != error {
             return Err("the MCP settings error does not match the fixture".to_owned());
+        }
+        if !self.mcp.advanced_open {
+            return Err("the MCP advanced section is not unfolded".to_owned());
         }
         Ok(())
     }

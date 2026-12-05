@@ -7909,6 +7909,9 @@ mcp_strings! {
     approval_approve_exec: "Approve & Execute", "批准并执行";
     /// Reject button
     approval_deny: "Reject", "拒绝";
+    /// Approval banner: the key that moves the keyboard between the work and the banner
+    approval_keyboard_hint: "F6 moves the keyboard to Reject here, and back.",
+        "按 F6 将键盘移到此处的“拒绝”，再按返回。";
     /// Approval banner countdown before the request is rejected on its own
     approval_seconds_left: "{seconds}s left", "剩余 {seconds} 秒";
     /// Unfold long approval content
@@ -7968,6 +7971,10 @@ mcp_strings! {
     /// Disclosure hint of the advanced port and token section
     advanced_hint: "A fixed loopback port and the Bearer Token. Most clients need neither.",
         "固定回环端口与认证令牌，多数客户端无需修改。";
+    /// Why the advanced section cannot be folded right now (an invalid port, a token
+    /// that was not saved or a rotation question)
+    advanced_held_open: "Kept open until the port, the token or the rotation below is settled.",
+        "下方端口、令牌或轮换尚待处理，处理完成前保持展开。";
     /// Why the client configuration cannot be copied while the server is stopped
     copy_needs_running: "Turn on the server first: the configuration carries its running address.",
         "请先开启服务：客户端配置需要使用运行中的监听地址。";

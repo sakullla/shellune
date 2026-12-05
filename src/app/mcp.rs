@@ -513,6 +513,9 @@ pub struct McpController {
     /// Set while a press on one of the banner's buttons bubbles up, so the banner's
     /// own press handler leaves the keyboard alone.
     pub banner_button_down: bool,
+    /// Where the keyboard was when it was brought into the banner (F6 or a press on
+    /// its surface), so leaving the banner hands it back there.
+    pub banner_return: Option<FocusHandle>,
     /// Test seam: what the clipboard reads back after a copy, instead of the real read.
     #[cfg(test)]
     pub clipboard_readback: Option<Option<String>>,
@@ -558,6 +561,7 @@ impl McpController {
             expired_unreported: 0,
             approval_key_front: None,
             banner_button_down: false,
+            banner_return: None,
             #[cfg(test)]
             clipboard_readback: None,
         }

@@ -210,6 +210,16 @@ impl Scenario {
                 variant.zoom = Zoom::Comfortable;
                 (720.0, 480.0)
             }
+            // The AI, MCP and Runbook states at the smallest window and the largest
+            // text; the language comes from the run (ADR-6).
+            id if id.ends_with("-narrow")
+                && (id.starts_with("ai-")
+                    || id.starts_with("mcp-")
+                    || id.starts_with("notes-")) =>
+            {
+                variant.zoom = Zoom::Comfortable;
+                (720.0, 480.0)
+            }
             "home-narrow" => (860.0, 640.0),
             "terminal-overlay-busy-compact" => {
                 variant.zoom = Zoom::Compact;
@@ -513,6 +523,108 @@ fn seed_ai_history(root: &Path) -> Result<(), String> {
     AiHistoryStore::at(root)
         .save(&book)
         .map_err(|error| format!("the AI history fixture could not be written: {error}"))
+}
+
+/// A long Markdown answer: headings, a list, a code block with an unbroken line and
+/// enough paragraphs that the transcript overflows the window. Static text only.
+const AI_LONG_REPLY: &str = "## Where the 502 comes from\n\nThe gateway returns 502 when the upstream closes the connection before a complete response. This reply is static fixture text; no model produced it.\n\n1. Compare the upstream response time with the gateway's `proxy_read_timeout`.\n2. Check whether the upstream restarts during deploys.\n3. Look for connection resets in the upstream log.\n\n```sh\ncurl -sS -o /dev/null -w '%{http_code} %{time_total}\\n' https://status.example.invalid/health?probe=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\njournalctl -u gateway --since '10 min ago' | grep -E 'upstream (prematurely closed|timed out)'\n```\n\n## What to change first\n\nRaise the timeout only after the upstream's own latency is understood. A retry policy hides slow upstreams instead of fixing them, and doubles the load during an incident.\n\n- Keep the original request ID in the incident log.\n- Record the time of each deploy beside the 502 count.\n- Re-run the probe after each change and compare.\n\n## If the upstream is healthy\n\nLook at the gateway itself: worker limits, keep-alive settings and the connection pool. A pool that is too small queues requests until they time out, which shows up as 502 or 504 depending on where the wait ends.\n\nWhen the numbers are in, write them into the runbook so the next incident starts from them.";
+
+/// Adds a longer conversation: the fixed first turn, then a second question and the
+/// long Markdown answer above. No model produced or receives these words.
+fn seed_ai_long(root: &Path) -> Result<(), String> {
+    seed_ai_history(root)?;
+    push_ai_turns(
+        root,
+        &[
+            (
+                AiMessageRole::User,
+                "Walk me through the 502 triage step by step.",
+                1_794_816_060,
+            ),
+            (AiMessageRole::Assistant, AI_LONG_REPLY, 1_794_816_065),
+        ],
+    )
+}
+
+/// Adds a question whose answer failed after the fixed first turn; the failure itself
+/// is installed in memory by the scenario.
+fn seed_ai_failure(root: &Path) -> Result<(), String> {
+    seed_ai_history(root)?;
+    push_ai_turns(
+        root,
+        &[(
+            AiMessageRole::User,
+            "Summarize the gateway log for the last hour.",
+            1_794_816_060,
+        )],
+    )
+}
+
+/// Appends fixed turns to the global conversation written by [`seed_ai_history`].
+fn push_ai_turns(root: &Path, turns: &[(AiMessageRole, &str, u64)]) -> Result<(), String> {
+    let store = AiHistoryStore::at(root);
+    let mut book = store
+        .load()
+        .map_err(|error| format!("the AI history fixture could not be read: {error}"))?;
+    let provider = AiProviderStore::at(root)
+        .load()
+        .map_err(|error| format!("the AI provider fixture could not be read: {error}"))?
+        .default_provider_id();
+    for (role, content, created_unix) in turns {
+        book.push_message(
+            "global",
+            provider,
+            AiHistoryMessage {
+                role: *role,
+                content: (*content).to_owned(),
+                created_unix: *created_unix,
+                cancelled: false,
+            },
+        );
+    }
+    store
+        .save(&book)
+        .map_err(|error| format!("the AI history fixture could not be written: {error}"))
+}
+
+/// The fixed notes plus one long runbook, long enough that its body scrolls inside
+/// the editor at every window size.
+fn seed_notes_long(root: &Path) -> Result<(), String> {
+    seed_notes(root)?;
+    let store = NoteStore::at(root);
+    let mut book = store
+        .load()
+        .map_err(|error| format!("the note fixture could not be read: {error}"))?;
+    let body = (1..=80)
+        .map(|step| {
+            format!(
+                "{step}. Check upstream pool {step}: compare latency with the gateway timeout and record the result."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    book.create(
+        "Gateway failover runbook",
+        vec![
+            "nginx".to_owned(),
+            "failover".to_owned(),
+            "incident".to_owned(),
+        ],
+        NoteScope::Global,
+        format!("# Gateway failover\n\n{body}"),
+        1_794_816_400,
+    )
+    .map_err(|error| format!("the long note fixture is invalid: {error}"))?;
+    store
+        .save(&book)
+        .map_err(|error| format!("the long note fixture could not be written: {error}"))
+}
+
+/// The long notes and the long AI conversation together, for the side-panel shots
+/// beside a display-only session.
+fn seed_ai_long_and_notes_long(root: &Path) -> Result<(), String> {
+    seed_ai_long(root)?;
+    seed_notes_long(root)
 }
 
 /// Writes fixed Runbook records, including one whose host does not exist in this store.
@@ -2333,6 +2445,40 @@ fn show_ai_provider(
     view.capture_ai_provider_editor(cx)
 }
 
+fn show_ai_conversation(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_ai_state(crate::app::ai::AiCaptureState::Conversation, window, cx)
+}
+
+fn show_ai_scrolled_up(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_ai_state(crate::app::ai::AiCaptureState::ScrolledUp, window, cx)
+}
+
+fn show_ai_failure(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_ai_state(crate::app::ai::AiCaptureState::Failure, window, cx)
+}
+
+/// The display-only session, then the AI beside it in the side panel.
+fn show_ai_side(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_ai_state(crate::app::ai::AiCaptureState::Conversation, window, cx)
+}
+
 fn show_mcp_settings(
     view: &mut ShelluneView,
     _window: &mut Window,
@@ -2365,6 +2511,55 @@ fn show_mcp_approval(
     _window: &mut Window,
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
+    install_mcp_approval(
+        view,
+        shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "fixture-terminal-session".to_owned(),
+            session_label: "display-only deployment terminal".to_owned(),
+            command: "printf 'fixture only: this command is never executed'".to_owned(),
+        },
+        cx,
+    )
+}
+
+/// A very long note a client asks to create, unfolded: the details scroll inside the
+/// banner and the decision stays in its footer.
+fn show_mcp_approval_long(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let body = (1..=120)
+        .map(|step| {
+            format!("Step {step}: check the nginx configuration, reload the service and record the rollback point.")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    install_mcp_approval(
+        view,
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "Fixture runbook with a long title that has to wrap in a narrow window"
+                .to_owned(),
+            tags: vec![
+                "nginx".to_owned(),
+                "rollback".to_owned(),
+                "production".to_owned(),
+            ],
+            scope: "global".to_owned(),
+            body,
+        },
+        cx,
+    )
+}
+
+/// Constructs the same live pending request the server would send, then freezes only its
+/// displayed countdown. The waiting call is held, not answered, and no client exists. Long
+/// content is unfolded.
+fn install_mcp_approval(
+    view: &mut ShelluneView,
+    operation: shellune_mcp::ApprovalOperation,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
     use shellune_mcp::ApprovalGate as _;
 
     let (gate, mut receiver) = shellune_mcp::approval_channel();
@@ -2377,11 +2572,7 @@ fn show_mcp_approval(
             client_version: Some("1.0.0".to_owned()),
             session_id: "fixture-mcp-session".to_owned(),
         },
-        operation: shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
-            session_id: "fixture-terminal-session".to_owned(),
-            session_label: "display-only deployment terminal".to_owned(),
-            command: "printf 'fixture only: this command is never executed'".to_owned(),
-        },
+        operation,
         timeout_secs: 120,
     });
     let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -2391,7 +2582,7 @@ fn show_mcp_approval(
     let pending = receiver
         .try_recv()
         .ok_or_else(|| "the approval fixture could not be queued".to_owned())?;
-    view.capture_mcp_approval(pending, cx);
+    view.capture_mcp_approval(pending, true, cx);
     let mut slot = match CAPTURE_APPROVAL_CALL.lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
@@ -2445,6 +2636,28 @@ fn show_notes_dirty(
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
     view.capture_notes_state(crate::app::notes::NotesCaptureState::Dirty, cx)?;
+    defocus_notes_editor_for_capture(view, window);
+    Ok(())
+}
+
+fn show_notes_long_edit(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::LongEdit, cx)?;
+    defocus_notes_editor_for_capture(view, window);
+    Ok(())
+}
+
+/// The display-only session, then the long note open in the Runbook side panel.
+fn show_notes_side_long_edit(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal(view, window, cx)?;
+    view.capture_notes_state(crate::app::notes::NotesCaptureState::SideLongEdit, cx)?;
     defocus_notes_editor_for_capture(view, window);
     Ok(())
 }
@@ -4693,7 +4906,7 @@ pub const SCENARIOS: &[Scenario] = &[
         id: "mcp-configuration",
         title: "MCP · 停止态配置与工具",
         category: Category::Settings,
-        fixture: "default-disabled MCP settings with fixture-only masked token metadata and the stopped HTTP preview open",
+        fixture: "default-disabled MCP settings with fixture-only masked token metadata, the stopped HTTP preview asked open and (since T6) the advanced port and token section unfolded",
         evidence: "shows configuration controls and tool approval labels without a listener; no endpoint is claimed and no external MCP client ran",
         start: || page(Destination::Settings),
         prepare: nothing,
@@ -4779,6 +4992,178 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_notes_dangling,
         ready: |view, cx| {
             view.capture_notes_ready(crate::app::notes::NotesCaptureState::Dangling, cx)
+        },
+    },
+    Scenario {
+        id: "ai-long-reply",
+        title: "AI · 长回复与代码块",
+        category: Category::Overlay,
+        fixture: "the fixed first turn plus a second question and a long static Markdown answer with an unbroken code line, loaded from isolated ai_history.json",
+        evidence: "shows how a long reply wraps and scrolls inside the transcript; static text, not a model response or a stream",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_long,
+        install: show_ai_conversation,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, false, 4)
+        },
+    },
+    Scenario {
+        id: "ai-scrolled-up",
+        title: "AI · 上翻阅读与新内容提示",
+        category: Category::Overlay,
+        fixture: "the long conversation read from its top while a frozen in-memory partial reply sits at its end, marked unseen; no request or network task exists behind it",
+        evidence: "shows the held reading position and the way back down with its new-text mark; it is not evidence of streaming behaviour or timing",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_long,
+        install: show_ai_scrolled_up,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::ScrolledUp, false, 4)
+        },
+    },
+    Scenario {
+        id: "ai-failure",
+        title: "AI · 请求失败与重试",
+        category: Category::Overlay,
+        fixture: "the fixed first turn plus a question whose turn is marked failed in memory with a fixture HTTP 503 reason",
+        evidence: "shows the failure notice and Retry of the conversation that asked; nothing was sent and no provider answered",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_failure,
+        install: show_ai_failure,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Failure, false, 3)
+        },
+    },
+    Scenario {
+        id: "mcp-approval-long",
+        title: "MCP · 长笔记审批（展开）",
+        category: Category::Overlay,
+        fixture: "one live in-process pending create-note approval with a 120-line body, unfolded; countdown frozen at 90 seconds",
+        evidence: "shows the scrolling details and the decision footer of the banner; no client, listener or note write exists and nothing is decided",
+        start: || page(Destination::Hosts),
+        prepare: nothing,
+        install: show_mcp_approval_long,
+        ready: |view, _cx| view.capture_mcp_ready(true, false),
+    },
+    Scenario {
+        id: "notes-long-edit",
+        title: "Runbook · 长正文编辑",
+        category: Category::Overlay,
+        fixture: "the fixed notes plus an 80-step runbook open unchanged in the dialog's editor",
+        evidence: "shows the body filling the editor with Save and Cancel outside its scroll; no save was attempted",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes_long,
+        install: show_notes_long_edit,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::LongEdit, cx)
+        },
+    },
+    Scenario {
+        id: "ai-history-narrow",
+        title: "AI · 历史对话（窄窗口大字号）",
+        category: Category::Overlay,
+        fixture: "the ai-history fixture at 720×480 and 115% text",
+        evidence: "shows the dialog's transcript and composer in the smallest window; static text only",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_history,
+        install: show_ai_empty,
+        ready: |view, cx| view.capture_ai_ready(Some(2), cx),
+    },
+    Scenario {
+        id: "ai-long-reply-narrow",
+        title: "AI · 长回复（窄窗口大字号）",
+        category: Category::Overlay,
+        fixture: "the ai-long-reply fixture at 720×480 and 115% text",
+        evidence: "shows the long reply wrapping inside the dialog with the composer reachable; static text only",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_long,
+        install: show_ai_conversation,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, false, 4)
+        },
+    },
+    Scenario {
+        id: "ai-side-narrow",
+        title: "AI · 会话侧栏（窄窗口大字号）",
+        category: Category::Terminal,
+        fixture: "one display-only terminal session with the AI side panel holding the long conversation copied in memory, at 720×480 and 115% text",
+        evidence: "shows the side panel's transcript and composer beside the terminal; no PTY, model or request ran",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_long,
+        install: show_ai_side,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, true, 4)
+        },
+    },
+    Scenario {
+        id: "mcp-configuration-narrow",
+        title: "MCP · 设置（窄窗口大字号）",
+        category: Category::Settings,
+        fixture: "the mcp-configuration fixture at 720×480 and 115% text",
+        evidence: "shows the settings card's head, client section and unfolded advanced section in the smallest window; no listener",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_mcp_settings,
+        ready: |view, _cx| view.capture_mcp_ready(false, false),
+    },
+    Scenario {
+        id: "mcp-approval-narrow",
+        title: "MCP · 命令审批（窄窗口大字号）",
+        category: Category::Overlay,
+        fixture: "the mcp-approval fixture at 720×480 and 115% text",
+        evidence: "shows the banner head, target and decision footer in the smallest window; nothing is decided or executed",
+        start: || page(Destination::Hosts),
+        prepare: nothing,
+        install: show_mcp_approval,
+        ready: |view, _cx| view.capture_mcp_ready(true, false),
+    },
+    Scenario {
+        id: "mcp-approval-long-narrow",
+        title: "MCP · 长笔记审批（窄窗口大字号）",
+        category: Category::Overlay,
+        fixture: "the mcp-approval-long fixture at 720×480 and 115% text",
+        evidence: "shows the unfolded long details scrolling inside the banner with Reject and Approve on screen; nothing is decided",
+        start: || page(Destination::Hosts),
+        prepare: nothing,
+        install: show_mcp_approval_long,
+        ready: |view, _cx| view.capture_mcp_ready(true, false),
+    },
+    Scenario {
+        id: "notes-master-detail-narrow",
+        title: "Runbook · 主从列表（窄窗口大字号）",
+        category: Category::Overlay,
+        fixture: "the notes-master-detail fixture at 720×480 and 115% text",
+        evidence: "shows the stacked list and detail in the smallest window; no note was edited",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes,
+        install: show_notes_browse,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::Browse, cx)
+        },
+    },
+    Scenario {
+        id: "notes-long-edit-narrow",
+        title: "Runbook · 长正文编辑（窄窗口大字号）",
+        category: Category::Overlay,
+        fixture: "the notes-long-edit fixture at 720×480 and 115% text",
+        evidence: "shows the body scrolling inside the editor with Save and Cancel reachable in the smallest window; no save",
+        start: || page(Destination::Hosts),
+        prepare: seed_notes_long,
+        install: show_notes_long_edit,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::LongEdit, cx)
+        },
+    },
+    Scenario {
+        id: "notes-side-narrow",
+        title: "Runbook · 会话侧栏长正文（窄窗口大字号）",
+        category: Category::Terminal,
+        fixture: "one display-only terminal session with the long note open unchanged in the Runbook side panel, at 720×480 and 115% text",
+        evidence: "shows the side panel editor and its footer beside the terminal; no PTY ran and no save was attempted",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_long_and_notes_long,
+        install: show_notes_side_long_edit,
+        ready: |view, cx| {
+            view.capture_notes_ready(crate::app::notes::NotesCaptureState::SideLongEdit, cx)
         },
     },
     Scenario {
@@ -6155,6 +6540,11 @@ mod ai_mcp_notes_registry_tests {
             "notes-edit",
             "notes-dirty",
             "notes-dangling",
+            "ai-long-reply",
+            "ai-scrolled-up",
+            "ai-failure",
+            "mcp-approval-long",
+            "notes-long-edit",
         ];
         for id in expected {
             let scenario = SCENARIOS
@@ -6166,6 +6556,30 @@ mod ai_mcp_notes_registry_tests {
             assert_eq!(variant.zoom, Zoom::Regular, "{id}");
             assert!(!scenario.fixture.is_empty(), "{id}");
             assert!(!scenario.evidence.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_narrow_ai_mcp_and_notes_states_take_the_smallest_window_at_large_text() {
+        let narrow = [
+            "ai-history-narrow",
+            "ai-long-reply-narrow",
+            "ai-side-narrow",
+            "mcp-configuration-narrow",
+            "mcp-approval-narrow",
+            "mcp-approval-long-narrow",
+            "notes-master-detail-narrow",
+            "notes-long-edit-narrow",
+            "notes-side-narrow",
+        ];
+        for id in narrow {
+            let scenario = SCENARIOS
+                .iter()
+                .find(|scenario| scenario.id == id)
+                .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+            let variant = scenario.variant(Variant::dark());
+            assert_eq!((variant.width, variant.height), (720.0, 480.0), "{id}");
+            assert_eq!(variant.zoom, Zoom::Comfortable, "{id}");
         }
     }
 

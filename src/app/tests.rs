@@ -63703,6 +63703,11 @@ fn mcp_settings_lead_with_state_and_client_config_and_fold_the_advanced_section(
         "{advanced:?} then {tools:?}"
     );
     assert!(cx.debug_bounds("settings.mcp.copy.reason").is_some());
+    let label = bounds_of(cx, "settings.mcp.status.label");
+    assert!(
+        label.size.width > label.size.height,
+        "the state is one line of text, not a letter a line: {label:?}"
+    );
     assert!(cx.debug_bounds("settings.mcp.preview.http").is_none());
     assert!(cx.debug_bounds("settings.mcp.port").is_none());
     assert!(cx.debug_bounds("settings.mcp.token.rotate").is_none());
@@ -63907,7 +63912,17 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     assert!(cx.update(|_window, app| view.read(app).mcp_running()));
     assert_eq!(focused(cx), Some(McpStop::Enabled));
 
-    // Running, the copy buttons are the next stops; Enter copies the configuration.
+    // Running, the stops follow the page: the address's copy button in the head,
+    // then the client buttons; Enter copies the configuration.
+    let switch = bounds_of(cx, "settings.mcp.enabled");
+    let url = bounds_of(cx, "settings.mcp.copy.url");
+    let http = bounds_of(cx, "settings.mcp.copy.http");
+    assert!(
+        switch.origin.y <= url.origin.y && url.bottom() <= http.origin.y + px(0.5),
+        "the address's copy button is drawn between the switch and the client buttons"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::CopyUrl));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::CopyHttp));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".to_owned()));
@@ -63927,8 +63942,6 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
     );
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::CopyStdio));
-    cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), Some(McpStop::CopyUrl));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(cx), Some(McpStop::PreviewHttp));
     cx.simulate_keystrokes("enter");
@@ -64168,6 +64181,373 @@ fn mcp_long_note_approval_keeps_its_decision_footer_in_the_narrow_window(cx: &mu
         cx.debug_bounds("modal.scrim").is_none(),
         "the long request still does not cover the window"
     );
+}
+
+/// Keyboard only, from a terminal that has the keys: F6 with nothing waiting reaches
+/// the program; with a request waiting it brings the keyboard to Reject without
+/// answering, F6 again hands it back, and the keyboard reaches Reject and Approve of
+/// the request shown and nothing beyond it (R1, R5).
+#[gpui::test]
+fn f6_steps_from_the_terminal_to_a_waiting_approval_and_back_without_answering(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp::McpStop;
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+    let pane = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .clone()
+    });
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    let pane_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window))
+    };
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        })
+    };
+
+    // Nothing waits: F6 is the program's key and reaches it unchanged.
+    let before = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    let after = sent_bytes(&pane, cx);
+    assert!(
+        after.len() > before.len() && after.ends_with(b"\x1b[17~"),
+        "with no approval waiting F6 reaches the program: {:?}",
+        String::from_utf8_lossy(&after[before.len()..])
+    );
+    assert!(pane_focused(cx));
+
+    let exec = |command: &str| shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+        session_id: session_id.to_string(),
+        session_label: "web".to_owned(),
+        command: command.to_owned(),
+    };
+    let (first, mut first_call) = mcp_injected_approval(exec("echo first"), 120);
+    let (second, mut second_call) = mcp_injected_approval(exec("echo second"), 120);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(first, cx);
+            view.mcp_push_approval_for_test(second, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        pane_focused(cx),
+        "a waiting request does not take the keyboard"
+    );
+    assert!(cx.debug_bounds("mcp.approval.keyboard_hint").is_some());
+
+    // F6 brings the keyboard to Reject, answers nothing and types nothing.
+    let typed = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    assert_eq!(sent_bytes(&pane, cx), typed, "the step is not typed");
+    assert!(mcp_injected_decision(&mut first_call).is_none());
+
+    // Shift+F6 or F6 again hands it back to the terminal, still answering nothing.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
+    cx.simulate_keystrokes("shift-f6");
+    cx.run_until_parked();
+    assert!(pane_focused(cx), "the step leads back to the terminal");
+    assert!(mcp_injected_decision(&mut first_call).is_none());
+    assert_eq!(sent_bytes(&pane, cx), typed);
+
+    // Typing in the terminal still goes to the program while the banner waits.
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    assert!(sent_bytes(&pane, cx).ends_with(b"a"));
+
+    // F6, Tab, Enter approves exactly the request shown; the next one is only shown,
+    // on its Reject, and F6 from there goes back without answering it.
+    cx.simulate_keystrokes("f6");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        mcp_injected_decision(&mut first_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Approved))
+    ));
+    assert!(
+        mcp_injected_decision(&mut second_call).is_none(),
+        "one press answers one request"
+    );
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert!(pane_focused(cx));
+    assert!(mcp_injected_decision(&mut second_call).is_none());
+
+    // A dialog over the window keeps the key: the banner is under it.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.toggle_palette(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(focused(cx), None, "the step does not reach under a dialog");
+    assert!(mcp_injected_decision(&mut second_call).is_none());
+}
+
+/// The keyboard never strands on a banner control that went away: a request that
+/// ends on its own, a pointer answer and Notes being turned off each hand it back to
+/// the terminal (R5).
+#[gpui::test]
+fn the_keyboard_goes_back_to_the_terminal_when_the_banner_goes_away_under_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp::McpStop;
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+    let pane = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .clone()
+    });
+    cx.update(|window, app| {
+        let handle = pane.read(app).focus_handle().clone();
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    let pane_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window))
+    };
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        })
+    };
+    let push = |cx: &mut VisualTestContext, pending| {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.mcp_push_approval_for_test(pending, cx));
+        });
+        cx.run_until_parked();
+    };
+    let insert = shellune_mcp::ApprovalOperation::InsertTerminalText {
+        session_id: session_id.to_string(),
+        session_label: "web".to_owned(),
+        text: "ls".to_owned(),
+    };
+
+    // The request ends on its own (the client gave up) with the keyboard on Approve.
+    let (pending, call) = mcp_injected_approval(insert.clone(), 120);
+    push(cx, pending);
+    cx.simulate_keystrokes("f6");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalApprove));
+    drop(call);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0
+    );
+    assert!(pane_focused(cx), "an ended request hands the keyboard back");
+    let typed = sent_bytes(&pane, cx);
+    cx.simulate_keystrokes("b");
+    cx.run_until_parked();
+    assert!(
+        sent_bytes(&pane, cx).len() > typed.len(),
+        "the next key reaches the program"
+    );
+
+    // A pointer answer to the last request while the keyboard is on Reject.
+    let (pending, mut call) = mcp_injected_approval(insert, 120);
+    push(cx, pending);
+    cx.simulate_keystrokes("f6");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    click(cx, "mcp.approval.approve");
+    cx.run_until_parked();
+    assert!(matches!(
+        mcp_injected_decision(&mut call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Approved))
+    ));
+    assert!(pane_focused(cx), "a pointer answer hands the keyboard back");
+
+    // Notes turned off cancels a note request under the keyboard.
+    let (pending, mut call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "deploy".to_owned(),
+            tags: Vec::new(),
+            scope: "global".to_owned(),
+            body: "steps".to_owned(),
+        },
+        120,
+    );
+    push(cx, pending);
+    cx.simulate_keystrokes("f6");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_notes_enabled(false, cx));
+    });
+    cx.run_until_parked();
+    assert!(mcp_injected_decision(&mut call).is_some());
+    assert!(
+        pane_focused(cx),
+        "a cancelled note request hands the keyboard back"
+    );
+}
+
+/// Reject from the keyboard, like Approve, answers only the request the keyboard
+/// arrived at: one that took the front under it is shown first (R5).
+#[gpui::test]
+fn a_keyboard_reject_never_answers_a_request_that_took_the_front_under_it(cx: &mut TestAppContext) {
+    use crate::app::mcp::McpStop;
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        })
+    };
+    let exec = |command: &str| shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
+        session_id: session_id.to_string(),
+        session_label: "web".to_owned(),
+        command: command.to_owned(),
+    };
+    let (first, first_call) = mcp_injected_approval(exec("echo first"), 120);
+    let (second, mut second_call) = mcp_injected_approval(exec("echo second"), 120);
+    let second_id = second.request_id();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(first, cx);
+            view.mcp_push_approval_for_test(second, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f6");
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+
+    drop(first_call);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_front_approval_id_for_test()),
+        Some(second_id)
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        mcp_injected_decision(&mut second_call).is_none(),
+        "the press meant for the first request does not reject the second"
+    );
+    assert_eq!(focused(cx), Some(McpStop::ApprovalDeny));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        mcp_injected_decision(&mut second_call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+}
+
+/// The advanced section held open by a token that could not be saved says why and
+/// is not drawn as a toggle; unfolded at 720×480, Chinese and 115%, its port, token,
+/// warning and rotation question stay inside the card and the window (R1, R4).
+#[gpui::test]
+fn the_held_open_advanced_section_says_why_and_fits_the_narrow_large_text_window(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp::McpStop;
+    let dir = TempDir::new("mcp-advanced-held");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::unavailable());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let workspace = view.workspace_mut_for_test();
+            workspace.set_locale(Locale::Chinese);
+            workspace.set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    click(cx, "settings.mcp.enabled");
+    assert!(cx.update(|_window, app| view.read(app).mcp_running()));
+
+    // Held open: the reason is on the page and a press on the heading folds nothing.
+    assert!(cx.debug_bounds("settings.mcp.token_warning").is_some());
+    assert!(cx.debug_bounds("settings.mcp.advanced.held").is_some());
+    click(cx, "settings.mcp.advanced");
+    assert!(cx.update(|_window, app| view.read(app).mcp_advanced_shown_for_test(app)));
+    // Nor is the heading a keyboard stop: Tab from the last client control goes on to
+    // the port field.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_focus_stop_for_test(McpStop::PreviewStdio, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        }),
+        Some(McpStop::Port)
+    );
+
+    // The rotation question opens inside the same unfolded section (the page is
+    // scrolled in the small window, so it is asked for the way the button asks).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.mcp_request_token_rotation(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.mcp.token.rotate.prompt")
+            .is_some()
+    );
+    cx.run_until_parked();
+
+    let viewport = cx.update(|window, _app| window.viewport_size());
+    let card = bounds_of(cx, "settings.card.mcp-server");
+    assert!(
+        card.right() <= viewport.width + px(0.5),
+        "the card stays inside the window: {card:?} in {viewport:?}"
+    );
+    let label = bounds_of(cx, "settings.mcp.status.label");
+    assert!(
+        label.size.width > label.size.height,
+        "the state is one line of text: {label:?}"
+    );
+    for selector in [
+        "settings.mcp.status.label",
+        "settings.mcp.advanced",
+        "settings.mcp.advanced.held",
+        "settings.mcp.port",
+        "settings.mcp.port.auto",
+        "settings.mcp.token",
+        "settings.mcp.token.reveal",
+        "settings.mcp.copy.token",
+        "settings.mcp.token.rotate",
+        "settings.mcp.token_warning",
+        "settings.mcp.token.rotate.prompt",
+        "settings.mcp.token.rotate.confirm",
+        "settings.mcp.token.rotate.cancel",
+    ] {
+        let bounds = bounds_of(cx, selector);
+        assert!(
+            bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+            "{selector} is drawn: {bounds:?}"
+        );
+        assert!(
+            bounds.origin.x >= card.origin.x - px(0.5) && bounds.right() <= card.right() + px(0.5),
+            "{selector} stays inside the card horizontally: {bounds:?} in {card:?}"
+        );
+    }
 }
 
 /// Seeds `ai_providers.json` and a Vault v4 file holding the given AI provider
@@ -67480,6 +67860,351 @@ fn closing_the_notes_side_panel_with_an_edited_draft_asks_first(cx: &mut TestApp
     );
 }
 
+/// In the session's side panel the session is the scope the list opens with, so a
+/// search that matches nothing there is a plain search: its words are said back and
+/// clearing it keeps the panel on the session (R6).
+#[gpui::test]
+fn a_search_in_the_notes_side_panel_is_told_apart_from_a_filter(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Nginx reload",
+                vec!["nginx".to_owned()],
+                shellune_core::NoteScope::Global,
+                "systemctl reload nginx",
+                cx,
+            )
+            .expect("note created");
+            view.toggle_notes_side_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    cx.update(|_window, app| view.update(app, |view, cx| view.notes_search_for_test("zzz", cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.empty.search").is_some(),
+        "a search in the session's panel is a plain search"
+    );
+    assert!(cx.debug_bounds("notes.empty.filter").is_none());
+    click(cx, "notes.empty.clear_search");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_search_text_for_test(app)),
+        Some(String::new())
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_scope_filter_for_test()),
+        crate::app::notes::NotesFilter::Session,
+        "clearing the search keeps the panel on the session"
+    );
+}
+
+/// The save shortcut saves while the pointer last pressed the dialog's footer,
+/// which is drawn outside the editor (R7).
+#[gpui::test]
+fn the_save_shortcut_saves_after_a_press_on_the_dialog_footer(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-footer-save");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Disk",
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "old",
+                    cx,
+                )
+                .expect("note created");
+            view.open_notes_tool(cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.detail.edit");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_body_for_test(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    type_here(cx, " new");
+    click(cx, "notes.editor.save_hint");
+    press_key(cx, "secondary-s");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .notes_book_for_test()
+                .get(id)
+                .is_some_and(|note| note.body().contains("new"))
+        }),
+        "the edit was saved"
+    );
+}
+
+/// Discarding a hidden draft that was brought into the notes dialog only to ask
+/// about a session switch, or before the side panel opens, closes the dialog: the
+/// session or the panel is where the person was going (R7).
+#[gpui::test]
+fn discarding_for_a_session_or_the_side_panel_closes_the_notes_dialog(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    show_remote_terminal(cx, &view, first);
+    let start_draft = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+        type_here(cx, "unsaved");
+    };
+
+    // A draft left out of sight behind another dialog.
+    start_draft(cx);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(false, cx)));
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+
+    // The session switch brings it back to ask; Discard shows the session alone.
+    cx.update(|window, app| view.update(app, |view, cx| view.activate_in(second, window, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+    click(cx, "notes.discard.confirm");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).active_session()),
+        Some(second)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None,
+        "the dialog does not stay over the session"
+    );
+
+    // The side panel asked for over an edited draft in the dialog.
+    start_draft(cx);
+    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test())
+            .is_some()
+    );
+    click(cx, "notes.discard.confirm");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None,
+        "the dialog does not stay over the side panel"
+    );
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+}
+
+/// A long Markdown reply with an unbroken code line, in Chinese at 115% text in the
+/// smallest window: the AI dialog and the session's AI side panel keep the transcript
+/// inside the window and the composer and Send on screen (R1, R2).
+#[gpui::test]
+fn the_ai_dialog_and_side_panel_fit_the_narrow_chinese_large_text_window(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-narrow-large-text");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let session = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(Locale::Chinese, cx);
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    let reply = format!(
+        "# 排查 502\n\n{}\n\n```sh\ncurl -sS https://status.example.invalid/health?probe={}\n```\n\n- 检查上游健康状态\n- 对比网关超时与上游响应时间\n",
+        "先确认上游服务是否健康，再比较网关日志中的超时设置与重试策略。".repeat(12),
+        "x".repeat(300),
+    );
+    let check = |cx: &mut VisualTestContext, surface: &'static str| {
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        assert_eq!(viewport, narrow_window());
+        for selector in [
+            surface,
+            "ai.transcript",
+            "ai.composer",
+            "ai.input",
+            "ai.send",
+        ] {
+            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+        }
+        let transcript = bounds_of(cx, "ai.transcript");
+        let lines = bounds_of(cx, "ai.transcript.lines");
+        assert!(
+            lines.right() <= transcript.right() + px(0.5),
+            "{surface}: the reply wraps or scrolls inside the transcript: {lines:?} in {transcript:?}"
+        );
+        assert!(
+            bounds_of(cx, "ai.transcript").bottom() <= bounds_of(cx, "ai.composer").top() + px(0.5),
+            "{surface}: the transcript ends above the composer"
+        );
+    };
+
+    // The dialog, opened away from the session, on the conversation it shows.
+    click(cx, "nav.hosts");
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::User,
+                "网关为什么返回 502？",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::Assistant,
+                &reply,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let (_, max, _, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(
+        max > 1.0,
+        "the long reply overflows the dialog's transcript: {max}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Ai)
+    );
+    check(cx, "tool.ai");
+
+    // The side panel beside the session.
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+    show_remote_terminal(cx, &view, session);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        conversation,
+        "the side panel shows the same session's conversation"
+    );
+    cx.run_until_parked();
+    check(cx, "ai.side_panel");
+}
+
+/// With motion reduced a streaming reply is marked with a still bar, a second Send
+/// while it streams starts nothing, and the way back down lands at the end at once
+/// (R2, R8).
+#[gpui::test]
+fn a_reduced_motion_stream_is_marked_still_answers_one_send_and_jumps_back_at_once(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-reduced-motion");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    motion_to(&view, cx, Motion::Reduced);
+    let earlier = "An earlier answer about the same outage. ".repeat(30);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for _ in 0..3 {
+                view.ai_push_history_for_test(
+                    "global",
+                    shellune_storage::AiMessageRole::Assistant,
+                    &earlier,
+                    cx,
+                );
+            }
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("what broke", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(
+        &server,
+        "The answer keeps going with more detail about the failing service. ",
+        4,
+    );
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+
+    // The stream is marked, still.
+    assert!(cx.debug_bounds("ai.streaming").is_some());
+    assert!(cx.debug_bounds("state.loading.still").is_some());
+    assert!(
+        cx.debug_bounds("state.loading.motion").is_none(),
+        "nothing moves while motion is reduced"
+    );
+
+    // The reader wheels up; a second Send while the reply streams starts nothing,
+    // sends nothing again and does not pull the reader down.
+    wheel_ai_transcript(cx, 1000.0);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_ai_prompt_for_test("again", cx));
+    });
+    click(cx, "ai.send");
+    press_key(cx, "enter");
+    cx.run_until_parked();
+    wait_for_ai_stream(cx, &view);
+    let messages = cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"));
+    assert_eq!(
+        messages.len(),
+        5,
+        "three earlier replies, one question and one reply: {messages:?}"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.role == shellune_storage::AiMessageRole::User)
+            .count(),
+        1,
+        "the press during the stream asked nothing"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("again"),
+        "the draft typed during the stream is kept"
+    );
+
+    // Back down at once: no animation is waited for.
+    let (_, _, follow, unread) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(!follow && unread);
+    click(cx, "ai.transcript.jump");
+    let (offset, max, follow, unread) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow && !unread);
+    assert!(
+        (offset + max).abs() < 1.0,
+        "the jump lands at the end in the same frame: {offset} of {max}"
+    );
+}
+
 #[cfg(feature = "ui-capture")]
 #[gpui::test]
 fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppContext) {
@@ -67495,6 +68220,20 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         "notes-edit",
         "notes-dirty",
         "notes-dangling",
+        "ai-long-reply",
+        "ai-scrolled-up",
+        "ai-failure",
+        "mcp-approval-long",
+        "notes-long-edit",
+        "ai-history-narrow",
+        "ai-long-reply-narrow",
+        "ai-side-narrow",
+        "mcp-configuration-narrow",
+        "mcp-approval-narrow",
+        "mcp-approval-long-narrow",
+        "notes-master-detail-narrow",
+        "notes-long-edit-narrow",
+        "notes-side-narrow",
     ];
     for id in ids {
         let scenario = crate::app::capture::scenarios::SCENARIOS
@@ -67506,22 +68245,39 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         let destination = (scenario.start)().destination();
         let secrets = Arc::new(shellune_storage::MemorySecrets::new());
         let (view, cx) = sync_window(cx, &dir, &secrets, destination);
+        let variant = scenario.variant(crate::app::capture::scenarios::Variant::dark());
+        cx.simulate_resize(size(px(variant.width), px(variant.height)));
+        cx.run_until_parked();
         cx.update(|window, app| {
             view.update(app, |view, cx| {
-                crate::app::capture::scenarios::install(
-                    scenario,
-                    crate::app::capture::scenarios::Variant::dark(),
-                    view,
-                    window,
-                    cx,
-                )
-                .unwrap_or_else(|error| panic!("{id}: {error}"));
+                crate::app::capture::scenarios::install(scenario, variant, view, window, cx)
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
             });
         });
-        cx.run_until_parked();
+        // A few frames, as the capture lets the shell draw before it reads the state.
+        for _ in 0..3 {
+            cx.update(|window, _app| window.refresh());
+            cx.run_until_parked();
+        }
         cx.update(|_window, app| {
             (scenario.ready)(view.read(app), app).unwrap_or_else(|error| panic!("{id}: {error}"));
         });
+        if id.ends_with("-narrow") {
+            let viewport = cx.update(|window, _app| window.viewport_size());
+            assert_eq!(viewport, narrow_window(), "{id}");
+            for selector in [
+                "mcp.approval.approve",
+                "mcp.approval.deny",
+                "notes.editor.save",
+                "notes.editor.cancel",
+                "ai.send",
+                "ai.composer",
+            ] {
+                if let Some(bounds) = cx.debug_bounds(selector) {
+                    assert_fits_inside(bounds, viewport, &format!("{id}: {selector}"));
+                }
+            }
+        }
         if matches!(id, "mcp-configuration" | "mcp-error") {
             let viewport = cx
                 .debug_bounds("settings.scroll")
