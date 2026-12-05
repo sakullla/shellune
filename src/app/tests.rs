@@ -65145,7 +65145,16 @@ fn the_keyboard_brings_the_transcript_back_and_clears_the_unread_mark(cx: &mut T
     let (view, cx, _dir, _server) = ai_transcript_left_unread(cx, "ai-scroll-keys");
 
     // The reply has ended, so no later chunk can tidy the marks: only the keys can.
-    click(cx, "ai.transcript.lines");
+    // Shift+Tab from the composer is the way the keyboard reaches the transcript.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        cx.update(|window, app| view.read(app).ai_focus_for_test(window, app)),
+        (false, true),
+        "Shift+Tab hands the keyboard to the transcript"
+    );
     cx.simulate_keystrokes("end");
     let (offset, max, follow, unread) =
         cx.update(|_window, app| view.read(app).ai_transcript_for_test());
@@ -65180,6 +65189,267 @@ fn the_keyboard_brings_the_transcript_back_and_clears_the_unread_mark(cx: &mut T
     let (offset, _, follow, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
     assert_eq!(offset, 0.0, "Home reaches the top");
     assert!(!follow);
+}
+
+#[gpui::test]
+fn a_click_in_the_transcript_leaves_the_keyboard_in_the_composer(cx: &mut TestAppContext) {
+    let (view, cx, _dir, _server) = ai_transcript_left_unread(cx, "ai-transcript-focus");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Reading a reply - or pressing one of its controls - does not take the keys.
+    click(cx, "ai.transcript.lines");
+    assert_eq!(
+        cx.update(|window, app| view.read(app).ai_focus_for_test(window, app)),
+        (true, false),
+        "a click in the transcript keeps the composer focused"
+    );
+    type_here(cx, "still typing");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("still typing".to_owned()),
+        "typing after the click still reaches the composer"
+    );
+
+    // Shift+Tab reaches the transcript, its keys scroll it, Tab goes back.
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        cx.update(|window, app| view.read(app).ai_focus_for_test(window, app)),
+        (false, true)
+    );
+    cx.simulate_keystrokes("end");
+    let (offset, max, follow, _) =
+        cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!((offset + max).abs() < 1.0, "End scrolls: {offset} of {max}");
+    assert!(follow);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        cx.update(|window, app| view.read(app).ai_focus_for_test(window, app)),
+        (true, false),
+        "Tab returns to the composer"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("still typing".to_owned()),
+        "leaving and coming back keeps the draft, with no tab typed into it"
+    );
+}
+
+/// Two live hosts, each with its own conversation, and a provider at `server`:
+/// returns the view, the asking host, the other host and their conversation ids.
+fn two_ai_conversations<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+    server: &shellune_ai::testing::MockAiServer,
+) -> (
+    Entity<ShelluneView>,
+    &'a mut VisualTestContext,
+    (SessionId, String),
+    (SessionId, String),
+) {
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web", "10.0.0.5", 22, "deploy", None),
+            stored_host("db", "10.0.0.6", 22, "deploy", None),
+        ],
+    );
+    seed_plain_ai_providers(dir, &["Local"], &server.base_url("/v1"));
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let first = live_remote(cx, &view);
+    let second = live_remote_other(cx, &view, first, "hosts.connect.1");
+    show_remote_terminal(cx, &view, second);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let other = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    show_remote_terminal(cx, &view, first);
+    let asking = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    assert_ne!(asking, other, "the two hosts hold two conversations");
+    (view, cx, (first, asking), (second, other))
+}
+
+#[gpui::test]
+fn a_failure_and_its_retry_stay_with_the_conversation_that_asked(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-failure-switch");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, asking), (second, other)) = two_ai_conversations(cx, &dir, &server);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                &other,
+                shellune_storage::AiMessageRole::Assistant,
+                "An earlier answer about the database.",
+                cx,
+            );
+            view.set_ai_prompt_for_test("why is web slow", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // The asking conversation's reply streams slowly, then breaks.
+    let mut frames: Vec<shellune_ai::testing::SseFrame> = (0..3)
+        .map(|_| openai_chunk_frame("The pool is full. "))
+        .collect();
+    frames.push(shellune_ai::testing::SseFrame::delayed(
+        std::time::Duration::from_millis(200),
+        "data: {broken\n\n",
+    ));
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::ZERO,
+        frames,
+        tail_delay: std::time::Duration::ZERO,
+    });
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, true),
+        "the asking conversation offers Stop"
+    );
+
+    // Elsewhere there is no Stop for it: Send waits and says why.
+    show_remote_terminal(cx, &view, second);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, false),
+        "another conversation offers neither Stop nor Retry for it"
+    );
+    assert!(
+        cx.debug_bounds("ai.streaming_elsewhere").is_some(),
+        "the other conversation says a reply is streaming elsewhere"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_ai_prompt_for_test("db draft", cx));
+    });
+    cx.run_until_parked();
+    click(cx, "ai.send");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("db draft".to_owned()),
+        "Send waits and the draft stays"
+    );
+
+    // It fails while the other conversation is on screen: nothing of it shows here.
+    wait_for_ai_stream(cx, &view);
+    let (error, retryable) = cx.update(|_window, app| view.read(app).ai_retry_state_for_test());
+    assert!(error.is_some() && retryable, "the failure is kept");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, false),
+        "the failure and its Retry are not shown in another conversation"
+    );
+    // Even a direct retry from here sends nothing and writes nothing here.
+    cx.update(|_window, app| view.update(app, |view, cx| view.ai_retry_last(cx)));
+    cx.run_until_parked();
+    assert_eq!(server.recorded_requests().len(), 1, "no second request");
+    let here = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other));
+    assert_eq!(here.len(), 1, "this conversation is unchanged");
+
+    // Back in the asking conversation: its failure, and its Retry.
+    show_remote_terminal(cx, &view, first);
+    let (shown, can_retry, stop) =
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test());
+    assert!(shown.is_some() && can_retry && !stop, "{shown:?}");
+    assert!(cx.debug_bounds("ai.retry").is_some());
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["Raise the pool size."],
+    ));
+    click(cx, "ai.retry");
+    wait_for_ai_stream(cx, &view);
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[1].body.contains("why is web slow"));
+    assert!(
+        !recorded[1]
+            .body
+            .contains("An earlier answer about the database"),
+        "Retry carries the asking conversation's history, not another's: {}",
+        recorded[1].body
+    );
+    let here = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other));
+    assert_eq!(
+        here.len(),
+        1,
+        "the other conversation still holds only its own"
+    );
+    assert!(
+        here.iter()
+            .all(|message| !message.content.contains("why is web slow"))
+    );
+    let there = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&asking));
+    assert_eq!(
+        there.last().map(|message| message.content.as_str()),
+        Some("Raise the pool size."),
+        "the retried reply lands where it was asked"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_retry_state_for_test()),
+        (None, false)
+    );
+}
+
+#[gpui::test]
+fn a_stopped_reply_offers_retry_only_where_it_was_asked(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-stop-switch");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, asking), (second, other)) = two_ai_conversations(cx, &dir, &server);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("tail the log", cx)
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::SseStream {
+        header_delay: std::time::Duration::from_secs(2),
+        frames: Vec::new(),
+        tail_delay: std::time::Duration::ZERO,
+    });
+    click(cx, "ai.send");
+    click(cx, "ai.cancel");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_last_request_conversation_for_test()),
+        Some(asking.clone())
+    );
+
+    show_remote_terminal(cx, &view, second);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (None, false, false),
+        "the stopped notice and its Retry stay with the asking conversation"
+    );
+    cx.update(|_window, app| view.update(app, |view, cx| view.ai_retry_last(cx)));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()),
+        "nothing was sent from here"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&other))
+            .is_empty()
+    );
+
+    show_remote_terminal(cx, &view, first);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_turn_shown_for_test()),
+        (
+            Some(
+                crate::app::copy::ai_for(crate::app::copy::Locale::English)
+                    .stopped_notice
+                    .to_owned()
+            ),
+            true,
+            false
+        )
+    );
 }
 
 #[gpui::test]

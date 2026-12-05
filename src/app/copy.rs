@@ -7713,6 +7713,9 @@ ai_strings! {
     send_needs_provider: "Configure an AI provider first", "请先配置 AI 模型提供商";
     /// Why Send is unavailable: nothing to send
     send_needs_text: "Type a question or attach context", "请输入问题或附加上下文";
+    /// Shown in another conversation while a reply streams, and why Send waits there
+    streaming_elsewhere: "A reply is streaming in another conversation. Send when it finishes, or go back there to stop it.",
+        "另一个会话正在生成回复。回复结束后即可发送，或回到该会话停止。";
     /// Shown after a reply was stopped
     stopped_notice: "The reply was stopped.", "已停止生成。";
     /// Retry the last turn

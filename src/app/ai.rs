@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui::{Entity, Pixels, ScrollHandle, px};
+use gpui::{Entity, FocusHandle, Pixels, ScrollHandle, px};
 
 use shellune_ai::{ContextChip, ExplicitContext};
 use shellune_core::{
@@ -372,13 +372,18 @@ impl AiStreamState {
 }
 
 /// The last turn sent from the panel, kept so a failed or stopped turn can be sent
-/// again as it was (ADR-4).
+/// again as it was, into the conversation that asked it (ADR-4, R2).
 #[derive(Clone, Debug, Default)]
 pub struct AiLastRequest {
+    /// The conversation the turn was asked in; only that conversation offers Retry.
+    pub conversation_id: String,
     /// The words of the prompt, trimmed.
     pub prompt: String,
     /// The context chips that went with it.
     pub chips: ExplicitContext,
+    /// Why the turn failed (secret-redacted); `None` while it is running, after it
+    /// went through, or when it was stopped.
+    pub failure: Option<String>,
 }
 
 /// The least change of the transcript offset that counts as the reader scrolling,
@@ -397,8 +402,12 @@ pub struct AiPanelState {
     pub stream: Option<AiStreamState>,
     /// Monotonic counter for stream request ids.
     pub next_request_id: u64,
-    /// Last structured error message (secret-redacted).
+    /// Why the last attempt to send could not start (no provider, a locked Vault);
+    /// shown only in `error_conversation`. A turn's own failure lives on
+    /// [`AiLastRequest::failure`].
     pub error: Option<String>,
+    /// The conversation `error` was raised in.
+    pub error_conversation: Option<String>,
     /// The last turn sent, for "Retry".
     pub last_request: Option<AiLastRequest>,
     /// Whether the last turn failed or was stopped, so it can be sent again.
@@ -416,6 +425,9 @@ pub struct AiPanelState {
     pub transcript_conversation: Option<String>,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
+    /// Keyboard focus of the transcript, reached from the composer by Shift+Tab so
+    /// Home/End/Page keys scroll it; a click does not take it (R1, R2).
+    pub transcript_focus: Option<FocusHandle>,
     /// Last offset observed while deciding whether the reader follows the end.
     /// A layout-only height change leaves this unchanged and must not look like a scroll.
     pub last_scroll_offset: Pixels,
@@ -438,6 +450,7 @@ impl AiPanelState {
             stream: None,
             next_request_id: 1,
             error: None,
+            error_conversation: None,
             last_request: None,
             retryable: false,
             pending_clear: false,
@@ -445,8 +458,65 @@ impl AiPanelState {
             unread_while_scrolled: false,
             transcript_conversation: None,
             scroll: ScrollHandle::new(),
+            transcript_focus: None,
             last_scroll_offset: px(0.0),
         }
+    }
+
+    /// Records why a turn in `conversation` could not start.
+    pub fn set_start_error(&mut self, conversation: impl Into<String>, error: impl Into<String>) {
+        self.error = Some(error.into());
+        self.error_conversation = Some(conversation.into());
+    }
+
+    /// Forgets why the last attempt could not start.
+    pub fn clear_start_error(&mut self) {
+        self.error = None;
+        self.error_conversation = None;
+    }
+
+    /// Why the last attempt in `conversation` could not start, if it is the one
+    /// that could not. Another conversation's reason is not shown here (R2).
+    #[must_use]
+    pub fn start_error_for(&self, conversation: &str) -> Option<&str> {
+        self.error
+            .as_deref()
+            .filter(|_| self.error_conversation.as_deref() == Some(conversation))
+    }
+
+    /// The failed or stopped turn `conversation` may send again. A turn asked in
+    /// another conversation is never offered here, so Retry cannot write one
+    /// conversation's question into another's history (R2).
+    #[must_use]
+    pub fn retry_for(&self, conversation: &str) -> Option<&AiLastRequest> {
+        if !self.retryable || self.is_streaming() {
+            return None;
+        }
+        self.last_request
+            .as_ref()
+            .filter(|last| last.conversation_id == conversation)
+    }
+
+    /// The turn of `conversation` ended without its reply: it failed for `failure`,
+    /// or was stopped when `failure` is `None`. It stays there for Retry.
+    pub fn mark_unfinished(&mut self, conversation: &str, failure: Option<String>) {
+        if let Some(last) = self
+            .last_request
+            .as_mut()
+            .filter(|last| last.conversation_id == conversation)
+        {
+            last.failure = failure;
+            self.retryable = true;
+        }
+    }
+
+    /// Whether a reply is streaming into a conversation other than `conversation`;
+    /// its Stop and its state belong there, and this one waits to send (R2).
+    #[must_use]
+    pub fn streaming_elsewhere(&self, conversation: &str) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|stream| stream.conversation_id != conversation)
     }
 
     /// Cancels any active streaming request immediately (R1, R5).

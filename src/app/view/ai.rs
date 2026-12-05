@@ -13,8 +13,8 @@ use gpui::prelude::*;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Div, FontWeight, KeyDownEvent, ScrollWheelEvent, SharedString, Window, div, px,
-    relative,
+    App, Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollWheelEvent, SharedString,
+    Window, div, px, relative,
 };
 
 use shellune_ai::{
@@ -331,10 +331,9 @@ impl ShelluneView {
         if self.ai_providers.get(provider_id).is_some() {
             self.ai_panel.selected_provider = Some(provider_id);
             // A failed turn keeps its reason and its Retry, which now goes to the
-            // provider just picked; any other error was about the provider before.
-            if !self.ai_panel.retryable {
-                self.ai_panel.error = None;
-            }
+            // provider just picked; a reason a turn could not start was about the
+            // provider before.
+            self.ai_panel.clear_start_error();
             cx.notify();
         }
     }
@@ -374,6 +373,21 @@ impl ShelluneView {
         });
         // Send is available only while there is something to send.
         cx.observe(&area, |_, _, cx| cx.notify()).detach();
+        // Shift+Tab leaves the composer for the transcript, whose keys scroll it;
+        // Tab there comes back (R1, R2).
+        let transcript = self
+            .ai_panel
+            .transcript_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        area.update(cx, |area, _cx| {
+            area.on_tab(move |back, window, _app| {
+                if back {
+                    window.focus(&transcript);
+                }
+                back
+            });
+        });
         self.ai_panel.prompt = Some(area);
     }
 
@@ -424,7 +438,7 @@ impl ShelluneView {
     /// text received so far in device-local history with `cancelled: true` (R1, R5).
     pub fn ai_cancel_stream(&mut self, cx: &mut Context<Self>) {
         if let Some(active) = self.ai_panel.cancel_active() {
-            self.ai_panel.retryable = true;
+            self.ai_panel.mark_unfinished(&active.conversation_id, None);
             let visible = active.conversation_id == self.ai_conversation_id();
             if !active.partial.trim().is_empty() {
                 self.ai_history.push_message(
@@ -454,9 +468,19 @@ impl ShelluneView {
         self.ai_history.clear_conversation(&conv_id);
         self.drop_ai_pickers();
         self.ai_panel.pending_clear = false;
-        self.ai_panel.error = None;
-        self.ai_panel.retryable = false;
-        self.ai_panel.last_request = None;
+        // Only this conversation's reasons and its kept turn go with it.
+        if self.ai_panel.error_conversation.as_deref() == Some(conv_id.as_str()) {
+            self.ai_panel.clear_start_error();
+        }
+        if self
+            .ai_panel
+            .last_request
+            .as_ref()
+            .is_some_and(|last| last.conversation_id == conv_id)
+        {
+            self.ai_panel.retryable = false;
+            self.ai_panel.last_request = None;
+        }
         self.ai_panel.transcript_conversation = Some(conv_id);
         self.ai_panel.jump_to_bottom();
         self.toast(
@@ -506,7 +530,8 @@ impl ShelluneView {
         }
         // Take only the explicitly attached context chips for this turn (R6).
         let context = std::mem::take(&mut self.ai_panel.context);
-        match self.ai_dispatch(prompt_text, context, cx) {
+        let conv_id = self.ai_conversation_id();
+        match self.ai_dispatch(conv_id, prompt_text, context, cx) {
             Ok(()) => {
                 if let Some(area) = self.ai_panel.prompt.as_ref() {
                     area.update(cx, |area, cx| area.replace_all("", cx));
@@ -519,7 +544,8 @@ impl ShelluneView {
     }
 
     /// Sends the last turn again - its prompt and its chips - after it failed or was
-    /// stopped. What is in the composer now is left alone (ADR-4).
+    /// stopped. What is in the composer now is left alone (ADR-4). Only the
+    /// conversation that asked it can send it again, and it goes back there (R2).
     pub fn ai_retry_last(&mut self, cx: &mut Context<Self>) {
         if !self.ai_enabled || self.ai_panel.is_streaming() {
             return;
@@ -527,27 +553,27 @@ impl ShelluneView {
         if !self.notes_enabled {
             self.ai_panel.strip_note_chips();
         }
-        let Some(last) = self.ai_panel.last_request.clone() else {
+        let conversation = self.ai_conversation_id();
+        let Some(last) = self.ai_panel.retry_for(&conversation).cloned() else {
             return;
         };
-        let _ = self.ai_dispatch(last.prompt, last.chips, cx);
+        let _ = self.ai_dispatch(last.conversation_id, last.prompt, last.chips, cx);
         cx.notify();
     }
 
-    /// Starts one turn with `prompt_text` and `context`. When the turn cannot start -
-    /// no provider, a locked Vault - the reason is shown and `context` is handed back.
+    /// Starts one turn of `conv_id` with `prompt_text` and `context`. When the turn
+    /// cannot start - no provider, a locked Vault - the reason is shown and `context`
+    /// is handed back.
     fn ai_dispatch(
         &mut self,
+        conv_id: String,
         prompt_text: String,
         context: ExplicitContext,
         cx: &mut Context<Self>,
     ) -> Result<(), ExplicitContext> {
         let Some(provider) = self.active_ai_provider().cloned() else {
-            self.ai_panel.error = Some(
-                copy::ai_for(self.workspace.locale())
-                    .no_providers
-                    .to_owned(),
-            );
+            let reason = copy::ai_for(self.workspace.locale()).no_providers;
+            self.ai_panel.set_start_error(conv_id, reason);
             cx.notify();
             return Err(context);
         };
@@ -558,23 +584,21 @@ impl ShelluneView {
                 Ok(key) => key,
                 Err(AiVaultKeyError::Locked) => {
                     let strings = copy::ai_for(self.workspace.locale());
-                    self.ai_panel.error = Some(strings.vault_locked_body.to_owned());
+                    self.ai_panel
+                        .set_start_error(conv_id, strings.vault_locked_body);
                     self.security_begin(Vec::new(), cx);
                     cx.notify();
                     return Err(context);
                 }
                 Err(AiVaultKeyError::Opening) => {
                     let _ = self.vault_open_for(super::security::SecurityPending::AiSecrets, cx);
-                    self.ai_panel.error = Some(
-                        copy::ai_for(self.workspace.locale())
-                            .vault_locked_body
-                            .to_owned(),
-                    );
+                    let reason = copy::ai_for(self.workspace.locale()).vault_locked_body;
+                    self.ai_panel.set_start_error(conv_id, reason);
                     cx.notify();
                     return Err(context);
                 }
                 Err(AiVaultKeyError::Problem(reason)) => {
-                    self.ai_panel.error = Some(reason);
+                    self.ai_panel.set_start_error(conv_id, reason);
                     cx.notify();
                     return Err(context);
                 }
@@ -583,7 +607,6 @@ impl ShelluneView {
             None
         };
 
-        let conv_id = self.ai_conversation_id();
         let history: Vec<ChatMessage> = self
             .ai_history
             .get(&conv_id)
@@ -623,8 +646,10 @@ impl ShelluneView {
         );
         // Kept so a failed or stopped turn can be sent again as it was.
         self.ai_panel.last_request = Some(AiLastRequest {
+            conversation_id: conv_id.clone(),
             prompt: prompt_text.clone(),
             chips: context.clone(),
+            failure: None,
         });
         self.ai_panel.retryable = false;
         self.ai_panel.pending_clear = false;
@@ -640,7 +665,7 @@ impl ShelluneView {
         let request_id = self.ai_panel.next_request_id;
         self.ai_panel.next_request_id = self.ai_panel.next_request_id.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.ai_panel.error = None;
+        self.ai_panel.clear_start_error();
         self.ai_panel.stream = Some(AiStreamState {
             request_id,
             cancel: Arc::clone(&cancel),
@@ -738,7 +763,8 @@ impl ShelluneView {
                         }
                     }
                     Err(AiError::Cancelled) => {
-                        self.ai_panel.retryable = true;
+                        self.ai_panel
+                            .mark_unfinished(&finished.conversation_id, None);
                         if !finished.partial.trim().is_empty() {
                             self.ai_history.push_message(
                                 finished.conversation_id,
@@ -754,6 +780,10 @@ impl ShelluneView {
                     }
                     Err(error) => {
                         // Never leaks raw API key: AiError redacts secrets internally.
+                        // The failure and its Retry stay with the conversation that
+                        // asked, whichever one is on screen now (R2).
+                        self.ai_panel
+                            .mark_unfinished(&finished.conversation_id, Some(error.to_string()));
                         if !finished.partial.trim().is_empty() {
                             self.ai_history.push_message(
                                 finished.conversation_id,
@@ -766,12 +796,10 @@ impl ShelluneView {
                                 },
                             );
                         }
-                        self.ai_panel.error = Some(error.to_string());
-                        self.ai_panel.retryable = true;
                     }
                 }
                 // The reply lands in its own conversation; another one on screen keeps
-                // its position and marks, but Send and Stop still change state.
+                // its position and marks, and only Send becomes available again.
                 if visible {
                     self.ai_panel.sync_transcript(&conversation, slack);
                     let _ = self.ai_panel.new_content();
@@ -1032,8 +1060,34 @@ impl ShelluneView {
                     .overflow_y_scroll()
             })
             .track_scroll(&self.ai_panel.scroll)
-            .focusable()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            // A transparent rule that the accent fills while the keys scroll the
+            // transcript, so where the keyboard is stays visible without moving text.
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .rounded(px(radius::SMALL))
+            .when_some(self.ai_panel.transcript_focus.as_ref(), |lines, focus| {
+                lines
+                    .track_focus(focus)
+                    .focus(|style| style.border_color(theme::swatch(palette::ACCENT)))
+            })
+            // Reading a reply or pressing its Copy/Insert/Run must not take the
+            // keyboard from the composer: the transcript is reached by Shift+Tab, not
+            // by a click (R1).
+            .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+                window.prevent_default();
+            })
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let modifiers = &event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && !modifiers.shift
+                    && modifiers.number_of_modifiers() == 0
+                {
+                    if let Some(area) = this.ai_panel.prompt.as_ref() {
+                        window.focus(area.read(cx).focus_handle());
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 let max = this.ai_panel.scroll.max_offset().height;
                 let page = this.ai_panel.scroll.bounds().size.height;
                 let offset = this.ai_panel.scroll.offset().y;
@@ -1090,7 +1144,7 @@ impl ShelluneView {
         );
 
         // The last turn failed or was stopped: say so, and offer to send it again.
-        if let Some(problem) = self.ai_retry_banner(cx) {
+        if let Some(problem) = self.ai_retry_banner(&conv_id, cx) {
             root = root.child(problem);
         }
 
@@ -1135,7 +1189,32 @@ impl ShelluneView {
             );
         }
 
-        root.child(input.child(self.ai_composer(active_provider.is_some(), cx)))
+        // A reply streaming into another conversation keeps its Stop and its outcome
+        // there; this one says why Send waits instead of silently doing nothing (R2).
+        if self.ai_panel.streaming_elsewhere(&conv_id) {
+            input = input.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .debug_selector(|| "ai.streaming_elsewhere".to_owned())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(components::loading_indicator(metrics))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(strings.streaming_elsewhere),
+                    ),
+            );
+        }
+
+        root.child(input.child(self.ai_composer(&conv_id, active_provider.is_some(), cx)))
     }
 
     /// The way back to the newest text, drawn over the bottom of the transcript: it
@@ -1451,23 +1530,26 @@ impl ShelluneView {
         ai_bubble_row(true).child(bubble)
     }
 
-    /// The banner under the transcript after a turn failed or was stopped, with
-    /// "Retry" while that turn is kept.
-    fn ai_retry_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// The banner under the transcript of `conversation` after a turn there failed,
+    /// was stopped or could not start, with "Retry" while that turn is kept. Another
+    /// conversation's failure is neither shown nor retried here (R2).
+    fn ai_retry_banner(&self, conversation: &str, cx: &mut Context<Self>) -> Option<Div> {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
-        let (tone, selector, text) = match self.ai_panel.error.as_ref() {
-            Some(error) => (Tone::Danger, "ai.error", error.clone()),
-            None if self.ai_panel.retryable && !self.ai_panel.is_streaming() => (
-                Tone::Warning,
-                "ai.stopped",
-                strings.stopped_notice.to_owned(),
-            ),
-            None => return None,
+        let retry = self.ai_panel.retry_for(conversation);
+        let (tone, selector, text) = match (self.ai_panel.start_error_for(conversation), retry) {
+            (Some(error), _) => (Tone::Danger, "ai.error", error.to_owned()),
+            (None, Some(last)) => match last.failure.as_ref() {
+                Some(failure) => (Tone::Danger, "ai.error", failure.clone()),
+                None => (
+                    Tone::Warning,
+                    "ai.stopped",
+                    strings.stopped_notice.to_owned(),
+                ),
+            },
+            (None, None) => return None,
         };
-        let can_retry = self.ai_panel.retryable
-            && self.ai_panel.last_request.is_some()
-            && !self.ai_panel.is_streaming();
+        let can_retry = retry.is_some();
         Some(
             components::banner(tone, metrics)
                 .debug_selector(move || selector.to_owned())
@@ -1655,8 +1737,9 @@ impl ShelluneView {
         }
     }
 
-    /// The prompt, Send or Stop, and the keys that send.
-    fn ai_composer(&self, has_provider: bool, cx: &mut Context<Self>) -> Div {
+    /// The prompt, Send or Stop, and the keys that send. Stop belongs to the
+    /// conversation the reply streams into; elsewhere Send says it waits (R2).
+    fn ai_composer(&self, conversation: &str, has_provider: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let has_text = self
@@ -1674,7 +1757,8 @@ impl ShelluneView {
         if let Some(area) = self.ai_panel.prompt.as_ref() {
             row = row.child(div().flex_1().min_w_0().child(area.clone()));
         }
-        if self.ai_panel.is_streaming() {
+        let elsewhere = self.ai_panel.streaming_elsewhere(conversation);
+        if self.ai_panel.is_streaming() && !elsewhere {
             row = row.child(
                 components::button(strings.stop, Variant::Danger, metrics)
                     .flex_none()
@@ -1685,7 +1769,9 @@ impl ShelluneView {
                     })),
             );
         } else {
-            let blocked = if !has_provider {
+            let blocked = if elsewhere {
+                Some(strings.streaming_elsewhere)
+            } else if !has_provider {
                 Some(strings.send_needs_provider)
             } else if !has_text && self.ai_panel.context.is_empty() {
                 Some(strings.send_needs_text)
@@ -3336,7 +3422,65 @@ impl ShelluneView {
     /// The panel's error and whether the last turn can be retried, for a test.
     #[cfg(test)]
     pub(crate) fn ai_retry_state_for_test(&self) -> (Option<String>, bool) {
-        (self.ai_panel.error.clone(), self.ai_panel.retryable)
+        let failure = self
+            .ai_panel
+            .last_request
+            .as_ref()
+            .filter(|_| self.ai_panel.retryable)
+            .and_then(|last| last.failure.clone());
+        (
+            self.ai_panel.error.clone().or(failure),
+            self.ai_panel.retryable,
+        )
+    }
+
+    /// The conversation the kept turn was asked in, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_last_request_conversation_for_test(&self) -> Option<String> {
+        self.ai_panel
+            .last_request
+            .as_ref()
+            .map(|last| last.conversation_id.clone())
+    }
+
+    /// What the panel on screen offers about the last turn: its banner text, whether
+    /// it offers Retry and whether its composer offers Stop, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_turn_shown_for_test(&self) -> (Option<String>, bool, bool) {
+        let conversation = self.ai_conversation_id();
+        let retry = self.ai_panel.retry_for(&conversation);
+        let text = self
+            .ai_panel
+            .start_error_for(&conversation)
+            .map(str::to_owned)
+            .or_else(|| {
+                retry.map(|last| {
+                    last.failure.clone().unwrap_or_else(|| {
+                        copy::ai_for(self.workspace.locale())
+                            .stopped_notice
+                            .to_owned()
+                    })
+                })
+            });
+        let stop =
+            self.ai_panel.is_streaming() && !self.ai_panel.streaming_elsewhere(&conversation);
+        (text, retry.is_some(), stop)
+    }
+
+    /// Whether the composer, and whether the transcript, holds the keyboard, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_focus_for_test(&self, window: &Window, cx: &App) -> (bool, bool) {
+        let composer = self
+            .ai_panel
+            .prompt
+            .as_ref()
+            .is_some_and(|area| area.read(cx).focus_handle().is_focused(window));
+        let transcript = self
+            .ai_panel
+            .transcript_focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window));
+        (composer, transcript)
     }
 
     /// The transcript's offset, its furthest offset, whether it follows new text and
