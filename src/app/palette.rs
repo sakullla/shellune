@@ -9,7 +9,7 @@
 //! This module is render-independent: it holds the entries and the ranking, so the
 //! matching rules can be tested without a window.
 
-use shellune_core::{HostId, SessionId, SnippetId};
+use shellune_core::{HostId, NoteId, SessionId, SnippetId};
 
 use crate::app::icons::Icon;
 use crate::app::nav::Destination;
@@ -59,6 +59,8 @@ pub enum Command {
     NewSnippet,
     /// Opens the standalone Runbook notes manager (R1, R2).
     OpenNotes,
+    /// Opens one specific Runbook note directly (R2).
+    OpenNote(NoteId),
     /// Opens the Runbook notes manager directly on a new note draft (R1, R2).
     NewNote,
     /// Toggles the Runbook notes session side panel (R1, R2).
@@ -67,6 +69,12 @@ pub enum Command {
     OpenAiAssistant,
     /// Attaches the active terminal's selected text to the AI assistant (R1, R6).
     AskAiWithSelection,
+    /// Opens Local MCP Server settings (R2, R7).
+    OpenMcpSettings,
+    /// Starts or stops the Local MCP Server (R2, R7).
+    ToggleMcpServer,
+    /// Copies the Local MCP Server client configuration snippet (R2, R7).
+    CopyMcpConfig,
     /// Opens the global file transfers dialog.
     OpenTransfers,
     /// Opens the batch tasks centre.
@@ -126,6 +134,8 @@ pub enum Group {
     Hosts,
     /// Saved shortcut commands (R6).
     Snippets,
+    /// Saved Runbook notes (R2).
+    Notes,
     /// The pages of the window.
     Navigate,
     /// Window actions and settings.
@@ -189,6 +199,7 @@ pub fn rank(entries: &[Entry], query: &str) -> Vec<Entry> {
 fn balanced_unfiltered(sorted: &[Entry]) -> Vec<Entry> {
     const RECENT_CAP: usize = 8;
     const SNIPPETS_CAP: usize = 10;
+    const NOTES_CAP: usize = 10;
     let fixed_count = sorted
         .iter()
         .filter(|entry| {
@@ -206,16 +217,22 @@ fn balanced_unfiltered(sorted: &[Entry]) -> Vec<Entry> {
         .iter()
         .filter(|entry| entry.group == Group::Snippets)
         .count();
+    let notes_total = sorted
+        .iter()
+        .filter(|entry| entry.group == Group::Notes)
+        .count();
     let recent_cap = recent_total.min(RECENT_CAP);
     let snippets_cap = snippets_total.min(SNIPPETS_CAP);
+    let notes_cap = notes_total.min(NOTES_CAP);
     let hosts_cap = MAX_RESULTS
-        .saturating_sub(fixed_count + recent_cap + snippets_cap)
+        .saturating_sub(fixed_count + recent_cap + snippets_cap + notes_cap)
         .max(4);
 
     let mut out = Vec::with_capacity(MAX_RESULTS);
     let mut recent_kept = 0;
     let mut hosts_kept = 0;
     let mut snippets_kept = 0;
+    let mut notes_kept = 0;
     for entry in sorted {
         let keep = match entry.group {
             Group::Recent => {
@@ -231,6 +248,11 @@ fn balanced_unfiltered(sorted: &[Entry]) -> Vec<Entry> {
             Group::Snippets => {
                 let ok = snippets_kept < snippets_cap;
                 snippets_kept += usize::from(ok);
+                ok
+            }
+            Group::Notes => {
+                let ok = notes_kept < notes_cap;
+                notes_kept += usize::from(ok);
                 ok
             }
             Group::Sessions | Group::Shells | Group::Navigate | Group::Actions => true,

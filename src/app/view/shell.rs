@@ -739,7 +739,7 @@ impl ShelluneView {
             let ai_active = self.session_side_panel == Some(super::SessionSidePanel::Ai);
             let tooltip = copy::ai_for(self.workspace.locale()).panel_title.to_owned();
             right.push(
-                self.bar_icon("session.ai", Icon::Layers, tooltip, ai_active)
+                self.bar_icon("session.ai", Icon::Sparkle, tooltip, ai_active)
                     .size(metrics.hit_target())
                     .flex_none()
                     .on_click(cx.listener(|view, _event, _window, cx| {
@@ -1546,6 +1546,23 @@ impl ShelluneView {
         self.modal_header_with(icon, title, subtitle, None, close_id, cx, close)
     }
 
+    /// [`Self::modal_header`] with an optional trailing action placed before Close.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn modal_header_with_trailing(
+        &self,
+        icon: Option<Icon>,
+        title: String,
+        subtitle: Option<String>,
+        trailing: Option<AnyElement>,
+        close_id: &'static str,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> (Div, Option<Div>) {
+        let metrics = self.metrics();
+        let lead = icon.map(|icon| components::modal_icon(icon, None, metrics));
+        self.modal_header_lead_with_trailing(lead, title, subtitle, None, trailing, close_id, cx, close)
+    }
+
     /// [`Self::modal_header`] with a badge under the title.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn modal_header_with(
@@ -1579,6 +1596,21 @@ impl ShelluneView {
         title: String,
         subtitle: Option<String>,
         badge: Option<Div>,
+        close_id: &'static str,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> (Div, Option<Div>) {
+        self.modal_header_lead_with_trailing(lead, title, subtitle, badge, None, close_id, cx, close)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn modal_header_lead_with_trailing(
+        &self,
+        lead: Option<Div>,
+        title: String,
+        subtitle: Option<String>,
+        badge: Option<Div>,
+        trailing: Option<AnyElement>,
         close_id: &'static str,
         cx: &mut Context<Self>,
         close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
@@ -1624,6 +1656,7 @@ impl ShelluneView {
             }))
             .children(lead)
             .child(column)
+            .children(trailing)
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .id(close_id)
@@ -3992,10 +4025,37 @@ impl ShelluneView {
     }
 
     /// The buttons of the code blocks a rendered reply or note shows: Copy puts the
-    /// code on the clipboard; Insert types it into the active terminal; Run runs it
-    /// there behind the terminal's own confirmation, always (ADR-1).
-    pub(crate) fn markdown_code_actions(
+    /// Builds shared Markdown options with code actions, partial text selection,
+    /// transient copy feedback, and right-click safe link copying (ADR-2).
+    pub(crate) fn markdown_options(
         &self,
+        prefix: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> crate::app::markdown::MarkdownOptions {
+        let prefix: SharedString = prefix.into();
+        let view = cx.entity().downgrade();
+        crate::app::markdown::MarkdownOptions::new(prefix.clone(), self.workspace.locale())
+            .with_actions(self.markdown_code_actions_for(prefix, cx))
+            .with_selection(self.markdown_selection.clone())
+            .with_copied_key(self.active_copied_feedback())
+            .with_on_copy_link(Rc::new(move |url, _window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                    view.toast(
+                        Tone::Positive,
+                        copy::shared_for(view.workspace.locale()).md_link_copied,
+                        Some(url),
+                        cx,
+                    );
+                });
+            }))
+    }
+
+    /// Code block buttons for a document prefixed with `prefix`, wiring transient copy
+    /// feedback directly onto `{prefix}.code.copy.{index}`.
+    pub(crate) fn markdown_code_actions_for(
+        &self,
+        prefix: SharedString,
         cx: &mut Context<Self>,
     ) -> crate::app::markdown::CodeActions {
         use crate::app::markdown::{CodeAction, CodeActions};
@@ -4009,13 +4069,24 @@ impl ShelluneView {
             live_terminal,
             on_action: Rc::new(move |action, block, _window, cx| {
                 let code = block.code.clone();
+                let copy_key = SharedString::from(format!("{prefix}.code.copy.{}", block.index));
                 let _ = view.update(cx, |view, cx| match action {
-                    CodeAction::Copy => view.copy_text(code, cx),
+                    CodeAction::Copy => view.copy_text_with_feedback(code, copy_key, cx),
                     CodeAction::Insert => view.stage_terminal_command(&code, false, false, cx),
                     CodeAction::Run => view.stage_terminal_command(&code, true, true, cx),
                 });
             }),
         }
+    }
+
+    /// code on the clipboard; Insert types it into the active terminal; Run runs it
+    /// there behind the terminal's own confirmation, always (ADR-1).
+    #[allow(dead_code)]
+    pub(crate) fn markdown_code_actions(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> crate::app::markdown::CodeActions {
+        self.markdown_code_actions_for(SharedString::from("md"), cx)
     }
 
     /// The picker the tests drive: a drop-down over `count` choices drawn above the
@@ -4063,8 +4134,7 @@ impl ShelluneView {
     pub(super) fn markdown_probe(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let source = self.markdown_probe.as_ref()?;
         let blocks = shellune_core::parse_markdown(source);
-        let options = crate::app::markdown::MarkdownOptions::new("probe", self.workspace.locale())
-            .with_actions(self.markdown_code_actions(cx));
+        let options = self.markdown_options("probe", cx);
         Some(
             div()
                 .absolute()

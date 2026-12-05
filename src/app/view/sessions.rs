@@ -711,7 +711,7 @@ impl ShelluneView {
             BarControl::Ai => (
                 crate::app::copy::ai_for(self.workspace.locale()).panel_title,
                 "session.more.ai",
-                Icon::Layers,
+                Icon::Sparkle,
             ),
         };
         menu_entry(label, selector, Some(icon), true, false, metrics).on_click(cx.listener(

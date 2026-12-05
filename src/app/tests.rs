@@ -2711,11 +2711,14 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 4
             + 2
             + 2
+            + 6
             + 10,
         "three pages and the settings comma, next and previous, zoom, new shell, language \
          and dismiss; the palette, close tab, reconnect, next and previous tab; one jump per \
          tab digit; split right and split down, zoom pane, focus mode, focus, resize and move in \
          four directions, move tab left and right; the keyboard's upload and download; \
+         the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, new note, \
+         focus MCP approval, return from MCP approval); \
          and the ten terminal actions (search, copy, paste, jump to bottom, context menu, \
          tools menu, focus blocks, and the font's larger, smaller and reset)"
     );
@@ -62404,6 +62407,7 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
 
     // Feed multi-line scrollback + one OSC 133 command block into the live terminal pane.
@@ -62720,6 +62724,7 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
 #[gpui::test]
 fn mcp_notes_approval_notes_disabled_session_closed_and_stdio_bridge(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
 
     cx.update(|_window, app| {
@@ -62984,6 +62989,7 @@ fn mcp_notes_approval_notes_disabled_session_closed_and_stdio_bridge(cx: &mut Te
 #[gpui::test]
 fn mcp_approval_toctou_expired_front_never_approves_unseen_queued_command(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
 
     cx.update(|_window, app| {
@@ -63516,6 +63522,7 @@ fn mcp_approval_banner_counts_down_folds_long_content_and_confirms_with_a_toast(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
     let pane = cx.update(|_window, app| {
         view.read(app)
@@ -63974,6 +63981,7 @@ fn mcp_settings_controls_walk_with_tab_and_press_with_enter_and_space(cx: &mut T
 fn mcp_approval_banner_answers_from_the_keyboard_once_per_request(cx: &mut TestAppContext) {
     use crate::app::mcp::McpStop;
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
     let pane = cx.update(|_window, app| {
         view.read(app)
@@ -64193,6 +64201,7 @@ fn f6_steps_from_the_terminal_to_a_waiting_approval_and_back_without_answering(
 ) {
     use crate::app::mcp::McpStop;
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
     let pane = cx.update(|_window, app| {
         view.read(app)
@@ -64308,6 +64317,7 @@ fn the_keyboard_goes_back_to_the_terminal_when_the_banner_goes_away_under_it(
 ) {
     use crate::app::mcp::McpStop;
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
     let pane = cx.update(|_window, app| {
         view.read(app)
@@ -64406,6 +64416,7 @@ fn the_keyboard_goes_back_to_the_terminal_when_the_banner_goes_away_under_it(
 fn a_keyboard_reject_never_answers_a_request_that_took_the_front_under_it(cx: &mut TestAppContext) {
     use crate::app::mcp::McpStop;
     let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
     let focused = |cx: &mut VisualTestContext| {
         cx.update(|window, app| {
@@ -65448,7 +65459,7 @@ fn an_ai_reply_draws_markdown_with_each_code_block_once_and_copies_whole(cx: &mu
             | shellune_core::MdBlock::Paragraph(inlines)
             | shellune_core::MdBlock::Quote(inlines)
             | shellune_core::MdBlock::ListItem { inlines, .. } => {
-                inlines.iter().map(shellune_core::MdInline::text).collect()
+                inlines.iter().map(shellune_core::MdInline::plain_text).collect()
             }
             _ => String::new(),
         };
@@ -68839,5 +68850,323 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
             "notes.editor.cancel",
         ],
         &[],
+    );
+}
+
+#[gpui::test]
+fn t4_ai_notes_side_panel_docks_at_760_resizes_resets_and_persists_width(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-side-panel-dock");
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let _session = live_remote(cx, &view);
+
+    // At 1280px (normal desktop/laptop), AI side panel docks side-by-side even though
+    // SFTP's DOCK_MIN_WIDTH is 1640px.
+    cx.update(|window, app| {
+        window.resize(size(px(1280.0), px(800.0)));
+        view.update(app, |view, cx| view.open_ai_panel(cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).side_panel_dock_capable_for_test()));
+    assert!(cx.debug_bounds("side_panel.split").is_some());
+    assert!(cx.debug_bounds("side_panel.divider").is_some());
+    assert!(cx.debug_bounds("ai.side_panel").is_some());
+    let initial_width = cx.update(|_window, app| view.read(app).side_panel_width_for_test());
+    assert!((f32::from(initial_width) - 360.0).abs() < 1.5);
+
+    // Dragging the divider left widens the side panel and persists to Preferences::side_panel_width.
+    let divider = bounds_of(cx, "side_panel.divider");
+    let start = divider.center();
+    let end = gpui::point(start.x - px(80.0), start.y);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::default());
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let widened = cx.update(|_window, app| view.read(app).side_panel_width_for_test());
+    assert!(widened > initial_width + px(50.0), "widened: {widened:?}");
+    let saved_width = cx.update(|_window, app| view.read(app).side_panel_saved_width_for_test());
+    assert!(saved_width.is_some());
+    let written = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    assert_eq!(written.side_panel_width, saved_width);
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&written).expect("save preferences");
+    let persisted = pref_store.load();
+    assert_eq!(persisted.side_panel_width, saved_width);
+
+    // Double-clicking the divider resets back to default width and clears saved override.
+    let divider = bounds_of(cx, "side_panel.divider");
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: divider.center(),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(
+        divider.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).side_panel_saved_width_for_test()),
+        None
+    );
+
+    // Narrow below SIDE_PANEL_DOCK_MIN_WIDTH (760px): falls back to full-width non-docked view.
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).side_panel_dock_capable_for_test()));
+    assert!(cx.debug_bounds("ai.side_panel").is_some());
+}
+
+#[gpui::test]
+fn t4_ai_notes_side_panel_segmented_header_and_pop_out_dock_preserve_state(
+    app_cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(app_cx);
+    let _session = live_remote(cx, &view);
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("side_panel.segmented").is_some());
+    assert!(cx.debug_bounds("ai.side.switch_notes").is_some());
+    assert!(cx.debug_bounds("ai.side.pop_out").is_some());
+    assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
+
+    type_here(cx, "check nginx 502");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("check nginx 502")
+    );
+
+    // Pop out AI side panel -> Tool::Ai modal preserving prompt text and offering Dock.
+    click(cx, "ai.side.pop_out");
+    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert!(cx.debug_bounds("ai.modal.dock").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("check nginx 502")
+    );
+
+    // Dock back to side panel preserving prompt text.
+    click(cx, "ai.modal.dock");
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("check nginx 502")
+    );
+
+    // Switch to Notes, start a draft, pop out and dock back without losing the draft.
+    click(cx, "ai.side.switch_notes");
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    click(cx, "notes.new");
+    assert!(cx.update(|window, app| view.read(app).notes_title_focused_for_test(window, app)));
+    type_here(cx, "Nginx triage");
+    click(cx, "notes.side.pop_out");
+    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert!(cx.debug_bounds("notes.modal.dock").is_some());
+    click(cx, "notes.modal.dock");
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+
+    // Disabling Notes in a fresh window omits the segmented header completely.
+    drop(view);
+    let (view2, cx2) = remote_view(app_cx);
+    let _session2 = live_remote(cx2, &view2);
+    cx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.set_notes_enabled(false, cx);
+            view.open_ai_panel(cx);
+        });
+    });
+    cx2.run_until_parked();
+    assert!(cx2.debug_bounds("ai.side_panel").is_some());
+    assert!(cx2.debug_bounds("side_panel.segmented").is_none());
+    assert!(cx2.debug_bounds("ai.side.switch_notes").is_none());
+}
+
+#[gpui::test]
+fn t4_keymap_function_keys_and_command_palette_notes_and_mcp(cx: &mut TestAppContext) {
+    // Function keys f1..f12 and shift-f6 are bindable; all 6 new actions exist without conflicts.
+    for key in ["f1", "f6", "f12", "shift-f6"] {
+        assert!(crate::app::keymap::is_bindable(key), "{key} is bindable");
+    }
+    for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
+        let km = crate::app::keymap::Keymap::defaults(platform);
+        assert_eq!(km.first_conflict(), None);
+        for id in [
+            "ai.toggle_panel",
+            "ai.ask_selection",
+            "notes.toggle_panel",
+            "notes.new",
+            "mcp.approval_focus",
+            "mcp.approval_focus_prev",
+        ] {
+            assert!(km.keystroke(id).is_some(), "{id} has default on {platform:?}");
+        }
+    }
+
+    let dir = TempDir::new("t4-palette-notes-mcp");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Redis Failover SOP",
+                vec!["redis".to_owned(), "cache".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check sentinel quorum",
+                cx,
+            )
+            .expect("note created")
+        })
+    });
+    cx.run_until_parked();
+
+    // Command Palette searches Notes by title/tag/scope and exposes MCP commands.
+    let commands = cx.update(|_window, app| view.read(app).palette_commands());
+    assert!(commands.contains(&crate::app::palette::Command::OpenNote(note_id)));
+    assert!(commands.contains(&crate::app::palette::Command::OpenMcpSettings));
+    assert!(commands.contains(&crate::app::palette::Command::ToggleMcpServer));
+    assert!(commands.contains(&crate::app::palette::Command::CopyMcpConfig));
+
+    // Searching by tag finds the note entry.
+    let entries = cx.update(|_window, app| view.read(app).palette_entries_for_test());
+    let by_tag = crate::app::palette::rank(&entries, "sentinel-nope");
+    assert!(by_tag.is_empty());
+    let by_tag = crate::app::palette::rank(&entries, "redis");
+    assert!(
+        by_tag
+            .iter()
+            .any(|e| e.command == crate::app::palette::Command::OpenNote(note_id))
+    );
+
+    // Disabling Notes removes OpenNote from the palette.
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_notes_enabled(false, cx)));
+    cx.run_until_parked();
+    let commands_no_notes = cx.update(|_window, app| view.read(app).palette_commands());
+    assert!(!commands_no_notes.contains(&crate::app::palette::Command::OpenNote(note_id)));
+    assert!(!commands_no_notes.contains(&crate::app::palette::Command::OpenNotes));
+}
+
+#[gpui::test]
+fn t4_escape_closures_and_terminal_block_ask_ai(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let session_id = live_remote(cx, &view);
+
+    // Feed a finished OSC 133 command block into the terminal pane and open its details.
+    let pane = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_id)
+            .expect("pane")
+            .clone()
+    });
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_presentation(TerminalMode::Integrated, cx);
+            pane.feed_for_test(&block_bytes("nginx -t", "syntax ok", "133;D;0"), cx);
+        });
+    });
+    cx.run_until_parked();
+    let block_id = cx.update(|_window, app| pane.read(app).command_blocks()[0].id);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.open_block_details_for_test(block_id, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal.block.detail.ask_ai").is_some());
+
+    // Clicking Ask AI opens the AI side panel with that command block attached.
+    click(cx, "terminal.block.detail.ask_ai");
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+
+    // Escape in AI side panel cancels pending_clear before closing the side panel.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let conv = view.ai_conversation_id_for_test();
+            view.ai_push_history_for_test(
+                &conv,
+                shellune_storage::AiMessageRole::User,
+                "hello",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    assert!(cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()));
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    // A second Escape closes the AI side panel (focus is not in the terminal).
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+}
+
+#[gpui::test]
+fn t4_markdown_tables_tasks_copy_feedback_and_partial_selection(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-markdown-upgrade");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let md = "\
+# Runbook\n\n\
+Check ~~deprecated~~ **`nginx -t`** and see [docs](https://example.com/nginx) or [bad](javascript:alert(1)).\n\n\
+- [ ] Verify upstream\n\
+- [x] Reload worker\n\n\
+| Service | Status |\n\
+| --- | ---: |\n\
+| nginx | ok |\n\n\
+```sh\n\
+systemctl reload nginx --no-pager && echo very-long-unbroken-line-for-horizontal-scroll-check-0123456789\n\
+```\n";
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.show_markdown_probe_for_test(md, cx));
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("probe.md.0").is_some());
+    assert!(cx.debug_bounds("probe.md.1").is_some());
+    assert!(cx.debug_bounds("probe.code_block.0").is_some());
+
+    // Clicking code Copy triggers transient checkmark feedback on probe.code.copy.0.
+    click(cx, "probe.code.copy.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).copied_feedback_for_test())
+            .as_deref(),
+        Some("probe.code.copy.0")
+    );
+
+    // Partial Markdown text selection copies ONLY the selected substring on Cmd/Ctrl+C.
+    cx.update(|_window, app| {
+        let sel = view.read(app).markdown_selection_for_test();
+        sel.set_for_test("probe.md.1", "Check deprecated nginx -t", 6..16);
+    });
+    cx.run_until_parked();
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    cx.simulate_keystrokes(copy_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("deprecated".to_owned())
     );
 }

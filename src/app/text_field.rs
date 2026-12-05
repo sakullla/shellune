@@ -739,6 +739,12 @@ impl TextField {
         &self.focus
     }
 
+    /// Whether the field currently holds a non-empty text selection.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.model.selection().is_empty()
+    }
+
     /// Called with the text when the user presses Enter.
     pub fn on_submit(&mut self, submit: impl Fn(String, &mut Window, &mut App) -> bool + 'static) {
         self.submit = Some(Box::new(submit));

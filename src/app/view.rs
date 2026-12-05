@@ -64,8 +64,10 @@ use crate::app::hosts::{
     ProtocolDraft, group_path_from_text, import_message, unimported_hosts,
 };
 use crate::app::icons::{self, Icon};
-use crate::app::keymap::ToggleFocusMode;
-use crate::app::keymap::{self, Keymap, Problem};
+use crate::app::keymap::{
+    self, AiAskSelection, AiTogglePanel, Keymap, McpApprovalFocus, McpApprovalFocusPrev, NotesNew,
+    NotesTogglePanel, Problem, ToggleFocusMode,
+};
 use crate::app::mcp::McpController;
 use crate::app::nav::{Destination, Platform};
 use crate::app::notes::{NoteLibrary, NotesPanelState};
@@ -307,6 +309,13 @@ struct FilesDockDrag {
     origin_width: f32,
 }
 
+/// Active drag of the divider between the terminal and the docked AI/Notes side panel.
+#[derive(Clone, Copy)]
+struct SidePanelDrag {
+    origin_x: f32,
+    origin_width: f32,
+}
+
 /// The small label GPUI shows while a file is dragged.
 struct FileDragLabel {
     name: SharedString,
@@ -457,6 +466,20 @@ pub const FILES_PANEL_WIDTH: f32 = 340.0;
 pub const DOCK_MIN_WIDTH: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
 /// Minimum terminal width kept beside a docked file rail, before text scale.
 const FILES_MIN_TERMINAL_WIDTH: f32 = 360.0;
+/// Narrowest logical width of the docked AI/Notes side panel, before text scale (R1).
+pub const SIDE_PANEL_MIN_WIDTH: f32 = 300.0;
+/// Default logical width of the docked AI/Notes side panel, before text scale (R1).
+pub const SIDE_PANEL_DEFAULT_WIDTH: f32 = 360.0;
+/// Minimum terminal width kept beside the docked AI/Notes side panel, before text scale (R1).
+pub const SIDE_PANEL_MIN_TERMINAL_WIDTH: f32 = 420.0;
+/// Narrowest window that docks the AI/Notes side panel beside the terminal (R1).
+pub const SIDE_PANEL_DOCK_MIN_WIDTH: f32 = 760.0;
+/// Hit target width of the draggable side-panel splitter in logical pixels.
+const SIDE_PANEL_DIVIDER_HIT_WIDTH: f32 = 6.0;
+/// Active line thickness of the draggable side-panel splitter when hovered or dragged.
+const SIDE_PANEL_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
+/// Duration transient "Copied" micro-feedback stays visible on copy controls (R1).
+const COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Vertical offset below the header when opening a row's context menu via keyboard.
 const KEYBOARD_HOST_MENU_TOP: f32 = 140.0;
@@ -629,6 +652,23 @@ pub struct ShelluneView {
     files_dock_drag: Option<FilesDockDrag>,
     /// Whether the pointer is hovering the docked file rail divider.
     files_dock_divider_hovered: bool,
+    /// User-dragged width of the docked AI/Notes side panel (logical pixels), persisted
+    /// to device-local `Preferences::side_panel_width` (R1).
+    side_panel_width: Option<f32>,
+    /// Active drag state for the divider between terminal and docked AI/Notes side panel.
+    side_panel_drag: Option<SidePanelDrag>,
+    /// Whether the pointer is hovering the docked AI/Notes side panel divider.
+    side_panel_divider_hovered: bool,
+    /// Transient copy micro-feedback `(control_key, timestamp)` cleared after 1.5s (R1).
+    copied_feedback: Option<(SharedString, std::time::Instant)>,
+    /// Monotonic counter so stale copy-feedback timers never clear newer feedback.
+    copied_feedback_generation: u64,
+    /// Whether the AI prompt composer should take keyboard focus on the next frame (R2).
+    focus_ai_prompt_pending: bool,
+    /// Whether the Runbook note title field should take keyboard focus on the next frame (R2).
+    focus_note_title_pending: bool,
+    /// Shared partial text selection state across rendered Markdown blocks (R3).
+    markdown_selection: crate::app::markdown::MarkdownSelectionHandle,
     /// Short messages in the corner, oldest first.
     toasts: Vec<toasts::Toast>,
     next_toast: u64,
@@ -3188,6 +3228,14 @@ impl ShelluneView {
             files_dock_width: None,
             files_dock_drag: None,
             files_dock_divider_hovered: false,
+            side_panel_width: None,
+            side_panel_drag: None,
+            side_panel_divider_hovered: false,
+            copied_feedback: None,
+            copied_feedback_generation: 0,
+            focus_ai_prompt_pending: false,
+            focus_note_title_pending: false,
+            markdown_selection: crate::app::markdown::MarkdownSelectionHandle::new(),
             toasts: Vec::new(),
             next_toast: 0,
             snippet_note: None,
@@ -3658,9 +3706,12 @@ impl ShelluneView {
                 .long_command_secs
                 .unwrap_or(crate::app::workspace::DEFAULT_LONG_COMMAND_SECS),
         );
-        // R1 independent module toggles (device-local; absent defaults to enabled).
+        // R1 independent module toggles & device-local side panel width (absent = default).
         self.notes_enabled = saved.notes_enabled();
         self.ai_enabled = saved.ai_enabled();
+        self.side_panel_width = saved
+            .side_panel_width
+            .filter(|width| width.is_finite() && *width >= SIDE_PANEL_MIN_WIDTH);
         if !self.notes_enabled {
             if self.tool == Some(shell::Tool::Notes) {
                 self.tool = None;
@@ -3766,9 +3817,18 @@ impl ShelluneView {
             notify_program: Some(self.workspace.notify_settings().program),
             notify_long_command: Some(self.workspace.notify_settings().long_command),
             long_command_secs: Some(self.workspace.notify_settings().long_command_secs),
-            // R1 independent module switches (device-local, excluded from sync).
+            // R1 independent module switches & device-local UI preferences (excluded from sync).
             notes_enabled: Some(self.notes_enabled),
             ai_enabled: Some(self.ai_enabled),
+            side_panel_width: self.side_panel_width,
+            ai_send_on_enter: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.ai_send_on_enter),
+            notes_sort: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.notes_sort.clone()),
         }
     }
 
@@ -6793,6 +6853,28 @@ impl ShelluneView {
                     self.active = Some(id);
                 }
                 self.attach_selection_text_to_ai(text, cx);
+                return;
+            }
+            terminal::PaneRequest::SendCommandBlockToAi {
+                command,
+                output,
+                exit_code,
+            } => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                if self.ai_enabled {
+                    self.ai_attach_command_block(
+                        shellune_ai::CommandBlockContext {
+                            command,
+                            output,
+                            exit_code,
+                            cwd: None,
+                        },
+                        cx,
+                    );
+                    self.open_ai_panel(cx);
+                }
                 return;
             }
             terminal::PaneRequest::Split(axis) => {
@@ -17005,13 +17087,31 @@ impl ShelluneView {
         {
             return true;
         }
-        // An edited note asks before its draft is dropped (ADR-5).
-        if self.tool == Some(shell::Tool::Notes) && self.notes_panel.editor.is_some() {
-            self.notes_escape_editor(cx);
+        // Inline confirmation bars in AI/Notes cancel on Escape before closing anything (R2).
+        let side_escape_eligible = self.tool.is_none()
+            && (!self.side_panel_dock_capable() || !self.active_pane_owns_focus(window, cx));
+        if self.ai_panel.pending_clear
+            && (self.tool == Some(shell::Tool::Ai)
+                || (side_escape_eligible && self.ai_side_panel_drawn()))
+        {
+            self.ai_panel.pending_clear = false;
+            cx.notify();
             return true;
         }
-        // The question over a draft in the notes side panel is answered "Keep editing".
-        if self.tool.is_none() && self.notes_side_panel_drawn() && self.notes_keep_draft(cx) {
+        if self.notes_panel.pending_delete.is_some()
+            && (self.tool == Some(shell::Tool::Notes)
+                || (side_escape_eligible && self.notes_side_panel_drawn()))
+        {
+            self.notes_panel.pending_delete = None;
+            cx.notify();
+            return true;
+        }
+        // An edited note asks before its draft is dropped in both modal and side panel (R2, ADR-5).
+        if (self.tool == Some(shell::Tool::Notes)
+            || (side_escape_eligible && self.notes_side_panel_drawn()))
+            && self.notes_panel.editor.is_some()
+        {
+            self.notes_escape_editor(cx);
             return true;
         }
         if self.tool.is_some() {
@@ -17020,6 +17120,10 @@ impl ShelluneView {
                 self.notes_panel.reset_transient();
             } else {
                 self.notes_panel.pending_delete = None;
+            }
+            if self.tool == Some(shell::Tool::Ai) {
+                self.ai_panel.pending_clear = false;
+                self.drop_ai_pickers();
             }
             self.tool = None;
             self.remember_tool_focus_pending = false;
@@ -17031,6 +17135,28 @@ impl ShelluneView {
             self.restore_focus_pending = true;
             cx.notify();
             return true;
+        }
+        // Close the AI/Notes side panel on Escape when keyboard focus is not inside the
+        // terminal (or when the side panel took the full width on a narrow window) (R2).
+        if side_escape_eligible && let Some(panel) = self.session_side_panel {
+            match panel {
+                SessionSidePanel::Notes if self.notes_side_panel_drawn() => {
+                    self.notes_close_side_panel(cx);
+                    if self.session_side_panel.is_none() {
+                        self.pane_focus_pending = self.active;
+                    }
+                    return true;
+                }
+                SessionSidePanel::Ai if self.ai_side_panel_drawn() => {
+                    self.session_side_panel = None;
+                    self.drop_ai_pickers();
+                    self.ai_panel.pending_clear = false;
+                    self.pane_focus_pending = self.active;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
         }
         if self.tab_list_open {
             self.close_tab_list(window, cx);
@@ -18476,6 +18602,591 @@ impl ShelluneView {
             self.files_dock_width = Some(next);
             cx.notify();
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // AI / Notes session side panel docking, resizing, segmented header & pop-out (R1)
+    // -----------------------------------------------------------------------
+
+    /// Whether this window has room to dock the single-column AI/Notes side panel beside
+    /// the active terminal (R1). Uses [`SIDE_PANEL_DOCK_MIN_WIDTH`] (760px scaled)
+    /// rather than SFTP's dual-column [`DOCK_MIN_WIDTH`] (1640px).
+    pub(super) fn side_panel_dock_capable(&self) -> bool {
+        self.viewport_width >= self.metrics().scale(SIDE_PANEL_DOCK_MIN_WIDTH)
+    }
+
+    /// Min and max scaled pixel widths for the docked AI/Notes side panel, preserving
+    /// [`SIDE_PANEL_MIN_TERMINAL_WIDTH`] for the terminal.
+    fn side_panel_bounds(&self) -> (f32, f32) {
+        let total = f32::from(self.viewport_width);
+        let min_panel = f32::from(self.metrics().scale(SIDE_PANEL_MIN_WIDTH));
+        let min_terminal = f32::from(self.metrics().scale(SIDE_PANEL_MIN_TERMINAL_WIDTH));
+        let max_panel = (total - min_terminal - SIDE_PANEL_DIVIDER_HIT_WIDTH).max(min_panel);
+        (min_panel, max_panel)
+    }
+
+    /// Effective scaled width of the docked AI/Notes side panel, clamped to the current
+    /// viewport bounds.
+    pub(super) fn side_panel_width(&self) -> gpui::Pixels {
+        let (min_panel, max_panel) = self.side_panel_bounds();
+        let logical = self.side_panel_width.unwrap_or(SIDE_PANEL_DEFAULT_WIDTH);
+        let scaled = f32::from(self.metrics().scale(logical));
+        px(scaled.clamp(min_panel, max_panel))
+    }
+
+    /// Draggable 6px splitter between the terminal and the docked AI/Notes side panel.
+    /// Double-clicking resets to [`SIDE_PANEL_DEFAULT_WIDTH`] and persists the reset.
+    pub(super) fn side_panel_divider(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.side_panel_drag.is_some() || self.side_panel_divider_hovered;
+        let line_color = if active {
+            theme::swatch(palette::ACCENT)
+        } else {
+            theme::swatch(palette::BORDER)
+        };
+        let line_width = if active {
+            px(SIDE_PANEL_DIVIDER_ACTIVE_WIDTH)
+        } else {
+            px(components::HAIRLINE_WIDTH)
+        };
+        div()
+            .id("side_panel.divider")
+            .debug_selector(|| "side_panel.divider".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(SIDE_PANEL_DIVIDER_HIT_WIDTH))
+            .h_full()
+            .cursor_col_resize()
+            .tooltip(components::tooltip(
+                copy::shared_for(self.workspace.locale()).side_panel_divider_hint,
+            ))
+            .on_hover(cx.listener(|view, hovered: &bool, _window, cx| {
+                if view.side_panel_divider_hovered != *hovered {
+                    view.side_panel_divider_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        view.side_panel_drag = None;
+                        view.side_panel_width = None;
+                        view.persist_preferences();
+                        cx.notify();
+                    } else {
+                        view.side_panel_drag = Some(SidePanelDrag {
+                            origin_x: f32::from(event.position.x),
+                            origin_width: f32::from(view.side_panel_width()),
+                        });
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(div().w(line_width).h_full().bg(line_color))
+    }
+
+    /// Tracks pointer motion while dragging the docked AI/Notes side panel splitter.
+    pub(super) fn side_panel_drag_canvas(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
+        let view = cx.entity().downgrade();
+        gpui::canvas(
+            |bounds, _window, _app| bounds,
+            move |_bounds, _prepaint, window, _app| {
+                let view_move = view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, app| {
+                    if phase != gpui::DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view_move.update(app, |this, cx| {
+                        this.side_panel_drag_to(event.position.x, cx);
+                    });
+                });
+                let view_up = view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, app| {
+                    if phase != gpui::DispatchPhase::Bubble
+                        || event.button != gpui::MouseButton::Left
+                    {
+                        return;
+                    }
+                    let _ = view_up.update(app, |this, cx| {
+                        if this.side_panel_drag.take().is_some() {
+                            this.persist_preferences();
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+    }
+
+    fn side_panel_drag_to(&mut self, pointer_x: gpui::Pixels, cx: &mut Context<Self>) {
+        const SCALE_UNIT: f32 = 1.0;
+        let Some(drag) = self.side_panel_drag else {
+            return;
+        };
+        let (min_panel, max_panel) = self.side_panel_bounds();
+        let delta = drag.origin_x - f32::from(pointer_x);
+        let next_scaled = (drag.origin_width + delta).clamp(min_panel, max_panel);
+        let scale = f32::from(self.metrics().scale(SCALE_UNIT)).max(0.5);
+        let next_logical = (next_scaled / scale).round();
+        if self
+            .side_panel_width
+            .is_none_or(|current| (current - next_logical).abs() >= 1.0)
+        {
+            self.side_panel_width = Some(next_logical);
+            cx.notify();
+        }
+    }
+
+    /// Whether a standalone AI or Notes dialog can dock back beside an active terminal.
+    pub(super) fn can_dock_side_panel(&self, _cx: &gpui::App) -> bool {
+        self.active.is_some_and(|id| self.pane_for(id).is_some())
+    }
+
+    /// Pops the active session side panel out into its standalone modal dialog while
+    /// preserving the active conversation or note draft (R1).
+    pub(super) fn pop_out_side_panel(
+        &mut self,
+        active: SessionSidePanel,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_side_panel = None;
+        match active {
+            SessionSidePanel::Ai if self.ai_enabled => {
+                self.drop_ai_pickers();
+                self.open_tool(shell::Tool::Ai, cx);
+                self.focus_ai_prompt_pending = true;
+            }
+            SessionSidePanel::Notes if self.notes_enabled => {
+                self.open_tool(shell::Tool::Notes, cx);
+                if self.notes_panel.editor.is_some() {
+                    self.focus_note_title_pending = true;
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Docks a standalone AI or Notes modal dialog back into the session side panel
+    /// without dropping the active conversation or note draft (R1).
+    pub(super) fn dock_modal_to_side_panel(
+        &mut self,
+        target: SessionSidePanel,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active.filter(|id| self.pane_for(*id).is_some()) else {
+            return;
+        };
+        let enabled = match target {
+            SessionSidePanel::Ai => self.ai_enabled,
+            SessionSidePanel::Notes => self.notes_enabled,
+        };
+        if !enabled {
+            return;
+        }
+        self.tool = None;
+        self.remember_tool_focus_pending = false;
+        if !self.shows_terminal(self.workspace.destination()) {
+            self.workspace.select(Destination::Sessions);
+        }
+        if self.files.is_open(session_id) {
+            self.toggle_files(session_id, cx);
+        }
+        self.session_side_panel = Some(target);
+        if target == SessionSidePanel::Ai {
+            self.drop_ai_pickers();
+            self.focus_ai_prompt_pending = true;
+        } else if self.notes_panel.editor.is_some() {
+            self.focus_note_title_pending = true;
+        }
+        cx.notify();
+    }
+
+    /// Unified segmented AI / Notes header shared by both session side panels, omitting
+    /// any disabled module and offering Pop out + Close controls (R1).
+    pub(super) fn side_panel_header(
+        &self,
+        active: SessionSidePanel,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let ai_strings = copy::ai_for(locale);
+        let notes_strings = copy::notes_for(locale);
+        let shared = copy::shared_for(locale);
+
+        let leading: gpui::AnyElement = if self.ai_enabled && self.notes_enabled {
+            let ai_active = active == SessionSidePanel::Ai;
+            let notes_active = active == SessionSidePanel::Notes;
+
+            let ai_segment = {
+                let mut seg = div()
+                    .id(if ai_active {
+                        "side.segment.ai"
+                    } else {
+                        "notes.side.switch_ai"
+                    })
+                    .debug_selector(move || {
+                        if ai_active {
+                            "side.segment.ai".to_owned()
+                        } else {
+                            "notes.side.switch_ai".to_owned()
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .text_size(metrics.caption_size())
+                    .cursor_pointer()
+                    .child(icons::icon(
+                        Icon::Sparkle,
+                        metrics.small_icon_size(),
+                        if ai_active {
+                            theme::swatch(palette::ACCENT)
+                        } else {
+                            theme::swatch(palette::TEXT_MUTED)
+                        },
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(ai_strings.panel_title),
+                    );
+                if ai_active {
+                    seg = seg
+                        .bg(theme::swatch(palette::SEGMENT_THUMB))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY));
+                } else {
+                    seg = seg
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .hover(|style| {
+                            style
+                                .bg(theme::swatch(palette::SURFACE_HOVER))
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.open_ai_panel(cx);
+                        }));
+                }
+                seg
+            };
+
+            let notes_segment = {
+                let mut seg = div()
+                    .id(if notes_active {
+                        "side.segment.notes"
+                    } else {
+                        "ai.side.switch_notes"
+                    })
+                    .debug_selector(move || {
+                        if notes_active {
+                            "side.segment.notes".to_owned()
+                        } else {
+                            "ai.side.switch_notes".to_owned()
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .text_size(metrics.caption_size())
+                    .cursor_pointer()
+                    .child(icons::icon(
+                        Icon::File,
+                        metrics.small_icon_size(),
+                        if notes_active {
+                            theme::swatch(palette::ACCENT)
+                        } else {
+                            theme::swatch(palette::TEXT_MUTED)
+                        },
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(notes_strings.title),
+                    );
+                if notes_active {
+                    seg = seg
+                        .bg(theme::swatch(palette::SEGMENT_THUMB))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY));
+                } else {
+                    seg = seg
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .hover(|style| {
+                            style
+                                .bg(theme::swatch(palette::SURFACE_HOVER))
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_notes_side_panel(cx);
+                        }));
+                }
+                seg
+            };
+
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .p(metrics.scale(spacing::HAIRLINE))
+                        .rounded(px(radius::MEDIUM))
+                        .bg(theme::swatch(palette::SEGMENT_TRACK))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .debug_selector(|| "side_panel.segmented".to_owned())
+                        .child(ai_segment)
+                        .child(notes_segment),
+                )
+                .into_any_element()
+        } else {
+            let (icon, tint, title) = match active {
+                SessionSidePanel::Ai => (
+                    Icon::Sparkle,
+                    theme::swatch(palette::ACCENT),
+                    ai_strings.panel_title,
+                ),
+                SessionSidePanel::Notes => (
+                    Icon::File,
+                    theme::swatch(palette::TEXT_SECONDARY),
+                    notes_strings.title,
+                ),
+            };
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(icons::icon(icon, metrics.small_icon_size(), tint))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.label_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(title),
+                )
+                .into_any_element()
+        };
+
+        let pop_out_id = match active {
+            SessionSidePanel::Ai => "ai.side.pop_out",
+            SessionSidePanel::Notes => "notes.side.pop_out",
+        };
+        let close_id = match active {
+            SessionSidePanel::Ai => "ai.side.close",
+            SessionSidePanel::Notes => "notes.side.close",
+        };
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .child(leading)
+            .child(
+                components::icon_only_button(Icon::Maximize, metrics)
+                    .id(pop_out_id)
+                    .debug_selector(move || pop_out_id.to_owned())
+                    .tooltip(components::tooltip(shared.pop_out_hint))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.pop_out_side_panel(active, cx);
+                    })),
+            )
+            .child(
+                components::icon_only_button(Icon::Close, metrics)
+                    .id(close_id)
+                    .debug_selector(move || close_id.to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| match active {
+                        SessionSidePanel::Ai => {
+                            this.session_side_panel = None;
+                            this.drop_ai_pickers();
+                            this.ai_panel.pending_clear = false;
+                            cx.notify();
+                        }
+                        SessionSidePanel::Notes => {
+                            this.notes_close_side_panel(cx);
+                        }
+                    })),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Transient copy micro-feedback & focus helpers (R1, R2, R3)
+    // -----------------------------------------------------------------------
+
+    /// Records transient "Copied" checkmark feedback for `key`, auto-clearing after 1.5s.
+    pub(super) fn mark_copied_feedback(
+        &mut self,
+        key: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.copied_feedback_generation = self.copied_feedback_generation.wrapping_add(1);
+        let generation = self.copied_feedback_generation;
+        self.copied_feedback = Some((key.into(), std::time::Instant::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copied_feedback_generation == generation
+                    && view.copied_feedback.take().is_some()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Returns the active transient copy feedback key if still within its display window.
+    pub(super) fn active_copied_feedback(&self) -> Option<SharedString> {
+        self.copied_feedback
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() <= COPY_FEEDBACK_DURATION)
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Whether `key` is currently showing transient "Copied" feedback.
+    pub(super) fn is_copied_feedback(&self, key: &str) -> bool {
+        self.copied_feedback
+            .as_ref()
+            .is_some_and(|(active, at)| active.as_ref() == key && at.elapsed() <= COPY_FEEDBACK_DURATION)
+    }
+
+    /// Copies `text` to the clipboard, shows a toast, and marks transient checkmark
+    /// feedback on the control identified by `key`.
+    pub(super) fn copy_text_with_feedback(
+        &mut self,
+        text: String,
+        key: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_text(text, cx);
+        self.mark_copied_feedback(key, cx);
+    }
+
+    /// Whether the active terminal pane currently holds keyboard focus.
+    fn active_pane_owns_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.shows_terminal(self.workspace.destination())
+            && self
+                .active_pane()
+                .is_some_and(|pane| pane.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// Whether any focused text input in AI or Notes currently holds a non-empty text
+    /// selection (so Cmd/Ctrl+C copies from that input instead of Markdown text).
+    fn focused_input_has_selection(&self, window: &Window, cx: &gpui::App) -> bool {
+        if let Some(prompt) = self.ai_panel.prompt.as_ref() {
+            let area = prompt.read(cx);
+            if area.focus_handle().is_focused(window) && area.has_selection() {
+                return true;
+            }
+        }
+        if let Some(search) = self.notes_panel.search.as_ref() {
+            let field = search.read(cx);
+            if field.focus_handle().is_focused(window) && field.has_selection() {
+                return true;
+            }
+        }
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            let title = editor.title.read(cx);
+            if title.focus_handle().is_focused(window) && title.has_selection() {
+                return true;
+            }
+            let tags = editor.tags.read(cx);
+            if tags.focus_handle().is_focused(window) && tags.has_selection() {
+                return true;
+            }
+            let body = editor.body.read(cx);
+            if body.focus_handle().is_focused(window) && body.has_selection() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown_selection_for_test(&self) -> crate::app::markdown::MarkdownSelectionHandle {
+        self.markdown_selection.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn side_panel_dock_capable_for_test(&self) -> bool {
+        self.side_panel_dock_capable()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn side_panel_width_for_test(&self) -> gpui::Pixels {
+        self.side_panel_width()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn side_panel_saved_width_for_test(&self) -> Option<f32> {
+        self.side_panel_width
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copied_feedback_for_test(&self) -> Option<String> {
+        self.active_copied_feedback().map(|s| s.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_prompt_focused_for_test(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.ai_panel
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.read(cx).focus_handle().is_focused(window))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notes_title_focused_for_test(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.notes_panel
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.title.read(cx).focus_handle().is_focused(window))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_modal_open_for_test(&self) -> bool {
+        self.tool == Some(shell::Tool::Ai)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notes_modal_open_for_test(&self) -> bool {
+        self.tool == Some(shell::Tool::Notes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_side_panel_open_for_test(&self) -> bool {
+        self.ai_side_panel_drawn()
     }
 
     /// "Upload" or "Download" in the interface language.
@@ -25514,6 +26225,28 @@ impl Render for ShelluneView {
         {
             window.focus(&handle);
         }
+        // Auto-focus the AI prompt composer when opening/docking/popping out AI (R2).
+        if std::mem::take(&mut self.focus_ai_prompt_pending)
+            && self.palette.is_none()
+            && (self.tool == Some(shell::Tool::Ai) || self.ai_side_panel_drawn())
+            && let Some(prompt) = self.ai_panel.prompt.as_ref()
+        {
+            let handle = prompt.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
+        // Auto-focus the Note title field when starting a note editor (R2).
+        if std::mem::take(&mut self.focus_note_title_pending)
+            && self.palette.is_none()
+            && (self.tool == Some(shell::Tool::Notes) || self.notes_side_panel_drawn())
+            && let Some(editor) = self.notes_panel.editor.as_ref()
+        {
+            let handle = editor.title.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
         // A security, backup or sync dialog that just asked for a field gives it the keyboard,
         // and remembers where the keyboard was once per outer modal stack so closing restores it.
         if let Some(handle) = self.field_focus_pending.take()
@@ -25711,17 +26444,22 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
-                // F6 is the region step to a waiting MCP approval and back, and only
-                // that: it lands on Reject and never answers. With no approval on
-                // screen, or one under a dialog, the key goes on to the terminal's
-                // program untouched (R5).
-                if event.keystroke.key == "f6"
-                    && !event.keystroke.modifiers.control
+                // Cmd/Ctrl+C copies an active partial Markdown text selection whenever no
+                // terminal pane holds focus and no focused text input has its own selection (R3).
+                let is_copy_shortcut = event.keystroke.key == "c"
+                    && !event.keystroke.modifiers.shift
                     && !event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.function
-                    && this.mcp_region_step(window, cx)
+                    && if cfg!(target_os = "macos") {
+                        event.keystroke.modifiers.platform && !event.keystroke.modifiers.control
+                    } else {
+                        event.keystroke.modifiers.control && !event.keystroke.modifiers.platform
+                    };
+                if is_copy_shortcut
+                    && !this.active_pane_owns_focus(window, cx)
+                    && !this.focused_input_has_selection(window, cx)
+                    && let Some(selected) = this.markdown_selection.selected_text()
                 {
+                    this.copy_text(selected, cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
@@ -25869,6 +26607,67 @@ impl Render for ShelluneView {
             }))
             .on_action(cx.listener(|this, _: &ToggleFocusMode, window, cx| {
                 this.toggle_focus_mode(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AiTogglePanel, _window, cx| {
+                if !this.ai_enabled {
+                    cx.propagate();
+                    return;
+                }
+                if this.shows_terminal(this.workspace.destination()) && this.active.is_some() {
+                    this.toggle_ai_side_panel(cx);
+                } else if this.tool == Some(shell::Tool::Ai) {
+                    this.tool = None;
+                    this.ai_panel.pending_clear = false;
+                    this.drop_ai_pickers();
+                    this.restore_focus_pending = true;
+                    cx.notify();
+                } else {
+                    this.open_ai_panel(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AiAskSelection, _window, cx| {
+                if !this.ai_enabled {
+                    cx.propagate();
+                    return;
+                }
+                this.ai_attach_active_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NotesTogglePanel, _window, cx| {
+                if !this.notes_enabled {
+                    cx.propagate();
+                    return;
+                }
+                if this.shows_terminal(this.workspace.destination()) && this.active.is_some() {
+                    this.toggle_notes_side_panel(cx);
+                } else if this.tool == Some(shell::Tool::Notes) {
+                    if this.notes_panel.editor.is_some() {
+                        this.notes_leave_editor(crate::app::notes::LeaveEditor::CloseTool, cx);
+                    } else {
+                        this.tool = None;
+                        this.notes_panel.reset_transient();
+                        this.restore_focus_pending = true;
+                        cx.notify();
+                    }
+                } else {
+                    this.open_notes_tool(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NotesNew, _window, cx| {
+                if !this.notes_enabled {
+                    cx.propagate();
+                    return;
+                }
+                this.open_new_note_tool(cx);
+            }))
+            .on_action(cx.listener(|this, _: &McpApprovalFocus, window, cx| {
+                if !this.mcp_region_step(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &McpApprovalFocusPrev, window, cx| {
+                if !this.mcp_region_step(window, cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusPaneLeft, window, cx| {
                 this.focus_direction(crate::app::layout::Direction::Left, window, cx);

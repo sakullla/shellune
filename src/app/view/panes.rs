@@ -848,32 +848,29 @@ impl ShelluneView {
                 _ => None,
             };
             if let Some(panel) = side {
-                if self.files_dock_capable() {
-                    column = column.child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .size_full()
-                            .child(div().flex_1().min_w_0().min_h_0().child(tree))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(crate::app::components::HAIRLINE_WIDTH))
-                                    .h_full()
-                                    .bg(theme::swatch(palette::BORDER)),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(self.side_panel_width())
-                                    .h_full()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .child(panel),
-                            ),
-                    );
+                if self.side_panel_dock_capable() {
+                    let mut split = div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .size_full()
+                        .debug_selector(|| "side_panel.split".to_owned())
+                        .child(div().flex_1().min_w_0().min_h_0().child(tree))
+                        .child(self.side_panel_divider(cx))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(self.side_panel_width())
+                                .h_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(panel),
+                        );
+                    if self.side_panel_drag.is_some() {
+                        split = split.child(self.side_panel_drag_canvas(cx));
+                    }
+                    column = column.child(split);
                 } else {
                     column = column
                         .child(div().flex_1().min_w_0().min_h_0().size_full().child(panel))

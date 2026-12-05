@@ -7988,6 +7988,18 @@ mcp_strings! {
     /// Toast: a request ended on its own before anyone decided
     toast_approval_ended: "An MCP request ended before a decision (timed out or cancelled by the client) and was not applied.",
         "一个 MCP 请求在审批前已结束（超时或被客户端取消），未被执行。";
+    /// Command palette: open MCP settings
+    palette_open: "Open Local MCP Server settings", "打开本地 MCP Server 设置";
+    /// Command palette: start local MCP server
+    palette_start: "Start Local MCP Server", "启动本地 MCP Server";
+    /// Command palette: stop local MCP server
+    palette_stop: "Stop Local MCP Server", "停止本地 MCP Server";
+    /// Command palette: copy MCP client configuration
+    palette_copy_config: "Copy MCP client configuration", "复制 MCP 客户端配置";
+    /// Command palette detail when running
+    palette_detail_running: "Listening on {endpoint}", "运行中：{endpoint}";
+    /// Command palette detail when stopped
+    palette_detail_stopped: "Stopped · loopback 127.0.0.1 only", "已停止 · 仅限本机 127.0.0.1 回环";
 }
 
 /// The MCP strings of one language.
@@ -8059,6 +8071,24 @@ shared_strings! {
     picker_keys: "↑↓ move · Enter choose · Esc close", "↑↓ 移动 · Enter 选择 · Esc 关闭";
     /// Action button on a toast about a saved note
     toast_open_note: "Open note", "打开笔记";
+    /// Transient copied label on copy buttons
+    copied_short: "Copied", "已复制";
+    /// Side panel drag divider tooltip
+    side_panel_divider_hint: "Drag to resize · Double-click to reset", "拖拽调整宽度 · 双击重置";
+    /// Pop out side panel into standalone dialog
+    pop_out: "Pop out", "弹出窗口";
+    /// Tooltip for pop out button
+    pop_out_hint: "Open in a standalone dialog", "在独立弹窗中打开";
+    /// Dock standalone dialog back into session side panel
+    dock_panel: "Dock", "停靠侧栏";
+    /// Tooltip for dock button
+    dock_panel_hint: "Dock beside the active terminal", "停靠到当前终端侧栏";
+    /// Tooltip hint on a safe Markdown link
+    md_link_tooltip: "{url} · Right-click to copy", "{url} · 右键复制链接";
+    /// Toast when a Markdown link is copied
+    md_link_copied: "Link copied", "已复制链接";
+    /// Command palette group heading for Runbook notes
+    palette_group_notes: "Runbook notes", "运维笔记";
 }
 
 /// The shared strings of one language.

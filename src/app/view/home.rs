@@ -2381,7 +2381,7 @@ impl ShelluneView {
                             components::menu_entry(
                                 copy::ai_for(self.workspace.locale()).panel_title,
                                 "hosts.more.ai",
-                                Some(Icon::Layers),
+                                Some(Icon::Sparkle),
                                 true,
                                 false,
                                 metrics,

@@ -517,6 +517,7 @@ fn seed_ai_history(root: &Path) -> Result<(), String> {
                 content: content.to_owned(),
                 created_unix,
                 cancelled: false,
+                context_labels: Vec::new(),
             },
         );
     }
@@ -579,6 +580,7 @@ fn push_ai_turns(root: &Path, turns: &[(AiMessageRole, &str, u64)]) -> Result<()
                 content: (*content).to_owned(),
                 created_unix: *created_unix,
                 cancelled: false,
+                context_labels: Vec::new(),
             },
         );
     }

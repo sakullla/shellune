@@ -40,7 +40,13 @@ gpui::actions!(
         TerminalFocusBlocks,
         TerminalFontIncrease,
         TerminalFontDecrease,
-        TerminalFontReset
+        TerminalFontReset,
+        AiTogglePanel,
+        AiAskSelection,
+        NotesTogglePanel,
+        NotesNew,
+        McpApprovalFocus,
+        McpApprovalFocusPrev
     ]
 );
 use crate::app::copy::Locale;
@@ -542,6 +548,48 @@ pub const ACTIONS: &[ActionSpec] = &[
         defaults: &[DefaultKey::Modifier("shift-d")],
     },
     ActionSpec {
+        id: "ai.toggle_panel",
+        context: Context::Shell,
+        name_en: "Toggle AI assistant panel",
+        name_zh: "切换 AI 助手面板",
+        defaults: &[DefaultKey::Modifier("shift-i")],
+    },
+    ActionSpec {
+        id: "ai.ask_selection",
+        context: Context::Shell,
+        name_en: "Ask AI about selection",
+        name_zh: "附带选区询问 AI",
+        defaults: &[DefaultKey::Modifier("shift-l")],
+    },
+    ActionSpec {
+        id: "notes.toggle_panel",
+        context: Context::Shell,
+        name_en: "Toggle Runbook notes panel",
+        name_zh: "切换运维笔记面板",
+        defaults: &[DefaultKey::Modifier("shift-n")],
+    },
+    ActionSpec {
+        id: "notes.new",
+        context: Context::Shell,
+        name_en: "New Runbook note",
+        name_zh: "新建运维笔记",
+        defaults: &[DefaultKey::Literal("alt-shift-n")],
+    },
+    ActionSpec {
+        id: "mcp.approval_focus",
+        context: Context::Shell,
+        name_en: "Focus MCP approval banner",
+        name_zh: "焦点移至 MCP 审批横幅",
+        defaults: &[DefaultKey::Literal("f6")],
+    },
+    ActionSpec {
+        id: "mcp.approval_focus_prev",
+        context: Context::Shell,
+        name_en: "Return from MCP approval banner",
+        name_zh: "从 MCP 审批横幅反向切回焦点",
+        defaults: &[DefaultKey::Literal("shift-f6")],
+    },
+    ActionSpec {
         id: "terminal.search",
         context: Context::Terminal,
         name_en: "Search this terminal",
@@ -776,6 +824,24 @@ pub fn canonical(keystroke: &str) -> Option<String> {
     Some(parts.join("-"))
 }
 
+/// Whether `key` is a function key (`f1`..`f12`), which no program reads as typed text.
+fn is_function_key(key: &str) -> bool {
+    matches!(
+        key,
+        "f1" | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    )
+}
+
 /// Whether a combination may be bound to an action at all.
 ///
 /// A binding without Ctrl, Alt or ⌘ would take a key a program needs, which is the
@@ -787,7 +853,12 @@ pub fn is_bindable(keystroke: &str) -> bool {
         return false;
     };
     let modifiers = &parsed.modifiers;
-    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+    if modifiers.control
+        || modifiers.alt
+        || modifiers.platform
+        || modifiers.function
+        || is_function_key(parsed.key.as_str())
+    {
         return true;
     }
     // Escape alone is the window's own "close what floats"; it is a default binding
@@ -1188,6 +1259,12 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "pane.move-down" => KeyBinding::new(keystroke, MovePaneDown, context),
         "files.upload" => KeyBinding::new(keystroke, FilesUpload, context),
         "files.download" => KeyBinding::new(keystroke, FilesDownload, context),
+        "ai.toggle_panel" => KeyBinding::new(keystroke, AiTogglePanel, context),
+        "ai.ask_selection" => KeyBinding::new(keystroke, AiAskSelection, context),
+        "notes.toggle_panel" => KeyBinding::new(keystroke, NotesTogglePanel, context),
+        "notes.new" => KeyBinding::new(keystroke, NotesNew, context),
+        "mcp.approval_focus" => KeyBinding::new(keystroke, McpApprovalFocus, context),
+        "mcp.approval_focus_prev" => KeyBinding::new(keystroke, McpApprovalFocusPrev, context),
         "terminal.search" => KeyBinding::new(keystroke, TerminalSearch, context),
         "terminal.copy" => KeyBinding::new(keystroke, TerminalCopy, context),
         "terminal.paste" => KeyBinding::new(keystroke, TerminalPaste, context),

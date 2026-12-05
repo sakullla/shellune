@@ -1011,6 +1011,13 @@ pub enum PaneRequest {
     OpenSnippets,
     /// Send the current terminal selection to the built-in AI assistant (R1, R6).
     SendSelectionToAi(String),
+    /// Send one command block (command + retained output + exit status) to the
+    /// built-in AI assistant and open it (R5).
+    SendCommandBlockToAi {
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+    },
     /// Split this terminal's pane along `axis`.
     Split(shellune_core::SplitAxis),
     /// Start writing this terminal's output to a file the user picks (R3).
@@ -5402,6 +5409,12 @@ impl TerminalPane {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn open_block_details_for_test(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
+        self.block_details = Some(id);
+        cx.notify();
+    }
+
     /// Applies one of the five filters, from its click or from the keyboard.
     fn set_block_filter(&mut self, filter: BlockFilter, cx: &mut Context<Self>) {
         if self.block_filter != filter {
@@ -5437,6 +5450,35 @@ impl TerminalPane {
         self.run_detail_action(id, action, cx);
     }
 
+    /// Number of actions in the open command-block detail bar: Copy command, Copy output,
+    /// Copy both, Rerun, plus Ask AI when the AI assistant module is enabled.
+    fn detail_action_count(&self) -> usize {
+        if self.ai_enabled {
+            BLOCK_DETAIL_ACTIONS + 1
+        } else {
+            BLOCK_DETAIL_ACTIONS
+        }
+    }
+
+    /// Emits a request to open the Built-in AI Assistant with command block `id` attached.
+    fn ask_ai_for_block(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
+        if !self.ai_enabled {
+            return;
+        }
+        let Some(block) = self.core.command_block(id) else {
+            return;
+        };
+        let exit_code = match block.status {
+            BlockStatus::Exited(code) => Some(code),
+            BlockStatus::Running | BlockStatus::Unknown => None,
+        };
+        cx.emit(PaneRequest::SendCommandBlockToAi {
+            command: block.command,
+            output: block.output,
+            exit_code,
+        });
+    }
+
     /// Runs the detail action by its stable index, shared by Enter and by the drawn
     /// button so the keyboard and pointer can never disagree about the same control.
     fn run_detail_action(&mut self, id: CommandBlockId, action: usize, cx: &mut Context<Self>) {
@@ -5444,7 +5486,8 @@ impl TerminalPane {
             0 => self.copy_block_part(id, CopyPart::Command, cx),
             1 => self.copy_block_part(id, CopyPart::Output, cx),
             2 => self.copy_block_part(id, CopyPart::Both, cx),
-            _ => self.rerun_block(id, cx),
+            3 => self.rerun_block(id, cx),
+            _ => self.ask_ai_for_block(id, cx),
         }
     }
 
@@ -5603,10 +5646,11 @@ impl TerminalPane {
                     } else {
                         keystroke.key == "right"
                     };
+                    let count = self.detail_action_count();
                     let next = if forward {
-                        (action + 1) % BLOCK_DETAIL_ACTIONS
+                        (action + 1) % count
                     } else {
-                        (action + BLOCK_DETAIL_ACTIONS - 1) % BLOCK_DETAIL_ACTIONS
+                        (action + count - 1) % count
                     };
                     self.blocks_part = BlocksPart::Detail(next);
                     self.scroll_detail_action_into_view(next);
@@ -7122,7 +7166,7 @@ impl TerminalPane {
             ),
             ContextCommand::AskAi => (
                 crate::app::copy::ai_for(self.locale).terminal_ask_ai,
-                Icon::Layers,
+                Icon::Sparkle,
                 None,
                 "terminal.menu.ask_ai",
             ),
@@ -9255,20 +9299,28 @@ impl TerminalPane {
                     } else {
                         strings.terminal_block_copy_both
                     };
-                    let labels = [
+                    let mut labels = vec![
                         strings.terminal_block_copy_command,
                         output_label,
                         both_label,
                         strings.terminal_block_rerun,
                     ];
+                    if self.ai_enabled {
+                        labels.push(crate::app::copy::ai_for(self.locale).terminal_ask_ai);
+                    }
                     if self.detail_actions_stack() {
-                        for (action, label) in labels.into_iter().enumerate() {
+                        for (action, label) in labels.iter().copied().enumerate() {
                             panel = panel.child(
                                 self.block_detail_action_view(id, action, label, metrics, cx),
                             );
                         }
                     } else {
-                        panel = panel.child(self.block_detail_actions_row(id, labels, metrics, cx));
+                        panel = panel.child(self.block_detail_actions_row(
+                            id,
+                            &labels,
+                            metrics,
+                            cx,
+                        ));
                     }
                     if let Some(output) = self.block_details_output_view(&block, metrics, strings) {
                         panel.child(output)
@@ -9592,14 +9644,16 @@ impl TerminalPane {
                 0 => "terminal.block.detail.copy_command",
                 1 => "terminal.block.detail.copy_output",
                 2 => "terminal.block.detail.copy_both",
-                _ => "terminal.block.detail.rerun",
+                3 => "terminal.block.detail.rerun",
+                _ => "terminal.block.detail.ask_ai",
             })
             .debug_selector(|| {
                 match action {
                     0 => "terminal.block.detail.copy_command",
                     1 => "terminal.block.detail.copy_output",
                     2 => "terminal.block.detail.copy_both",
-                    _ => "terminal.block.detail.rerun",
+                    3 => "terminal.block.detail.rerun",
+                    _ => "terminal.block.detail.ask_ai",
                 }
                 .to_owned()
             });
@@ -9666,7 +9720,7 @@ impl TerminalPane {
     fn block_detail_actions_row(
         &self,
         id: CommandBlockId,
-        labels: [&'static str; BLOCK_DETAIL_ACTIONS],
+        labels: &[&'static str],
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -9678,7 +9732,7 @@ impl TerminalPane {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT));
-        for (action, label) in labels.into_iter().enumerate() {
+        for (action, label) in labels.iter().copied().enumerate() {
             row = row.child(self.block_detail_action_control(id, action, label, metrics, cx));
         }
         row.when_some(self.rerun_block_reason(id), |row, reason| {

@@ -234,6 +234,12 @@ impl TextArea {
         &self.focus
     }
 
+    /// Whether the area currently holds a non-empty text selection.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.model.selection().is_empty()
+    }
+
     /// Replaces everything, with the caret at the end.
     pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked = None;

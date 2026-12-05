@@ -29,7 +29,7 @@ use shellune_storage::{AiHistoryMessage, AiMessageRole};
 use shellune_terminal::BlockStatus;
 
 use super::ShelluneView;
-use super::notes::{AI_MODAL_WIDTH, SIDE_PANEL_WIDTH};
+use super::notes::AI_MODAL_WIDTH;
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::{
     AiLastRequest, AiProviderEditor, AiProviderOriginal, AiProviderSaveError, AiStreamState,
@@ -38,7 +38,7 @@ use crate::app::ai::{
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
-use crate::app::markdown::{CodeActions, MarkdownOptions, render_markdown};
+use crate::app::markdown::{MarkdownOptions, render_markdown};
 use crate::app::nav::Destination;
 use crate::app::notes::now_unix;
 use crate::app::text_area::TextArea;
@@ -230,7 +230,17 @@ impl ShelluneView {
         } else {
             self.open_tool(Tool::Ai, cx);
         }
+        self.focus_ai_prompt_pending = true;
         cx.notify();
+    }
+
+    /// Whether the session's AI side panel is currently drawn on screen.
+    pub(super) fn ai_side_panel_drawn(&self) -> bool {
+        self.session_side_panel == Some(super::SessionSidePanel::Ai)
+            && self.ai_enabled
+            && self.tool.is_none()
+            && self.shows_terminal(self.workspace.destination())
+            && !self.active.is_some_and(|id| self.files.is_open(id))
     }
 
     /// Toggles the Built-in AI Assistant side panel in the active session (R5).
@@ -461,6 +471,7 @@ impl ShelluneView {
                         content: active.partial,
                         created_unix: now_unix(),
                         cancelled: true,
+                        context_labels: Vec::new(),
                     },
                 );
             }
@@ -654,6 +665,7 @@ impl ShelluneView {
                 content: display_user_text,
                 created_unix: now_unix(),
                 cancelled: false,
+                context_labels: Vec::new(),
             },
         );
         // Kept so a failed or stopped turn can be sent again as it was.
@@ -770,6 +782,7 @@ impl ShelluneView {
                                     content,
                                     created_unix: now_unix(),
                                     cancelled: false,
+                                    context_labels: Vec::new(),
                                 },
                             );
                         }
@@ -786,6 +799,7 @@ impl ShelluneView {
                                     content: finished.partial,
                                     created_unix: now_unix(),
                                     cancelled: true,
+                                    context_labels: Vec::new(),
                                 },
                             );
                         }
@@ -805,6 +819,7 @@ impl ShelluneView {
                                     content: finished.partial,
                                     created_unix: now_unix(),
                                     cancelled: true,
+                                    context_labels: Vec::new(),
                                 },
                             );
                         }
@@ -831,10 +846,29 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
-        let (header, subtitle) = self.modal_header(
+        let shared = copy::shared_for(self.workspace.locale());
+        let dock_button = self.can_dock_side_panel(cx).then(|| {
+            components::compact_button("", Variant::Ghost, metrics)
+                .id("ai.modal.dock")
+                .debug_selector(|| "ai.modal.dock".to_owned())
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .tooltip(components::tooltip(shared.dock_panel_hint))
+                .child(icons::icon(
+                    Icon::Sidebar,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_SECONDARY),
+                ))
+                .child(shared.dock_panel)
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.dock_modal_to_side_panel(super::SessionSidePanel::Ai, cx);
+                }))
+                .into_any_element()
+        });
+        let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Sparkle),
             strings.panel_title.to_owned(),
             None,
+            dock_button,
             "ai.close",
             cx,
             close,
@@ -870,56 +904,7 @@ impl ShelluneView {
     /// Renders the Built-in AI Assistant session right-side docked panel (`SessionSidePanel::Ai`).
     pub(super) fn ai_side_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .child(icons::icon(
-                Icon::Sparkle,
-                metrics.small_icon_size(),
-                theme::swatch(palette::ACCENT),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.label_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(strings.panel_title),
-            )
-            .when(self.notes_enabled, |row| {
-                row.child(
-                    components::compact_button(
-                        copy::notes_for(self.workspace.locale()).title,
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id("ai.side.switch_notes")
-                    .debug_selector(|| "ai.side.switch_notes".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.toggle_notes_side_panel(cx);
-                    })),
-                )
-            })
-            .child(
-                components::icon_only_button(Icon::Close, metrics)
-                    .id("ai.side.close")
-                    .debug_selector(|| "ai.side.close".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.session_side_panel = None;
-                        this.drop_ai_pickers();
-                        this.ai_panel.pending_clear = false;
-                        cx.notify();
-                    })),
-            );
+        let header = self.side_panel_header(super::SessionSidePanel::Ai, cx);
 
         div()
             .flex()
@@ -1143,9 +1128,8 @@ impl ShelluneView {
         if messages.is_empty() && partial.is_none() {
             lines = lines.child(self.ai_empty_state(cx));
         } else {
-            let actions = self.markdown_code_actions(cx);
             for (idx, msg) in messages.iter().enumerate() {
-                lines = lines.child(self.render_ai_message(idx, msg, &actions, cx));
+                lines = lines.child(self.render_ai_message(idx, msg, cx));
             }
         }
         if let Some(partial) = partial {
@@ -1554,7 +1538,8 @@ impl ShelluneView {
             );
         if !partial.trim().is_empty() {
             let blocks = parse_markdown(partial);
-            let options = MarkdownOptions::new("ai.stream", locale);
+            let options = MarkdownOptions::new("ai.stream", locale)
+                .with_selection(self.markdown_selection.clone());
             bubble = bubble.child(render_markdown(&blocks, &options, metrics));
         }
         ai_bubble_row(true).child(bubble)
@@ -1869,12 +1854,12 @@ impl ShelluneView {
         &self,
         idx: usize,
         msg: &AiHistoryMessage,
-        actions: &CodeActions,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
+        let shared = copy::shared_for(locale);
         let is_assistant = msg.role == AiMessageRole::Assistant;
         let role_label = if is_assistant {
             strings.role_assistant
@@ -1883,6 +1868,8 @@ impl ShelluneView {
         };
         let content = msg.content.clone();
         let copied = content.clone();
+        let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
+        let is_copied = self.is_copied_feedback(copy_key.as_ref());
 
         let header = div()
             .flex()
@@ -1906,17 +1893,28 @@ impl ShelluneView {
                 ))
             })
             .child(div().flex_1())
-            .child(
-                components::icon_only_button(Icon::Copy, metrics)
-                    .flex_none()
-                    .id(("ai.msg.copy", idx))
-                    .debug_selector(move || format!("ai.msg.{idx}.copy"))
-                    .tooltip(components::tooltip(strings.copy_message))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.copy_text(copied.clone(), cx);
-                    })),
-            );
+            .child({
+                let copy_key_click = copy_key.clone();
+                components::icon_only_button(
+                    if is_copied { Icon::Check } else { Icon::Copy },
+                    metrics,
+                )
+                .flex_none()
+                .id(("ai.msg.copy", idx))
+                .debug_selector(move || format!("ai.msg.{idx}.copy"))
+                .when(is_copied, |btn| {
+                    btn.text_color(theme::swatch(palette::POSITIVE))
+                })
+                .tooltip(components::tooltip(if is_copied {
+                    shared.copied_short
+                } else {
+                    strings.copy_message
+                }))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.copy_text_with_feedback(copied.clone(), copy_key_click.clone(), cx);
+                }))
+            });
 
         let mut bubble = ai_bubble(is_assistant, metrics)
             .debug_selector(move || format!("ai.msg.{idx}"))
@@ -1939,8 +1937,7 @@ impl ShelluneView {
         // The reply as Markdown: each code block once, where it was written, with
         // Copy, Insert and Run (Run always behind the terminal's confirmation).
         let blocks = parse_markdown(&content);
-        let options =
-            MarkdownOptions::new(format!("ai.msg.{idx}"), locale).with_actions(actions.clone());
+        let options = self.markdown_options(format!("ai.msg.{idx}"), cx);
         bubble = bubble.child(render_markdown(&blocks, &options, metrics));
 
         // R3: Save AI reply as new note or append to existing note (only when notes enabled).
@@ -2203,6 +2200,15 @@ impl ShelluneView {
             field.set_revealable(true, cx);
             field
         });
+        TextField::wire_tab_ring(
+            &[
+                name.clone(),
+                base_url.clone(),
+                model.clone(),
+                api_key.clone(),
+            ],
+            cx,
+        );
         cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
         self.ai_provider_delete = None;
         self.ai_provider_leave = None;
@@ -2255,6 +2261,15 @@ impl ShelluneView {
             field.set_revealable(true, cx);
             field
         });
+        TextField::wire_tab_ring(
+            &[
+                name.clone(),
+                base_url.clone(),
+                model.clone(),
+                api_key.clone(),
+            ],
+            cx,
+        );
         cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
         self.ai_provider_delete = None;
         self.ai_provider_leave = None;
@@ -3183,11 +3198,6 @@ impl ShelluneView {
         )
     }
 
-    /// Docked side-panel wrapper width, shared by Notes and AI side panels.
-    pub(super) fn side_panel_width(&self) -> gpui::Pixels {
-        self.metrics().scale(SIDE_PANEL_WIDTH)
-    }
-
     /// Opens the provider editor for a static capture without contacting a provider.
     #[cfg(feature = "ui-capture")]
     pub fn capture_ai_provider_editor(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -3563,6 +3573,7 @@ impl ShelluneView {
                 content: content.to_owned(),
                 created_unix: now_unix(),
                 cancelled: false,
+                context_labels: Vec::new(),
             },
         );
         cx.notify();
@@ -3590,6 +3601,12 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_pending_clear_for_test(&self) -> bool {
         self.ai_panel.pending_clear
+    }
+
+    /// Number of explicitly attached AI context chips, for a test.
+    #[cfg(test)]
+    pub(crate) fn ai_context_len_for_test(&self) -> usize {
+        self.ai_panel.context.chips().len()
     }
 
     /// The panel's error and whether the last turn can be retried, for a test.

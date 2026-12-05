@@ -639,12 +639,35 @@ impl ShelluneView {
         }
     }
 
+    /// Navigates directly to Settings -> Workspace -> Local MCP Server (R2, R7).
+    pub fn open_mcp_settings(&mut self, cx: &mut Context<Self>) {
+        self.tool = None;
+        self.settings_nav
+            .select_item(super::settings::Item::McpServer);
+        self.workspace
+            .select(crate::app::nav::Destination::Settings);
+        cx.notify();
+    }
+
+    /// Copies the Streamable HTTP client config when running, or warns when stopped (R2).
+    pub fn mcp_copy_active_config_or_warn(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.is_running() {
+            self.mcp_copy_http_config(cx);
+        } else {
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(Tone::Warning, strings.copy_needs_running, None, cx);
+            cx.notify();
+        }
+    }
+
     /// Copies the loopback endpoint URL (non-secret) to the clipboard.
     pub fn mcp_copy_endpoint_url(&mut self, cx: &mut Context<Self>) {
         let Some(url) = self.mcp.endpoint_url() else {
             return;
         };
-        self.mcp_copy_verified(url.clone(), copy::ux().toast_copied, Some(url), cx);
+        if self.mcp_copy_verified(url.clone(), copy::ux().toast_copied, Some(url), cx) {
+            self.mark_copied_feedback("settings.mcp.copy.url", cx);
+        }
     }
 
     /// Copies the Bearer Token to the clipboard WITHOUT echoing the secret into a toast.
@@ -653,12 +676,14 @@ impl ShelluneView {
             return;
         };
         let strings = copy::mcp_for(self.workspace.locale());
-        self.mcp_copy_verified(
+        if self.mcp_copy_verified(
             token.expose().to_owned(),
             strings.toast_token_copied,
             None,
             cx,
-        );
+        ) {
+            self.mark_copied_feedback("settings.mcp.copy.token", cx);
+        }
     }
 
     /// Copies a ready-to-paste Streamable HTTP client config JSON snippet WITHOUT echoing
@@ -672,7 +697,9 @@ impl ShelluneView {
         };
         let snippet = streamable_http_client_config_json(&endpoint_url, token.expose());
         let strings = copy::mcp_for(self.workspace.locale());
-        self.mcp_copy_verified(snippet, strings.toast_http_config_copied, None, cx);
+        if self.mcp_copy_verified(snippet, strings.toast_http_config_copied, None, cx) {
+            self.mark_copied_feedback("settings.mcp.copy.http", cx);
+        }
     }
 
     /// Copies a ready-to-paste `stdio` bridge client config JSON snippet WITHOUT echoing
@@ -687,7 +714,9 @@ impl ShelluneView {
         let binary_path = current_binary_path();
         let snippet = stdio_client_config_json(&binary_path, &endpoint_url, token.expose());
         let strings = copy::mcp_for(self.workspace.locale());
-        self.mcp_copy_verified(snippet, strings.toast_stdio_config_copied, None, cx);
+        if self.mcp_copy_verified(snippet, strings.toast_stdio_config_copied, None, cx) {
+            self.mark_copied_feedback("settings.mcp.copy.stdio", cx);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1676,7 +1705,7 @@ impl ShelluneView {
                             .min_w_0()
                             .map(|value_el| match emphasis {
                                 Some(tone) => value_el
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(tone.text()),
                                 None => value_el.text_color(theme::swatch(palette::TEXT_PRIMARY)),
                             })
@@ -2143,17 +2172,31 @@ impl ShelluneView {
                         .debug_selector(|| "settings.mcp.endpoint".to_owned())
                         .child(SharedString::from(url)),
                 )
-                .child(
+                .child({
+                    let copied = self.is_copied_feedback("settings.mcp.copy.url");
+                    let button = if copied {
+                        components::compact_button("", Variant::Ghost, metrics)
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .text_color(theme::swatch(palette::POSITIVE))
+                            .child(icons::icon(
+                                Icon::Check,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::POSITIVE),
+                            ))
+                            .child(copy::shared_for(self.workspace.locale()).copied_short)
+                    } else {
+                        components::compact_button(strings.copy_url, Variant::Ghost, metrics)
+                    };
                     self.mcp_control(
                         McpStop::CopyUrl,
-                        components::compact_button(strings.copy_url, Variant::Ghost, metrics)
+                        button
                             .id("settings.mcp.copy.url")
                             .debug_selector(|| "settings.mcp.copy.url".to_owned()),
                         |view, _by_key, _window, cx| view.mcp_copy_endpoint_url(cx),
                         cx,
                     )
-                    .flex_none(),
-                ),
+                    .flex_none()
+                }),
             None => div()
                 .w_full()
                 .min_w_0()
@@ -2199,9 +2242,28 @@ impl ShelluneView {
                            stdio: bool,
                            cx: &mut Context<Self>| {
             if running {
+                let copied = view.is_copied_feedback(selector);
+                let button = if copied {
+                    let check_color = if variant == Variant::Primary {
+                        theme::swatch(palette::ON_ACCENT)
+                    } else {
+                        theme::swatch(palette::POSITIVE)
+                    };
+                    components::compact_button("", variant, metrics)
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .text_color(check_color)
+                        .child(icons::icon(
+                            Icon::Check,
+                            metrics.small_icon_size(),
+                            check_color,
+                        ))
+                        .child(copy::shared_for(view.workspace.locale()).copied_short)
+                } else {
+                    components::compact_button(label, variant, metrics)
+                };
                 view.mcp_control(
                     stop,
-                    components::compact_button(label, variant, metrics)
+                    button
                         .id(selector)
                         .debug_selector(move || selector.to_owned()),
                     move |view, _by_key, _window, cx| {
@@ -2515,16 +2577,30 @@ impl ShelluneView {
                         cx,
                     ),
                 )
-                .child(
+                .child({
+                    let copied = self.is_copied_feedback("settings.mcp.copy.token");
+                    let button = if copied {
+                        components::compact_button("", Variant::Secondary, metrics)
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .text_color(theme::swatch(palette::POSITIVE))
+                            .child(icons::icon(
+                                Icon::Check,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::POSITIVE),
+                            ))
+                            .child(copy::shared_for(self.workspace.locale()).copied_short)
+                    } else {
+                        components::compact_button(strings.token_copy, Variant::Secondary, metrics)
+                    };
                     self.mcp_control(
                         McpStop::TokenCopy,
-                        components::compact_button(strings.token_copy, Variant::Secondary, metrics)
+                        button
                             .id("settings.mcp.copy.token")
                             .debug_selector(|| "settings.mcp.copy.token".to_owned()),
                         |view, _by_key, _window, cx| view.mcp_copy_token(cx),
                         cx,
-                    ),
-                );
+                    )
+                });
         }
         token_buttons = token_buttons.child(
             self.mcp_control(

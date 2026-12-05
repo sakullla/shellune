@@ -20,7 +20,7 @@ use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
-use crate::app::markdown::{MarkdownOptions, render_markdown};
+use crate::app::markdown::render_markdown;
 use crate::app::nav::Destination;
 use crate::app::notes::{
     EditorSnapshot, LeaveEditor, NoteEditor, NotesEntry, NotesFilter, format_tags_input, now_unix,
@@ -89,9 +89,6 @@ const QUERY_ECHO_CHARS: usize = 40;
 
 /// The longest excerpt of a note's body a list row keeps, in characters.
 const EXCERPT_CHARS: usize = 140;
-
-/// Width of the docked session side panel for notes / AI, before zoom.
-pub(super) const SIDE_PANEL_WIDTH: f32 = 360.0;
 
 /// Modal width for the standalone Runbook notes manager, before zoom.
 const NOTES_MODAL_WIDTH: f32 = 900.0;
@@ -364,6 +361,10 @@ impl ShelluneView {
                     self.tool = None;
                     self.notes_panel.reset_transient();
                     self.pane_focus_pending = self.active;
+                } else if self.session_side_panel.is_some() && !execute {
+                    // Clicking Insert from the docked AI/Notes side panel hands keyboard
+                    // focus straight back to the active terminal (R2).
+                    self.pane_focus_pending = self.active;
                 }
                 let title = if execute {
                     ux.snippet_sent
@@ -581,6 +582,58 @@ impl ShelluneView {
             area.set_placeholder(strings.field_body_placeholder, cx);
             area
         });
+        // Wire full Tab / Shift+Tab focus flow across title -> tags -> body (R2).
+        {
+            let tags_next = tags_field.downgrade();
+            let body_prev = body_area.downgrade();
+            title_field.update(cx, |field, _cx| {
+                field.on_tab(move |shift, window, app| {
+                    if shift {
+                        if let Some(target) = body_prev.upgrade() {
+                            let handle = target.read(app).focus_handle().clone();
+                            window.focus(&handle);
+                            return true;
+                        }
+                    } else if let Some(target) = tags_next.upgrade() {
+                        let handle = target.read(app).focus_handle().clone();
+                        window.focus(&handle);
+                        return true;
+                    }
+                    false
+                });
+            });
+            let title_prev = title_field.downgrade();
+            let body_next = body_area.downgrade();
+            tags_field.update(cx, |field, _cx| {
+                field.on_tab(move |shift, window, app| {
+                    if shift {
+                        if let Some(target) = title_prev.upgrade() {
+                            let handle = target.read(app).focus_handle().clone();
+                            window.focus(&handle);
+                            return true;
+                        }
+                    } else if let Some(target) = body_next.upgrade() {
+                        let handle = target.read(app).focus_handle().clone();
+                        window.focus(&handle);
+                        return true;
+                    }
+                    false
+                });
+            });
+            let tags_prev = tags_field.downgrade();
+            body_area.update(cx, |area, _cx| {
+                area.on_tab(move |shift, window, app| {
+                    if shift
+                        && let Some(target) = tags_prev.upgrade()
+                    {
+                        let handle = target.read(app).focus_handle().clone();
+                        window.focus(&handle);
+                        return true;
+                    }
+                    false
+                });
+            });
+        }
         // A title typed after a refused save takes the refusal back.
         cx.observe(&title_field, |this, field, cx| {
             let filled = !field.read(cx).text().trim().is_empty();
@@ -616,6 +669,7 @@ impl ShelluneView {
             fields_scroll: gpui::ScrollHandle::new(),
             fields_revealed: std::rc::Rc::new(std::cell::Cell::new(None)),
         });
+        self.focus_note_title_pending = true;
         cx.notify();
     }
 
@@ -758,7 +812,7 @@ impl ShelluneView {
 
     /// Closes the session's notes side panel, asking first when an edited draft
     /// would be lost.
-    fn notes_close_side_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn notes_close_side_panel(&mut self, cx: &mut Context<Self>) {
         self.notes_leave_editor(LeaveEditor::CloseSidePanel, cx);
     }
 
@@ -884,7 +938,7 @@ impl ShelluneView {
         )
     }
 
-    fn scope_badge_label(&self, scope: &NoteScope) -> (String, Tone) {
+    pub(super) fn scope_badge_label(&self, scope: &NoteScope) -> (String, Tone) {
         let strings = copy::notes_for(self.workspace.locale());
         match scope {
             NoteScope::Global => (strings.scope_global.to_owned(), Tone::Neutral),
@@ -995,10 +1049,29 @@ impl ShelluneView {
         // While a note is edited the dialog's height goes to the body; the line about
         // what notes are is for the list.
         let editing = self.notes_panel.editor.as_ref();
-        let (header, subtitle) = self.modal_header(
+        let shared = copy::shared_for(self.workspace.locale());
+        let dock_button = self.can_dock_side_panel(cx).then(|| {
+            components::compact_button("", Variant::Ghost, metrics)
+                .id("notes.modal.dock")
+                .debug_selector(|| "notes.modal.dock".to_owned())
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .tooltip(components::tooltip(shared.dock_panel_hint))
+                .child(icons::icon(
+                    Icon::Sidebar,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_SECONDARY),
+                ))
+                .child(shared.dock_panel)
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.dock_modal_to_side_panel(super::SessionSidePanel::Notes, cx);
+                }))
+                .into_any_element()
+        });
+        let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::File),
             strings.title.to_owned(),
             editing.is_none().then(|| strings.subtitle.to_owned()),
+            dock_button,
             "notes.close",
             cx,
             guarded,
@@ -1092,53 +1165,7 @@ impl ShelluneView {
     /// Renders the Runbook notes session right-side docked panel (`SessionSidePanel::Notes`).
     pub(super) fn notes_side_panel(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let strings = copy::notes_for(self.workspace.locale());
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .child(icons::icon(
-                Icon::File,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_SECONDARY),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.label_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(strings.title),
-            )
-            .when(self.ai_enabled, |row| {
-                row.child(
-                    components::compact_button(
-                        copy::ai_for(self.workspace.locale()).panel_title,
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id("notes.side.switch_ai")
-                    .debug_selector(|| "notes.side.switch_ai".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.open_ai_panel(cx);
-                    })),
-                )
-            })
-            .child(
-                components::icon_only_button(Icon::Close, metrics)
-                    .id("notes.side.close")
-                    .debug_selector(|| "notes.side.close".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_close_side_panel(cx);
-                    })),
-            );
+        let header = self.side_panel_header(super::SessionSidePanel::Notes, cx);
 
         div()
             .flex()
@@ -2105,8 +2132,7 @@ impl ShelluneView {
         // Copy, Insert and Run (Run always behind the terminal's confirmation, R3).
         if !note.body().trim().is_empty() {
             let blocks = parse_markdown(note.body());
-            let options =
-                MarkdownOptions::new("notes", locale).with_actions(self.markdown_code_actions(cx));
+            let options = self.markdown_options("notes", cx);
             detail = detail.child(
                 div()
                     .w_full()
@@ -2814,7 +2840,7 @@ fn note_excerpt(body: &str) -> Option<String> {
                 | MdBlock::ListItem { inlines, .. } => inlines,
                 _ => return None,
             };
-            let words: String = inlines.iter().map(MdInline::text).collect();
+            let words: String = inlines.iter().map(MdInline::plain_text).collect();
             let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
             (!line.is_empty()).then_some(line)
         })

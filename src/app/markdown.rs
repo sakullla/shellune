@@ -1,28 +1,31 @@
 //! Draws the Markdown blocks of [`shellune_core::parse_markdown`]: assistant replies,
-//! a reply still streaming and runbook note bodies all go through here (ADR-1).
+//! a reply still streaming and runbook note bodies all go through here (ADR-1, ADR-2).
 //!
-//! Text blocks are drawn as wrapping text with their inline marks - code on a tint,
-//! strong at a heavier weight, emphasis in italics, a link's words in the accent (the
-//! address is never opened). A fenced code block is drawn where it stands in the text,
-//! once, as a card: a language label and, when the caller offers them, Copy, Insert
-//! and Run. What those three do, and the names tests find them by, belong to the
-//! caller, so the AI panel and the notes keep their own selectors and their own way to
-//! reach the terminal.
+//! Text blocks are drawn as wrapping selectable text with nested inline marks — monospace
+//! inline code on a tint, strong at a heavier weight, emphasis in italics, strikethrough,
+//! and safe `http://`/`https://` links with full-URL hover tooltips, click-to-open, and
+//! right-click copy. GFM pipe tables, task checkboxes (with an optional toggle hook for
+//! Runbook notes), and syntax-highlighted dual-scroll fenced code blocks all share the
+//! same selectable text element so users can drag-select and copy any substring.
 
-// The AI panel and the notes draw through here as each adopts it (ADR-4, ADR-5).
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Div, FontStyle, FontWeight, HighlightStyle, SharedString, StyledText,
-    UnderlineStyle, Window, div, px,
+    AnyElement, AnyTooltip, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId,
+    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
+    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px, size,
 };
-use shellune_core::{MdBlock, MdInline, NoteCodeBlock};
+use shellune_core::{MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code};
 
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy::{self, Locale};
+use crate::app::icons::{self, Icon};
 use crate::app::terminal::monospace_family;
 use crate::app::theme::{self, Metrics, palette, radius, spacing};
 
@@ -31,6 +34,21 @@ pub const CODE_MAX_HEIGHT: f32 = 240.0;
 
 /// How far each level of a nested list is indented, before zoom.
 const LIST_INDENT: f32 = 16.0;
+
+/// Size of a task-list checkbox square, before zoom.
+const TASK_CHECKBOX_SIZE: f32 = 14.0;
+
+/// Small top offset aligning a task checkbox with the first text line, before zoom.
+const TASK_CHECKBOX_TOP_OFFSET: f32 = 2.0;
+
+/// Size of the check icon inside a checked task checkbox, before zoom.
+const TASK_CHECK_ICON_SIZE: f32 = 10.0;
+
+/// Minimum width of a table cell so narrow columns remain readable, before zoom.
+const TABLE_CELL_MIN_WIDTH: f32 = 72.0;
+
+/// Translucent accent fill opacity for partial Markdown text selections.
+const SELECTION_FILL_ALPHA: f32 = 0.28;
 
 /// What a press on one of a code block's buttons asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +63,135 @@ pub enum CodeAction {
 
 /// What a press on a code block's button does.
 pub type CodeActionHandler = Rc<dyn Fn(CodeAction, &NoteCodeBlock, &mut Window, &mut App)>;
+
+/// Called when a user clicks an interactive task-list checkbox (`0`-based source line).
+pub type TaskToggleHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Called when a user secondary-clicks a safe Markdown link to copy its URL.
+pub type LinkCopyHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Shared partial-text selection state across rendered Markdown blocks (ADR-2).
+#[derive(Default)]
+struct MarkdownSelectionState {
+    active_id: Option<SharedString>,
+    anchor: usize,
+    head: usize,
+    text: String,
+    dragging: bool,
+}
+
+/// Handle coordinating partial drag-selection and word-selection across Markdown text
+/// and code blocks within one window.
+#[derive(Clone, Default)]
+pub struct MarkdownSelectionHandle {
+    state: Rc<RefCell<MarkdownSelectionState>>,
+}
+
+impl MarkdownSelectionHandle {
+    /// Creates an empty selection handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the currently selected UTF-8 substring, or `None` when no non-empty
+    /// Markdown selection is active.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let state = self.state.borrow();
+        let _ = state.active_id.as_ref()?;
+        let (start, end) = normalized_range(state.anchor, state.head, &state.text)?;
+        Some(state.text[start..end].to_owned())
+    }
+
+    /// Whether a non-empty Markdown selection currently exists.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        self.selected_text().is_some()
+    }
+
+    /// Clears any active Markdown selection.
+    pub fn clear(&self) {
+        let mut state = self.state.borrow_mut();
+        state.active_id = None;
+        state.anchor = 0;
+        state.head = 0;
+        state.text.clear();
+        state.dragging = false;
+    }
+
+    /// Active selection byte range for `block_id`, if any.
+    fn range_for(&self, block_id: &str, text: &str) -> Option<Range<usize>> {
+        let state = self.state.borrow();
+        if state.active_id.as_ref().map(SharedString::as_ref) != Some(block_id) {
+            return None;
+        }
+        let (start, end) = normalized_range(state.anchor, state.head, text)?;
+        Some(start..end)
+    }
+
+    fn begin_drag(&self, block_id: SharedString, text: &str, index: usize) {
+        let idx = clamp_char_boundary(text, index);
+        let mut state = self.state.borrow_mut();
+        state.active_id = Some(block_id);
+        state.anchor = idx;
+        state.head = idx;
+        state.text = text.to_owned();
+        state.dragging = true;
+    }
+
+    fn select_word(&self, block_id: SharedString, text: &str, index: usize) {
+        let (start, end) = word_bounds_at(text, index);
+        let mut state = self.state.borrow_mut();
+        state.active_id = Some(block_id);
+        state.anchor = start;
+        state.head = end;
+        state.text = text.to_owned();
+        state.dragging = false;
+    }
+
+    fn update_drag(&self, block_id: &str, text: &str, index: usize) -> bool {
+        let mut state = self.state.borrow_mut();
+        if !state.dragging || state.active_id.as_ref().map(SharedString::as_ref) != Some(block_id) {
+            return false;
+        }
+        let idx = clamp_char_boundary(text, index);
+        if state.head == idx {
+            return false;
+        }
+        state.head = idx;
+        state.text = text.to_owned();
+        true
+    }
+
+    /// Finishes an active drag and reports whether the interaction was a plain click
+    /// without drag movement.
+    fn finish_drag(&self, block_id: &str) -> Option<bool> {
+        let mut state = self.state.borrow_mut();
+        if !state.dragging || state.active_id.as_ref().map(SharedString::as_ref) != Some(block_id) {
+            return None;
+        }
+        state.dragging = false;
+        let plain_click = state.anchor == state.head;
+        if plain_click {
+            state.active_id = None;
+            state.text.clear();
+        }
+        Some(plain_click)
+    }
+
+    /// Sets a selection range programmatically in tests.
+    #[cfg(test)]
+    pub fn set_for_test(&self, block_id: impl Into<SharedString>, text: &str, range: Range<usize>) {
+        let mut state = self.state.borrow_mut();
+        state.active_id = Some(block_id.into());
+        state.anchor = clamp_char_boundary(text, range.start);
+        state.head = clamp_char_boundary(text, range.end);
+        state.text = text.to_owned();
+        state.dragging = false;
+    }
+}
 
 /// The buttons a caller puts on the code blocks it draws.
 #[derive(Clone)]
@@ -65,8 +212,16 @@ pub struct MarkdownOptions {
     pub prefix: SharedString,
     /// The buttons on code blocks; `None` draws the cards without buttons.
     pub actions: Option<CodeActions>,
-    /// The language the buttons speak.
+    /// The language the buttons and tooltips speak.
     pub locale: Locale,
+    /// Shared selection handle for partial text drag-selection.
+    pub selection: Option<MarkdownSelectionHandle>,
+    /// Selector key currently displaying transient "Copied" feedback.
+    pub copied_key: Option<SharedString>,
+    /// Optional interactive checkbox toggle callback (wired by Runbook notes).
+    pub on_toggle_task: Option<TaskToggleHandler>,
+    /// Optional callback for secondary-click copying a safe Markdown link URL.
+    pub on_copy_link: Option<LinkCopyHandler>,
 }
 
 impl MarkdownOptions {
@@ -76,6 +231,10 @@ impl MarkdownOptions {
             prefix: prefix.into(),
             actions: None,
             locale,
+            selection: None,
+            copied_key: None,
+            on_toggle_task: None,
+            on_copy_link: None,
         }
     }
 
@@ -85,6 +244,46 @@ impl MarkdownOptions {
         self.actions = Some(actions);
         self
     }
+
+    /// Enables partial drag-selection and word-selection backed by `selection`.
+    #[must_use]
+    pub fn with_selection(mut self, selection: MarkdownSelectionHandle) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+
+    /// Highlights the matching copy control selector with transient checkmark feedback.
+    #[must_use]
+    pub fn with_copied_key(mut self, key: Option<SharedString>) -> Self {
+        self.copied_key = key;
+        self
+    }
+
+    /// Makes task-list checkboxes clickable, invoking `handler` with the 0-based source line.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn with_on_toggle_task(mut self, handler: TaskToggleHandler) -> Self {
+        self.on_toggle_task = Some(handler);
+        self
+    }
+
+    /// Handles secondary-clicking a safe `http(s)://` link to copy its URL.
+    #[must_use]
+    pub fn with_on_copy_link(mut self, handler: LinkCopyHandler) -> Self {
+        self.on_copy_link = Some(handler);
+        self
+    }
+}
+
+/// Returns `true` only for safe web URLs (`http://` or `https://`).
+///
+/// Every other scheme (`javascript:`, `file:`, `data:`, `ssh:`, etc.) is rendered as
+/// plain non-interactive text and never opened.
+#[must_use]
+pub fn is_safe_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 /// Draws a document's blocks in a column as wide as its parent.
@@ -99,9 +298,10 @@ pub fn render_markdown(blocks: &[MdBlock], options: &MarkdownOptions, metrics: M
         .text_color(theme::swatch(palette::TEXT_PRIMARY));
     for (n, block) in blocks.iter().enumerate() {
         let prefix = options.prefix.clone();
+        let block_id = SharedString::from(format!("{prefix}.md.{n}"));
         let element = match block {
             MdBlock::Code(code) => code_card(code, options, metrics).into_any_element(),
-            other => text_block(other, metrics)
+            other => text_block(other, block_id, options, metrics)
                 .debug_selector(move || format!("{prefix}.md.{n}"))
                 .into_any_element(),
         };
@@ -110,8 +310,13 @@ pub fn render_markdown(blocks: &[MdBlock], options: &MarkdownOptions, metrics: M
     column
 }
 
-/// One block that is not code.
-fn text_block(block: &MdBlock, metrics: Metrics) -> Div {
+/// One block that is not a fenced code card.
+fn text_block(
+    block: &MdBlock,
+    block_id: SharedString,
+    options: &MarkdownOptions,
+    metrics: Metrics,
+) -> Div {
     match block {
         MdBlock::Heading { level, inlines } => {
             let size = match level {
@@ -125,22 +330,44 @@ fn text_block(block: &MdBlock, metrics: Metrics) -> Div {
                 .pt(metrics.scale(spacing::HALF))
                 .text_size(size)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(styled_inlines(inlines))
+                .child(selectable_inlines(block_id, inlines, options))
         }
-        MdBlock::Paragraph(inlines) => div().w_full().min_w_0().child(styled_inlines(inlines)),
+        MdBlock::Paragraph(inlines) => div()
+            .w_full()
+            .min_w_0()
+            .child(selectable_inlines(block_id, inlines, options)),
         MdBlock::ListItem {
             ordered,
             number,
             depth,
+            task,
+            task_line,
             inlines,
         } => {
-            let marker = if *ordered {
-                format!("{}.", number.unwrap_or(1))
-            } else if *depth == 0 {
-                "•".to_owned()
+            let leading: AnyElement = if let Some(checked) = *task {
+                task_checkbox(checked, *task_line, options, metrics)
             } else {
-                "◦".to_owned()
+                let marker = if *ordered {
+                    format!("{}.", number.unwrap_or(1))
+                } else if *depth == 0 {
+                    "•".to_owned()
+                } else {
+                    "◦".to_owned()
+                };
+                div()
+                    .flex_none()
+                    .min_w(metrics.scale(spacing::SNUG))
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(SharedString::from(marker))
+                    .into_any_element()
             };
+            let mut body = div()
+                .flex_1()
+                .min_w_0()
+                .child(selectable_inlines(block_id, inlines, options));
+            if *task == Some(true) {
+                body = body.text_color(theme::swatch(palette::TEXT_SECONDARY));
+            }
             div()
                 .flex()
                 .items_start()
@@ -148,14 +375,8 @@ fn text_block(block: &MdBlock, metrics: Metrics) -> Div {
                 .min_w_0()
                 .gap(metrics.scale(spacing::NARROW))
                 .pl(metrics.scale(LIST_INDENT) * (*depth as f32))
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(metrics.scale(spacing::SNUG))
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(marker)),
-                )
-                .child(div().flex_1().min_w_0().child(styled_inlines(inlines)))
+                .child(leading)
+                .child(body)
         }
         MdBlock::Quote(inlines) => div()
             .w_full()
@@ -164,7 +385,12 @@ fn text_block(block: &MdBlock, metrics: Metrics) -> Div {
             .border_l_2()
             .border_color(theme::swatch(palette::BORDER_STRONG))
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .child(styled_inlines(inlines)),
+            .child(selectable_inlines(block_id, inlines, options)),
+        MdBlock::Table {
+            headers,
+            alignments,
+            rows,
+        } => table_block(headers, alignments, rows, &block_id, options, metrics),
         MdBlock::Rule => div()
             .w_full()
             .h(px(components::HAIRLINE_WIDTH))
@@ -175,50 +401,773 @@ fn text_block(block: &MdBlock, metrics: Metrics) -> Div {
     }
 }
 
-/// A run of inlines as one wrapping text, with each mark as a highlight over its range.
-fn styled_inlines(inlines: &[MdInline]) -> StyledText {
-    let mut text = String::new();
-    let mut highlights = Vec::new();
+/// Draws a GFM task-list checkbox, clickable when `options.on_toggle_task` is wired.
+fn task_checkbox(
+    checked: bool,
+    task_line: Option<usize>,
+    options: &MarkdownOptions,
+    metrics: Metrics,
+) -> AnyElement {
+    let box_size = metrics.scale(TASK_CHECKBOX_SIZE);
+    let mut square = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .mt(metrics.scale(TASK_CHECKBOX_TOP_OFFSET))
+        .size(box_size)
+        .rounded(px(radius::SMALL))
+        .border_1();
+    if checked {
+        square = square
+            .bg(theme::swatch(palette::ACCENT))
+            .border_color(theme::swatch(palette::ACCENT))
+            .child(icons::icon(
+                Icon::Check,
+                metrics.scale(TASK_CHECK_ICON_SIZE),
+                theme::swatch(palette::ON_ACCENT),
+            ));
+    } else {
+        square = square
+            .bg(theme::swatch(palette::CANVAS))
+            .border_color(theme::swatch(palette::BORDER_STRONG));
+    }
+    if let (Some(handler), Some(line)) = (options.on_toggle_task.clone(), task_line) {
+        let prefix = options.prefix.clone();
+        let selector = format!("{prefix}.task.{line}");
+        let named = selector.clone();
+        square
+            .id(SharedString::from(selector))
+            .debug_selector(move || named.clone())
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme::swatch(palette::ACCENT)))
+            .on_click(move |_event, window, cx| {
+                cx.stop_propagation();
+                handler(line, window, cx);
+            })
+            .into_any_element()
+    } else {
+        square.into_any_element()
+    }
+}
+
+/// Draws a bordered, horizontally scrollable GFM pipe table.
+fn table_block(
+    headers: &[Vec<MdInline>],
+    alignments: &[TableAlign],
+    rows: &[Vec<Vec<MdInline>>],
+    block_id: &SharedString,
+    options: &MarkdownOptions,
+    metrics: Metrics,
+) -> Div {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let cell_align = |col: usize, cell: Div| -> Div {
+        match alignments.get(col).copied().unwrap_or(TableAlign::Left) {
+            TableAlign::Left => cell.justify_start(),
+            TableAlign::Center => cell.justify_center(),
+            TableAlign::Right => cell.justify_end(),
+        }
+    };
+
+    let mut header_row = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_w_0()
+        .bg(theme::swatch(palette::SURFACE_HOVER))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(palette::TEXT_PRIMARY));
+    for col in 0..col_count {
+        let inlines = headers.get(col).map(Vec::as_slice).unwrap_or(&[]);
+        let cell_id = SharedString::from(format!("{block_id}.th.{col}"));
+        let mut cell = div()
+            .flex()
+            .flex_1()
+            .min_w(metrics.scale(TABLE_CELL_MIN_WIDTH))
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::NARROW))
+            .child(selectable_inlines(cell_id, inlines, options));
+        if col > 0 {
+            cell = cell.border_l_1().border_color(theme::swatch(palette::BORDER));
+        }
+        header_row = header_row.child(cell_align(col, cell));
+    }
+
+    let mut table_inner = div()
+        .flex()
+        .flex_col()
+        .min_w_full()
+        .child(header_row);
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut tr = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .min_w_0()
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_PRIMARY));
+        for col in 0..col_count {
+            let inlines = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
+            let cell_id = SharedString::from(format!("{block_id}.tr.{row_idx}.{col}"));
+            let mut cell = div()
+                .flex()
+                .flex_1()
+                .min_w(metrics.scale(TABLE_CELL_MIN_WIDTH))
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::NARROW))
+                .child(selectable_inlines(cell_id, inlines, options));
+            if col > 0 {
+                cell = cell.border_l_1().border_color(theme::swatch(palette::BORDER));
+            }
+            tr = tr.child(cell_align(col, cell));
+        }
+        table_inner = table_inner.child(tr);
+    }
+
+    let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(radius::MEDIUM))
+        .border_1()
+        .border_color(theme::swatch(palette::BORDER))
+        .bg(theme::swatch(palette::CANVAS))
+        .overflow_hidden()
+        .child(
+            div()
+                .id(scroll_id)
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(table_inner),
+        )
+}
+
+/// Style attributes inherited down nested inline spans.
+#[derive(Clone, Copy, Default)]
+struct InlineMark {
+    strong: bool,
+    emphasis: bool,
+    strike: bool,
+    code: bool,
+    safe_link: bool,
+}
+
+/// One styled span emitted by flattening nested [`MdInline`]s or [`highlight_code`].
+#[derive(Clone, Copy)]
+enum StyledSpanKind {
+    Inline(InlineMark),
+    Syntax(SyntaxKind),
+}
+
+#[derive(Clone, Copy)]
+struct StyledSpan {
+    len: usize,
+    kind: StyledSpanKind,
+}
+
+/// Byte range of a verified safe (`http://`/`https://`) link inside a block's plain text.
+#[derive(Clone)]
+struct LinkSpan {
+    range: Range<usize>,
+    url: SharedString,
+}
+
+fn flatten_inlines(
+    inlines: &[MdInline],
+    mark: InlineMark,
+    out_text: &mut String,
+    out_spans: &mut Vec<StyledSpan>,
+    out_links: &mut Vec<LinkSpan>,
+) {
     for inline in inlines {
-        let start = text.len();
-        text.push_str(inline.text());
-        let range = start..text.len();
-        let style = match inline {
-            MdInline::Text(_) => None,
-            MdInline::Code(_) => Some(HighlightStyle {
-                background_color: Some(theme::swatch(palette::SURFACE_HOVER).into()),
-                color: Some(theme::swatch(palette::TEXT_PRIMARY).into()),
-                ..HighlightStyle::default()
-            }),
-            MdInline::Strong(_) => Some(HighlightStyle {
-                font_weight: Some(FontWeight::SEMIBOLD),
-                ..HighlightStyle::default()
-            }),
-            MdInline::Emphasis(_) => Some(HighlightStyle {
-                font_style: Some(FontStyle::Italic),
-                ..HighlightStyle::default()
-            }),
-            MdInline::Link { .. } => Some(HighlightStyle {
-                color: Some(theme::swatch(palette::ACCENT).into()),
-                underline: Some(UnderlineStyle {
-                    thickness: px(components::HAIRLINE_WIDTH),
-                    color: Some(theme::swatch(palette::ACCENT).into()),
-                    wavy: false,
-                }),
-                ..HighlightStyle::default()
-            }),
-        };
-        if let Some(style) = style
-            && !range.is_empty()
-        {
-            highlights.push((range, style));
+        match inline {
+            MdInline::Text(text) => {
+                if !text.is_empty() {
+                    out_text.push_str(text);
+                    out_spans.push(StyledSpan {
+                        len: text.len(),
+                        kind: StyledSpanKind::Inline(mark),
+                    });
+                }
+            }
+            MdInline::Code(code) => {
+                if !code.is_empty() {
+                    let mut next = mark;
+                    next.code = true;
+                    out_text.push_str(code);
+                    out_spans.push(StyledSpan {
+                        len: code.len(),
+                        kind: StyledSpanKind::Inline(next),
+                    });
+                }
+            }
+            MdInline::Strong(children) => {
+                let mut next = mark;
+                next.strong = true;
+                flatten_inlines(children, next, out_text, out_spans, out_links);
+            }
+            MdInline::Emphasis(children) => {
+                let mut next = mark;
+                next.emphasis = true;
+                flatten_inlines(children, next, out_text, out_spans, out_links);
+            }
+            MdInline::Strike(children) => {
+                let mut next = mark;
+                next.strike = true;
+                flatten_inlines(children, next, out_text, out_spans, out_links);
+            }
+            MdInline::Link { inlines: children, url } => {
+                let safe = is_safe_url(url);
+                let start = out_text.len();
+                let mut next = mark;
+                if safe {
+                    next.safe_link = true;
+                }
+                flatten_inlines(children, next, out_text, out_spans, out_links);
+                let end = out_text.len();
+                if safe && end > start {
+                    out_links.push(LinkSpan {
+                        range: start..end,
+                        url: SharedString::from(url.trim().to_owned()),
+                    });
+                }
+            }
         }
     }
-    StyledText::new(SharedString::from(text)).with_highlights(highlights)
+}
+
+fn selectable_inlines(
+    block_id: SharedString,
+    inlines: &[MdInline],
+    options: &MarkdownOptions,
+) -> SelectableTextElement {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    flatten_inlines(inlines, InlineMark::default(), &mut text, &mut spans, &mut links);
+    SelectableTextElement::new(
+        block_id,
+        text,
+        spans,
+        links,
+        options.locale,
+        options.selection.clone(),
+        options.on_copy_link.clone(),
+    )
+}
+
+fn selectable_code(
+    block_id: SharedString,
+    block: &NoteCodeBlock,
+    options: &MarkdownOptions,
+) -> SelectableTextElement {
+    let syntax_spans = highlight_code(block.language.as_deref(), &block.code);
+    let spans = syntax_spans
+        .into_iter()
+        .filter(|span| span.end > span.start)
+        .map(|span| StyledSpan {
+            len: span.end - span.start,
+            kind: StyledSpanKind::Syntax(span.kind),
+        })
+        .collect();
+    SelectableTextElement::new(
+        block_id,
+        block.code.clone(),
+        spans,
+        Vec::new(),
+        options.locale,
+        options.selection.clone(),
+        None,
+    )
+}
+
+fn syntax_token(kind: SyntaxKind) -> theme::Token {
+    match kind {
+        SyntaxKind::Plain => palette::TEXT_PRIMARY,
+        SyntaxKind::Keyword => palette::SYNTAX_KEYWORD,
+        SyntaxKind::String => palette::SYNTAX_STRING,
+        SyntaxKind::Comment => palette::SYNTAX_COMMENT,
+        SyntaxKind::Number => palette::SYNTAX_NUMBER,
+        SyntaxKind::Variable => palette::SYNTAX_VARIABLE,
+        SyntaxKind::Flag => palette::SYNTAX_FLAG,
+        SyntaxKind::Key => palette::SYNTAX_KEY,
+    }
+}
+
+/// Custom GPUI element wrapping [`StyledText`] with partial drag-selection, double-click
+/// word selection, selection highlight quads, and safe-link hover tooltips / click / copy.
+pub struct SelectableTextElement {
+    element_id: ElementId,
+    block_id: SharedString,
+    plain_text: String,
+    spans: Vec<StyledSpan>,
+    links: Vec<LinkSpan>,
+    locale: Locale,
+    selection: Option<MarkdownSelectionHandle>,
+    on_copy_link: Option<LinkCopyHandler>,
+    styled: StyledText,
+}
+
+#[derive(Default)]
+struct SelectableTextState {
+    hovered_link: Rc<Cell<Option<usize>>>,
+}
+
+impl SelectableTextElement {
+    fn new(
+        block_id: SharedString,
+        plain_text: String,
+        spans: Vec<StyledSpan>,
+        links: Vec<LinkSpan>,
+        locale: Locale,
+        selection: Option<MarkdownSelectionHandle>,
+        on_copy_link: Option<LinkCopyHandler>,
+    ) -> Self {
+        let element_id = ElementId::Name(SharedString::from(format!("sel.{block_id}")));
+        let styled = StyledText::new(SharedString::from(plain_text.clone()));
+        Self {
+            element_id,
+            block_id,
+            plain_text,
+            spans,
+            links,
+            locale,
+            selection,
+            on_copy_link,
+            styled,
+        }
+    }
+
+    fn build_runs(&self, window: &Window) -> Vec<TextRun> {
+        let base_style = window.text_style();
+        let base_font = base_style.font();
+        let base_color = base_style.color;
+        let mono_family = SharedString::from(monospace_family());
+        let mut runs = Vec::with_capacity(self.spans.len());
+        let mut covered = 0usize;
+
+        for span in &self.spans {
+            if span.len == 0 {
+                continue;
+            }
+            covered += span.len;
+            let mut font = base_font.clone();
+            let mut color = base_color;
+            let mut background_color = None;
+            let mut underline = None;
+            let mut strikethrough = None;
+
+            match span.kind {
+                StyledSpanKind::Inline(mark) => {
+                    if mark.strong {
+                        font.weight = FontWeight::SEMIBOLD;
+                    }
+                    if mark.emphasis {
+                        font.style = FontStyle::Italic;
+                    }
+                    if mark.strike {
+                        strikethrough = Some(StrikethroughStyle {
+                            thickness: px(components::HAIRLINE_WIDTH),
+                            color: None,
+                        });
+                    }
+                    if mark.code {
+                        font.family = mono_family.clone();
+                        background_color = Some(theme::swatch(palette::SURFACE_HOVER).into());
+                        color = theme::swatch(palette::TEXT_PRIMARY).into();
+                    }
+                    if mark.safe_link {
+                        let accent: gpui::Hsla = theme::swatch(palette::ACCENT).into();
+                        color = accent;
+                        underline = Some(UnderlineStyle {
+                            thickness: px(components::HAIRLINE_WIDTH),
+                            color: Some(accent),
+                            wavy: false,
+                        });
+                    }
+                }
+                StyledSpanKind::Syntax(kind) => {
+                    font.family = mono_family.clone();
+                    color = theme::swatch(syntax_token(kind)).into();
+                }
+            }
+
+            runs.push(TextRun {
+                len: span.len,
+                font,
+                color,
+                background_color,
+                underline,
+                strikethrough,
+            });
+        }
+
+        if covered < self.plain_text.len() {
+            runs.push(TextRun {
+                len: self.plain_text.len() - covered,
+                font: base_font,
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        runs
+    }
+
+    fn link_at_index(&self, index: usize) -> Option<usize> {
+        self.links.iter().position(|link| link.range.contains(&index))
+    }
+
+    fn paint_selection(
+        &self,
+        bounds: Bounds<Pixels>,
+        range: Range<usize>,
+        window: &mut Window,
+    ) {
+        let layout = self.styled.layout();
+        let line_height = layout.line_height();
+        let Some(start_pos) = layout.position_for_index(range.start) else {
+            return;
+        };
+        let Some(end_pos) = layout.position_for_index(range.end) else {
+            return;
+        };
+        let fill_color = theme::faded(theme::swatch(palette::ACCENT), SELECTION_FILL_ALPHA);
+        let half_line = line_height * 0.5;
+        if (end_pos.y - start_pos.y).abs() < half_line {
+            let width = (end_pos.x - start_pos.x).max(px(0.0));
+            if width > px(0.0) {
+                let rect = Bounds::new(start_pos, size(width, line_height));
+                window.paint_quad(gpui::fill(rect, fill_color));
+            }
+            return;
+        }
+
+        // Multi-line selection: first visual line, full middle lines, then final visual line.
+        let first_width = (bounds.right() - start_pos.x).max(px(0.0));
+        if first_width > px(0.0) {
+            window.paint_quad(gpui::fill(
+                Bounds::new(start_pos, size(first_width, line_height)),
+                fill_color,
+            ));
+        }
+        let mut y = start_pos.y + line_height;
+        while y + half_line < end_pos.y {
+            let rect = Bounds::new(point(bounds.left(), y), size(bounds.size.width, line_height));
+            window.paint_quad(gpui::fill(rect, fill_color));
+            y += line_height;
+        }
+        let last_width = (end_pos.x - bounds.left()).max(px(0.0));
+        if last_width > px(0.0) {
+            window.paint_quad(gpui::fill(
+                Bounds::new(point(bounds.left(), end_pos.y), size(last_width, line_height)),
+                fill_color,
+            ));
+        }
+    }
+}
+
+impl Element for SelectableTextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.element_id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        if !self.plain_text.is_empty() {
+            let runs = self.build_runs(window);
+            self.styled = StyledText::new(SharedString::from(self.plain_text.clone())).with_runs(runs);
+        }
+        self.styled.request_layout(None, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        self.styled
+            .prepaint(None, inspector_id, bounds, state, window, cx);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        // Show full-URL tooltip while hovering a verified safe link.
+        if !self.links.is_empty() {
+            let mouse_pos = window.mouse_position();
+            if bounds.contains(&mouse_pos)
+                && let Ok(ix) = self.styled.layout().index_for_position(mouse_pos)
+                && let Some(link_ix) = self.link_at_index(ix)
+            {
+                let link = self.links[link_ix].clone();
+                let label = copy::fill(
+                    copy::shared_for(self.locale).md_link_tooltip,
+                    &[("url", link.url.as_ref())],
+                );
+                let tooltip_view = components::tooltip(label)(window, cx);
+                let layout = self.styled.layout().clone();
+                let link_range = link.range;
+                let source_bounds = bounds;
+                window.set_tooltip(AnyTooltip {
+                    view: tooltip_view,
+                    mouse_position: mouse_pos,
+                    check_visible_and_update: Rc::new(move |_tooltip_bounds, window, _cx| {
+                        let pos = window.mouse_position();
+                        source_bounds.contains(&pos)
+                            && layout
+                                .index_for_position(pos)
+                                .ok()
+                                .is_some_and(|idx| link_range.contains(&idx))
+                    }),
+                });
+            }
+        }
+
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let current_view = window.current_view();
+        let layout = self.styled.layout().clone();
+
+        if let Some(range) = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.range_for(self.block_id.as_ref(), &self.plain_text))
+        {
+            self.paint_selection(bounds, range, window);
+        }
+
+        let mouse_pos = window.mouse_position();
+        let hovered_link_now = hitbox
+            .is_hovered(window)
+            .then(|| layout.index_for_position(mouse_pos).ok())
+            .flatten()
+            .and_then(|ix| self.link_at_index(ix));
+        if hovered_link_now.is_some() {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        } else if self.selection.is_some() {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        }
+
+        self.styled
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
+
+        let Some(global_id) = global_id else {
+            return;
+        };
+
+        window.with_element_state::<SelectableTextState, _>(global_id, |state, window| {
+            let state = state.unwrap_or_default();
+            state.hovered_link.set(hovered_link_now);
+
+            // Mouse down: start selection drag, double-click word select, or right-click copy link.
+            {
+                let hitbox = hitbox.clone();
+                let layout = layout.clone();
+                let block_id = self.block_id.clone();
+                let plain_text = self.plain_text.clone();
+                let selection = self.selection.clone();
+                let links = self.links.clone();
+                let on_copy_link = self.on_copy_link.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    match event.button {
+                        MouseButton::Left => {
+                            let Some(selection) = selection.as_ref() else {
+                                return;
+                            };
+                            let idx = index_from_point(&layout, &plain_text, event.position);
+                            if event.click_count >= 2 {
+                                selection.select_word(block_id.clone(), &plain_text, idx);
+                            } else {
+                                selection.begin_drag(block_id.clone(), &plain_text, idx);
+                            }
+                            cx.notify(current_view);
+                        }
+                        MouseButton::Right => {
+                            if let Ok(idx) = layout.index_for_position(event.position)
+                                && let Some(link) =
+                                    links.iter().find(|link| link.range.contains(&idx))
+                                && let Some(handler) = on_copy_link.as_ref()
+                            {
+                                handler(link.url.to_string(), window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+
+            // Mouse move: update active drag selection and refresh when link hover changes.
+            {
+                let hitbox = hitbox.clone();
+                let layout = layout.clone();
+                let block_id = self.block_id.clone();
+                let plain_text = self.plain_text.clone();
+                let selection = self.selection.clone();
+                let links = self.links.clone();
+                let hovered_link = state.hovered_link.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if let Some(selection) = selection.as_ref() {
+                        let idx = index_from_point(&layout, &plain_text, event.position);
+                        if selection.update_drag(block_id.as_ref(), &plain_text, idx) {
+                            cx.notify(current_view);
+                        }
+                    }
+                    if !links.is_empty() {
+                        let next_link = hitbox
+                            .is_hovered(window)
+                            .then(|| layout.index_for_position(event.position).ok())
+                            .flatten()
+                            .and_then(|idx| links.iter().position(|link| link.range.contains(&idx)));
+                        if hovered_link.get() != next_link {
+                            hovered_link.set(next_link);
+                            cx.notify(current_view);
+                        }
+                    }
+                });
+            }
+
+            // Mouse up: finish selection drag; open safe URL on plain click without drag.
+            {
+                let hitbox = hitbox.clone();
+                let layout = layout.clone();
+                let block_id = self.block_id.clone();
+                let selection = self.selection.clone();
+                let links = self.links.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let plain_click = if let Some(selection) = selection.as_ref() {
+                        let result = selection.finish_drag(block_id.as_ref());
+                        if result.is_some() {
+                            cx.notify(current_view);
+                        }
+                        result.unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    if plain_click
+                        && hitbox.is_hovered(window)
+                        && let Ok(idx) = layout.index_for_position(event.position)
+                        && let Some(link) = links.iter().find(|link| link.range.contains(&idx))
+                    {
+                        cx.open_url(link.url.as_ref());
+                    }
+                });
+            }
+
+            ((), state)
+        });
+    }
+}
+
+impl IntoElement for SelectableTextElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+fn index_from_point(layout: &gpui::TextLayout, text: &str, position: Point<Pixels>) -> usize {
+    let raw = match layout.index_for_position(position) {
+        Ok(idx) | Err(idx) => idx,
+    };
+    clamp_char_boundary(text, raw)
+}
+
+fn clamp_char_boundary(text: &str, index: usize) -> usize {
+    let mut clamped = index.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
+fn normalized_range(anchor: usize, head: usize, text: &str) -> Option<(usize, usize)> {
+    let a = clamp_char_boundary(text, anchor);
+    let b = clamp_char_boundary(text, head);
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    (end > start).then_some((start, end))
+}
+
+fn word_bounds_at(text: &str, index: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let idx = clamp_char_boundary(text, index).min(text.len());
+    let mut probe = idx;
+    if probe == text.len() {
+        probe = text.floor_char_boundary(probe.saturating_sub(1));
+    }
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.';
+    let target_is_word = text[probe..].chars().next().is_some_and(is_word);
+
+    let mut start = probe;
+    for (pos, ch) in text[..probe].char_indices().rev() {
+        if is_word(ch) == target_is_word && !ch.is_whitespace() {
+            start = pos;
+        } else {
+            break;
+        }
+    }
+    let mut end = probe;
+    for (rel, ch) in text[probe..].char_indices() {
+        if is_word(ch) == target_is_word && !ch.is_whitespace() {
+            end = probe + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == start
+        && let Some(ch) = text[probe..].chars().next()
+    {
+        end = probe + ch.len_utf8();
+    }
+    (start, end)
 }
 
 /// A fenced code block where it stands in the text: its language, its buttons and the
-/// code in the terminal's face.
+/// syntax-highlighted code in the terminal's face with dual-axis scrolling.
 fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics) -> Div {
     let strings = copy::shared_for(options.locale);
     let index = block.index;
@@ -251,11 +1200,22 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 .child(SharedString::from(language))
         });
     if let Some(actions) = options.actions.as_ref() {
+        let copy_selector = format!("{prefix}.code.copy.{index}");
+        let copied = options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
         header = header
             .child(code_button(
                 CodeAction::Copy,
-                strings.code_copy,
-                strings.code_copy_hint,
+                if copied {
+                    strings.copied_short
+                } else {
+                    strings.code_copy
+                },
+                if copied {
+                    strings.copied_short
+                } else {
+                    strings.code_copy_hint
+                },
+                copied,
                 true,
                 Variant::Ghost,
                 block,
@@ -271,6 +1231,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 } else {
                     strings.code_no_terminal
                 },
+                false,
                 actions.live_terminal,
                 Variant::Secondary,
                 block,
@@ -286,6 +1247,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 } else {
                     strings.code_no_terminal
                 },
+                false,
                 actions.live_terminal,
                 Variant::Secondary,
                 block,
@@ -295,6 +1257,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
             ));
     }
     let body_prefix = prefix.clone();
+    let code_id = SharedString::from(format!("{body_prefix}.code.body.{index}"));
     div()
         .flex()
         .flex_col()
@@ -309,20 +1272,19 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         .child(header)
         .child(
             div()
-                .id(SharedString::from(format!(
-                    "{body_prefix}.code.body.{index}"
-                )))
+                .id(code_id.clone())
                 .debug_selector(move || format!("{body_prefix}.code.body.{index}"))
                 .w_full()
                 .min_w_0()
                 .max_h(metrics.scale(CODE_MAX_HEIGHT))
-                .overflow_y_scroll()
+                .overflow_scroll()
+                .whitespace_nowrap()
                 .px(metrics.scale(spacing::TIGHT))
                 .py(metrics.scale(spacing::NARROW))
                 .font_family(monospace_family())
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(SharedString::from(block.code.clone())),
+                .child(selectable_code(code_id, block, options)),
         )
 }
 
@@ -333,6 +1295,7 @@ fn code_button(
     action: CodeAction,
     label: &'static str,
     hint: &'static str,
+    show_check: bool,
     enabled: bool,
     variant: Variant,
     block: &NoteCodeBlock,
@@ -351,7 +1314,19 @@ fn code_button(
     } else {
         ControlState::Disabled
     };
-    let button = components::compact_button_with_state(label, variant, state, metrics);
+    let button = if show_check {
+        components::compact_button_with_state("", variant, state, metrics)
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .text_color(theme::swatch(palette::POSITIVE))
+            .child(icons::icon(
+                Icon::Check,
+                metrics.small_icon_size(),
+                theme::swatch(palette::POSITIVE),
+            ))
+            .child(SharedString::from(label))
+    } else {
+        components::compact_button_with_state(label, variant, state, metrics)
+    };
     let named = selector.clone();
     let button = button
         .flex_none()
@@ -369,4 +1344,65 @@ fn code_button(
             handler(action, &block, window, cx);
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_http_and_https_urls_are_safe() {
+        assert!(is_safe_url("https://example.com/docs"));
+        assert!(is_safe_url("  HTTP://127.0.0.1:8080/health  "));
+        assert!(!is_safe_url("javascript:alert(1)"));
+        assert!(!is_safe_url("file:///etc/passwd"));
+        assert!(!is_safe_url("data:text/html,hi"));
+        assert!(!is_safe_url("ssh://root@10.0.0.1"));
+        assert!(!is_safe_url("/relative/path"));
+    }
+
+    #[test]
+    fn flatten_nested_inlines_keeps_text_and_filters_unsafe_links() {
+        let inlines = vec![
+            MdInline::Strong(vec![
+                MdInline::Text("bold ".to_owned()),
+                MdInline::Emphasis(vec![MdInline::Code("cmd".to_owned())]),
+            ]),
+            MdInline::Text(" ".to_owned()),
+            MdInline::Strike(vec![MdInline::Text("old".to_owned())]),
+            MdInline::Text(" ".to_owned()),
+            MdInline::Link {
+                inlines: vec![MdInline::Text("safe".to_owned())],
+                url: "https://shellune.dev".to_owned(),
+            },
+            MdInline::Text(" ".to_owned()),
+            MdInline::Link {
+                inlines: vec![MdInline::Text("unsafe".to_owned())],
+                url: "javascript:void(0)".to_owned(),
+            },
+        ];
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut links = Vec::new();
+        flatten_inlines(&inlines, InlineMark::default(), &mut text, &mut spans, &mut links);
+        assert_eq!(text, "bold cmd old safe unsafe");
+        let total_len: usize = spans.iter().map(|s| s.len).sum();
+        assert_eq!(total_len, text.len());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url.as_ref(), "https://shellune.dev");
+        assert_eq!(&text[links[0].range.clone()], "safe");
+    }
+
+    #[test]
+    fn selection_handle_slices_utf8_and_word_bounds() {
+        let handle = MarkdownSelectionHandle::new();
+        let text = "Run systemctl reload nginx now";
+        handle.begin_drag("b1".into(), text, 4);
+        assert!(handle.update_drag("b1", text, 13));
+        assert_eq!(handle.selected_text().as_deref(), Some("systemctl"));
+        handle.select_word("b1".into(), text, 16);
+        assert_eq!(handle.selected_text().as_deref(), Some("reload"));
+        handle.clear();
+        assert_eq!(handle.selected_text(), None);
+    }
 }

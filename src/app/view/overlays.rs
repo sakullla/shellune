@@ -166,13 +166,14 @@ fn rows(results: &[Entry], searching: bool) -> Vec<Row> {
     rows
 }
 
-fn group_label(group: Group, strings: &copy::Strings) -> &'static str {
+fn group_label(group: Group, strings: &copy::Strings, locale: copy::Locale) -> &'static str {
     match group {
         Group::Sessions => strings.palette_group_sessions,
         Group::Recent => strings.palette_group_recent,
         Group::Shells => strings.palette_group_shells,
         Group::Hosts => strings.palette_group_hosts,
         Group::Snippets => strings.palette_group_snippets,
+        Group::Notes => copy::shared_for(locale).palette_group_notes,
         Group::Navigate => strings.palette_group_navigate,
         Group::Actions => strings.palette_group_actions,
     }
@@ -383,6 +384,11 @@ impl ShelluneView {
     ///
     /// Shortcuts come from the bindings in force, not from the catalogue's defaults,
     /// so a rebound or unbound action is shown as it really is (R5).
+    #[cfg(test)]
+    pub(crate) fn palette_entries_for_test(&self) -> Vec<Entry> {
+        self.palette_entries()
+    }
+
     fn palette_entries(&self) -> Vec<Entry> {
         let strings = self.strings();
         let ux = copy::ux();
@@ -587,6 +593,29 @@ impl ShelluneView {
         // R1: Runbook notes palette entries exist ONLY while notes_enabled is true.
         if self.notes_enabled {
             let notes = copy::notes_for(locale);
+            for note in self.notes.notes() {
+                let (scope_label, _) = self.scope_badge_label(note.scope());
+                let detail = if note.tags().is_empty() {
+                    scope_label
+                } else {
+                    let tags = note
+                        .tags()
+                        .iter()
+                        .map(|tag| format!("#{tag}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{scope_label} · {tags}")
+                };
+                entries.push(Entry {
+                    command: Command::OpenNote(note.id()),
+                    group: Group::Notes,
+                    title: note.title().to_owned(),
+                    detail,
+                    shortcut: None,
+                    icon: Icon::File,
+                    current: false,
+                });
+            }
             entries.push(Entry {
                 command: Command::OpenNotes,
                 group: Group::Actions,
@@ -601,7 +630,7 @@ impl ShelluneView {
                 group: Group::Actions,
                 title: notes.palette_new.to_owned(),
                 detail: notes.title.to_owned(),
-                shortcut: None,
+                shortcut: self.keymap.label("notes.new"),
                 icon: Icon::Plus,
                 current: false,
             });
@@ -611,7 +640,7 @@ impl ShelluneView {
                     group: Group::Actions,
                     title: notes.palette_toggle_panel.to_owned(),
                     detail: notes.title.to_owned(),
-                    shortcut: None,
+                    shortcut: self.keymap.label("notes.toggle_panel"),
                     icon: Icon::Sidebar,
                     current: false,
                 });
@@ -626,8 +655,8 @@ impl ShelluneView {
                 group: Group::Actions,
                 title: ai.palette_open.to_owned(),
                 detail: ai.context_privacy_hint.to_owned(),
-                shortcut: None,
-                icon: Icon::Layers,
+                shortcut: self.keymap.label("ai.toggle_panel"),
+                icon: Icon::Sparkle,
                 current: false,
             });
             if self.active.is_some() {
@@ -636,11 +665,54 @@ impl ShelluneView {
                     group: Group::Actions,
                     title: ai.palette_ask_selection.to_owned(),
                     detail: ai.panel_title.to_owned(),
-                    shortcut: None,
-                    icon: Icon::Layers,
+                    shortcut: self.keymap.label("ai.ask_selection"),
+                    icon: Icon::Sparkle,
                     current: false,
                 });
             }
+        }
+
+        // Local MCP Server commands (R2, R7).
+        {
+            let mcp = copy::mcp_for(locale);
+            let running = self.mcp.is_running();
+            let status_detail = match self.mcp.endpoint_url() {
+                Some(endpoint) => {
+                    copy::fill(mcp.palette_detail_running, &[("endpoint", &endpoint)])
+                }
+                None => mcp.palette_detail_stopped.to_owned(),
+            };
+            entries.push(Entry {
+                command: Command::OpenMcpSettings,
+                group: Group::Actions,
+                title: mcp.palette_open.to_owned(),
+                detail: status_detail.clone(),
+                shortcut: None,
+                icon: Icon::Plug,
+                current: false,
+            });
+            entries.push(Entry {
+                command: Command::ToggleMcpServer,
+                group: Group::Actions,
+                title: if running {
+                    mcp.palette_stop.to_owned()
+                } else {
+                    mcp.palette_start.to_owned()
+                },
+                detail: status_detail.clone(),
+                shortcut: None,
+                icon: if running { Icon::Stop } else { Icon::Play },
+                current: false,
+            });
+            entries.push(Entry {
+                command: Command::CopyMcpConfig,
+                group: Group::Actions,
+                title: mcp.palette_copy_config.to_owned(),
+                detail: status_detail,
+                shortcut: None,
+                icon: Icon::Copy,
+                current: false,
+            });
         }
 
         let security = copy::security_for(locale);
@@ -1302,10 +1374,14 @@ impl ShelluneView {
             Command::ManageSnippets => self.open_snippets(false, cx),
             Command::NewSnippet => self.open_snippets(true, cx),
             Command::OpenNotes => self.open_notes_tool(cx),
+            Command::OpenNote(id) => self.reveal_note(id, cx),
             Command::NewNote => self.open_new_note_tool(cx),
             Command::ToggleNotesPanel => self.toggle_notes_side_panel(cx),
             Command::OpenAiAssistant => self.open_ai_panel(cx),
             Command::AskAiWithSelection => self.ai_attach_active_selection(cx),
+            Command::OpenMcpSettings => self.open_mcp_settings(cx),
+            Command::ToggleMcpServer => self.set_mcp_enabled(!self.mcp.is_running(), cx),
+            Command::CopyMcpConfig => self.mcp_copy_active_config_or_warn(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
             Command::OpenBatchTasks => self.open_batch_tool(cx),
             Command::CloseTab(id) => self.request_close_session(id, cx),
@@ -1433,7 +1509,10 @@ impl ShelluneView {
         for row in rows(&results, searching) {
             list = match row {
                 Row::Heading(group) => list.child(
-                    components::section_label(group_label(group, strings), metrics)
+                    components::section_label(
+                        group_label(group, strings, self.workspace.locale()),
+                        metrics,
+                    )
                         .px(metrics.scale(spacing::TIGHT))
                         .pt(metrics.scale(spacing::TIGHT + 2.0))
                         .pb(metrics.scale(spacing::HAIRLINE)),
@@ -1681,7 +1760,7 @@ impl ShelluneView {
                         .flex_none()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(colors::TEXT_MUTED))
-                        .child(group_label(entry.group, strings)),
+                        .child(group_label(entry.group, strings, self.workspace.locale())),
                 )
             })
             .children(

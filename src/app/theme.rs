@@ -226,6 +226,14 @@ pub mod dark {
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 32% over the terminal's background.
     pub const SELECTION: u32 = 0x31405f;
+    /// Syntax highlighting tokens for Markdown code blocks (WCAG AA >= 4.5 on canvas/surface).
+    pub const SYNTAX_KEYWORD: u32 = 0xc5a8fa;
+    pub const SYNTAX_STRING: u32 = 0x6fd3a0;
+    pub const SYNTAX_COMMENT: u32 = 0xb3b8c1;
+    pub const SYNTAX_NUMBER: u32 = 0xe6bb69;
+    pub const SYNTAX_VARIABLE: u32 = 0x7aa7ff;
+    pub const SYNTAX_KEY: u32 = 0x67d4dc;
+    pub const SYNTAX_FLAG: u32 = 0xf5a97f;
     /// The ink of a host tile's letters or system mark, one hue every 30 degrees,
     /// built in OKLCH at one lightness and a low chroma (L 0.80, C 0.085). The tile
     /// itself stays neutral; only the mark carries the hue, so a list is told apart
@@ -298,6 +306,14 @@ pub mod light {
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 22% over the light terminal's background.
     pub const SELECTION: u32 = 0xccd9f6;
+    /// Syntax highlighting tokens for Markdown code blocks (WCAG AA >= 4.5 on canvas/surface).
+    pub const SYNTAX_KEYWORD: u32 = 0x6d28d9;
+    pub const SYNTAX_STRING: u32 = 0x136c41;
+    pub const SYNTAX_COMMENT: u32 = 0x5c606a;
+    pub const SYNTAX_NUMBER: u32 = 0x7f5200;
+    pub const SYNTAX_VARIABLE: u32 = 0x1e5ad9;
+    pub const SYNTAX_KEY: u32 = 0x0e6471;
+    pub const SYNTAX_FLAG: u32 = 0x9f2c3f;
     /// The same twelve hues as the dark inks, deep enough for light paper
     /// (L 0.47, C 0.11).
     pub const HOST_INKS: [u32; 12] = [
@@ -452,6 +468,20 @@ pub mod palette {
         /// The terminal's selected cells, derived from the accent. It is resolved in the
         /// terminal's own palette, which may differ from the window's.
         SELECTION;
+        /// Markdown code-block syntax token: keywords.
+        SYNTAX_KEYWORD;
+        /// Markdown code-block syntax token: string literals.
+        SYNTAX_STRING;
+        /// Markdown code-block syntax token: comments.
+        SYNTAX_COMMENT;
+        /// Markdown code-block syntax token: numeric literals.
+        SYNTAX_NUMBER;
+        /// Markdown code-block syntax token: variables and template placeholders.
+        SYNTAX_VARIABLE;
+        /// Markdown code-block syntax token: config/object keys and directives.
+        SYNTAX_KEY;
+        /// Markdown code-block syntax token: CLI flags and options.
+        SYNTAX_FLAG;
     }
 
     /// A surface under the pointer: a veil over whatever layer it is on.
@@ -2145,6 +2175,13 @@ mod tests {
             ("danger", palette::DANGER),
             ("info", palette::INFO),
             ("planned", palette::PLANNED),
+            ("syntax keyword", palette::SYNTAX_KEYWORD),
+            ("syntax string", palette::SYNTAX_STRING),
+            ("syntax comment", palette::SYNTAX_COMMENT),
+            ("syntax number", palette::SYNTAX_NUMBER),
+            ("syntax variable", palette::SYNTAX_VARIABLE),
+            ("syntax key", palette::SYNTAX_KEY),
+            ("syntax flag", palette::SYNTAX_FLAG),
         ];
         for (surface_name, surface) in surfaces() {
             for (text_name, token) in text {
