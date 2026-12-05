@@ -70104,3 +70104,373 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
     );
     assert!(cx.debug_bounds("settings.ai.editor.test.err").is_some());
 }
+
+#[gpui::test]
+fn t5_ai_clear_current_and_clear_all_cancel_active_stream_without_resurrecting_history(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t5-ai-clear-cancels-stream");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // 1. Clearing the current conversation while it is streaming cancels the stream
+    //    immediately and prevents an orphaned assistant reply from resurrecting history.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("first slow question", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(&server, "Never resurrect after clear chat. ", 12);
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+    assert!(cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    click(cx, "ai.clear.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .ai_history_messages_for_test("global")
+            .is_empty()
+    }));
+
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .ai_history_messages_for_test("global")
+            .is_empty()
+    }));
+    let on_disk = shellune_storage::AiHistoryStore::at(dir.path())
+        .load()
+        .expect("load ai history after clear chat");
+    assert!(
+        on_disk.is_empty(),
+        "cancelled stream must not resurrect cleared conversation on disk: {on_disk:?}"
+    );
+
+    // Let the "History cleared" toast expire before sending again.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+
+    // 2. Clearing all local history from Settings while streaming cancels any active
+    //    stream, clears stale start errors, and leaves history empty on disk.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("second slow question", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(&server, "Never resurrect after clear all. ", 12);
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+    assert!(cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_set_start_error_for_test("other", "stale start error", cx);
+            view.open_ai_provider_settings(cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.ai.clear_history");
+    click(cx, "settings.ai.clear_history.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_start_error_for_test()),
+        None,
+        "Clear all history must clear stale start errors"
+    );
+
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .ai_history_messages_for_test("global")
+            .is_empty()
+    }));
+    let on_disk = shellune_storage::AiHistoryStore::at(dir.path())
+        .load()
+        .expect("load ai history after clear all");
+    assert!(
+        on_disk.is_empty(),
+        "cancelled stream must not resurrect cleared history on disk after clear all: {on_disk:?}"
+    );
+}
+
+#[gpui::test]
+fn t5_ai_escape_ignores_other_conversations_edit_rename_delete_and_clear_state(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t5-ai-escape-scoping");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, asking), (second, other)) = two_ai_conversations(cx, &dir, &server);
+
+    // Seed Session 1 with a user+assistant turn and Session 2 with a turn so
+    // pending_clear isolation is also tested against a non-empty target conversation.
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                &asking,
+                shellune_storage::AiMessageRole::User,
+                "check disk on host 1",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                &asking,
+                shellune_storage::AiMessageRole::Assistant,
+                "Run `df -h`.",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                &other,
+                shellune_storage::AiMessageRole::User,
+                "existing host 2 message",
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Edit & Resend started on Session 1 must NOT wipe Session 2's draft on Escape.
+    click(cx, "ai.msg.0.edit");
+    assert!(cx.debug_bounds("ai.editing_banner").is_some());
+    show_remote_terminal(cx, &view, second);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("keep my host 2 draft", cx);
+            view.focus_ai_prompt_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("keep my host 2 draft".to_owned()),
+        "Escape in Session 2 must not wipe composer draft due to Session 1's hidden edit mode"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()),
+        "Escape should close Session 2's AI side panel when no bar is visible in Session 2"
+    );
+
+    // 2. Rename bar started on Session 1 must NOT hijack Escape in Session 2.
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    click(cx, "ai.thread.rename");
+    show_remote_terminal(cx, &view, second);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    // 3. Delete-thread confirm started on Session 1 must NOT hijack Escape in Session 2.
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    click(cx, "ai.thread.delete");
+    show_remote_terminal(cx, &view, second);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+
+    // 4. Clear-chat confirm started on Session 1 resets when switching to Session 2
+    //    and must NOT hijack Escape in Session 2.
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    assert!(cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()));
+    show_remote_terminal(cx, &view, second);
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()),
+        "switching to Session 2 must clear Session 1's pending clear confirmation"
+    );
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "escape");
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+}
+
+#[gpui::test]
+fn t5_ai_streaming_elsewhere_hides_jump_when_no_target_is_resolvable(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-ai-elsewhere-no-jump");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let (view, cx, (first, _asking), (second, _other)) = two_ai_conversations(cx, &dir, &server);
+
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("stream before session closes", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(&server, "Streaming on session that will close. ", 15);
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+
+    // Close the streaming session (leaving a Closed record behind) and view Session 2.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_close_session_for_test(first, cx));
+    });
+    cx.run_until_parked();
+    show_remote_terminal(cx, &view, second);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    assert!(cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(
+        !cx.update(|_window, app| view.read(app).ai_can_jump_to_streaming_for_test()),
+        "closed streaming session must not report a resolvable jump target"
+    );
+    assert!(cx.debug_bounds("ai.streaming_elsewhere").is_some());
+    assert!(
+        cx.debug_bounds("ai.streaming_elsewhere.jump").is_none(),
+        "Jump to active chat button must stay hidden when no jump target is resolvable"
+    );
+    assert!(cx.debug_bounds("ai.streaming_elsewhere.stop").is_some());
+
+    // Stop stream still cancels cleanly from the banner.
+    click(cx, "ai.streaming_elsewhere.stop");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+}
+
+#[gpui::test]
+fn t5_ai_grouped_picker_keyboard_skips_disabled_rows_and_maps_group_child_index(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::view::{
+        PickerItem, picker_child_index, picker_resolve_highlight, picker_step_highlight,
+    };
+
+    // 1. Pure navigation and group-header child-index mapping invariants.
+    let items = [
+        PickerItem::new("sel", "Selection")
+            .group("Terminal")
+            .enabled(false),
+        PickerItem::new("cmd", "Command")
+            .group("Terminal")
+            .enabled(false),
+        PickerItem::new("host", "Host").group("Host").enabled(false),
+        PickerItem::new("note0", "Alpha Runbook")
+            .group("Notes")
+            .enabled(true),
+        PickerItem::new("note1", "Beta Runbook")
+            .group("Notes")
+            .enabled(true),
+    ];
+    let visible = [0, 1, 2, 3, 4];
+    assert_eq!(picker_resolve_highlight(&items, &visible, 0), Some(3));
+    assert_eq!(picker_step_highlight(&items, &visible, 0, true), Some(4));
+    assert_eq!(picker_step_highlight(&items, &visible, 4, true), Some(4));
+    assert_eq!(picker_step_highlight(&items, &visible, 4, false), Some(3));
+    assert_eq!(picker_step_highlight(&items, &visible, 3, false), Some(3));
+    assert_eq!(picker_child_index(&items, &visible, 0), 1);
+    assert_eq!(picker_child_index(&items, &visible, 1), 2);
+    assert_eq!(picker_child_index(&items, &visible, 2), 4);
+    assert_eq!(picker_child_index(&items, &visible, 3), 6);
+    assert_eq!(picker_child_index(&items, &visible, 4), 7);
+
+    let all_disabled = [
+        PickerItem::new("a", "A").group("G").enabled(false),
+        PickerItem::new("b", "B").group("G").enabled(false),
+    ];
+    assert_eq!(picker_resolve_highlight(&all_disabled, &[0, 1], 0), None);
+    assert_eq!(picker_step_highlight(&all_disabled, &[0, 1], 0, true), None);
+
+    // 2. End-to-end GPUI check in standalone AI modal + Attach (3 disabled terminal/host
+    //    rows preceding 2 enabled Runbook notes across 3 groups).
+    let dir = TempDir::new("t5-ai-grouped-picker-kbd");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Alpha Runbook",
+                vec!["ops".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check alpha service.",
+                cx,
+            )
+            .expect("note alpha");
+            view.notes_create_for_test(
+                "Beta Runbook",
+                vec!["ops".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check beta service.",
+                cx,
+            )
+            .expect("note beta");
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Opening + Attach and pressing Enter immediately picks the first enabled Runbook note,
+    // bypassing the 3 leading disabled rows.
+    click(cx, "ai.attach.trigger");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+    let first_label =
+        cx.update(|_window, app| view.read(app).ai_context_for_test().chips()[0].summary_label());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_remove_context_chip(0, cx));
+    });
+    cx.run_until_parked();
+
+    // Reopening + Attach and pressing Down ONCE steps straight to the second enabled note.
+    click(cx, "ai.attach.trigger");
+    press_key(cx, "down");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+    let second_label =
+        cx.update(|_window, app| view.read(app).ai_context_for_test().chips()[0].summary_label());
+    assert_ne!(
+        second_label, first_label,
+        "a single Down press must move directly from the first enabled note to the second"
+    );
+
+    // Down then Up returns cleanly to the first enabled note without getting trapped on disabled rows.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_remove_context_chip(0, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "ai.attach.trigger");
+    press_key(cx, "down");
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    let back_label =
+        cx.update(|_window, app| view.read(app).ai_context_for_test().chips()[0].summary_label());
+    assert_eq!(back_label, first_label);
+}

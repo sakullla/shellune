@@ -942,6 +942,7 @@ impl AiPanelState {
             return;
         }
         self.transcript_conversation = Some(conversation.to_owned());
+        self.pending_clear = false;
         self.jump_to_bottom();
     }
 }

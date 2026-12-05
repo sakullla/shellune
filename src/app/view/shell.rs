@@ -3640,6 +3640,76 @@ pub(crate) fn picker_matches(items: &[PickerItem], query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Resolves `current` (a raw highlight index into `visible`) to an enabled row in
+/// `visible`: keeps `current` when it is in range and enabled, otherwise picks the
+/// next enabled row forward, falling back to the nearest enabled row before it.
+#[must_use]
+pub(crate) fn picker_resolve_highlight(
+    items: &[PickerItem],
+    visible: &[usize],
+    current: usize,
+) -> Option<usize> {
+    if visible.is_empty() {
+        return None;
+    }
+    let clamped = current.min(visible.len() - 1);
+    if items[visible[clamped]].enabled {
+        return Some(clamped);
+    }
+    (clamped + 1..visible.len())
+        .find(|&row| items[visible[row]].enabled)
+        .or_else(|| (0..clamped).rev().find(|&row| items[visible[row]].enabled))
+}
+
+/// Moves the picker highlight from `current` to the next (`down == true`) or
+/// previous (`down == false`) enabled row in `visible`, skipping disabled rows
+/// and clamping at the first/last enabled row.
+#[must_use]
+pub(crate) fn picker_step_highlight(
+    items: &[PickerItem],
+    visible: &[usize],
+    current: usize,
+    down: bool,
+) -> Option<usize> {
+    let active = picker_resolve_highlight(items, visible, current)?;
+    if down {
+        (active + 1..visible.len())
+            .find(|&row| items[visible[row]].enabled)
+            .or(Some(active))
+    } else {
+        (0..active)
+            .rev()
+            .find(|&row| items[visible[row]].enabled)
+            .or(Some(active))
+    }
+}
+
+/// Maps `target_row` (an index into `visible`) to its actual child index inside
+/// `picker.options`, counting any group-header elements inserted before it.
+#[must_use]
+pub(crate) fn picker_child_index(
+    items: &[PickerItem],
+    visible: &[usize],
+    target_row: usize,
+) -> usize {
+    let mut child_idx = 0usize;
+    let mut last_group: Option<&SharedString> = None;
+    for (row, &index) in visible.iter().enumerate() {
+        let group = items[index].group.as_ref();
+        if group != last_group {
+            if group.is_some() {
+                child_idx += 1;
+            }
+            last_group = group;
+        }
+        if row == target_row {
+            return child_idx;
+        }
+        child_idx += 1;
+    }
+    child_idx
+}
+
 /// What a pick does: the view, and the index of the item in the list it was given.
 type PickHandler = Rc<dyn Fn(&mut ShelluneView, usize, &mut Window, &mut Context<ShelluneView>)>;
 
@@ -3805,18 +3875,27 @@ impl ShelluneView {
             return;
         };
         let visible = picker_matches(items, picker.query.read(cx).text());
-        let last = visible.len().saturating_sub(1);
         match event.keystroke.key.as_str() {
             "down" => {
-                picker.highlight = (picker.highlight + 1).min(last);
-                picker.scroll.scroll_to_item(picker.highlight);
+                if let Some(next) = picker_step_highlight(items, &visible, picker.highlight, true) {
+                    picker.highlight = next;
+                    picker
+                        .scroll
+                        .scroll_to_item(picker_child_index(items, &visible, next));
+                }
             }
             "up" => {
-                picker.highlight = picker.highlight.saturating_sub(1).min(last);
-                picker.scroll.scroll_to_item(picker.highlight);
+                if let Some(next) = picker_step_highlight(items, &visible, picker.highlight, false)
+                {
+                    picker.highlight = next;
+                    picker
+                        .scroll
+                        .scroll_to_item(picker_child_index(items, &visible, next));
+                }
             }
             "enter" => {
-                if let Some(&index) = visible.get(picker.highlight.min(last)) {
+                if let Some(row) = picker_resolve_highlight(items, &visible, picker.highlight) {
+                    let index = visible[row];
                     self.take_pick(items, index, on_pick, window, cx);
                 }
             }
@@ -3891,7 +3970,7 @@ impl ShelluneView {
                 .map(|&index| items[index].selector.to_string())
                 .collect(),
         ));
-        let marked = picker.highlight.min(visible.len().saturating_sub(1));
+        let marked = picker_resolve_highlight(&items, &visible, picker.highlight);
         let row_height = metrics.compact_control_height();
 
         let mut list = div()
@@ -3934,7 +4013,7 @@ impl ShelluneView {
                 }
                 last_group = item.group.as_ref();
             }
-            let selected = row == marked;
+            let selected = marked == Some(row);
             let enabled = item.enabled;
             let hover = theme::swatch(palette::SURFACE_HOVER);
             let ink = theme::swatch(if enabled {

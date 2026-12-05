@@ -237,6 +237,19 @@ impl AiStreamQueue {
     }
 }
 
+/// Where `ai.streaming_elsewhere.jump` can take the user when a stream is running
+/// in another thread or session (R4).
+enum AiStreamJumpTarget {
+    /// Another thread in the currently visible scope.
+    SameScopeThread { scope: String, conv_id: String },
+    /// An open session whose conversation owns the active stream.
+    Session {
+        session_id: shellune_core::SessionId,
+        scope: String,
+        conv_id: String,
+    },
+}
+
 impl ShelluneView {
     /// Whether the Built-in AI Assistant module is enabled on this device (R1).
     #[must_use]
@@ -303,6 +316,11 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let conv_id = self.ai_conversation_id();
+        let has_messages = self
+            .ai_history
+            .get(&conv_id)
+            .is_some_and(|conv| !conv.messages.is_empty());
         if !self.ai_slash_matches(cx).is_empty() {
             if let Some(area) = self.ai_panel.prompt.as_ref() {
                 self.ai_panel.slash_dismissed_text = Some(area.read(cx).text().to_owned());
@@ -311,18 +329,35 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.ai_panel.preview_chip.take().is_some() {
+        if self
+            .ai_panel
+            .preview_chip
+            .take()
+            .is_some_and(|idx| idx < self.ai_panel.context.len())
+        {
             cx.notify();
             return true;
         }
-        if self.ai_panel.renaming_thread.take().is_some() {
+        if self
+            .ai_panel
+            .renaming_thread
+            .as_ref()
+            .is_some_and(|(target_id, _)| target_id == &conv_id)
+        {
+            self.ai_panel.renaming_thread = None;
             if let Some(area) = self.ai_panel.prompt.as_ref() {
                 window.focus(area.read(cx).focus_handle());
             }
             cx.notify();
             return true;
         }
-        if self.ai_panel.editing_turn.take().is_some() {
+        if self
+            .ai_panel
+            .editing_turn
+            .as_ref()
+            .is_some_and(|(target_conv, _)| target_conv == &conv_id)
+        {
+            self.ai_panel.editing_turn = None;
             if let Some(area) = self.ai_panel.prompt.as_ref() {
                 area.update(cx, |area, cx| area.replace_all("", cx));
                 window.focus(area.read(cx).focus_handle());
@@ -330,11 +365,15 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.ai_panel.pending_delete_thread.take().is_some() {
+        if self.ai_panel.pending_delete_thread.as_deref() == Some(conv_id.as_str()) {
+            self.ai_panel.pending_delete_thread = None;
             cx.notify();
             return true;
         }
-        if self.ai_panel.pending_clear {
+        if self.ai_panel.pending_clear
+            && has_messages
+            && self.ai_panel.transcript_conversation.as_deref() == Some(conv_id.as_str())
+        {
             self.ai_panel.pending_clear = false;
             cx.notify();
             return true;
@@ -851,48 +890,67 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Jumps to the session and conversation thread where a stream is currently running (R4).
-    pub fn ai_jump_to_streaming_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((conv_id, scope, session_id)) = self.ai_panel.stream.as_ref().map(|stream| {
-            (
-                stream.conversation_id.clone(),
-                stream.scope.clone(),
-                stream.session_id,
-            )
-        }) else {
-            return;
-        };
-        self.ai_panel
-            .active_threads
-            .insert(scope.clone(), conv_id.clone());
+    /// Resolves where `ai.streaming_elsewhere.jump` can navigate for the active
+    /// stream, or `None` when the streaming conversation cannot be focused from
+    /// here (for example, a global stream after opening a session, or a local
+    /// session that has since closed) (R4).
+    fn ai_streaming_jump_target(&self) -> Option<AiStreamJumpTarget> {
+        let stream = self.ai_panel.stream.as_ref()?;
+        let conv_id = stream.conversation_id.clone();
+        let scope = stream.scope.clone();
         if scope == self.ai_scope_key() {
-            self.ai_panel.transcript_conversation = Some(conv_id);
-            self.ai_panel.jump_to_bottom();
-            cx.notify();
-            return;
+            return Some(AiStreamJumpTarget::SameScopeThread { scope, conv_id });
         }
-        let target_session = session_id
-            .filter(|sid| self.workspace.session(*sid).is_some())
+        let session_id = stream
+            .session_id
+            .filter(|sid| self.workspace.session(*sid).is_some() && !self.is_closed(*sid))
             .or_else(|| {
                 let host_str = scope.strip_prefix("host:")?;
                 self.workspace
                     .sessions()
                     .items()
                     .iter()
-                    .find(|session| match session.kind() {
-                        shellune_core::SessionKind::Remote { host }
-                        | shellune_core::SessionKind::Rdp { host }
-                        | shellune_core::SessionKind::Vnc { host }
-                        | shellune_core::SessionKind::Serial { host } => {
-                            host.to_string() == host_str
-                        }
-                        shellune_core::SessionKind::Local { .. } => false,
+                    .find(|session| {
+                        !matches!(session.state(), shellune_core::SessionState::Closed)
+                            && match session.kind() {
+                                shellune_core::SessionKind::Remote { host }
+                                | shellune_core::SessionKind::Rdp { host }
+                                | shellune_core::SessionKind::Vnc { host }
+                                | shellune_core::SessionKind::Serial { host } => {
+                                    host.to_string() == host_str
+                                }
+                                shellune_core::SessionKind::Local { .. } => false,
+                            }
                     })
                     .map(shellune_core::Session::id)
-            });
-        if let Some(sid) = target_session {
-            self.activate_in(sid, window, cx);
-            self.open_ai_panel(cx);
+            })?;
+        Some(AiStreamJumpTarget::Session {
+            session_id,
+            scope,
+            conv_id,
+        })
+    }
+
+    /// Jumps to the session and conversation thread where a stream is currently running (R4).
+    pub fn ai_jump_to_streaming_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.ai_streaming_jump_target() else {
+            return;
+        };
+        match target {
+            AiStreamJumpTarget::SameScopeThread { scope, conv_id } => {
+                self.ai_panel.active_threads.insert(scope, conv_id.clone());
+                self.ai_panel.transcript_conversation = Some(conv_id);
+                self.ai_panel.jump_to_bottom();
+            }
+            AiStreamJumpTarget::Session {
+                session_id,
+                scope,
+                conv_id,
+            } => {
+                self.ai_panel.active_threads.insert(scope, conv_id);
+                self.activate_in(session_id, window, cx);
+                self.open_ai_panel(cx);
+            }
         }
         cx.notify();
     }
@@ -948,9 +1006,18 @@ impl ShelluneView {
         }
     }
 
-    /// Clears the current conversation's device-local history (R5).
+    /// Clears the current conversation's device-local history, cancelling any active
+    /// stream running in that conversation first so it cannot resurrect history (R5).
     pub fn ai_clear_current_conversation(&mut self, cx: &mut Context<Self>) {
         let conv_id = self.ai_conversation_id();
+        if self
+            .ai_panel
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.conversation_id == conv_id)
+        {
+            let _ = self.ai_panel.cancel_active();
+        }
         self.ai_history.clear_conversation(&conv_id);
         self.ai_panel
             .active_threads
@@ -982,10 +1049,13 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Clears all device-local AI conversation history (R4, R5).
+    /// Clears all device-local AI conversation history, cancelling any active stream
+    /// first so it cannot write an orphaned reply back to disk (R4, R5).
     pub fn ai_clear_all_history(&mut self, cx: &mut Context<Self>) {
+        let _ = self.ai_panel.cancel_active();
         self.ai_history.clear_all();
         self.ai_panel.active_threads.clear();
+        self.ai_panel.clear_start_error();
         self.drop_ai_pickers();
         self.ai_reset_transient_ui();
         self.ai_panel.pending_clear_all = false;
@@ -1828,6 +1898,7 @@ impl ShelluneView {
         // A reply streaming into another conversation keeps its Stop and its outcome
         // there; offer direct Jump and Stop controls so the user is never stuck (R4).
         if self.ai_panel.streaming_elsewhere(&conv_id) {
+            let can_jump = self.ai_streaming_jump_target().is_some();
             input = input.child(
                 components::banner(Tone::Info, metrics)
                     .flex_none()
@@ -1858,22 +1929,24 @@ impl ShelluneView {
                             .w_full()
                             .min_w_0()
                             .gap(metrics.scale(spacing::HALF))
-                            .child(
-                                components::compact_button(
-                                    strings.jump_to_active_chat,
-                                    Variant::Secondary,
-                                    metrics,
+                            .when(can_jump, |row| {
+                                row.child(
+                                    components::compact_button(
+                                        strings.jump_to_active_chat,
+                                        Variant::Secondary,
+                                        metrics,
+                                    )
+                                    .flex_none()
+                                    .id("ai.streaming_elsewhere.jump")
+                                    .debug_selector(|| "ai.streaming_elsewhere.jump".to_owned())
+                                    .on_click(cx.listener(
+                                        |this, _event, window, cx| {
+                                            cx.stop_propagation();
+                                            this.ai_jump_to_streaming_chat(window, cx);
+                                        },
+                                    )),
                                 )
-                                .flex_none()
-                                .id("ai.streaming_elsewhere.jump")
-                                .debug_selector(|| "ai.streaming_elsewhere.jump".to_owned())
-                                .on_click(cx.listener(
-                                    |this, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        this.ai_jump_to_streaming_chat(window, cx);
-                                    },
-                                )),
-                            )
+                            })
                             .child(
                                 components::compact_button(
                                     strings.stop_stream,
@@ -5516,6 +5589,36 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn ai_pending_clear_all_for_test(&self) -> bool {
         self.ai_panel.pending_clear_all
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_can_jump_to_streaming_for_test(&self) -> bool {
+        self.ai_streaming_jump_target().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_set_start_error_for_test(
+        &mut self,
+        conv_id: &str,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_panel.set_start_error(conv_id, error);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_start_error_for_test(&self) -> Option<String> {
+        self.ai_panel.error.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_close_session_for_test(
+        &mut self,
+        id: shellune_core::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_session(id, cx);
     }
 
     #[cfg(test)]

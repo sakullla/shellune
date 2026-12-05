@@ -127,6 +127,10 @@ pub use desktop::{DesktopNotice, DesktopPhase, DesktopStage};
 #[cfg(test)]
 pub use shell::Tool;
 #[cfg(test)]
+pub(crate) use shell::{
+    PickerItem, picker_child_index, picker_resolve_highlight, picker_step_highlight,
+};
+#[cfg(test)]
 pub use startup::{
     BRAND_ENTRANCE, BRAND_MARK, PAGE_ENTRANCE, PAGE_STAGGER, PAGE_TRAVEL, SPLASH_EXIT,
     SYSTEM_MOTION_WAIT, StartupStage, folder_url,
