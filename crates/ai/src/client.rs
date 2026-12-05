@@ -8,7 +8,7 @@ use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use shellune_core::{AiProtocol, AiProviderConfig, SecretString};
@@ -16,7 +16,8 @@ use shellune_core::{AiProtocol, AiProviderConfig, SecretString};
 use crate::context::{ChatMessage, ChatRole, ExplicitContext, assemble_user_prompt};
 use crate::error::{AiError, redact_secret};
 use crate::http::{
-    ANTHROPIC_API_VERSION, AiTimeouts, agent_for, classify_transport_error, resolve_endpoint_url,
+    ANTHROPIC_API_VERSION, AiTimeouts, DEFAULT_TEST_CONNECTION_TIMEOUT, agent_for,
+    classify_transport_error, resolve_endpoint_url,
 };
 use crate::sse::SseReader;
 
@@ -40,6 +41,25 @@ const MAX_JSON_BODY_BYTES: u64 = 4 * 1024 * 1024;
 /// Poll interval used by the background cancellation watcher to interrupt a
 /// blocked socket via `ureq::Agent::shutdown()`.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Minimal user prompt sent by [`AiClient::test_connection`].
+const TEST_CONNECTION_PROMPT: &str = "ping";
+
+/// Minimal output token cap sent by [`AiClient::test_connection`] for
+/// OpenAI Chat Completions and Anthropic protocols.
+const TEST_CONNECTION_MAX_TOKENS: u32 = 1;
+
+/// Minimal output token cap sent by [`AiClient::test_connection`] for
+/// OpenAI Responses (which enforces a minimum of 16 output tokens).
+const TEST_CONNECTION_RESPONSES_MAX_OUTPUT_TOKENS: u32 = 16;
+
+/// Controls response validation strictness between full chat turns and
+/// minimal connection-probe requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseMode {
+    Chat,
+    ConnectionProbe,
+}
 
 /// Why the model stopped generating tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,7 +342,7 @@ impl AiClient {
         api_key: Option<&SecretString>,
         request: &ChatRequest,
         cancel: Arc<AtomicBool>,
-        mut on_event: F,
+        on_event: F,
     ) -> Result<StreamResponse, AiError>
     where
         F: FnMut(StreamEvent),
@@ -331,191 +351,336 @@ impl AiClient {
             return Err(AiError::Cancelled);
         }
 
-        let url = resolve_endpoint_url(provider)?;
-        let payload = Self::build_payload(provider, request)?;
+        let url = resolve_endpoint_url(provider).map_err(|err| scrub_error(err, api_key))?;
+        let payload =
+            Self::build_payload(provider, request).map_err(|err| scrub_error(err, api_key))?;
         let body_bytes = serde_json::to_vec(&payload).map_err(|error| AiError::InvalidConfig {
-            reason: format!("could not serialize request body: {error}"),
+            reason: redact_secret(
+                &format!("could not serialize request body: {error}"),
+                api_key,
+            ),
         })?;
 
-        let agent = agent_for(&url, self.timeouts, Arc::clone(&cancel))?;
+        let agent = agent_for(&url, self.timeouts, Arc::clone(&cancel))
+            .map_err(|err| scrub_error(err, api_key))?;
         let _cancel_guard = CancelGuard::start(agent.clone(), Arc::clone(&cancel));
 
-        let mut req = agent
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream");
-
-        let non_empty_key = api_key
-            .map(|secret| secret.expose().trim())
-            .filter(|value| !value.is_empty());
-
-        match provider.protocol() {
-            AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => {
-                if let Some(key) = non_empty_key {
-                    req = req.header("Authorization", &format!("Bearer {key}"));
-                }
+        send_and_read_response(
+            &agent,
+            provider.protocol(),
+            &url,
+            &body_bytes,
+            api_key,
+            &cancel,
+            ResponseMode::Chat,
+            on_event,
+        )
+        .map_err(|err| {
+            if cancel.load(Ordering::Acquire) {
+                AiError::Cancelled
+            } else {
+                scrub_error(err, api_key)
             }
-            AiProtocol::Anthropic => {
-                req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
-                if let Some(key) = non_empty_key {
-                    req = req.header("x-api-key", key);
-                }
-            }
+        })
+    }
+
+    /// Probes endpoint reachability, authentication, and model configuration
+    /// using a minimal request (`"ping"`, `max_tokens: 1` or
+    /// `max_output_tokens: 16`) with connect/header/read timeouts capped at
+    /// [`DEFAULT_TEST_CONNECTION_TIMEOUT`] (10s).
+    ///
+    /// Honors the non-loopback plaintext `http://` guard and real-time
+    /// `cancel` flag, returning the elapsed round-trip duration in milliseconds
+    /// or a secret-redacted [`AiError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a secret-safe [`AiError`] on validation failure, unconfirmed
+    /// non-loopback `http://`, cancellation, authentication/rate-limit/provider
+    /// error, timeout, network error, or malformed response.
+    pub fn test_connection(
+        &self,
+        provider: &AiProviderConfig,
+        api_key: Option<&SecretString>,
+        cancel: &AtomicBool,
+    ) -> Result<u64, AiError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled);
         }
 
-        let response = match req.send(&body_bytes[..]) {
-            Ok(response) => response,
-            Err(error) => {
+        let url = resolve_endpoint_url(provider).map_err(|err| scrub_error(err, api_key))?;
+        let max_tokens = match provider.protocol() {
+            AiProtocol::OpenAiResponses => TEST_CONNECTION_RESPONSES_MAX_OUTPUT_TOKENS,
+            AiProtocol::OpenAiCompatible | AiProtocol::Anthropic => TEST_CONNECTION_MAX_TOKENS,
+        };
+        let request = ChatRequest::new(TEST_CONNECTION_PROMPT)
+            .with_system_prompt("")
+            .with_max_tokens(max_tokens);
+        let payload =
+            Self::build_payload(provider, &request).map_err(|err| scrub_error(err, api_key))?;
+        let body_bytes = serde_json::to_vec(&payload).map_err(|error| AiError::InvalidConfig {
+            reason: redact_secret(
+                &format!("could not serialize request body: {error}"),
+                api_key,
+            ),
+        })?;
+
+        let probe_timeouts = AiTimeouts {
+            connect: self.timeouts.connect.min(DEFAULT_TEST_CONNECTION_TIMEOUT),
+            response_headers: self
+                .timeouts
+                .response_headers
+                .min(DEFAULT_TEST_CONNECTION_TIMEOUT),
+            idle_read: self.timeouts.idle_read.min(DEFAULT_TEST_CONNECTION_TIMEOUT),
+        };
+
+        let internal_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Acquire)));
+        let agent = agent_for(&url, probe_timeouts, Arc::clone(&internal_cancel))
+            .map_err(|err| scrub_error(err, api_key))?;
+
+        let started = Instant::now();
+        let done = (Mutex::new(false), Condvar::new());
+        let result = std::thread::scope(|scope| {
+            let agent_cancel = agent.clone();
+            let internal_cancel_bg = Arc::clone(&internal_cancel);
+            let done_ref = &done;
+            scope.spawn(move || {
+                let (lock, cvar) = done_ref;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*finished {
+                    if cancel.load(Ordering::Acquire) {
+                        internal_cancel_bg.store(true, Ordering::Release);
+                        drop(finished);
+                        agent_cancel.shutdown();
+                        return;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(finished, CANCEL_POLL_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = next;
+                }
+            });
+            let _finish_guard = ScopeNotifyGuard(&done);
+
+            send_and_read_response(
+                &agent,
+                provider.protocol(),
+                &url,
+                &body_bytes,
+                api_key,
+                cancel,
+                ResponseMode::ConnectionProbe,
+                |_| {},
+            )
+        });
+
+        match result {
+            Ok(_) => {
                 if cancel.load(Ordering::Acquire) {
                     return Err(AiError::Cancelled);
                 }
-                return Err(classify_transport_error(error, api_key));
+                Ok(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
             }
-        };
-
-        if cancel.load(Ordering::Acquire) {
-            return Err(AiError::Cancelled);
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    Err(AiError::Cancelled)
+                } else {
+                    Err(scrub_error(err, api_key))
+                }
+            }
         }
+    }
+}
 
-        let status = response.status().as_u16();
-        let retry_after_secs = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|raw| raw.trim().parse::<u64>().ok());
+#[allow(clippy::too_many_arguments)]
+fn send_and_read_response<F>(
+    agent: &ureq::Agent,
+    protocol: AiProtocol,
+    url: &str,
+    body_bytes: &[u8],
+    api_key: Option<&SecretString>,
+    cancel: &AtomicBool,
+    mode: ResponseMode,
+    mut on_event: F,
+) -> Result<StreamResponse, AiError>
+where
+    F: FnMut(StreamEvent),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err(AiError::Cancelled);
+    }
 
-        if !(200..300).contains(&status) {
-            return Err(read_http_error(
-                status,
-                retry_after_secs,
-                response,
-                api_key,
-                &cancel,
-            ));
+    let mut req = agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream");
+
+    let non_empty_key = api_key
+        .map(|secret| secret.expose().trim())
+        .filter(|value| !value.is_empty());
+
+    match protocol {
+        AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => {
+            if let Some(key) = non_empty_key {
+                req = req.header("Authorization", &format!("Bearer {key}"));
+            }
         }
-
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        let media_type = content_type
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-
-        if media_type == "application/json" {
-            return parse_non_streaming_json(
-                provider.protocol(),
-                response,
-                api_key,
-                &cancel,
-                &mut on_event,
-            );
+        AiProtocol::Anthropic => {
+            req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
+            if let Some(key) = non_empty_key {
+                req = req.header("x-api-key", key);
+            }
         }
-        if !media_type.is_empty() && media_type != "text/event-stream" {
-            return Err(AiError::InvalidResponse {
-                reason: redact_secret(
-                    &format!("unexpected response content-type \"{media_type}\""),
-                    api_key,
-                ),
-            });
-        }
+    }
 
-        let reader = BufReader::new(response.into_body().into_reader());
-        let mut sse = SseReader::new(reader);
-        let mut full_content = String::new();
-        let mut finish_reason: Option<FinishReason> = None;
-        let mut model: Option<String> = None;
-        let mut seen_protocol_event = false;
-        let mut responses_completed = false;
-
-        while let Some(event) = sse
-            .next_event(&cancel)
-            .map_err(|err| scrub_error(err, api_key))?
-        {
+    let response = match req.send(body_bytes) {
+        Ok(response) => response,
+        Err(error) => {
             if cancel.load(Ordering::Acquire) {
                 return Err(AiError::Cancelled);
             }
-            let data = event.data.trim();
-            if data.is_empty() {
-                continue;
-            }
-
-            let done = match provider.protocol() {
-                AiProtocol::OpenAiCompatible => handle_openai_event(
-                    data,
-                    api_key,
-                    &mut full_content,
-                    &mut finish_reason,
-                    &mut model,
-                    &mut seen_protocol_event,
-                    &mut on_event,
-                )?,
-                AiProtocol::OpenAiResponses => handle_responses_event(
-                    event.event.as_deref(),
-                    data,
-                    api_key,
-                    &mut full_content,
-                    &mut finish_reason,
-                    &mut model,
-                    &mut seen_protocol_event,
-                    &mut responses_completed,
-                    &mut on_event,
-                )?,
-                AiProtocol::Anthropic => handle_anthropic_event(
-                    event.event.as_deref(),
-                    data,
-                    api_key,
-                    &mut full_content,
-                    &mut finish_reason,
-                    &mut model,
-                    &mut seen_protocol_event,
-                    &mut on_event,
-                )?,
-            };
-
-            if done {
-                break;
-            }
+            return Err(classify_transport_error(error, api_key));
         }
+    };
 
+    if cancel.load(Ordering::Acquire) {
+        return Err(AiError::Cancelled);
+    }
+
+    let status = response.status().as_u16();
+    let retry_after_secs = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+
+    if !(200..300).contains(&status) {
+        return Err(read_http_error(
+            status,
+            retry_after_secs,
+            response,
+            api_key,
+            cancel,
+        ));
+    }
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if media_type == "application/json" {
+        return parse_non_streaming_json(protocol, response, api_key, cancel, mode, &mut on_event);
+    }
+    if !media_type.is_empty() && media_type != "text/event-stream" {
+        return Err(AiError::InvalidResponse {
+            reason: redact_secret(
+                &format!("unexpected response content-type \"{media_type}\""),
+                api_key,
+            ),
+        });
+    }
+
+    let reader = BufReader::new(response.into_body().into_reader());
+    let mut sse = SseReader::new(reader);
+    let mut full_content = String::new();
+    let mut finish_reason: Option<FinishReason> = None;
+    let mut model: Option<String> = None;
+    let mut seen_protocol_event = false;
+    let mut responses_completed = false;
+
+    while let Some(event) = sse
+        .next_event(cancel)
+        .map_err(|err| scrub_error(err, api_key))?
+    {
         if cancel.load(Ordering::Acquire) {
             return Err(AiError::Cancelled);
         }
-
-        if provider.protocol() == AiProtocol::OpenAiResponses {
-            if !responses_completed {
-                return Err(AiError::InvalidResponse {
-                    reason: "OpenAI Responses SSE stream ended before response.completed"
-                        .to_owned(),
-                });
-            }
-            if full_content.trim().is_empty() {
-                return Err(AiError::InvalidResponse {
-                    reason: "OpenAI Responses completed without any output text".to_owned(),
-                });
-            }
+        let data = event.data.trim();
+        if data.is_empty() {
+            continue;
         }
 
-        if !seen_protocol_event {
+        let done = match protocol {
+            AiProtocol::OpenAiCompatible => handle_openai_event(
+                data,
+                api_key,
+                &mut full_content,
+                &mut finish_reason,
+                &mut model,
+                &mut seen_protocol_event,
+                &mut on_event,
+            )?,
+            AiProtocol::OpenAiResponses => handle_responses_event(
+                event.event.as_deref(),
+                data,
+                api_key,
+                mode,
+                &mut full_content,
+                &mut finish_reason,
+                &mut model,
+                &mut seen_protocol_event,
+                &mut responses_completed,
+                &mut on_event,
+            )?,
+            AiProtocol::Anthropic => handle_anthropic_event(
+                event.event.as_deref(),
+                data,
+                api_key,
+                &mut full_content,
+                &mut finish_reason,
+                &mut model,
+                &mut seen_protocol_event,
+                &mut on_event,
+            )?,
+        };
+
+        if done {
+            break;
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(AiError::Cancelled);
+    }
+
+    if protocol == AiProtocol::OpenAiResponses {
+        if !responses_completed {
             return Err(AiError::InvalidResponse {
-                reason: "SSE stream ended without any valid provider events".to_owned(),
+                reason: "OpenAI Responses SSE stream ended before response.completed".to_owned(),
             });
         }
-
-        on_event(StreamEvent::Done {
-            finish_reason: finish_reason.clone(),
-        });
-
-        Ok(StreamResponse {
-            content: full_content,
-            finish_reason,
-            model,
-        })
+        if mode == ResponseMode::Chat && full_content.trim().is_empty() {
+            return Err(AiError::InvalidResponse {
+                reason: "OpenAI Responses completed without any output text".to_owned(),
+            });
+        }
     }
+
+    if !seen_protocol_event {
+        return Err(AiError::InvalidResponse {
+            reason: "SSE stream ended without any valid provider events".to_owned(),
+        });
+    }
+
+    on_event(StreamEvent::Done {
+        finish_reason: finish_reason.clone(),
+    });
+
+    Ok(StreamResponse {
+        content: full_content,
+        finish_reason,
+        model,
+    })
 }
 
 fn handle_openai_event<F>(
@@ -575,6 +740,7 @@ fn handle_responses_event<F>(
     event_name: Option<&str>,
     data: &str,
     api_key: Option<&SecretString>,
+    mode: ResponseMode,
     full_content: &mut String,
     finish_reason: &mut Option<FinishReason>,
     model: &mut Option<String>,
@@ -626,6 +792,15 @@ where
             // emitted above are the sole source of content, so it is not repeated.
             return Ok(true);
         }
+        "response.incomplete"
+            if mode == ResponseMode::ConnectionProbe
+                && responses_incomplete_reason(&value) == Some("max_output_tokens") =>
+        {
+            *seen_protocol_event = true;
+            *completed = true;
+            *finish_reason = Some(FinishReason::Length);
+            return Ok(true);
+        }
         "response.failed" | "response.incomplete" | "error" => {
             *seen_protocol_event = true;
             return Err(classify_responses_event_error(&value, kind, api_key));
@@ -634,6 +809,14 @@ where
     }
 
     Ok(false)
+}
+
+fn responses_incomplete_reason(value: &Value) -> Option<&str> {
+    let response = value.get("response").unwrap_or(value);
+    response
+        .get("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
 }
 
 fn classify_responses_event_error(
@@ -826,6 +1009,7 @@ fn parse_non_streaming_json<F>(
     mut response: ureq::http::Response<ureq::Body>,
     api_key: Option<&SecretString>,
     cancel: &AtomicBool,
+    mode: ResponseMode,
     on_event: &mut F,
 ) -> Result<StreamResponse, AiError>
 where
@@ -888,13 +1072,21 @@ where
             (text, reason)
         }
         AiProtocol::OpenAiResponses => {
-            if let Some(status) = value.get("status").and_then(Value::as_str)
-                && status != "completed"
+            let status = value.get("status").and_then(Value::as_str);
+            if status == Some("incomplete")
+                && mode == ResponseMode::ConnectionProbe
+                && responses_incomplete_reason(&value) == Some("max_output_tokens")
             {
-                return Err(classify_responses_status(&value, status, api_key));
+                (String::new(), Some(FinishReason::Length))
+            } else {
+                if let Some(status) = status
+                    && status != "completed"
+                {
+                    return Err(classify_responses_status(&value, status, api_key));
+                }
+                let text = responses_json_text(&value)?;
+                (text, Some(FinishReason::Stop))
             }
-            let text = responses_json_text(&value)?;
-            (text, Some(FinishReason::Stop))
         }
         AiProtocol::Anthropic => {
             let blocks = value
@@ -919,7 +1111,10 @@ where
         }
     };
 
-    if protocol == AiProtocol::OpenAiResponses && content.trim().is_empty() {
+    if protocol == AiProtocol::OpenAiResponses
+        && mode == ResponseMode::Chat
+        && content.trim().is_empty()
+    {
         return Err(AiError::InvalidResponse {
             reason: "OpenAI Responses completed without any output text".to_owned(),
         });
@@ -1036,13 +1231,51 @@ fn classify_inline_error(error_obj: &Value, api_key: Option<&SecretString>) -> A
 
 fn scrub_error(error: AiError, api_key: Option<&SecretString>) -> AiError {
     match error {
+        AiError::InvalidConfig { reason } => AiError::InvalidConfig {
+            reason: redact_secret(&reason, api_key),
+        },
+        AiError::InsecureHttpNotConfirmed { host } => AiError::InsecureHttpNotConfirmed {
+            host: redact_secret(&host, api_key),
+        },
+        AiError::Authentication { status, message } => AiError::Authentication {
+            status,
+            message: redact_secret(&message, api_key),
+        },
+        AiError::RateLimited {
+            status,
+            retry_after_secs,
+            message,
+        } => AiError::RateLimited {
+            status,
+            retry_after_secs,
+            message: redact_secret(&message, api_key),
+        },
+        AiError::Provider { status, message } => AiError::Provider {
+            status,
+            message: redact_secret(&message, api_key),
+        },
         AiError::Network { reason } => AiError::Network {
             reason: redact_secret(&reason, api_key),
         },
         AiError::InvalidResponse { reason } => AiError::InvalidResponse {
             reason: redact_secret(&reason, api_key),
         },
-        other => other,
+        AiError::EmptyRequest | AiError::Cancelled | AiError::Timeout => error,
+    }
+}
+
+/// Signals the scoped cancellation watcher condvar on normal return or unwind
+/// so `std::thread::scope` joins it immediately.
+struct ScopeNotifyGuard<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for ScopeNotifyGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *finished = true;
+        cvar.notify_all();
     }
 }
 

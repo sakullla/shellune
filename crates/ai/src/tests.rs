@@ -1375,3 +1375,448 @@ fn openai_responses_json_fallback_reads_aggregate_and_all_message_blocks() {
         );
     }
 }
+
+#[test]
+fn test_connection_succeeds_across_all_three_protocols_with_minimal_payload_and_headers() {
+    let server = MockAiServer::start();
+    let client = AiClient::new();
+    let cancel = AtomicBool::new(false);
+
+    // 1. OpenAI Compatible (SSE)
+    server.enqueue(MockResponse::openai_sse("gpt-4.1-mini", &["pong"]));
+    let openai = openai_provider(server.base_url("v1"));
+    let openai_key = SecretString::new("sk-openai-probe-secret-111");
+    let elapsed = client
+        .test_connection(&openai, Some(&openai_key), &cancel)
+        .expect("OpenAI Compatible SSE probe succeeds");
+    assert!(
+        elapsed < 5_000,
+        "unexpectedly slow loopback probe: {elapsed}ms"
+    );
+
+    // 2. OpenAI Compatible (non-streaming JSON)
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "" },
+                "finish_reason": "length"
+            }]
+        })
+        .to_string(),
+    });
+    client
+        .test_connection(&openai, None, &cancel)
+        .expect("OpenAI Compatible JSON probe succeeds without api key");
+
+    // 3. OpenAI Responses (SSE)
+    server.enqueue(MockResponse::openai_responses_sse(
+        "gpt-4.1-mini",
+        &["pong"],
+    ));
+    let responses = responses_provider(server.base_url("v1"));
+    let responses_key = SecretString::new("sk-responses-probe-secret-222");
+    let elapsed = client
+        .test_connection(&responses, Some(&responses_key), &cancel)
+        .expect("OpenAI Responses SSE probe succeeds");
+    assert!(
+        elapsed < 5_000,
+        "unexpectedly slow loopback probe: {elapsed}ms"
+    );
+
+    // 4. OpenAI Responses hitting the 16-token probe cap (SSE & JSON) still proves connectivity.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![SseFrame::immediate(format!(
+            "event: response.incomplete\ndata: {}\n\n",
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" }
+                }
+            })
+        ))],
+        tail_delay: Duration::ZERO,
+    });
+    client
+        .test_connection(&responses, Some(&responses_key), &cancel)
+        .expect("OpenAI Responses SSE max_output_tokens probe succeeds");
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "max_output_tokens" }
+        })
+        .to_string(),
+    });
+    client
+        .test_connection(&responses, Some(&responses_key), &cancel)
+        .expect("OpenAI Responses JSON max_output_tokens probe succeeds");
+
+    // 5. Anthropic (SSE + JSON)
+    server.enqueue(MockResponse::anthropic_sse(
+        "claude-sonnet-4-20250514",
+        &["p"],
+    ));
+    let anthropic = anthropic_provider(server.base_url(""));
+    let anthropic_key = SecretString::new("sk-ant-probe-secret-333");
+    let elapsed = client
+        .test_connection(&anthropic, Some(&anthropic_key), &cancel)
+        .expect("Anthropic SSE probe succeeds");
+    assert!(
+        elapsed < 5_000,
+        "unexpectedly slow loopback probe: {elapsed}ms"
+    );
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "model": "claude-sonnet-4-20250514",
+            "content": [{ "type": "text", "text": "p" }],
+            "stop_reason": "max_tokens"
+        })
+        .to_string(),
+    });
+    client
+        .test_connection(&anthropic, Some(&anthropic_key), &cancel)
+        .expect("Anthropic JSON probe succeeds");
+
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 7);
+
+    // Verify OpenAI Compatible request shape & headers.
+    let req_openai = &recorded[0];
+    assert_eq!(req_openai.method, "POST");
+    assert_eq!(req_openai.path, "/v1/chat/completions");
+    assert_eq!(
+        req_openai.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-probe-secret-111")
+    );
+    assert!(!req_openai.headers.contains_key("x-api-key"));
+    let payload_openai = req_openai.json.as_ref().expect("openai json");
+    assert_eq!(payload_openai["model"], "gpt-4.1-mini");
+    assert_eq!(payload_openai["max_tokens"], 1);
+    assert_eq!(
+        payload_openai["messages"],
+        json!([{ "role": "user", "content": "ping" }])
+    );
+    assert!(payload_openai.get("tools").is_none());
+
+    // Keyless OpenAI probe omits Authorization header.
+    assert!(!recorded[1].headers.contains_key("authorization"));
+
+    // Verify OpenAI Responses request shape & headers.
+    let req_responses = &recorded[2];
+    assert_eq!(req_responses.method, "POST");
+    assert_eq!(req_responses.path, "/v1/responses");
+    assert_eq!(
+        req_responses
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer sk-responses-probe-secret-222")
+    );
+    assert!(!req_responses.headers.contains_key("x-api-key"));
+    let payload_responses = req_responses.json.as_ref().expect("responses json");
+    assert_eq!(payload_responses["model"], "gpt-4.1-mini");
+    assert_eq!(payload_responses["max_output_tokens"], 16);
+    assert_eq!(
+        payload_responses["input"],
+        json!([{ "role": "user", "content": "ping" }])
+    );
+    assert!(payload_responses.get("instructions").is_none());
+    assert!(payload_responses.get("tools").is_none());
+
+    // Verify Anthropic request shape & headers.
+    let req_anthropic = &recorded[5];
+    assert_eq!(req_anthropic.method, "POST");
+    assert_eq!(req_anthropic.path, "/v1/messages");
+    assert_eq!(
+        req_anthropic.headers.get("x-api-key").map(String::as_str),
+        Some("sk-ant-probe-secret-333")
+    );
+    assert_eq!(
+        req_anthropic
+            .headers
+            .get("anthropic-version")
+            .map(String::as_str),
+        Some(ANTHROPIC_API_VERSION)
+    );
+    assert!(!req_anthropic.headers.contains_key("authorization"));
+    let payload_anthropic = req_anthropic.json.as_ref().expect("anthropic json");
+    assert_eq!(payload_anthropic["model"], "claude-sonnet-4-20250514");
+    assert_eq!(payload_anthropic["max_tokens"], 1);
+    assert_eq!(
+        payload_anthropic["messages"],
+        json!([{ "role": "user", "content": "ping" }])
+    );
+    assert!(payload_anthropic.get("system").is_none());
+    assert!(payload_anthropic.get("tools").is_none());
+}
+
+#[test]
+fn test_connection_rejects_unconfirmed_non_loopback_http_without_network_io() {
+    let raw_unconfirmed = r#"{
+        "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+        "name": "LAN Proxy",
+        "protocol": "openai_compatible",
+        "base_url": "http://10.0.0.15:8080/v1",
+        "model": "llama3",
+        "allow_insecure_http": false
+    }"#;
+    let unconfirmed: AiProviderConfig = serde_json::from_str(raw_unconfirmed).expect("decodes");
+    let secret = SecretString::new("sk-never-sent-over-plaintext-http");
+    let cancel = AtomicBool::new(false);
+
+    let err = AiClient::new()
+        .test_connection(&unconfirmed, Some(&secret), &cancel)
+        .expect_err("unconfirmed non-loopback http must be rejected");
+    assert_eq!(
+        err,
+        AiError::InsecureHttpNotConfirmed {
+            host: "10.0.0.15".to_owned(),
+        }
+    );
+    let rendered = format!("{err} | {err:?}");
+    assert!(!rendered.contains(secret.expose()), "{rendered}");
+}
+
+#[test]
+fn test_connection_honors_cancellation_before_and_during_request() {
+    let server = MockAiServer::start();
+    let provider = openai_provider(server.base_url("v1"));
+    let client = AiClient::new();
+
+    // 1. Pre-cancelled flag performs zero network I/O.
+    let pre_cancel = AtomicBool::new(true);
+    let err = client
+        .test_connection(&provider, None, &pre_cancel)
+        .expect_err("pre-cancelled probe must fail");
+    assert_eq!(err, AiError::Cancelled);
+    assert!(server.recorded_requests().is_empty());
+
+    // 2. Cancellation while awaiting response headers aborts promptly.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::from_secs(10),
+        frames: vec![SseFrame::immediate("data: [DONE]\n\n")],
+        tail_delay: Duration::ZERO,
+    });
+    let cancel_headers = Arc::new(AtomicBool::new(false));
+    let cancel_headers_bg = Arc::clone(&cancel_headers);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        cancel_headers_bg.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let err = client
+        .test_connection(&provider, None, &cancel_headers)
+        .expect_err("cancelled awaiting headers");
+    stopper.join().expect("join");
+    assert_eq!(err, AiError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "header cancel took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Cancellation while waiting mid-stream aborts promptly.
+    let first_chunk = format!(
+        "data: {}\n\n",
+        json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{ "index": 0, "delta": { "content": "p" }, "finish_reason": null }]
+        })
+    );
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(first_chunk),
+            SseFrame::delayed(Duration::from_secs(10), "data: [DONE]\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+    let cancel_stream = Arc::new(AtomicBool::new(false));
+    let cancel_stream_bg = Arc::clone(&cancel_stream);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        cancel_stream_bg.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let err = client
+        .test_connection(&provider, None, &cancel_stream)
+        .expect_err("cancelled mid-stream");
+    stopper.join().expect("join");
+    assert_eq!(err, AiError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "mid-stream cancel took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn test_connection_redacts_api_key_across_auth_provider_invalid_timeout_and_unreachable_errors() {
+    let server = MockAiServer::start();
+    let openai = openai_provider(server.base_url("v1"));
+    let responses = responses_provider(server.base_url("v1"));
+    let anthropic = anthropic_provider(server.base_url(""));
+    let secret_raw = "sk-probe-secret-must-never-leak-987654";
+    let api_key = SecretString::new(secret_raw);
+    let cancel = AtomicBool::new(false);
+    let client = AiClient::new();
+
+    let assert_no_leak = |label: &str, err: &AiError| {
+        let rendered = format!("{err} | {err:?}");
+        assert!(
+            !rendered.contains(secret_raw),
+            "{label}: API key leaked into error: {rendered}"
+        );
+    };
+
+    // 1. Auth failures (401 / 403) echoing the raw API key across all 3 protocols.
+    for (label, provider, status) in [
+        ("openai 401", &openai, 401u16),
+        ("responses 403", &responses, 403u16),
+        ("anthropic 401", &anthropic, 401u16),
+    ] {
+        server.enqueue(MockResponse::Json {
+            status,
+            headers: Vec::new(),
+            body: json!({
+                "error": {
+                    "message": format!("Invalid credentials for key {secret_raw}")
+                }
+            })
+            .to_string(),
+        });
+        let err = client
+            .test_connection(provider, Some(&api_key), &cancel)
+            .expect_err(label);
+        assert!(
+            matches!(err, AiError::Authentication { status: s, .. } if s == status),
+            "{label}: {err:?}"
+        );
+        assert_no_leak(label, &err);
+        assert!(err.to_string().contains("[REDACTED]"), "{label}: {err}");
+    }
+
+    // 2. Provider 500 echoing key + 429 rate limit echoing key.
+    server.enqueue(MockResponse::Json {
+        status: 500,
+        headers: Vec::new(),
+        body: json!({ "error": { "message": format!("Backend failure with {secret_raw}") } })
+            .to_string(),
+    });
+    let err = client
+        .test_connection(&openai, Some(&api_key), &cancel)
+        .expect_err("500");
+    assert!(
+        matches!(err, AiError::Provider { status: 500, .. }),
+        "{err:?}"
+    );
+    assert_no_leak("500", &err);
+    assert!(err.to_string().contains("[REDACTED]"), "{err}");
+
+    server.enqueue(MockResponse::Json {
+        status: 429,
+        headers: vec![("Retry-After".to_owned(), "15".to_owned())],
+        body: json!({ "error": { "message": format!("Rate limited {secret_raw}") } }).to_string(),
+    });
+    let err = client
+        .test_connection(&anthropic, Some(&api_key), &cancel)
+        .expect_err("429");
+    assert!(
+        matches!(
+            err,
+            AiError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(15),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_no_leak("429", &err);
+    assert!(err.to_string().contains("[REDACTED]"), "{err}");
+
+    // 3. Invalid responses (HTML 200, malformed JSON, unexpected Responses status echoing key).
+    server.enqueue(MockResponse::Raw {
+        status: 200,
+        content_type: Some("text/html; charset=utf-8".to_owned()),
+        headers: Vec::new(),
+        body: format!("<html>login failed for {secret_raw}</html>"),
+    });
+    let err = client
+        .test_connection(&openai, Some(&api_key), &cancel)
+        .expect_err("html 200");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+    assert_no_leak("html 200", &err);
+
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({ "status": format!("unexpected-{secret_raw}") }).to_string(),
+    });
+    let err = client
+        .test_connection(&responses, Some(&api_key), &cancel)
+        .expect_err("unexpected responses status");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+    assert_no_leak("unexpected responses status", &err);
+    assert!(err.to_string().contains("[REDACTED]"), "{err}");
+
+    server.enqueue(MockResponse::Raw {
+        status: 200,
+        content_type: Some("application/json".to_owned()),
+        headers: Vec::new(),
+        body: "{not-json".to_owned(),
+    });
+    let err = client
+        .test_connection(&anthropic, Some(&api_key), &cancel)
+        .expect_err("malformed json");
+    assert!(matches!(err, AiError::InvalidResponse { .. }), "{err:?}");
+    assert_no_leak("malformed json", &err);
+
+    // 4. Timeout with short client timeout.
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::from_millis(400),
+        frames: vec![SseFrame::immediate("data: [DONE]\n\n")],
+        tail_delay: Duration::ZERO,
+    });
+    let fast_client = AiClient::with_timeouts(AiTimeouts {
+        connect: Duration::from_secs(2),
+        response_headers: Duration::from_millis(80),
+        idle_read: Duration::from_millis(80),
+    });
+    let err = fast_client
+        .test_connection(&openai, Some(&api_key), &cancel)
+        .expect_err("timeout");
+    assert_eq!(err, AiError::Timeout);
+    assert_no_leak("timeout", &err);
+
+    // 5. Dropped connection -> Network error without key leak.
+    server.enqueue(MockResponse::DropConnection);
+    let err = client
+        .test_connection(&openai, Some(&api_key), &cancel)
+        .expect_err("drop connection");
+    assert!(matches!(err, AiError::Network { .. }), "{err:?}");
+    assert_no_leak("drop connection", &err);
+
+    // 6. Unreachable closed loopback port -> Network error without key leak.
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral");
+        listener.local_addr().expect("addr").port()
+    };
+    let unreachable = openai_provider(format!("http://127.0.0.1:{closed_port}/v1"));
+    let err = client
+        .test_connection(&unreachable, Some(&api_key), &cancel)
+        .expect_err("unreachable endpoint");
+    assert!(matches!(err, AiError::Network { .. }), "{err:?}");
+    assert_no_leak("unreachable endpoint", &err);
+}

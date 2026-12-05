@@ -26,6 +26,10 @@ pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default idle timeout between consecutive bytes/chunks of a streaming response.
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Default connect, response header, and read timeout used by
+/// [`crate::AiClient::test_connection`].
+pub const DEFAULT_TEST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Maximum socket read slice before re-checking the cancellation flag.
 ///
 /// On Windows, `TcpStream::shutdown(Shutdown::Both)` does not reliably wake a

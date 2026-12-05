@@ -3,7 +3,8 @@
 //! This crate has zero GPUI dependency and zero external MCP Client functionality (R9):
 //!
 //! * [`AiClient`] streams OpenAI Chat Completions, OpenAI Responses, and Anthropic
-//!   SSE responses over `ureq 3.5.2` (rustls + platform-verifier
+//!   SSE responses and runs secret-safe connection probes ([`AiClient::test_connection`])
+//!   over `ureq 3.5.2` (rustls + platform-verifier
 //!   + socks-proxy), honoring real-time [`std::sync::atomic::AtomicBool`] cancellation;
 //! * [`ExplicitContext`] and [`ContextChip`] assemble only user-selected chips
 //!   (selected terminal text, OSC 133/633 command blocks, desensitized host metadata,
@@ -35,5 +36,5 @@ pub use context::{
 pub use error::AiError;
 pub use http::{
     ANTHROPIC_API_VERSION, AiTimeouts, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT,
-    DEFAULT_RESPONSE_TIMEOUT, resolve_endpoint_url,
+    DEFAULT_RESPONSE_TIMEOUT, DEFAULT_TEST_CONNECTION_TIMEOUT, resolve_endpoint_url,
 };
