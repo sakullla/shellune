@@ -1668,9 +1668,7 @@ impl ShelluneView {
             .border_1()
             .border_color(theme::swatch(palette::BORDER_STRONG))
             .shadow(Elevation::Overlay.shadows())
-            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                cx.stop_propagation();
-            })
+            .occlude()
             .child(
                 div()
                     .flex()
@@ -1827,11 +1825,16 @@ impl ShelluneView {
             div()
                 .absolute()
                 .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, _event, _window, cx| {
-                        view.close_mcp_status_popover(cx);
-                    }),
+                .child(
+                    div()
+                        .id("mcp.status_popover.backdrop")
+                        .debug_selector(|| "mcp.status_popover.backdrop".to_owned())
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_any_mouse_down(cx.listener(|view, _event, _window, cx| {
+                            view.close_mcp_status_popover(cx);
+                        })),
                 )
                 .child(div().absolute().top(top).right(edge).child(card)),
         )
@@ -1920,6 +1923,10 @@ impl ShelluneView {
 
     /// Jumps to the target terminal session referenced by an approval prompt, closing
     /// non-dirty modals when needed so the user can inspect the live terminal before deciding (R8).
+    ///
+    /// Never moves focus into a hidden terminal behind an open blocking modal or dirty draft:
+    /// a dirty Runbook Note editor triggers its discard prompt instead, and any other blocking
+    /// modal (e.g. host/connection dialog) aborts the jump cleanly.
     fn mcp_jump_to_session(
         &mut self,
         raw_session_id: &str,
@@ -1933,28 +1940,34 @@ impl ShelluneView {
             return;
         }
         self.mcp.status_popover_open = false;
+        if self.tool == Some(super::shell::Tool::Notes)
+            && self
+                .notes_panel
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_dirty(cx))
+        {
+            self.notes_leave_editor(crate::app::notes::LeaveEditor::CloseTool, cx);
+            return;
+        }
         if self.palette.is_some() {
             self.close_palette(window, cx);
         }
         if let Some(tool) = self.tool {
-            let dirty_note = tool == super::shell::Tool::Notes
-                && self
-                    .notes_panel
-                    .editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.is_dirty(cx));
-            if !dirty_note {
-                if tool == super::shell::Tool::Notes {
-                    self.notes_panel.editor = None;
-                    self.notes_panel.reset_transient();
-                } else if tool == super::shell::Tool::Ai {
-                    self.ai_reset_transient_ui();
-                    self.drop_ai_pickers();
-                }
-                self.tool = None;
-                self.markdown_selection.clear();
-                self.remember_tool_focus_pending = false;
+            if tool == super::shell::Tool::Notes {
+                self.notes_panel.editor = None;
+                self.notes_panel.reset_transient();
+            } else if tool == super::shell::Tool::Ai {
+                self.ai_reset_transient_ui();
+                self.drop_ai_pickers();
             }
+            self.tool = None;
+            self.markdown_selection.clear();
+            self.remember_tool_focus_pending = false;
+        }
+        if self.has_blocking_modal(cx) {
+            cx.notify();
+            return;
         }
         self.activate_in(session_id, window, cx);
         cx.notify();
@@ -2012,7 +2025,10 @@ impl ShelluneView {
     fn mcp_settings_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
         let mut stops = vec![McpStop::Enabled];
         if self.mcp_running() {
-            stops.extend([McpStop::CopyUrl, McpStop::CopyPreset, McpStop::TestEndpoint]);
+            stops.extend([McpStop::CopyUrl, McpStop::CopyPreset]);
+            if !matches!(self.mcp.probe_state, McpProbeState::Testing) {
+                stops.push(McpStop::TestEndpoint);
+            }
         }
         if !self.mcp_advanced_held(cx) {
             stops.push(McpStop::Advanced);
@@ -2099,7 +2115,7 @@ impl ShelluneView {
     }
 
     /// The banner stop that holds the keyboard, if one does.
-    fn mcp_focused_banner_stop(&self, window: &Window) -> Option<McpStop> {
+    pub(super) fn mcp_focused_banner_stop(&self, window: &Window) -> Option<McpStop> {
         let handles = self.mcp.focus.get()?;
         [
             McpStop::ApprovalExpand,
@@ -2131,7 +2147,7 @@ impl ShelluneView {
     /// Hands the keyboard back from the banner to the work it came from: the control
     /// (terminal, form field, or open modal control) that had it before, falling back
     /// to [`Self::restore_focus`] when none was saved.
-    fn mcp_leave_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn mcp_leave_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mcp.approval_key_front = None;
         match self.mcp.banner_return.take() {
             Some(handle) => window.focus(&handle),
@@ -2944,7 +2960,9 @@ impl ShelluneView {
             } else {
                 theme::swatch(palette::BORDER_STRONG)
             })
-            .when(floating, |el| el.shadow(Elevation::Overlay.shadows()))
+            .when(floating, |el| {
+                el.shadow(Elevation::Overlay.shadows()).occlude()
+            })
             .px(metrics.scale(spacing::BASE))
             .py(metrics.scale(spacing::SNUG))
             .gap(metrics.scale(spacing::TIGHT))
@@ -3421,9 +3439,9 @@ impl ShelluneView {
             }
         };
 
-        // Inline result badge for Test endpoint self-test.
-        let probe_badge = match &self.mcp.probe_state {
-            McpProbeState::Idle | McpProbeState::Testing => None,
+        // Inline result badge for Test endpoint success; full-width wrapping notice for errors
+        // so long diagnostic reasons never overflow at 720x480 / 115% zoom.
+        let probe_ok_badge = match &self.mcp.probe_state {
             McpProbeState::Ok { elapsed_ms } => Some(
                 components::chip(
                     copy::fill(strings.test_endpoint_ok, &[("ms", &elapsed_ms.to_string())]),
@@ -3432,10 +3450,16 @@ impl ShelluneView {
                 )
                 .debug_selector(|| "settings.mcp.test_endpoint.result".to_owned()),
             ),
-            McpProbeState::Err { message } => Some(
-                components::chip(message.clone(), Tone::Danger, metrics)
-                    .debug_selector(|| "settings.mcp.test_endpoint.result".to_owned()),
-            ),
+            _ => None,
+        };
+        let probe_err_notice = match &self.mcp.probe_state {
+            McpProbeState::Err { message } => Some(Self::mcp_notice(
+                Tone::Danger,
+                message.clone(),
+                "settings.mcp.test_endpoint.result",
+                metrics,
+            )),
+            _ => None,
         };
 
         let path_hint = copy::fill(
@@ -3531,8 +3555,9 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(copy_button)
                     .child(test_button)
-                    .children(probe_badge),
-            );
+                    .children(probe_ok_badge),
+            )
+            .children(probe_err_notice);
 
         if !running {
             return section.child(
@@ -4373,6 +4398,17 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_probe_state_for_test(&self) -> McpProbeState {
         self.mcp.probe_state.clone()
+    }
+
+    /// Overrides the loopback self-test state for deterministic narrow-layout & Tab tests.
+    #[cfg(test)]
+    pub(crate) fn mcp_set_probe_state_for_test(
+        &mut self,
+        state: McpProbeState,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp.probe_state = state;
+        cx.notify();
     }
 
     /// Whether the Bearer Token is currently revealed in MCP Settings.

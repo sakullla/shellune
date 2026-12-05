@@ -16892,6 +16892,10 @@ impl ShelluneView {
     /// everything else. Walking the window's layers whole would close a banner
     /// underneath a pane menu the key was meant for (ADR-5, ADR-6).
     fn dismiss_escape_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mcp_focused_banner_stop(window).is_some() {
+            self.mcp_leave_banner(window, cx);
+            return true;
+        }
         self.dismiss_window_overlay(window, cx)
             || self.dismiss_pane_overlay(window, cx)
             || self.dismiss_notice_layer(window, cx)
@@ -26465,6 +26469,17 @@ impl Render for ShelluneView {
                 // key is spent on it. Enter in the field or the terminal behind the
                 // dimming would otherwise act on something the user cannot see, and
                 // typed text would go to a program behind a question (R5).
+                // When the top-layer MCP approval banner holds keyboard focus, Escape
+                // returns focus to the underlying modal or terminal without closing
+                // the modal underneath (R2, R8).
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers.number_of_modifiers() == 0
+                    && this.mcp_focused_banner_stop(window).is_some()
+                {
+                    this.mcp_leave_banner(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.files_menu.is_some() && this.files_menu_key(event, window, cx) {
                     cx.stop_propagation();
                     return;

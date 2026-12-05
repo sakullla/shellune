@@ -71330,7 +71330,35 @@ fn t7_mcp_ambient_topbar_status_pill_and_quick_popover(cx: &mut TestAppContext) 
         "popover Copy URL copies the active loopback endpoint"
     );
 
+    // Clicking mcp.status_pill while the popover is open closes it without re-opening.
+    click(cx, "mcp.status_pill");
+    assert!(
+        !cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()),
+        "clicking mcp.status_pill while popover is open must close it without re-opening"
+    );
+
+    // Clicking outside onto an underlying topbar control (nav.settings) ONLY dismisses the
+    // occluded popover backdrop and does NOT leak the click to navigate to Settings.
+    click(cx, "mcp.status_pill");
+    assert!(cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts
+    );
+    click(cx, "nav.settings");
+    assert!(
+        !cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()),
+        "clicking outside dismisses the MCP status popover"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts,
+        "dismissing the MCP status popover must not leak clicks to underlying topbar controls"
+    );
+
     // Escape closes the popover cleanly.
+    click(cx, "mcp.status_pill");
+    assert!(cx.update(|_window, app| view.read(app).mcp_status_popover_open_for_test()));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(
@@ -71529,6 +71557,25 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
     assert!(
         cx.debug_bounds("settings.mcp.test_endpoint.result")
             .is_some()
+    );
+
+    // 5b. While Test endpoint is in flight (Testing), Tab from CopyPreset skips the disabled
+    //     TestEndpoint button instead of stranding focus on an unmounted handle.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.mcp_set_probe_state_for_test(McpProbeState::Testing, cx);
+            view.mcp_focus_stop_for_test(McpStop::CopyPreset, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.mcp_focused_stop_for_test(window, cx))
+        }),
+        Some(McpStop::Advanced),
+        "Tab must skip disabled TestEndpoint while a self-test is in flight"
     );
 
     // Stopping the server clears the self-test state.
@@ -71745,20 +71792,94 @@ fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_
     assert!(cx.debug_bounds("mcp.approval.high_risk").is_some());
     assert!(cx.debug_bounds("mcp.approval.high_risk.reasons").is_some());
 
-    // 3. Copy content copies the exact full command to the clipboard.
+    // 3. Copy content + Prev/Next on the floating approval banner occlude pointer events
+    //    so clicking them NEVER dismisses the open Command Palette underneath.
+    assert!(cx.update(|_window, app| view.read(app).palette_open()));
     click(cx, "mcp.approval.copy");
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some(dangerous_cmd.to_owned()),
         "Copy button must copy full approval payload"
     );
+    assert!(
+        cx.update(|_window, app| view.read(app).palette_open()),
+        "clicking Copy on floating approval banner must not dismiss underlying palette"
+    );
+    click(cx, "mcp.approval.next");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_displayed_approval_id_for_test()),
+        Some(id_2)
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).palette_open()),
+        "clicking Next on floating approval banner must not dismiss underlying palette"
+    );
+    click(cx, "mcp.approval.prev");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_displayed_approval_id_for_test()),
+        Some(id_1)
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).palette_open()),
+        "clicking Prev on floating approval banner must not dismiss underlying palette"
+    );
 
-    // 4. Clicking Target on terminal operation closes non-dirty modal and jumps to session_2.
+    // 4. Clicking Target on terminal operation closes non-dirty palette and jumps to session_2.
     click(cx, "mcp.approval.target");
+    assert!(!cx.update(|_window, app| view.read(app).palette_open()));
     assert_eq!(
         cx.update(|_window, app| view.read(app).active_session()),
         Some(session_2),
         "clicking terminal target must jump to the target terminal session"
+    );
+
+    // 4b. Open a dirty Notes modal over session_2 (the same active session as req_1!):
+    //     clicking Copy/Next/Prev keeps the Notes modal open, and clicking the terminal
+    //     target must trigger the Notes discard prompt instead of silently moving keyboard
+    //     focus into the hidden live terminal behind modal.scrim.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_new_note_tool(cx);
+            view.notes_set_editor_title_for_test("Unsaved incident draft", cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+    click(cx, "mcp.approval.copy");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes),
+        "clicking Copy on floating approval banner must keep open Notes modal open"
+    );
+    let pane_2 = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session_2)
+            .expect("session_2 pane")
+            .clone()
+    });
+    click(cx, "mcp.approval.target");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes),
+        "clicking terminal target with a dirty Notes modal must keep the Notes modal open"
+    );
+    assert!(
+        cx.debug_bounds("notes.discard_confirm_bar").is_some(),
+        "clicking terminal target with a dirty Notes modal must show the discard prompt"
+    );
+    assert!(
+        !cx.update(|window, app| pane_2.read(app).focus_handle().is_focused(window)),
+        "focus must NEVER slip into the hidden live terminal behind a dirty Notes modal"
+    );
+    // Discard the dirty note draft to return to the clean terminal view for the remaining steps.
+    click(cx, "notes.discard.confirm");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
     );
 
     // 5. Queue navigation: Next moves to req_2 (AppendNote), Prev returns to req_1.
@@ -71828,6 +71949,12 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     click(cx, "settings.mcp.enabled");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
+            view.mcp_set_probe_state_for_test(
+                crate::app::mcp::McpProbeState::Err {
+                    message: "自检失败：本地回环连接超时或返回了意外的 JSON-RPC 响应，请检查本机防火墙与端口占用情况（详细信息）".to_owned(),
+                },
+                cx,
+            );
             view.mcp_push_audit_event_for_test(
                 shellune_mcp::McpAuditEvent {
                     id: uuid::Uuid::new_v4(),
@@ -71871,6 +71998,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
         "settings.mcp.preset.tabs",
         "settings.mcp.preset.copy",
         "settings.mcp.test_endpoint",
+        "settings.mcp.test_endpoint.result",
         "settings.mcp.preset.preview",
         "settings.mcp.tools.list",
         "settings.mcp.audit.list",
