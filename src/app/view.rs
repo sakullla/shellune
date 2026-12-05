@@ -3724,6 +3724,11 @@ impl ShelluneView {
         self.notes_enabled = saved.notes_enabled();
         self.ai_enabled = saved.ai_enabled();
         self.ai_send_on_enter = saved.ai_send_on_enter.unwrap_or(false);
+        self.notes_panel.sort = saved
+            .notes_sort
+            .as_deref()
+            .map(crate::app::notes::NotesSort::from_pref)
+            .unwrap_or_default();
         self.side_panel_width = saved
             .side_panel_width
             .filter(|width| width.is_finite() && *width >= SIDE_PANEL_MIN_WIDTH);
@@ -3837,10 +3842,7 @@ impl ShelluneView {
             ai_enabled: Some(self.ai_enabled),
             side_panel_width: self.side_panel_width,
             ai_send_on_enter: Some(self.ai_send_on_enter),
-            notes_sort: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.notes_sort.clone()),
+            notes_sort: Some(self.notes_panel.sort.as_str().to_owned()),
         }
     }
 
@@ -6001,7 +6003,7 @@ impl ShelluneView {
                 field.set_placeholder(notes_strings.field_title_placeholder, cx);
             });
             editor.tags.update(cx, |field, cx| {
-                field.set_placeholder(notes_strings.field_tags_placeholder, cx);
+                field.set_placeholder(notes_strings.tags_input_placeholder, cx);
             });
             editor.body.update(cx, |area, cx| {
                 area.set_placeholder(notes_strings.field_body_placeholder, cx);
@@ -17104,6 +17106,13 @@ impl ShelluneView {
         {
             return true;
         }
+        // Parameter-fill dialog for a Runbook `{{var}}` code block closes before the
+        // notes modal or side panel beneath it (R2, R6).
+        if self.notes_panel.template_fill.is_some() {
+            self.notes_panel.template_fill = None;
+            cx.notify();
+            return true;
+        }
         // Modal inline confirmation bars, slash menu, chip preview, edit/rename bars,
         // and note editor answer Escape before closing the tool (R2, R4).
         if self.tool == Some(shell::Tool::Ai) && self.ai_handle_escape_layer(window, cx) {
@@ -26305,6 +26314,16 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
+        // Auto-focus the first parameter input when a Runbook `{{var}}` fill dialog opens.
+        if let Some(dialog) = self.notes_panel.template_fill.as_mut()
+            && std::mem::take(&mut dialog.focus_pending)
+            && let Some(first) = dialog.fields.first()
+        {
+            let handle = first.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
         // Auto-focus the Note title field when starting a note editor (R2).
         if std::mem::take(&mut self.focus_note_title_pending)
             && self.palette.is_none()
@@ -26830,6 +26849,7 @@ impl Render for ShelluneView {
             self.connection_overlay(window, cx),
             self.import_overlay(window, cx),
             self.tool_overlay(window, cx),
+            self.notes_template_fill_overlay(window, cx),
             self.batch_overlay(window, cx),
             host_dialog,
             connection_dialog,

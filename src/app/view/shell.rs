@@ -3508,6 +3508,10 @@ pub(crate) enum PickerKind {
     NotesGroupFilter,
     /// The notes list's tag filter.
     NotesTagFilter,
+    /// The notes list's sort order.
+    NotesSort,
+    /// The note detail's more-actions menu (Duplicate, Export .md).
+    NotesDetailMore(shellune_core::NoteId),
     /// The note editor's scope.
     NotesEditorScope,
     /// The new scope of a note whose host or group is gone.

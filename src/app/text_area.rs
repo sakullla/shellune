@@ -46,6 +46,21 @@ const AREA_MENU_MIN_WIDTH: f32 = 168.0;
 
 type TabHandler = Box<dyn Fn(bool, &mut Window, &mut App) -> bool>;
 
+/// Lightweight Markdown formatting action applied to the active selection or caret (R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownFormat {
+    /// Insert or prefix a level-2 heading (`## `).
+    H2,
+    /// Wrap the selection in bold markers (`**...**`).
+    Bold,
+    /// Wrap the selection in inline code backticks (`` `...` ``).
+    InlineCode,
+    /// Wrap the selection in a fenced shell code block.
+    CodeBlock,
+    /// Insert or prefix a GFM task-list item (`- [ ] `).
+    Checklist,
+}
+
 /// A multi-line text input.
 pub struct TextArea {
     id: SharedString,
@@ -59,6 +74,8 @@ pub struct TextArea {
     tab: Option<TabHandler>,
     /// Whether the last submission rejected this area's value.
     invalid: bool,
+    /// Whether the text renders in the monospace terminal font family (R6).
+    monospace: bool,
     /// Where the right-click context menu is open, in window coordinates.
     menu: Option<Point<Pixels>>,
     /// Whether the left button is down after a press in the area: dragging selects.
@@ -159,6 +176,7 @@ impl TextArea {
             focus: cx.focus_handle(),
             tab: None,
             invalid: false,
+            monospace: false,
             menu: None,
             selecting: false,
             goal_x: None,
@@ -214,6 +232,27 @@ impl TextArea {
     #[must_use]
     pub fn invalid(&self) -> bool {
         self.invalid
+    }
+
+    /// Toggles monospace font rendering for editing code-heavy Markdown bodies (R6).
+    pub fn set_monospace(&mut self, monospace: bool, cx: &mut Context<Self>) {
+        if self.monospace != monospace {
+            self.monospace = monospace;
+            cx.notify();
+        }
+    }
+
+    /// Whether monospace rendering is currently enabled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn monospace(&self) -> bool {
+        self.monospace
+    }
+
+    /// Applies a lightweight Markdown formatting action to the current selection or caret (R6).
+    pub fn apply_markdown_format(&mut self, format: MarkdownFormat, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.edit(cx, |model| apply_markdown_format_to_model(model, format));
     }
 
     /// Installs a Shift+Tab handler so keyboard focus can leave the multi-line editor.
@@ -621,6 +660,89 @@ impl TextArea {
     }
 }
 
+/// Applies a Markdown formatting action to `model`, preserving selection semantics and
+/// placing the caret inside inserted delimiters when nothing is selected.
+fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat) {
+    let sel = model.selection();
+    let selected = model.selected_text().map(str::to_owned);
+    match format {
+        MarkdownFormat::Bold => {
+            if let Some(text) = selected {
+                let start = sel.start;
+                let wrapped = format!("**{text}**");
+                model.insert(&wrapped);
+                model.move_to(start + 2);
+                model.select_to(start + 2 + text.len());
+            } else {
+                let start = sel.start;
+                model.insert("****");
+                model.move_to(start + 2);
+            }
+        }
+        MarkdownFormat::InlineCode => {
+            if let Some(text) = selected {
+                let start = sel.start;
+                let wrapped = format!("`{text}`");
+                model.insert(&wrapped);
+                model.move_to(start + 1);
+                model.select_to(start + 1 + text.len());
+            } else {
+                let start = sel.start;
+                model.insert("``");
+                model.move_to(start + 1);
+            }
+        }
+        MarkdownFormat::CodeBlock => {
+            let needs_leading_newline = sel.start > 0 && !model.text()[..sel.start].ends_with('\n');
+            let lead = if needs_leading_newline { "\n" } else { "" };
+            if let Some(text) = selected {
+                let block = format!("{lead}```sh\n{text}\n```\n");
+                model.insert(&block);
+            } else {
+                let start = sel.start;
+                let prefix = format!("{lead}```sh\n");
+                let block = format!("{prefix}\n```");
+                model.insert(&block);
+                model.move_to(start + prefix.len());
+            }
+        }
+        MarkdownFormat::H2 => {
+            if let Some(text) = selected {
+                let prefixed = text
+                    .split('\n')
+                    .map(|line| format!("## {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                model.insert(&prefixed);
+            } else {
+                let at_line_start = sel.start == 0 || model.text()[..sel.start].ends_with('\n');
+                if at_line_start {
+                    model.insert("## ");
+                } else {
+                    model.insert("\n## ");
+                }
+            }
+        }
+        MarkdownFormat::Checklist => {
+            if let Some(text) = selected {
+                let prefixed = text
+                    .split('\n')
+                    .map(|line| format!("- [ ] {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                model.insert(&prefixed);
+            } else {
+                let at_line_start = sel.start == 0 || model.text()[..sel.start].ends_with('\n');
+                if at_line_start {
+                    model.insert("- [ ] ");
+                } else {
+                    model.insert("\n- [ ] ");
+                }
+            }
+        }
+    }
+}
+
 /// Moves the caret to `offset`, extending the selection when `extend`.
 fn line_go(model: &mut LineModel, offset: usize, extend: bool) {
     if extend {
@@ -640,10 +762,14 @@ impl Render for TextArea {
         let scrollbar_id = SharedString::from(format!("{}.scrollbar", self.id));
         let fills = self.fills_height;
         let max_height = self.max_height;
+        let monospace = self.monospace;
         let box_view = div()
             .id(self.id.clone())
             .w_full()
             .min_w_0()
+            .when(monospace, |area| {
+                area.font_family(crate::app::terminal::monospace_family())
+            })
             .map(|area| {
                 if fills {
                     area.flex_1().min_h_0()
@@ -1255,5 +1381,38 @@ mod tests {
             cx.debug_bounds("area.menu").is_none(),
             "Escape closes TextArea context menu"
         );
+    }
+
+    #[test]
+    fn markdown_format_helpers_wrap_selection_and_insert_snippets() {
+        let mut model = LineModel::new("nginx");
+        model.set_keeps_line_breaks(true);
+        model.select_all();
+        apply_markdown_format_to_model(&mut model, MarkdownFormat::Bold);
+        assert_eq!(model.text(), "**nginx**");
+        assert_eq!(model.selected_text(), Some("nginx"));
+
+        let mut empty = LineModel::new("");
+        empty.set_keeps_line_breaks(true);
+        apply_markdown_format_to_model(&mut empty, MarkdownFormat::InlineCode);
+        assert_eq!(empty.text(), "``");
+        assert_eq!(empty.caret(), 1);
+
+        let mut mid = LineModel::new("Step 1");
+        mid.set_keeps_line_breaks(true);
+        apply_markdown_format_to_model(&mut mid, MarkdownFormat::Checklist);
+        assert_eq!(mid.text(), "Step 1\n- [ ] ");
+
+        let mut block = LineModel::new("Intro");
+        block.set_keeps_line_breaks(true);
+        apply_markdown_format_to_model(&mut block, MarkdownFormat::CodeBlock);
+        assert_eq!(block.text(), "Intro\n```sh\n\n```");
+        assert_eq!(block.caret(), "Intro\n```sh\n".len());
+
+        let mut heading = LineModel::new("Checks");
+        heading.set_keeps_line_breaks(true);
+        heading.select_all();
+        apply_markdown_format_to_model(&mut heading, MarkdownFormat::H2);
+        assert_eq!(heading.text(), "## Checks");
     }
 }

@@ -206,6 +206,43 @@ impl NoteLibrary {
         self.commit(next)
     }
 
+    /// Sets whether a note is pinned to the top of lists (R6).
+    #[allow(dead_code)]
+    pub fn set_pinned(&mut self, id: NoteId, pinned: bool) -> Result<(), NoteSaveError> {
+        let mut next = self.book.clone();
+        next.set_pinned(id, pinned, now_unix())
+            .map_err(NoteSaveError::Problem)?;
+        self.commit(next)
+    }
+
+    /// Flips a note's pinned state atomically, returning the new pinned value (R6).
+    pub fn toggle_pinned(&mut self, id: NoteId) -> Result<bool, NoteSaveError> {
+        let mut next = self.book.clone();
+        let pinned = next
+            .toggle_pinned(id, now_unix())
+            .map_err(NoteSaveError::Problem)?;
+        self.commit(next)?;
+        Ok(pinned)
+    }
+
+    /// Atomically flips a Markdown task checkbox on 0-based `line_index` (R6).
+    ///
+    /// On persistence failure, in-memory state stays unchanged (rolled back).
+    pub fn toggle_task_line(
+        &mut self,
+        id: NoteId,
+        line_index: usize,
+    ) -> Result<bool, NoteSaveError> {
+        let mut next = self.book.clone();
+        let changed = next
+            .toggle_task_line(id, line_index, now_unix())
+            .map_err(NoteSaveError::Problem)?;
+        if changed {
+            self.commit(next)?;
+        }
+        Ok(changed)
+    }
+
     /// Updates group-scoped notes when a group is renamed or moved (R2).
     pub fn rename_group(
         &mut self,
@@ -255,6 +292,68 @@ impl NoteLibrary {
             }
         }
     }
+}
+
+/// Device-local sort order for the Runbook notes list (R6).
+///
+/// Pinned notes always precede unpinned notes regardless of the chosen sort order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotesSort {
+    /// Most recently updated first (default).
+    #[default]
+    Updated,
+    /// Alphabetical by title (case-insensitive).
+    Title,
+}
+
+impl NotesSort {
+    /// Stable preference token saved in device-local `Preferences::notes_sort`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Title => "title",
+        }
+    }
+
+    /// Parses a persisted preference token, falling back to [`Self::Updated`].
+    #[must_use]
+    pub fn from_pref(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "title" => Self::Title,
+            _ => Self::Updated,
+        }
+    }
+}
+
+/// Active view mode of the Runbook note editor (R6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoteEditorMode {
+    /// Raw Markdown editor only.
+    #[default]
+    Edit,
+    /// Rendered Markdown preview only.
+    Preview,
+    /// Side-by-side editor and live Markdown preview (wide modal only).
+    Split,
+}
+
+/// Interactive parameter-fill dialog for Runbook command blocks containing `{{var}}` (R6).
+pub struct NoteTemplateFill {
+    /// Original code block template before literal substitution.
+    pub template: String,
+    /// Unique variable names extracted in first-appearance order.
+    pub vars: Vec<String>,
+    /// One input field per variable (same order as `vars`).
+    pub fields: Vec<Entity<TextField>>,
+    /// Whether confirming stages execution (`Run…`) or input insertion (`Insert`).
+    pub execute: bool,
+    /// Whether confirming must pass through terminal confirmation (`always_confirm`).
+    pub always_confirm: bool,
+    /// Set when the user tries to confirm while one or more parameters are empty.
+    pub missing_values: bool,
+    /// Focuses the first variable field on the next frame after opening.
+    pub focus_pending: bool,
 }
 
 /// Active scope filter in the Runbook notes view.
@@ -339,18 +438,30 @@ pub struct NoteEditor {
     pub id: Option<NoteId>,
     /// Title field.
     pub title: Entity<TextField>,
-    /// Comma-separated tags field.
+    /// Committed tag chips shown alongside the tag input (R6).
+    pub tag_chips: Vec<String>,
+    /// Input field for adding new tags (Enter/comma commits; Backspace removes last chip).
     pub tags: Entity<TextField>,
     /// Selected scope (Global, Host, or Group).
     pub scope: NoteScope,
     /// Multi-line Markdown body editor.
     pub body: Entity<TextArea>,
-    /// Inline validation or write error.
+    /// Active Edit / Preview / Split mode (R6).
+    pub mode: NoteEditorMode,
+    /// Whether the body editor renders in monospace font (R6).
+    pub monospace: bool,
+    /// Scroll handle for the live Markdown preview pane.
+    pub preview_scroll: ScrollHandle,
+    /// Inline validation or write error shown in the footer banner.
     pub problem: Option<String>,
+    /// Field-level validation error shown under the title field.
+    pub title_problem: Option<String>,
+    /// Field-level validation error shown under the tags field.
+    pub tags_problem: Option<String>,
+    /// Field-level validation error shown over/under the body field.
+    pub body_problem: Option<String>,
     /// What the draft held when the editor opened.
     pub original: EditorSnapshot,
-    /// A save was refused because the title is blank; the title field says so.
-    pub title_missing: bool,
     /// The way out that waits for "Discard" while the draft has unsaved changes.
     pub confirm_leave: Option<LeaveEditor>,
     /// Scroll of the title, tags and scope rows when the editor is too short for them.
@@ -361,12 +472,32 @@ pub struct NoteEditor {
 }
 
 impl NoteEditor {
+    /// Effective tag list combining committed tag chips and any uncommitted text in the
+    /// tag input box, preserving order and deduplicating case-insensitively.
+    #[must_use]
+    pub fn effective_tags(&self, cx: &App) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.tag_chips.len());
+        let mut seen = std::collections::HashSet::new();
+        for tag in self
+            .tag_chips
+            .iter()
+            .cloned()
+            .chain(parse_tags_input(self.tags.read(cx).text()))
+        {
+            let trimmed = tag.trim().to_owned();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
     /// What the draft holds now.
     #[must_use]
     pub fn snapshot(&self, cx: &App) -> EditorSnapshot {
         EditorSnapshot {
             title: self.title.read(cx).text().to_owned(),
-            tags: parse_tags_input(self.tags.read(cx).text()),
+            tags: self.effective_tags(cx),
             scope: self.scope.clone(),
             body: self.body.read(cx).text().to_owned(),
         }
@@ -405,10 +536,16 @@ pub struct NotesPanelState {
     pub tag_filter: Option<String>,
     /// Active scope filter.
     pub scope_filter: NotesFilter,
+    /// Device-local sort order (pinned notes always come first).
+    pub sort: NotesSort,
+    /// Whether the narrow side-panel list is collapsed for focused note reading (R6).
+    pub side_list_collapsed: bool,
     /// Currently selected note for reading.
     pub selected: Option<NoteId>,
     /// Open note editor, if creating or editing.
     pub editor: Option<NoteEditor>,
+    /// Active parameter-fill dialog for a `{{var}}` Runbook command block (R6).
+    pub template_fill: Option<NoteTemplateFill>,
     /// Note awaiting delete confirmation.
     pub pending_delete: Option<NoteId>,
     /// Holds the keyboard for the list's Up and Down when no field inside has it.
@@ -429,9 +566,10 @@ impl NotesPanelState {
         Self::default()
     }
 
-    /// Cancels any in-progress edit or delete confirmation.
+    /// Cancels any in-progress edit, delete confirmation, or template parameter dialog.
     pub fn reset_transient(&mut self) {
         self.editor = None;
         self.pending_delete = None;
+        self.template_fill = None;
     }
 }

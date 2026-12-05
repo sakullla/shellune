@@ -7432,6 +7432,107 @@ notes_strings! {
     keep_editing: "Keep editing", "继续编辑";
     /// What the save shortcut beside the editor's buttons does
     save_hint: "save", "保存";
+    /// Explicit heading when editing an existing note (R6)
+    edit_note: "Edit note", "编辑笔记";
+    /// Note editor mode: raw Markdown editor (R6)
+    mode_edit: "Edit", "编辑";
+    /// Note editor mode: live rendered Markdown preview (R6)
+    mode_preview: "Preview", "预览";
+    /// Note editor mode: side-by-side editor and live preview in wide modal (R6)
+    mode_split: "Split", "分栏";
+    /// Formatting toolbar: H2 heading
+    fmt_h2: "H2", "标题";
+    /// Formatting toolbar tooltip: H2 heading
+    fmt_h2_hint: "Insert level-2 heading (## )", "插入二级标题 (## )";
+    /// Formatting toolbar: bold
+    fmt_bold: "Bold", "粗体";
+    /// Formatting toolbar tooltip: bold
+    fmt_bold_hint: "Wrap selection in bold (**text**)", "加粗选中文本 (**文本**)";
+    /// Formatting toolbar: inline code
+    fmt_code: "Code", "行内代码";
+    /// Formatting toolbar tooltip: inline code
+    fmt_code_hint: "Wrap selection in inline code (`code`)", "包裹为行内代码 (`代码`)";
+    /// Formatting toolbar: fenced code block
+    fmt_code_block: "Code block", "代码块";
+    /// Formatting toolbar tooltip: fenced code block
+    fmt_code_block_hint: "Insert fenced command block", "插入命令代码块";
+    /// Formatting toolbar: task checklist item
+    fmt_checklist: "Checklist", "任务项";
+    /// Formatting toolbar tooltip: task checklist item
+    fmt_checklist_hint: "Insert task checkbox (- [ ] )", "插入任务清单项 (- [ ] )";
+    /// Formatting toolbar: monospace toggle
+    fmt_mono: "Mono", "等宽";
+    /// Formatting toolbar tooltip: monospace toggle
+    fmt_mono_hint: "Toggle monospace font for editing", "切换等宽字体编辑";
+    /// Empty body message inside live Markdown preview
+    preview_empty: "Nothing to preview yet", "暂无可预览内容";
+    /// Chip-based tag input placeholder
+    tags_input_placeholder: "Add tag…", "添加标签…";
+    /// Persistent tag format guidance (R6)
+    tags_format_hint: "Enter/comma adds · Backspace removes",
+        "回车/逗号添加 · 退格移除";
+    /// Tooltip for removing one tag chip
+    tag_remove_hint: "Remove #{tag}", "移除 #{tag}";
+    /// Tooltip for clicking a tag pill in reader to filter
+    tag_filter_hint: "Filter notes by #{tag}", "按 #{tag} 筛选笔记";
+    /// Tooltip for clicking an active tag pill in reader to clear filter
+    tag_filter_clear_hint: "Clear #{tag} filter", "清除 #{tag} 筛选";
+    /// Prefix label before existing tag autocomplete pills
+    tag_suggestions_label: "Existing:", "已有标签：";
+    /// Pin note action
+    pin: "Pin", "置顶";
+    /// Unpin note action
+    unpin: "Unpin", "取消置顶";
+    /// Tooltip/badge for a pinned note
+    pinned_badge: "Pinned", "已置顶";
+    /// Toast: note pinned
+    toast_pinned: "Note pinned to top", "笔记已置顶";
+    /// Toast: note unpinned
+    toast_unpinned: "Note unpinned", "已取消置顶";
+    /// Sort choice: most recently updated first
+    sort_updated: "Recently updated", "最近更新";
+    /// Sort choice: alphabetical by title
+    sort_title: "Title (A–Z)", "按标题排序";
+    /// Tooltip on sort trigger
+    sort_hint: "Sort notes", "排序方式";
+    /// Tooltip on detail more-actions trigger
+    more_actions: "More note actions", "更多笔记操作";
+    /// Duplicate note action
+    duplicate: "Duplicate", "创建副本";
+    /// Title format for duplicated note
+    duplicate_title: "{title} (copy)", "{title}（副本）";
+    /// Toast: duplicated
+    toast_duplicated: "Note duplicated", "已创建笔记副本";
+    /// Copy full note Markdown action
+    copy_markdown: "Copy Markdown", "复制 Markdown";
+    /// Export note as .md file action
+    export_markdown: "Export .md…", "导出 .md…";
+    /// Toast: exported Markdown file
+    toast_exported: "Exported Markdown to {file}", "已导出 Markdown 到 {file}";
+    /// Toast: failed to export Markdown file
+    export_failed: "Could not export note: {reason}", "导出笔记失败：{reason}";
+    /// Narrow side panel: collapse list for focused reading
+    side_hide_list: "Hide list", "收起列表";
+    /// Narrow side panel: expand collapsed list
+    side_show_list: "Show list ({count})", "展开列表（{count}）";
+    /// Parameter-fill dialog heading for Insert
+    template_title_insert: "Fill command parameters", "填写命令参数";
+    /// Parameter-fill dialog heading for Run
+    template_title_run: "Fill parameters before running", "运行前填写命令参数";
+    /// Parameter-fill dialog subtitle
+    template_subtitle: "Values are substituted literally before sending to the terminal.",
+        "参数将按字面值替换后再交由终端处理。";
+    /// Placeholder for each parameter input field
+    template_var_placeholder: "Value for {var}", "输入 {var} 的值";
+    /// Label above live substituted preview
+    template_preview: "Command preview", "命令预览";
+    /// Inline validation error when a template parameter is blank
+    template_missing_problem: "Fill in every parameter before continuing.",
+        "请先填写所有参数再继续。";
+    /// Confirm button for parameterized Insert
+    template_confirm_insert: "Insert command", "插入命令";
+    /// Confirm button for parameterized Run
+    template_confirm_run: "Continue to run…", "继续运行…";
 }
 
 /// The notes strings of one language.
@@ -8516,7 +8617,10 @@ mod ux_tests {
         for (en, zh) in english.iter().zip(chinese.iter()) {
             assert!(!en.trim().is_empty() && !zh.trim().is_empty());
             assert_ne!(en, zh, "{en} is not translated");
-            for name in ["{title}", "{name}", "{path}", "{max}", "{reason}"] {
+            for name in [
+                "{title}", "{name}", "{path}", "{max}", "{reason}", "{tag}", "{count}", "{var}",
+                "{file}",
+            ] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
         }

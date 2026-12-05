@@ -70474,3 +70474,644 @@ fn t5_ai_grouped_picker_keyboard_skips_disabled_rows_and_maps_group_child_index(
         cx.update(|_window, app| view.read(app).ai_context_for_test().chips()[0].summary_label());
     assert_eq!(back_label, first_label);
 }
+
+#[gpui::test]
+fn t6_notes_editor_modes_toolbar_monospace_tab_ring_and_all_problem_validations(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t6-notes-editor-modes");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+
+    // Explicit New heading and Edit | Preview | Split available in wide modal.
+    assert!(cx.debug_bounds("notes.editor.heading").is_some());
+    assert!(cx.debug_bounds("notes.editor.mode.edit").is_some());
+    assert!(cx.debug_bounds("notes.editor.mode.preview").is_some());
+    assert!(cx.debug_bounds("notes.editor.mode.split").is_some());
+
+    // Markdown formatting toolbar buttons insert expected Markdown syntax.
+    click(cx, "notes.editor.fmt.h2");
+    type_here(cx, "Checks");
+    click(cx, "notes.editor.fmt.checklist");
+    type_here(cx, "Verify pool");
+    click(cx, "notes.editor.fmt.code_block");
+    type_here(cx, "nginx -t");
+    let body_after_fmt = cx
+        .update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+        .expect("editor open");
+    assert!(body_after_fmt.contains("## Checks"), "{body_after_fmt}");
+    assert!(
+        body_after_fmt.contains("- [ ] Verify pool"),
+        "{body_after_fmt}"
+    );
+    assert!(
+        body_after_fmt.contains("```sh\nnginx -t\n```"),
+        "{body_after_fmt}"
+    );
+
+    // Bold and inline code buttons work and monospace toggles on/off.
+    click(cx, "notes.editor.fmt.bold");
+    click(cx, "notes.editor.fmt.code");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_monospace_for_test(app)),
+        Some(false)
+    );
+    click(cx, "notes.editor.fmt.mono");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_monospace_for_test(app)),
+        Some(true)
+    );
+    click(cx, "notes.editor.fmt.mono");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_monospace_for_test(app)),
+        Some(false)
+    );
+
+    // Switch to Split in wide modal -> renders side-by-side split + preview.
+    assert!(cx.update(|window, app| view.read(app).notes_editor_split_available_for_test(window)));
+    click(cx, "notes.editor.mode.split");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_mode_for_test()),
+        Some(crate::app::notes::NoteEditorMode::Split)
+    );
+    assert!(cx.debug_bounds("notes.editor.split").is_some());
+    assert!(cx.debug_bounds("notes.editor.preview").is_some());
+    let split_body_width = cx
+        .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
+        .expect("editor open")
+        .2
+        .size
+        .width;
+
+    // Shrink to narrow 720x480 -> Split auto-falls back to full-width Edit mode.
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|window, app| view.read(app).notes_editor_split_available_for_test(window)),
+        "Split mode must auto-fall back in narrow 720x480 window"
+    );
+    let fallback_body_width = cx
+        .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
+        .expect("editor open")
+        .2
+        .size
+        .width;
+    let narrow_section_width = bounds_of(cx, "notes.editor.body").size.width;
+    assert!(
+        fallback_body_width > narrow_section_width * 0.85 && fallback_body_width > split_body_width,
+        "narrow fallback must use single full-width editor ({fallback_body_width:?} vs section {narrow_section_width:?} / split {split_body_width:?})"
+    );
+
+    // Restore wide window, switch to Preview, then back to Edit.
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    click(cx, "notes.editor.mode.preview");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_mode_for_test()),
+        Some(crate::app::notes::NoteEditorMode::Preview)
+    );
+    assert!(cx.debug_bounds("notes.editor.preview").is_some());
+    click(cx, "notes.editor.mode.edit");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_mode_for_test()),
+        Some(crate::app::notes::NoteEditorMode::Edit)
+    );
+
+    // Full Tab / Shift+Tab ring across title -> tags -> body -> tags -> title.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_title_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    press_key(cx, "tab");
+    type_here(cx, "tabtag");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec!["tabtag".to_owned()])
+    );
+    press_key(cx, "tab");
+    press_key(cx, "shift-tab");
+    press_key(cx, "shift-tab");
+
+    // Field-level validation highlights the offending field for EVERY NoteProblem variant.
+    let problem_cases = [
+        (shellune_core::NoteProblem::EmptyTitle, (true, false, false)),
+        (
+            shellune_core::NoteProblem::TitleTooLong { max: 120 },
+            (true, false, false),
+        ),
+        (
+            shellune_core::NoteProblem::ControlCharacterInTitle,
+            (true, false, false),
+        ),
+        (shellune_core::NoteProblem::EmptyTag, (false, true, false)),
+        (
+            shellune_core::NoteProblem::TagTooLong { max: 32 },
+            (false, true, false),
+        ),
+        (
+            shellune_core::NoteProblem::TooManyTags { max: 16 },
+            (false, true, false),
+        ),
+        (
+            shellune_core::NoteProblem::ControlCharacterInTag,
+            (false, true, false),
+        ),
+        (
+            shellune_core::NoteProblem::BodyTooLong { max: 64_000 },
+            (false, false, true),
+        ),
+    ];
+    for (problem, expected) in problem_cases {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.open_new_note_tool(cx);
+                view.notes_apply_problem_for_test(&problem, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_editor_invalid_fields_for_test(app)),
+            Some(expected),
+            "field highlight mismatch for {problem:?}"
+        );
+        if expected.0 {
+            assert!(cx.debug_bounds("notes.editor.title_problem").is_some());
+        }
+        if expected.1 {
+            assert!(cx.debug_bounds("notes.editor.tags_problem").is_some());
+        }
+        if expected.2 {
+            assert!(cx.debug_bounds("notes.editor.body_problem").is_some());
+        }
+    }
+}
+
+#[gpui::test]
+fn t6_notes_chip_tags_autocomplete_and_clickable_reader_tag_filter(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t6-notes-chip-tags");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Nginx Triage",
+                vec!["nginx".to_owned(), "prod".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check nginx error log.",
+                cx,
+            )
+            .expect("note 1");
+            view.notes_create_for_test(
+                "Redis Triage",
+                vec!["redis".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Check redis info.",
+                cx,
+            )
+            .expect("note 2");
+            view.open_new_note_tool(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Persistent format hint and existing-tag autocomplete suggestions are rendered.
+    assert!(cx.debug_bounds("notes.editor.tags_hint").is_some());
+    assert!(cx.debug_bounds("notes.editor.tag_suggestions").is_some());
+
+    // Click an existing-tag autocomplete suggestion -> commits chip.
+    click(cx, "notes.editor.tag_suggest.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec!["nginx".to_owned()])
+    );
+    // Persistent hint remains visible after chips are populated.
+    assert!(cx.debug_bounds("notes.editor.tags_hint").is_some());
+
+    // Typing a comma commits a chip; pressing Enter commits another; Backspace on empty removes last.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_title_for_test("Combined Runbook", cx);
+            view.notes_set_editor_tags_input_for_test("ops,", cx);
+            view.focus_notes_editor_tags_for_test(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec!["nginx".to_owned(), "ops".to_owned()])
+    );
+
+    type_here(cx, "temp");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec![
+            "nginx".to_owned(),
+            "ops".to_owned(),
+            "temp".to_owned()
+        ])
+    );
+
+    // Backspace while tag input is empty removes last chip ("temp").
+    press_key(cx, "backspace");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec!["nginx".to_owned(), "ops".to_owned()])
+    );
+
+    // Clicking the chip's remove button removes "ops".
+    click(cx, "notes.editor.tag_chip.1.remove");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
+        Some(vec!["nginx".to_owned()])
+    );
+
+    // Save note, then click #nginx tag in the note reader to filter list, then click again to clear.
+    click(cx, "notes.editor.save");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test().len()),
+        3
+    );
+    click(cx, "notes.detail.tag.0");
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .notes_tag_filter_for_test()
+            .as_deref()
+            .map(str::to_owned)),
+        Some("nginx".to_owned())
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test().len()),
+        2,
+        "clicking #nginx filters out Redis Triage"
+    );
+    click(cx, "notes.detail.tag.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_tag_filter_for_test()),
+        None
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test().len()),
+        3
+    );
+}
+
+#[gpui::test]
+fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t6-notes-org-export");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let (zebra_id, alpha_id, middle_id) = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let z = view
+                .notes_create_for_test(
+                    "Zebra Runbook",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Zebra body.",
+                    cx,
+                )
+                .expect("zebra");
+            let a = view
+                .notes_create_for_test(
+                    "Alpha Runbook",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "# Alpha Runbook\n\nFirst real paragraph.",
+                    cx,
+                )
+                .expect("alpha");
+            let m = view
+                .notes_create_for_test(
+                    "Middle Runbook",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Middle body.",
+                    cx,
+                )
+                .expect("middle");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(z, cx);
+            (z, a, m)
+        })
+    });
+    cx.run_until_parked();
+
+    // Pin Zebra -> persisted to notes.json and pinned row sorts first with pinned indicator.
+    click(cx, "notes.detail.pin");
+    assert!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .notes_book_for_test()
+                .get(zebra_id)
+                .is_some_and(shellune_core::Note::pinned)
+        }),
+        "Zebra must be pinned in memory"
+    );
+    let on_disk = shellune_storage::NoteStore::at(dir.path())
+        .load()
+        .expect("reload notes.json");
+    assert!(
+        on_disk
+            .get(zebra_id)
+            .is_some_and(shellune_core::Note::pinned),
+        "pinned state must be persisted to notes.json"
+    );
+    assert!(cx.debug_bounds("notes.row.0.pinned").is_some());
+
+    // Sort by Title (A-Z) -> pinned Zebra stays first, followed by Alpha then Middle, and
+    // device-local Preferences::notes_sort persists as "title".
+    click(cx, "notes.filter.sort.trigger");
+    click(cx, "notes.sort.title");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_sort_for_test()),
+        crate::app::notes::NotesSort::Title
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test()),
+        vec![zebra_id, alpha_id, middle_id]
+    );
+    let current_prefs = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    assert_eq!(current_prefs.notes_sort.as_deref(), Some("title"));
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&current_prefs).expect("save preferences");
+    let saved_prefs = pref_store.load();
+    assert_eq!(saved_prefs.notes_sort.as_deref(), Some("title"));
+
+    // Select Alpha, verify Copy Markdown copies full doc & shows feedback, Duplicate creates copy,
+    // and Export .md opens the save path dialog + writes Markdown cleanly.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.notes_select_for_test(alpha_id, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "notes.detail.copy_md");
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(copied, "# Alpha Runbook\n\nFirst real paragraph.");
+
+    click(cx, "notes.detail.more");
+    click(cx, "notes.detail.duplicate");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
+        4
+    );
+
+    click(cx, "notes.detail.more");
+    click(cx, "notes.detail.export");
+    assert!(
+        cx.did_prompt_for_new_path(),
+        "Export .md must prompt for save path"
+    );
+    let exported_path = dir.path().join("alpha-export.md");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_export_to_path_for_test(alpha_id, &exported_path, cx)
+                .expect("export to path");
+        });
+    });
+    assert_eq!(
+        std::fs::read_to_string(&exported_path).expect("read exported md"),
+        "# Alpha Runbook\n\nFirst real paragraph."
+    );
+
+    // Narrow side-panel list collapse & pop-out ergonomics.
+    let (remote_v, rcx) = remote_view(cx);
+    live_remote(rcx, &remote_v);
+    rcx.update(|_window, app| {
+        remote_v.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Long Side Note",
+                vec!["ops".to_owned()],
+                shellune_core::NoteScope::Global,
+                "Detailed runbook steps.",
+                cx,
+            )
+            .expect("side note");
+            view.toggle_notes_side_panel(cx);
+        });
+    });
+    rcx.run_until_parked();
+    assert!(!rcx.update(|_window, app| remote_v.read(app).notes_side_list_collapsed_for_test()));
+    assert!(rcx.debug_bounds("notes.list").is_some());
+    let detail_height_before = bounds_of(rcx, "notes.detail").size.height;
+
+    click(rcx, "notes.side.toggle_list");
+    assert!(rcx.update(|_window, app| remote_v.read(app).notes_side_list_collapsed_for_test()));
+    assert!(rcx.debug_bounds("notes.side.collapsed_bar").is_some());
+    assert!(rcx.debug_bounds("notes.side.focus_pop_out").is_some());
+    let detail_height_collapsed = bounds_of(rcx, "notes.detail").size.height;
+    assert!(
+        detail_height_collapsed > detail_height_before,
+        "collapsing the side-panel list must expand the reader ({detail_height_collapsed:?} > {detail_height_before:?})"
+    );
+
+    // Pop out from collapsed side panel -> opens standalone modal.
+    click(rcx, "notes.side.focus_pop_out");
+    assert_eq!(
+        rcx.update(|_window, app| remote_v.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes)
+    );
+}
+
+#[gpui::test]
+fn t6_notes_interactive_checklist_persistence_rollback_and_parameterized_templates(
+    cx: &mut TestAppContext,
+) {
+    // Part A: Interactive checklist click-to-toggle + atomic persistence + write-error rollback.
+    let dir = TempDir::new("t6-notes-checklist");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let checklist_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Deploy Checklist",
+                    vec!["deploy".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "- [ ] Check nginx\n- [x] Reload config",
+                    cx,
+                )
+                .expect("checklist note");
+            view.open_notes_tool(cx);
+            view.notes_select_for_test(id, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+
+    // Clicking first checkbox flips `- [ ]` -> `- [x]` atomically on disk.
+    click(cx, "notes.task.0");
+    let body_after = cx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .get(checklist_id)
+            .expect("note")
+            .body()
+            .to_owned()
+    });
+    assert_eq!(body_after, "- [x] Check nginx\n- [x] Reload config");
+    let persisted = shellune_storage::NoteStore::at(dir.path())
+        .load()
+        .expect("reload notes.json");
+    assert_eq!(
+        persisted.get(checklist_id).expect("persisted note").body(),
+        "- [x] Check nginx\n- [x] Reload config"
+    );
+
+    // Simulate a disk write failure by replacing notes.json with a directory so atomic write fails;
+    // clicking the checkbox must roll back (keep in-memory body unchanged).
+    let notes_path = dir.path().join("notes.json");
+    std::fs::remove_file(&notes_path).expect("remove notes.json");
+    std::fs::create_dir(&notes_path).expect("create blocking dir");
+    click(cx, "notes.task.0");
+    let body_rolled_back = cx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .get(checklist_id)
+            .expect("note")
+            .body()
+            .to_owned()
+    });
+    assert_eq!(
+        body_rolled_back, "- [x] Check nginx\n- [x] Reload config",
+        "failed disk write must leave in-memory checklist state unchanged"
+    );
+
+    // Part B: {{var}} parameterized command-block fill dialog for Insert and Run, plus
+    // narrow Chinese 115% layout verification.
+    let (rview, rcx) = remote_view(cx);
+    let session = live_remote(rcx, &rview);
+    rcx.update(|_window, app| {
+        rview.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Service Restart",
+                vec!["systemd".to_owned()],
+                shellune_core::NoteScope::Global,
+                "```sh\nsystemctl restart {{service}} && journalctl -u {{service}} -n {{lines}}\n```",
+                cx,
+            )
+            .expect("template note");
+            view.toggle_notes_side_panel(cx);
+        });
+    });
+    rcx.run_until_parked();
+
+    let sent_before = snippet_sent(rcx, &rview, session);
+    click(rcx, "notes.code.insert.0");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    assert!(rcx.debug_bounds("notes.template_fill.preview").is_some());
+    assert_eq!(
+        snippet_sent(rcx, &rview, session),
+        sent_before,
+        "opening parameter dialog writes nothing to terminal"
+    );
+
+    // Confirming with blank fields is refused with inline error.
+    click(rcx, "notes.template_fill.confirm");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    assert!(rcx.debug_bounds("notes.template_fill.problem").is_some());
+
+    // Fill parameters and confirm Insert -> single-line resolved command written without newline.
+    rcx.update(|_window, app| {
+        rview.update(app, |view, cx| {
+            view.notes_set_template_var_for_test(0, "nginx", cx);
+            view.notes_set_template_var_for_test(1, "50", cx);
+        });
+    });
+    rcx.run_until_parked();
+    click(rcx, "notes.template_fill.confirm");
+    assert!(!rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    let sent_after_insert = snippet_sent(rcx, &rview, session);
+    let written = String::from_utf8_lossy(&sent_after_insert[sent_before.len()..]);
+    assert_eq!(
+        written, "systemctl restart nginx && journalctl -u nginx -n 50",
+        "single-line substituted command inserted literally without newline"
+    );
+
+    // Let the transient Insert toast clear before checking narrow-window dialog clicks.
+    rcx.executor()
+        .advance_clock(std::time::Duration::from_secs(6));
+    rcx.run_until_parked();
+
+    // Clicking Run opens parameter dialog; confirming hands resolved command to terminal
+    // confirmation instead of silently executing.
+    let before_run = snippet_sent(rcx, &rview, session);
+    click(rcx, "notes.code.run.0");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    // Narrow Chinese 115% layout fit check on the parameter-fill dialog.
+    rcx.update(|_window, app| {
+        rview.update(app, |view, cx| {
+            view.set_capture_locale(Locale::Chinese, cx);
+            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
+            cx.notify();
+        });
+    });
+    rcx.simulate_resize(narrow_window());
+    rcx.run_until_parked();
+    let viewport = rcx.update(|window, _app| window.viewport_size());
+    for sel in [
+        "notes.template_fill",
+        "notes.template_fill.preview",
+        "notes.template_fill.cancel",
+        "notes.template_fill.confirm",
+    ] {
+        assert_fits_inside(bounds_of(rcx, sel), viewport, sel);
+    }
+
+    rcx.update(|_window, app| {
+        rview.update(app, |view, cx| {
+            view.notes_set_template_var_for_test(0, "redis", cx);
+            view.notes_set_template_var_for_test(1, "20", cx);
+        });
+    });
+    rcx.run_until_parked();
+    click(rcx, "notes.template_fill.confirm");
+    assert!(!rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    let pane = rcx
+        .update(|_window, app| rview.read(app).pane_of(session).cloned())
+        .expect("pane");
+    assert!(
+        rcx.update(|_window, app| pane.read(app).awaits_paste_confirmation()),
+        "Run after template fill must still pass through terminal confirmation"
+    );
+    assert!(rcx.update(|_window, app| pane.read(app).pending_paste_runs()));
+    assert_eq!(
+        snippet_sent(rcx, &rview, session),
+        before_run,
+        "Run must write nothing before terminal confirmation"
+    );
+    rcx.update(|_window, app| pane.update(app, |pane, cx| pane.cancel_paste(cx)));
+    rcx.run_until_parked();
+
+    // Escape closes the template-fill overlay without closing the Notes side panel beneath it.
+    rcx.simulate_resize(design_window());
+    rcx.run_until_parked();
+    click(rcx, "notes.code.insert.0");
+    assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    press_key(rcx, "escape");
+    assert!(!rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
+    assert!(rcx.update(|_window, app| rview.read(app).notes_side_panel_open_for_test()));
+}
