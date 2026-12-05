@@ -121,11 +121,12 @@
       "zoom_percent": 100,
       "size": "1120x720",
       "after": "final-en/notes-dangling-1120x720-dark.png",
-      "after_crc32": "16e7cbae",
+      "after_crc32": "d2203b70",
       "before": "baseline-en/notes-dangling-1120x720-dark.png",
       "before_crc32": "22984197",
       "before_source": "T0 stored capture (commit a45dd5c)",
-      "identical_pixels": false
+      "identical_pixels": false,
+      "after_source": "T6-A3 working tree on top of 64706be, re-captured alone"
     },
     {
       "scenario": "ai-long-reply",

@@ -44,8 +44,9 @@ cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mc
   (`notes-side-narrow`).
 - Light theme and text sizes, by GPUI layout tests in `src/app/tests.rs` (no screenshots):
   - `ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size`: dark and
-    light at 90, 100 and 115% in the regular window, for the MCP settings card, a long
-    unfolded approval, the AI dialog with a long reply and a note editor with a long body.
+    light at 90, 100 and 115% in English and at 90 and 100% in Chinese, in the regular
+    window, for the MCP settings card, a long unfolded approval, the AI dialog with a long
+    reply and a note editor with a long body.
   - `the_ai_dialog_and_side_panel_fit_the_narrow_chinese_large_text_window`: AI dialog and
     side panel at 720×480, Chinese, 115%.
   - `mcp_long_note_approval_keeps_its_decision_footer_in_the_narrow_window` and
@@ -57,7 +58,9 @@ cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mc
     `a_short_note_editor_brings_the_focused_field_row_into_view` and
     `the_side_panel_editor_keeps_save_reachable_in_a_narrow_chinese_window`: note editor
     in the dialog and side panel at 720×480 and 115%, English and Chinese.
-  - `a_dangling_notes_title_is_drawn_as_words_above_its_notice`: the reader title.
+  - `a_dangling_note_keeps_its_title_and_the_search_whole`: the reader title, and the
+    search, New note and filter rows spanning the notes dialog for a note with a long
+    line, under the Unlinked and All filters.
   - `ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states` (feature
     `ui-capture`): every fixture above reaches its view state, and the narrow ones keep
     their main actions in the window.
@@ -101,5 +104,34 @@ cargo run --features ui-capture -- --ui-capture --out docs/verification/ui/ai-mc
   letter per line over the dangling notice. The `a45dd5c` baseline already shows this
   defect (`baseline-en/notes-dangling-1120x720-dark.png`). The title now has its own line
   (`final-en/notes-dangling-1120x720-dark.png`).
+- Fixed in T6 (A3): in the notes dialog the search field shrank to its icon, with New note
+  beside it, and the filter row to its content width. The `a45dd5c` baseline and the
+  earlier T6 dangling shot show it. The cause was not the dangling state but any open note
+  with a line wider than the reader. The dialog measured the notes page as a block while
+  its width was unknown, so taffy 0.9 laid the page out with `w_full` resolving against
+  nothing. When that page came out exactly as wide as the dialog, the later layout at the
+  real width matched the cached result and reused it. The page's wrapper is now a flex
+  column, which only measures its children. Only `notes-dangling` was captured again
+  (`final-en/notes-dangling-1120x720-dark.png`, CRC32 `d2203b70`). As a check, the
+  unchanged `notes-empty`, `notes-dirty` and `notes-long-edit` shots were captured from the
+  fixed tree into a scratch directory and matched their stored pixels. `notes-master-detail`
+  differed only in its relative dates. The scratch copies were deleted. The re-captured shot
+  says "19 days ago" where the other shots say "18 days ago", because the fixture's
+  timestamps are fixed and the clock moved on.
 - Foreground: the `final-zh` run recorded that another application took the foreground
   while it ran. The hidden capture window was never shown, and its manifest says so.
+
+## Known limitations
+
+These are recorded and left unchanged:
+
+- F6 and Shift+F6 move between the terminal and a visible MCP approval banner. The keys
+  are hard-wired, not a keymap binding, so they cannot be rebound. While a banner is
+  visible they do not reach the terminal program. The step only moves focus to Reject and
+  never approves.
+- Opening Hosts or Settings while the side panel has an edited note keeps the draft
+  hidden without asking first. The draft is not lost. This is R7, outside T6's scope.
+- The folded settings item row scrolls sideways, but nothing shows that more items are
+  off screen.
+- The rule that tags are comma-separated is only in the tags placeholder, so it is not
+  shown once a note has tags.

@@ -997,7 +997,16 @@ impl ShelluneView {
             ModalContent {
                 header,
                 subtitle,
+                // A flex column, not a block: while the dialog body measured a block
+                // here, taffy 0.9 laid the page out at no definite width, so the
+                // search row and the filters, `w_full` against nothing, kept their
+                // content width. When that page came out exactly as wide as the
+                // dialog (a note with a long line, as a dangling one has), the later
+                // real layout matched that cached result and kept it. A flex column
+                // only measures its children, so the page is laid out at its width.
                 body: div()
+                    .flex()
+                    .flex_col()
                     .w_full()
                     .min_w_0()
                     .px(metrics.scale(spacing::LOOSE))
@@ -1206,7 +1215,13 @@ impl ShelluneView {
             .w_full()
             .min_w_0();
         if let Some(search) = self.notes_panel.search.as_ref() {
-            toolbar = toolbar.child(div().flex_1().min_w_0().child(search.clone()));
+            toolbar = toolbar.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "notes.search".to_owned())
+                    .child(search.clone()),
+            );
         }
         toolbar = toolbar.child(
             components::compact_button_with_state(

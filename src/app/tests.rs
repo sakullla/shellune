@@ -68476,13 +68476,21 @@ fn a_short_note_editor_brings_the_focused_field_row_into_view(cx: &mut TestAppCo
 
 /// A dangling note's title reads as words across the reader. It shared a wrapping row
 /// with the actions, was shaped at no width and drawn one letter a line over the
-/// dangling notice; the a45dd5c baseline shows the same (R1).
+/// dangling notice; the a45dd5c baseline shows the same (R1). With a body line wider
+/// than the reader, the search and the filters still span the page under the Unlinked
+/// filter and under All: a layout cached before the dialog knew its width had shrunk
+/// them to their content.
 #[gpui::test]
-fn a_dangling_notes_title_is_drawn_as_words_above_its_notice(cx: &mut TestAppContext) {
+fn a_dangling_note_keeps_its_title_and_the_search_whole(cx: &mut TestAppContext) {
     let dir = TempDir::new("notes-dangling-title");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
     let title = "Retired host recovery";
+    // A body line longer than the reader is wide, so the page's own width is the
+    // dialog's: then a layout cached before the width was known matched the real one.
+    let body = "This note belongs to a host that was deleted. Rebind it to Global, a saved host or a group; rebinding is never automatic.";
     for dangling in [true, false] {
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -68494,7 +68502,7 @@ fn a_dangling_notes_title_is_drawn_as_words_above_its_notice(cx: &mut TestAppCon
                     shellune_core::NoteScope::Global
                 };
                 let id = view
-                    .notes_create_for_test(title, vec!["archive".to_owned()], scope, "Body.", cx)
+                    .notes_create_for_test(title, vec!["archive".to_owned()], scope, body, cx)
                     .expect("note created");
                 view.open_notes_tool(cx);
                 view.notes_select_for_test(id, cx);
@@ -68504,6 +68512,26 @@ fn a_dangling_notes_title_is_drawn_as_words_above_its_notice(cx: &mut TestAppCon
             cx.update(|window, _app| window.refresh());
             cx.run_until_parked();
         }
+        if dangling {
+            click(cx, "notes.filter.dangling");
+            for _ in 0..3 {
+                cx.update(|window, _app| window.refresh());
+                cx.run_until_parked();
+            }
+        }
+        // The search and New note span the page, measured by the list and reader
+        // under them; so does the filter row.
+        let page = bounds_of(cx, "notes.split");
+        let search = bounds_of(cx, "notes.search");
+        let new_note = bounds_of(cx, "notes.new");
+        let filters = bounds_of(cx, "notes.filters");
+        assert!(
+            (search.left() - page.left()).abs() <= px(0.5)
+                && search.right() >= new_note.left() - px(16.0)
+                && (new_note.right() - page.right()).abs() <= px(0.5)
+                && filters.size.width >= page.size.width - px(0.5),
+            "dangling {dangling}: search {search:?} and New note {new_note:?} span the page {page:?}, as do the filters {filters:?}"
+        );
         let (wrapped, drawn, line_height) = cx.update(|_window, app| {
             let layout = view
                 .read(app)
@@ -68531,10 +68559,11 @@ fn a_dangling_notes_title_is_drawn_as_words_above_its_notice(cx: &mut TestAppCon
     }
 }
 
-/// Draws the window in dark and light at 90, 100 and 115% text and checks, each time,
-/// that the `fits` boxes are wholly inside the window and the `within_width` boxes (on
-/// pages that scroll down) do not cross its sides. The palette and the text size are
-/// put back to dark and 100% afterwards.
+/// Draws the window in dark and light at 90, 100 and 115% text in English, and at 90
+/// and 100% in Chinese (115% Chinese has its own narrow-window tests), and checks, each
+/// time, that the `fits` boxes are wholly inside the window and the `within_width`
+/// boxes (on pages that scroll down) do not cross its sides. The language, the palette
+/// and the text size are put back to English, dark and 100% afterwards.
 fn check_every_theme_and_text_size(
     view: &Entity<ShelluneView>,
     cx: &mut VisualTestContext,
@@ -68542,39 +68571,51 @@ fn check_every_theme_and_text_size(
     fits: &[&'static str],
     within_width: &[&'static str],
 ) {
-    for appearance in [theme::Appearance::Dark, theme::Appearance::Light] {
-        for zoom in [Zoom::Compact, Zoom::Regular, Zoom::Comfortable] {
-            theme::set_appearance(appearance);
-            cx.update(|_window, app| {
-                view.update(app, |view, cx| {
-                    view.workspace_mut_for_test().set_zoom(zoom);
-                    cx.notify();
-                });
+    let cases = [Locale::English, Locale::Chinese]
+        .into_iter()
+        .flat_map(|locale| {
+            [theme::Appearance::Dark, theme::Appearance::Light]
+                .into_iter()
+                .flat_map(move |appearance| {
+                    [Zoom::Compact, Zoom::Regular, Zoom::Comfortable]
+                        .into_iter()
+                        .filter(move |zoom| locale == Locale::English || *zoom != Zoom::Comfortable)
+                        .map(move |zoom| (locale, appearance, zoom))
+                })
+        });
+    for (locale, appearance, zoom) in cases {
+        theme::set_appearance(appearance);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_capture_locale(locale, cx);
+                view.workspace_mut_for_test().set_zoom(zoom);
+                cx.notify();
             });
-            cx.run_until_parked();
-            redraw(cx);
-            cx.run_until_parked();
-            let viewport = cx.update(|window, _app| window.viewport_size());
-            let what = format!("{surface} {appearance:?} {zoom:?}");
-            for selector in fits {
-                assert_fits_inside(
-                    bounds_of(cx, selector),
-                    viewport,
-                    &format!("{what}: {selector}"),
-                );
-            }
-            for selector in within_width {
-                assert_within_width(
-                    bounds_of(cx, selector),
-                    viewport,
-                    &format!("{what}: {selector}"),
-                );
-            }
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        cx.run_until_parked();
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        let what = format!("{surface} {locale:?} {appearance:?} {zoom:?}");
+        for selector in fits {
+            assert_fits_inside(
+                bounds_of(cx, selector),
+                viewport,
+                &format!("{what}: {selector}"),
+            );
+        }
+        for selector in within_width {
+            assert_within_width(
+                bounds_of(cx, selector),
+                viewport,
+                &format!("{what}: {selector}"),
+            );
         }
     }
     theme::set_appearance(theme::Appearance::Dark);
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
+            view.set_capture_locale(Locale::English, cx);
             view.workspace_mut_for_test().set_zoom(Zoom::Regular);
             cx.notify();
         });
@@ -68582,10 +68623,11 @@ fn check_every_theme_and_text_size(
     cx.run_until_parked();
 }
 
-/// The screenshots cover the regular window in dark only; this covers light and the
-/// 90 and 115% text sizes. In the regular window the MCP settings card, a long unfolded
-/// approval, the AI dialog with a long reply and a note editor with a long body keep
-/// their main actions inside the window in both palettes at every text size (R1).
+/// The screenshots cover the regular window in dark English only; this covers light,
+/// Chinese and the 90 and 115% text sizes. In the regular window the MCP settings card,
+/// a long unfolded approval, the AI dialog with a long reply and a note editor with a
+/// long body keep their main actions inside the window in both palettes at every text
+/// size (R1).
 #[gpui::test]
 fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
     cx: &mut TestAppContext,

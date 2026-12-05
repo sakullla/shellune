@@ -220,14 +220,25 @@
       "physical_height": 1080,
       "scale_factor": 1.5,
       "dpi_percent": 150.0,
-      "bytes": 139595,
-      "distinct_colors": 1408,
-      "mean_luminance": 0.11159502345765465,
-      "pixel_crc32": "16e7cbae",
+      "bytes": 142187,
+      "distinct_colors": 1416,
+      "mean_luminance": 0.10985604812956046,
+      "pixel_crc32": "d2203b70",
       "window_visible_during_capture": false,
-      "frames_drawn": 71,
+      "frames_drawn": 13,
       "fixture": "one fixed note bound to an absent documentation host, selected by the existing dangling filter",
-      "evidence_boundary": "shows the dangling notice and explicit rebinding controls; no host or group was created and the note was not rebound"
+      "evidence_boundary": "shows the dangling notice and explicit rebinding controls; no host or group was created and the note was not rebound",
+      "recaptured": {
+        "started": "2026-12-05T08:35:57Z",
+        "elapsed_ms": 1114,
+        "attempt": "T6-A3",
+        "reason": "the notes dialog search and filter rows were laid out at their content width in this state; re-captured alone after the fix",
+        "foreground_window": {
+          "before": 1115186,
+          "after": 1115186,
+          "unchanged": true
+        }
+      }
     },
     {
       "file": "ai-long-reply-1120x720-dark.png",
