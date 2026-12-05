@@ -180,7 +180,11 @@ pub fn is_loopback_http_url(url: &str) -> bool {
 #[must_use]
 pub fn is_ipv4_loopback_http_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
         return false;
     }
     let rest = &trimmed[7..];
@@ -201,9 +205,16 @@ pub fn is_ipv4_loopback_http_url(url: &str) -> bool {
 }
 
 fn strip_http_scheme(value: &str) -> Option<&str> {
-    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("http://") {
+    let bytes = value.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
         Some(&value[7..])
-    } else if value.len() >= 8 && value[..8].eq_ignore_ascii_case("https://") {
+    } else if bytes
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
         Some(&value[8..])
     } else {
         None

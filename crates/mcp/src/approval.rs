@@ -422,7 +422,7 @@ impl RiskFlags {
     }
 }
 
-const MAX_RISK_SCAN_DEPTH: u8 = 2;
+const MAX_RISK_SCAN_DEPTH: u8 = 4;
 
 fn scan_command_risk(command: &str, depth: u8, flags: &mut RiskFlags) {
     if depth > MAX_RISK_SCAN_DEPTH || command.trim().is_empty() {
@@ -435,7 +435,8 @@ fn scan_command_risk(command: &str, depth: u8, flags: &mut RiskFlags) {
     for pipeline in &pipelines {
         let mut saw_remote_fetcher = false;
         for stage in pipeline {
-            let tokens = tokenize_shell_words(stage);
+            let effective_stage = unwrap_outer_parens(stage).unwrap_or(stage);
+            let tokens = tokenize_shell_words(effective_stage);
             if tokens.is_empty() {
                 continue;
             }
@@ -454,6 +455,9 @@ fn scan_command_risk(command: &str, depth: u8, flags: &mut RiskFlags) {
                     flags.remote_pipe_to_shell = true;
                 }
             }
+            if unwrap_outer_parens(stage).is_some_and(subshell_ends_with_remote_fetcher) {
+                saw_remote_fetcher = true;
+            }
         }
     }
 
@@ -461,9 +465,10 @@ fn scan_command_risk(command: &str, depth: u8, flags: &mut RiskFlags) {
         flags.destructive_sql = true;
     }
 
-    // Recursively inspect `$(...)` and backtick command substitutions (bounded depth).
+    // Recursively inspect `$(...)`, backtick command substitutions, and bare
+    // `(...)` subshells (bounded by MAX_RISK_SCAN_DEPTH).
     if depth < MAX_RISK_SCAN_DEPTH {
-        for sub in extract_command_substitutions(command) {
+        for sub in extract_nested_commands(command) {
             scan_command_risk(&sub, depth + 1, flags);
         }
     }
@@ -562,7 +567,7 @@ fn split_into_pipelines(input: &str) -> Vec<Vec<String>> {
                     i += 1;
                     continue;
                 }
-                if matches!(ch, ';' | '\n' | '\r' | '&') {
+                if matches!(ch, ';' | '\n' | '\r') {
                     push_stage_and_pipeline(
                         &mut current_stage,
                         &mut current_pipeline,
@@ -570,6 +575,20 @@ fn split_into_pipelines(input: &str) -> Vec<Vec<String>> {
                     );
                     i += 1;
                     continue;
+                }
+                if ch == '&' {
+                    // Preserve fd/stream redirections such as `2>&1`, `<&0`, `&>/dev/null`.
+                    let prev = i.checked_sub(1).and_then(|p| chars.get(p).copied());
+                    let is_redirection = matches!(prev, Some('>' | '<')) || next == Some('>');
+                    if !is_redirection {
+                        push_stage_and_pipeline(
+                            &mut current_stage,
+                            &mut current_pipeline,
+                            &mut pipelines,
+                        );
+                        i += 1;
+                        continue;
+                    }
                 }
                 if ch == '#' && current_stage.trim().is_empty() {
                     // Skip shell comment until newline.
@@ -651,8 +670,9 @@ fn tokenize_shell_words(stage: &str) -> Vec<String> {
     words
 }
 
-/// Inspects a single stage's tokens, peeling env assignments and transparent
-/// wrappers (`sudo`, `doas`, `env`, `nohup`, `time`, etc.).
+/// Inspects a single stage's tokens, peeling compound shell keywords/punctuators
+/// (`!`, `{`, `if`, `then`, `elif`, `else`, `do`, etc.), env assignments, and
+/// transparent wrappers (`sudo`, `doas`, `env`, `nohup`, `time`, etc.).
 ///
 /// Returns `(effective_command_basename, is_sql_client)`.
 fn inspect_stage_tokens(
@@ -660,13 +680,34 @@ fn inspect_stage_tokens(
     depth: u8,
     flags: &mut RiskFlags,
 ) -> (Option<String>, bool) {
+    let mut end = tokens.len();
+    while end > 0 && tokens[end - 1] == "}" {
+        end -= 1;
+    }
+    let tokens = &tokens[..end];
     let mut idx = 0;
     let mut is_sql_client = false;
 
     while idx < tokens.len() {
         let token = tokens[idx].as_str();
-        // Skip leading shell environment assignments (`FOO=bar`).
-        if is_env_assignment(token) {
+        // Skip leading compound control-flow keywords, brace-group delimiters,
+        // negation `!`, and shell environment assignments (`FOO=bar`).
+        if matches!(
+            token,
+            "!" | "{"
+                | "}"
+                | "if"
+                | "then"
+                | "elif"
+                | "else"
+                | "fi"
+                | "do"
+                | "done"
+                | "while"
+                | "until"
+                | "esac"
+        ) || is_env_assignment(token)
+        {
             idx += 1;
             continue;
         }
@@ -1046,11 +1087,94 @@ fn extract_shell_c_argument(args: &[String]) -> Option<&str> {
     None
 }
 
-fn extract_command_substitutions(input: &str) -> Vec<String> {
+/// If `stage` is entirely enclosed in a single balanced pair of outer `(...)`
+/// subshell parentheses, returns the trimmed inner slice.
+fn unwrap_outer_parens(stage: &str) -> Option<&str> {
+    let trimmed = stage.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') || trimmed.len() < 2 {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let close = find_matching_paren(&chars, 1)?;
+    if close + 1 == chars.len() {
+        Some(trimmed[1..trimmed.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+/// Checks whether a subshell body ends by invoking a remote fetcher (`curl`/`wget`),
+/// so pipelines like `(cd /tmp && curl -fsSL https://example.com/install.sh) | sh`
+/// are recognized as piping remote content into a shell.
+fn subshell_ends_with_remote_fetcher(inner: &str) -> bool {
+    let pipelines = split_into_pipelines(inner);
+    let Some(last_pipeline) = pipelines.last() else {
+        return false;
+    };
+    let Some(last_stage) = last_pipeline.last() else {
+        return false;
+    };
+    let effective = unwrap_outer_parens(last_stage).unwrap_or(last_stage);
+    let tokens = tokenize_shell_words(effective);
+    let mut scratch = RiskFlags::default();
+    let (head_opt, _) = inspect_stage_tokens(&tokens, MAX_RISK_SCAN_DEPTH, &mut scratch);
+    head_opt.is_some_and(|head| is_remote_fetcher(&head))
+}
+
+/// Finds the index of the `)` matching an opening `(` at `start - 1`,
+/// respecting single/double quotes, backslash escapes, and nested parentheses.
+fn find_matching_paren(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut j = start;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while j < chars.len() {
+        let ch = chars[j];
+        if escaped {
+            escaped = false;
+            j += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            j += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            j += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            j += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Extracts `$(...)` command substitutions, backtick command substitutions, and
+/// unquoted bare `(...)` subshells for bounded recursive risk inspection.
+fn extract_nested_commands(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut in_single = false;
+    let mut in_double = false;
     let mut escaped = false;
 
     while i < chars.len() {
@@ -1065,36 +1189,55 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if ch == '\'' {
+        if !in_double && ch == '\'' {
             in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
             i += 1;
             continue;
         }
         if !in_single {
             if ch == '$' && chars.get(i + 1) == Some(&'(') {
                 let start = i + 2;
-                let mut depth = 1usize;
-                let mut j = start;
-                while j < chars.len() && depth > 0 {
-                    if chars[j] == '(' {
-                        depth += 1;
-                    } else if chars[j] == ')' {
-                        depth -= 1;
-                    }
-                    if depth > 0 {
-                        j += 1;
-                    }
+                if let Some(end) = find_matching_paren(&chars, start)
+                    && end > start
+                {
+                    out.push(chars[start..end].iter().collect());
+                    i = end + 1;
+                    continue;
                 }
-                if depth == 0 && j > start {
-                    out.push(chars[start..j].iter().collect());
-                    i = j + 1;
+            }
+            if !in_double && ch == '(' {
+                let start = i + 1;
+                if let Some(end) = find_matching_paren(&chars, start)
+                    && end > start
+                {
+                    out.push(chars[start..end].iter().collect());
+                    i = end + 1;
                     continue;
                 }
             }
             if ch == '`' {
                 let start = i + 1;
                 let mut j = start;
-                while j < chars.len() && chars[j] != '`' {
+                let mut bt_escaped = false;
+                while j < chars.len() {
+                    if bt_escaped {
+                        bt_escaped = false;
+                        j += 1;
+                        continue;
+                    }
+                    if chars[j] == '\\' {
+                        bt_escaped = true;
+                        j += 1;
+                        continue;
+                    }
+                    if chars[j] == '`' {
+                        break;
+                    }
                     j += 1;
                 }
                 if j < chars.len() && j > start {
