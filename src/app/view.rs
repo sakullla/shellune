@@ -7044,6 +7044,13 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Whether an unsaved provider or note draft holds a switch to session `id`
+    /// behind its question; "Discard" then makes the switch.
+    fn drafts_hold_session_switch(&mut self, id: SessionId, cx: &mut Context<Self>) -> bool {
+        !self.request_ai_provider_editor_leave(ai::AiProviderLeaveIntent::ActivateSession(id), cx)
+            || self.notes_hold_session_switch(id, cx)
+    }
+
     /// Shows a session's terminal and gives it the keyboard through `window`.
     ///
     /// [`Self::activate`] focuses through the application's active window, which is
@@ -7053,10 +7060,7 @@ impl ShelluneView {
         self.remember_ai_provider_editor_focus(window, cx);
         // An unsaved provider or note draft asks first. The tab strip may already have
         // moved its selection; it goes back to the session still shown.
-        if !self
-            .request_ai_provider_editor_leave(ai::AiProviderLeaveIntent::ActivateSession(id), cx)
-            || self.notes_hold_session_switch(id, cx)
-        {
+        if self.drafts_hold_session_switch(id, cx) {
             if let Some(current) = self.active
                 && current != id
             {
@@ -8538,6 +8542,11 @@ impl ShelluneView {
                 return;
             }
             self.reset_ai_provider_reveal(cx);
+        }
+        // An edited note the change would hide asks next: the provider draft above is
+        // answered first, and "Discard" on either comes back here for the other.
+        if self.notes_hold_destination(destination, cx) {
+            return;
         }
         self.security_reset_reveal();
         // A capture layer that is still open belongs to the page that opened it; leaving
@@ -14110,7 +14119,7 @@ impl ShelluneView {
     /// activation finds the user's choice made and leaves it.
     fn follow_click(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.notified_focus = None;
-        if self.workspace.session(id).is_none() {
+        if self.workspace.session(id).is_none() || self.drafts_hold_session_switch(id, cx) {
             return;
         }
         self.activate(id, cx);
@@ -14188,7 +14197,9 @@ impl ShelluneView {
         if self.workspace.layout().active_session() != notified.focused {
             return;
         }
-        if self.workspace.session(notified.session).is_none() {
+        if self.workspace.session(notified.session).is_none()
+            || self.drafts_hold_session_switch(notified.session, cx)
+        {
             return;
         }
         self.activate(notified.session, cx);

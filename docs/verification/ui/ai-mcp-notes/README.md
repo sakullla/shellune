@@ -129,8 +129,14 @@ These are recorded and left unchanged:
   are hard-wired, not a keymap binding, so they cannot be rebound. While a banner is
   visible they do not reach the terminal program. The step only moves focus to Reject and
   never approves.
-- Opening Hosts or Settings while the side panel has an edited note keeps the draft
-  hidden without asking first. The draft is not lost. This is R7, outside T6's scope.
+- A session the application shows by itself does not ask about an edited note or
+  provider draft: a connection the user was waiting for that finishes and is shown, or
+  the fallback session shown after the current tab closes. The note draft stays in the
+  global side panel and is not lost. Following a desktop notification asks first, like a
+  tab switch.
+- Closing the application window on Windows and Linux asks only about running transfers
+  and forwards. An edited note or provider draft is dropped without a question, as it
+  was before this change.
 - The folded settings item row scrolls sideways, but nothing shows that more items are
   off screen.
 - The rule that tags are comma-separated is only in the tags placeholder, so it is not

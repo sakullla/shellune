@@ -67375,6 +67375,48 @@ fn switching_sessions_with_an_edited_note_asks_and_keep_stays_on_the_session(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
         None
     );
+
+    // Hosts or Settings would hide the side panel and its draft: the page waits
+    // behind the question, Keep stays on the draft, and Discard goes there.
+    let destination = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).workspace().destination())
+    };
+    for (nav, target) in [
+        ("nav.hosts", Destination::Hosts),
+        ("nav.settings", Destination::Settings),
+    ] {
+        show_remote_terminal(cx, &view, first);
+        click(cx, "notes.new");
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.focus_notes_editor_body_for_test(window, cx)
+            });
+        });
+        cx.run_until_parked();
+        type_here(cx, "steps before leaving");
+
+        click(cx, nav);
+        assert_eq!(destination(cx), Destination::LocalShells, "{nav} waits");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+            Some(crate::app::notes::LeaveEditor::Destination(target))
+        );
+        assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
+
+        click(cx, "notes.discard.keep");
+        assert_eq!(destination(cx), Destination::LocalShells);
+        assert!(cx.debug_bounds("notes.editor").is_some());
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+                .as_deref(),
+            Some("steps before leaving")
+        );
+
+        click(cx, nav);
+        click(cx, "notes.discard.confirm");
+        assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+        assert_eq!(destination(cx), target, "Discard continues to {nav}");
+    }
 }
 
 #[gpui::test]
@@ -67757,7 +67799,14 @@ fn running_a_note_command_writes_nothing_before_it_is_confirmed(cx: &mut TestApp
 #[gpui::test]
 fn opening_a_note_from_a_toast_on_another_page_shows_the_draft_question(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
-    live_remote(cx, &view);
+    let id = live_remote(cx, &view);
+    let answers = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(answers), cx);
+        });
+    });
+    cx.run_until_parked();
     let target = cx.update(|_window, app| {
         view.update(app, |view, cx| {
             let target = view
@@ -67782,7 +67831,24 @@ fn opening_a_note_from_a_toast_on_another_page_shows_the_draft_question(cx: &mut
     });
     cx.run_until_parked();
     type_here(cx, "half a runbook");
+    // The page shortcut would hide the draft on screen, so it asks first.
     go(cx, crate::app::actions::GoToHosts);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::Destination(
+            Destination::Hosts
+        ))
+    );
+    click(cx, "notes.discard.keep");
+    // With the files in the side panel's place the draft is out of sight, and the
+    // page changes without a question.
+    click(cx, "session.files");
+    cx.run_until_parked();
+    go(cx, crate::app::actions::GoToHosts);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts
+    );
 
     cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
     cx.run_until_parked();

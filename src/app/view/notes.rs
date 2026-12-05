@@ -21,6 +21,7 @@ use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
 use crate::app::markdown::{MarkdownOptions, render_markdown};
+use crate::app::nav::Destination;
 use crate::app::notes::{
     EditorSnapshot, LeaveEditor, NoteEditor, NotesEntry, NotesFilter, format_tags_input, now_unix,
     parse_tags_input,
@@ -229,6 +230,31 @@ impl ShelluneView {
             return false;
         }
         self.notes_ask_before(LeaveEditor::ActivateSession(id), cx)
+    }
+
+    /// Before a page or tool of the main navigation is shown: when the change would
+    /// hide an edited draft that is on screen, the draft asks first, and the
+    /// destination is chosen once it is discarded. Returns whether the change must
+    /// wait.
+    pub(super) fn notes_hold_destination(
+        &mut self,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.notes_editor_shown() {
+            return false;
+        }
+        let hides = match destination {
+            // Tools take the place of the notes dialog and cover the side panel.
+            Destination::Transfers | Destination::Forwards => true,
+            // A page change leaves the dialog over the new page; the side panel is
+            // drawn only where the session's terminal is.
+            Destination::Sessions => {
+                self.tool != Some(Tool::Notes) && !self.shows_terminal(Destination::LocalShells)
+            }
+            page => self.tool != Some(Tool::Notes) && !self.shows_terminal(page),
+        };
+        hides && self.notes_ask_before(LeaveEditor::Destination(destination), cx)
     }
 
     /// Whether the session's notes side panel is on screen now: no dialog over it,
@@ -704,6 +730,13 @@ impl ShelluneView {
                 match window {
                     Some(window) => self.activate_in(id, window, cx),
                     None => self.activate(id, cx),
+                }
+            }
+            LeaveEditor::Destination(destination) => {
+                // "Discard" is a click, which always comes with its window; the
+                // destination moves the keyboard with it.
+                if let Some(window) = window {
+                    self.select(destination, window, cx);
                 }
             }
         }

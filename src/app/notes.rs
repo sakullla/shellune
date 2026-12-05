@@ -15,6 +15,7 @@ use shellune_core::{GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, Note
 use shellune_storage::NoteStore;
 
 use crate::app::copy::{self, Locale};
+use crate::app::nav::Destination;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 
@@ -310,6 +311,9 @@ pub enum LeaveEditor {
     OpenAi,
     /// Show another session's terminal.
     ActivateSession(SessionId),
+    /// Go to another page or tool of the main navigation, which would hide the
+    /// editor.
+    Destination(Destination),
 }
 
 /// Which notes list an entry point opens once an edited draft is out of the way.
