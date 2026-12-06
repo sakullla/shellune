@@ -827,7 +827,9 @@ impl VaultContent {
         for record in records {
             if let ConnectionRecord::Ssh(host) = record {
                 if host.managed_key_id().is_some()
-                    && host.auth() != Some(AuthMethodKind::ManagedKey)
+                    && !host
+                        .auth()
+                        .is_some_and(AuthMethodKind::supports_managed_key)
                 {
                     return Err(invalid(format!(
                         "the host {} keeps a managed key reference without the sign-in method that reads it",

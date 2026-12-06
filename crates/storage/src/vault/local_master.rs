@@ -217,17 +217,22 @@ impl LocalMasterStore {
 
     /// Enables local master passphrase protection on this device:
     ///
-    /// 1. Loads the existing `AppSecret::VaultLocalUnseal` from `secrets` (or creates a fresh
-    ///    random 32-byte local unseal key if none exists yet).
-    /// 2. Atomically seals it into `vault-local-master.json`.
-    /// 3. Removes the plaintext `AppSecret::VaultLocalUnseal` from OS keyring `secrets`.
+    /// 1. Refuses with [`VaultStoreError::AlreadyExists`] if `vault-local-master.json`
+    ///    is already configured (callers must use [`Self::change_passphrase`],
+    ///    [`Self::disable`], or explicit [`Self::remove_file`] instead of overwriting).
+    /// 2. Loads the existing `AppSecret::VaultLocalUnseal` from `secrets` (or creates a
+    ///    fresh random 32-byte local unseal key if none exists yet).
+    /// 3. Atomically seals it into `vault-local-master.json`.
+    /// 4. Removes the plaintext `AppSecret::VaultLocalUnseal` from OS keyring `secrets`.
+    ///    If clearing the keyring entry fails, rolls back `vault-local-master.json` and
+    ///    returns [`VaultStoreError::SystemStore`] so no stale plaintext entry is left behind.
     ///
     /// Returns the unsealed local secret so the caller can keep the current session unlocked.
     ///
     /// # Errors
     ///
-    /// Returns errors from passphrase validation, keyring reads, encryption, or atomic write.
-    /// On failure, no keyring secret is removed.
+    /// Returns [`VaultStoreError::AlreadyExists`], [`VaultStoreError::EmptySecret`],
+    /// [`VaultStoreError::SystemStore`], or encryption/write errors.
     pub fn enable(
         &self,
         passphrase: &SecretString,
@@ -235,9 +240,13 @@ impl LocalMasterStore {
         secrets: &dyn SecretStore,
     ) -> Result<SecretString, VaultStoreError> {
         check_passphrase_non_empty(passphrase)?;
-        let local_secret = match secrets.load_app(AppSecret::VaultLocalUnseal) {
-            Ok(Some(secret)) => secret,
-            Ok(None) => crypto::generate_local_secret()?,
+        if self.is_configured() {
+            return Err(VaultStoreError::AlreadyExists { path: self.path() });
+        }
+        let (local_secret, had_keyring_secret) = match secrets.load_app(AppSecret::VaultLocalUnseal)
+        {
+            Ok(Some(secret)) => (secret, true),
+            Ok(None) => (crypto::generate_local_secret()?, false),
             Err(error) => {
                 return Err(VaultStoreError::SystemStore {
                     reason: error.to_string(),
@@ -245,8 +254,12 @@ impl LocalMasterStore {
             }
         };
         self.seal_local_secret(&local_secret, passphrase, kdf)?;
-        // Only remove the OS keyring copy after the sealed master file is durably on disk.
-        let _ = secrets.forget_app(AppSecret::VaultLocalUnseal);
+        if had_keyring_secret && let Err(error) = secrets.forget_app(AppSecret::VaultLocalUnseal) {
+            let _ = self.remove_file();
+            return Err(VaultStoreError::SystemStore {
+                reason: error.to_string(),
+            });
+        }
         Ok(local_secret)
     }
 
@@ -622,6 +635,104 @@ mod tests {
         assert!(master.remove_file().expect("remove"));
         assert!(!master.is_configured());
         assert!(!master.remove_file().expect("second remove"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn master_lock_boundary_blocks_stale_keyring_and_refuses_overwrite_or_silent_forget_error() {
+        use crate::credentials::SecretError;
+        use shellune_core::HostId;
+
+        struct FailingForgetSecrets {
+            inner: MemorySecrets,
+        }
+
+        impl SecretStore for FailingForgetSecrets {
+            fn load_legacy_host(&self, host: HostId) -> Result<Option<SecretString>, SecretError> {
+                self.inner.load_legacy_host(host)
+            }
+            fn forget_legacy_host(&self, host: HostId) -> Result<(), SecretError> {
+                self.inner.forget_legacy_host(host)
+            }
+            fn save_app(&self, which: AppSecret, secret: &SecretString) -> Result<(), SecretError> {
+                self.inner.save_app(which, secret)
+            }
+            fn load_app(&self, which: AppSecret) -> Result<Option<SecretString>, SecretError> {
+                self.inner.load_app(which)
+            }
+            fn forget_app(&self, which: AppSecret) -> Result<(), SecretError> {
+                MemorySecrets::unavailable().forget_app(which)
+            }
+        }
+
+        let root = scratch("boundary");
+        let secrets = MemorySecrets::new();
+        let vault_store = VaultStore::at(&root);
+        let master = vault_store.local_master();
+
+        // Save initial vault with OS keyring local secret.
+        vault_store
+            .save(
+                &VaultContent::new(),
+                &[],
+                &[UnsealSource::LocalMachine],
+                cheap_kdf(),
+                &secrets,
+            )
+            .expect("save initial vault");
+        let original_local_secret = secrets
+            .load_app(AppSecret::VaultLocalUnseal)
+            .unwrap()
+            .expect("keyring secret");
+
+        // If forgetting the OS keyring entry fails, enable surfaces the error and rolls back
+        // vault-local-master.json instead of silently leaving a stale plaintext keyring entry.
+        let failing = FailingForgetSecrets {
+            inner: MemorySecrets::new(),
+        };
+        failing
+            .save_app(AppSecret::VaultLocalUnseal, &original_local_secret)
+            .expect("seed");
+        assert!(matches!(
+            master.enable(&SecretString::new("pass-1"), cheap_kdf(), &failing),
+            Err(VaultStoreError::SystemStore { .. })
+        ));
+        assert!(
+            !master.is_configured(),
+            "vault-local-master.json must be rolled back when keyring cleanup fails"
+        );
+
+        // Enable normally.
+        let pass = SecretString::new("strong-pass");
+        let unlocked = master
+            .enable(&pass, cheap_kdf(), &secrets)
+            .expect("enable succeeds");
+        let master_bytes = std::fs::read(master.path()).expect("master bytes");
+
+        // Re-invoking enable while configured fails with AlreadyExists and never overwrites.
+        assert!(matches!(
+            master.enable(&SecretString::new("other-pass"), cheap_kdf(), &secrets),
+            Err(VaultStoreError::AlreadyExists { .. })
+        ));
+        assert_eq!(
+            std::fs::read(master.path()).expect("master bytes unchanged"),
+            master_bytes
+        );
+
+        // Even if a stale VaultLocalUnseal reappears in OS keyring, VaultStore::open with
+        // UnsealSource::LocalMachine must refuse to bypass vault-local-master.json!
+        secrets
+            .save_app(AppSecret::VaultLocalUnseal, &unlocked)
+            .expect("inject stale keyring secret");
+        assert!(matches!(
+            vault_store.open(&UnsealSource::LocalMachine, &secrets),
+            Err(VaultStoreError::NoLocalSecret)
+        ));
+        // Opening with the master passphrase still succeeds.
+        vault_store
+            .open(&UnsealSource::LocalMasterPassphrase(pass), &secrets)
+            .expect("opens with master passphrase");
 
         let _ = std::fs::remove_dir_all(root);
     }

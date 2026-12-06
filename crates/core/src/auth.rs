@@ -81,6 +81,15 @@ impl AuthMethodKind {
     pub fn supports_remembered_secret(self) -> bool {
         matches!(self, Self::Password | Self::EncryptedKeyFile | Self::Auto)
     }
+
+    /// Whether the kind can reference a vault-managed private key.
+    ///
+    /// Automatic sign-in probes a host's configured managed key before falling
+    /// back to local files, agent, and password.
+    #[must_use]
+    pub fn supports_managed_key(self) -> bool {
+        matches!(self, Self::ManagedKey | Self::Auto)
+    }
 }
 
 /// The credentials of one connection attempt.

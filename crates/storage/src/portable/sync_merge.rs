@@ -31,6 +31,7 @@ use serde_json::{Map, Value};
 
 use super::rebase::{
     is_tagged_enum_mismatch, normalize_note_tags, repair_ai_providers, repair_groups, repair_hosts,
+    repair_known_hosts_version,
 };
 use super::{Platform, PortableError, ShelluneData, merge_recent_connections};
 
@@ -329,6 +330,23 @@ impl Merger<'_> {
         }
         match (local, remote) {
             (Some(Value::Object(local_map)), Some(Value::Object(remote_map))) => {
+                // Treat each TrustEntry atomically so identical keys accepted at
+                // different timestamps merge cleanly without conflict, and differing
+                // keys emit a single whole-record KnownHost conflict rather than
+                // splitting fingerprint/public_key into separately-choosable fields.
+                if is_known_hosts_entry(path) {
+                    if same_trust_entry_identity(local_map, remote_map) {
+                        let mut out = remote_map.clone();
+                        if let (Some(l), Some(r)) = (
+                            local_map.get("accepted_unix").and_then(Value::as_u64),
+                            remote_map.get("accepted_unix").and_then(Value::as_u64),
+                        ) {
+                            out.insert("accepted_unix".to_owned(), Value::from(l.min(r)));
+                        }
+                        return Some(Value::Object(out));
+                    }
+                    return self.conflict(path, local, remote);
+                }
                 if is_tagged_enum_mismatch(local_map, remote_map) {
                     return self.conflict(path, local, remote);
                 }
@@ -507,36 +525,24 @@ fn is_known_hosts_entries(path: &[Segment]) -> bool {
     )
 }
 
-/// Sets `/shared/known_hosts/version` to the dynamic minimum version (2 if any
-/// `(host, port)` has multiple algorithms, else 1).
-fn repair_known_hosts_version(known_hosts: &mut Value) {
-    let Some(map) = known_hosts.as_object_mut() else {
-        return;
-    };
-    let multi = map
-        .get("entries")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            let mut seen: HashSet<(String, u64)> = HashSet::new();
-            entries.iter().any(|entry| {
-                let Some(obj) = entry.as_object() else {
-                    return false;
-                };
-                let Some(host) = obj.get("host").and_then(Value::as_str) else {
-                    return false;
-                };
-                let Some(port) = obj.get("port").and_then(Value::as_u64) else {
-                    return false;
-                };
-                !seen.insert((host.to_owned(), port))
-            })
-        });
-    let version = if multi {
-        crate::trust::TRUST_FORMAT_VERSION
-    } else {
-        crate::trust::TRUST_BASE_FORMAT_VERSION
-    };
-    map.insert("version".to_owned(), Value::from(version));
+/// Whether `path` points at one `TrustEntry` record inside `/shared/known_hosts/entries`.
+fn is_known_hosts_entry(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(known_hosts),
+            Segment::Key(entries),
+            Segment::Record { .. },
+        ] if shared == "shared" && known_hosts == "known_hosts" && entries == "entries"
+    )
+}
+
+/// Whether two serialized `TrustEntry` objects name the exact same host key identity.
+fn same_trust_entry_identity(local: &Map<String, Value>, remote: &Map<String, Value>) -> bool {
+    ["host", "port", "algorithm", "fingerprint", "public_key"]
+        .into_iter()
+        .all(|field| local.get(field) == remote.get(field))
 }
 
 /// The composite key of a `known_hosts` entry: `host:port|algorithm`.
@@ -1270,12 +1276,78 @@ mod tests {
             2
         );
 
-        // Same algorithm with differing fingerprints on local vs remote raises a clean KnownHost conflict.
+        // Same key identity accepted independently at different accepted_unix timestamps
+        // merges cleanly without conflict, deterministically keeping the earlier timestamp.
+        let mut local_same_key = HostTrust::new();
+        local_same_key
+            .accept("web.example", 22, &ed, 12)
+            .expect("ed at 12");
+        let same_key_merge = merge_documents(
+            &base,
+            &document_from_state(LocalState {
+                known_hosts: local_same_key,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                known_hosts: remote_trust.clone(),
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("identical key merges without conflict");
+        assert!(
+            same_key_merge.conflicts.is_empty(),
+            "identical keys with different accepted_unix must not conflict: {:?}",
+            same_key_merge.conflicts
+        );
+        let merged_same = same_key_merge.document.expect("merged");
+        let kept = merged_same
+            .shared()
+            .known_hosts()
+            .entry_for("web.example", 22, "ssh-ed25519")
+            .expect("entry");
+        assert_eq!(kept.fingerprint(), ed.fingerprint);
+        assert_eq!(kept.public_key(), ed.public_key);
+        assert_eq!(kept.accepted_unix(), 12);
+
+        // Same algorithm with differing fingerprints on local vs remote raises ONE atomic
+        // record-level KnownHost conflict (never split across fingerprint/public_key/accepted_unix).
         let mut local_conflict = HostTrust::new();
         local_conflict
             .accept("web.example", 22, &ed_other, 30)
             .expect("ed_other");
         let conflict_merge = merge_documents(
+            &base,
+            &document_from_state(LocalState {
+                known_hosts: local_conflict.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                known_hosts: remote_trust.clone(),
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("conflict detection");
+        assert!(conflict_merge.document.is_none());
+        assert_eq!(
+            conflict_merge.conflicts.len(),
+            1,
+            "differing host keys must produce a single atomic conflict: {:?}",
+            conflict_merge.conflicts
+        );
+        let conflict = &conflict_merge.conflicts[0];
+        assert_eq!(conflict.section, ConflictSection::KnownHost);
+        assert_eq!(
+            conflict.record.as_deref(),
+            Some("web.example:22 (ssh-ed25519)")
+        );
+        assert_eq!(conflict.field, "");
+
+        // Answering the single conflict resolves fingerprint, public_key, and accepted_unix together.
+        let chosen_local = merge_documents(
             &base,
             &document_from_state(LocalState {
                 known_hosts: local_conflict,
@@ -1286,16 +1358,17 @@ mod tests {
                 ..LocalState::default()
             }),
             Platform::Linux,
-            &BTreeMap::new(),
+            &BTreeMap::from([(conflict.key.clone(), MergeSide::Local)]),
         )
-        .expect("conflict detection");
-        assert!(conflict_merge.document.is_none());
-        assert!(
-            conflict_merge
-                .conflicts
-                .iter()
-                .all(|c| c.section == ConflictSection::KnownHost)
-        );
-        assert!(!conflict_merge.conflicts.is_empty());
+        .expect("resolved");
+        let resolved_doc = chosen_local.document.expect("resolved doc");
+        let resolved_entry = resolved_doc
+            .shared()
+            .known_hosts()
+            .entry_for("web.example", 22, "ssh-ed25519")
+            .expect("entry");
+        assert_eq!(resolved_entry.fingerprint(), ed_other.fingerprint);
+        assert_eq!(resolved_entry.public_key(), ed_other.public_key);
+        assert_eq!(resolved_entry.accepted_unix(), 30);
     }
 }

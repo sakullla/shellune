@@ -883,7 +883,7 @@ impl HostConfig {
         // application key with no method to use it, or a shared credential with no
         // method that reads one, would be a secret reference nothing can honor, so
         // switching the method drops what the new method cannot use.
-        if !auth.is_some_and(|kind| kind == AuthMethodKind::ManagedKey) {
+        if !auth.is_some_and(AuthMethodKind::supports_managed_key) {
             self.managed_key_id = None;
         }
         if !auth.is_some_and(|kind| kind.needs_password()) {
@@ -4317,6 +4317,40 @@ mod connection_tests {
         host.set_auth(Some(AuthMethodKind::ManagedKey));
         host.set_remember_secret(true);
         assert!(!host.remembers_secret());
+    }
+
+    #[test]
+    fn auto_auth_preserves_managed_key_id_while_other_methods_clear_it() {
+        let mut host = HostConfig::new("web", "10.0.0.1", 22, "deploy").expect("valid host");
+        let key_id = KeyId::new();
+
+        host.set_auth(Some(AuthMethodKind::ManagedKey));
+        host.set_managed_key_id(Some(key_id));
+        assert_eq!(host.managed_key_id(), Some(key_id));
+
+        // Switching to Auto retains the configured managed key so Auto can probe it first.
+        host.set_auth(Some(AuthMethodKind::Auto));
+        assert_eq!(host.managed_key_id(), Some(key_id));
+
+        // Re-applying Auto also retains managed_key_id.
+        host.set_auth(Some(AuthMethodKind::Auto));
+        assert_eq!(host.managed_key_id(), Some(key_id));
+
+        // Switching to Password, Agent, or None clears managed_key_id.
+        for clearing in [
+            Some(AuthMethodKind::Password),
+            Some(AuthMethodKind::Agent),
+            None,
+        ] {
+            host.set_auth(Some(AuthMethodKind::Auto));
+            host.set_managed_key_id(Some(key_id));
+            host.set_auth(clearing);
+            assert_eq!(
+                host.managed_key_id(),
+                None,
+                "switching to {clearing:?} must clear managed_key_id"
+            );
+        }
     }
 
     #[test]

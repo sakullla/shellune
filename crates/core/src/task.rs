@@ -1203,11 +1203,14 @@ impl Transfer {
                     total: *total,
                 };
             }
+            // In-flight progress ticks emitted before the worker observes a pause
+            // update the byte counter without unpausing; only an explicit Resumed
+            // (or Started) event transitions back to Running.
             (
                 TransferState::Paused {
                     transferred: current,
                     total: current_total,
-                    ..
+                    resume,
                 },
                 TransferUpdate::Progress {
                     transferred: reported,
@@ -1220,9 +1223,10 @@ impl Transfer {
                         reported: *reported,
                     });
                 }
-                self.state = TransferState::Running {
+                self.state = TransferState::Paused {
                     transferred: *reported,
                     total: (*total).or(*current_total),
+                    resume: resume.clone(),
                 };
             }
             (TransferState::Running { .. }, TransferUpdate::Checkpoint(hint)) => {
@@ -2693,12 +2697,27 @@ mod tests {
         assert_eq!(paused.resume_hint(), Some(&hint));
         assert_eq!(paused.residue_on_loss().as_deref(), Some(partial.as_str()));
 
+        // An in-flight Progress tick while paused updates bytes without unpausing.
+        assert!(
+            queue
+                .apply(&TransferEvent::progress(id, 550, Some(1000)))
+                .is_some()
+        );
+        assert!(
+            queue.get(id).expect("listed").state().is_paused(),
+            "in-flight progress must not flip Paused back to Running"
+        );
+        assert_eq!(
+            queue.get(id).expect("listed").state().transferred(),
+            Some(550)
+        );
+
         // Resume transitions back to running and accepts further progress.
         assert!(queue.resume(id));
         assert!(matches!(
             queue.get(id).expect("listed").state(),
             TransferState::Running {
-                transferred: 500,
+                transferred: 550,
                 total: Some(1000),
             }
         ));

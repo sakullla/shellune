@@ -241,7 +241,7 @@ pub fn rebase_state(
             &base.known_hosts,
             &ours.known_hosts,
             &theirs.known_hosts,
-            |_| {},
+            repair_known_hosts_version,
             crate::trust::HostTrust::validate,
         );
         take(TRUST, merged, &mut state.known_hosts, &mut dropped);
@@ -485,6 +485,73 @@ pub(super) fn repair_hosts(book: &mut Value) {
             ids.contains(&id) && marked.insert(id)
         });
     }
+}
+
+/// Deduplicates identical `(host, port, algorithm, fingerprint, public_key)` entries
+/// (keeping the earliest `accepted_unix`) and sets `known_hosts.version` to the dynamic
+/// minimum format version (2 when any `(host, port)` holds multiple algorithms, else 1).
+///
+/// Entries with differing fingerprints for the same `(host, port, algorithm)` are never
+/// merged silently here so `HostTrust::validate` catches and rejects conflicting keys.
+pub(super) fn repair_known_hosts_version(known_hosts: &mut Value) {
+    let Some(map) = known_hosts.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(entries)) = map.get_mut("entries") {
+        let mut deduped: Vec<Value> = Vec::with_capacity(entries.len());
+        let mut positions: HashMap<(String, u64, String, String, String), usize> = HashMap::new();
+        for entry in entries.drain(..) {
+            let key = entry.as_object().and_then(|obj| {
+                Some((
+                    obj.get("host")?.as_str()?.to_owned(),
+                    obj.get("port")?.as_u64()?,
+                    obj.get("algorithm")?.as_str()?.to_owned(),
+                    obj.get("fingerprint")?.as_str()?.to_owned(),
+                    obj.get("public_key")?.as_str()?.to_owned(),
+                ))
+            });
+            if let Some(key) = key {
+                if let Some(&idx) = positions.get(&key) {
+                    if let (Some(existing), Some(incoming)) = (
+                        deduped[idx].get("accepted_unix").and_then(Value::as_u64),
+                        entry.get("accepted_unix").and_then(Value::as_u64),
+                    ) && incoming < existing
+                        && let Some(obj) = deduped[idx].as_object_mut()
+                    {
+                        obj.insert("accepted_unix".to_owned(), Value::from(incoming));
+                    }
+                    continue;
+                }
+                positions.insert(key, deduped.len());
+            }
+            deduped.push(entry);
+        }
+        *entries = deduped;
+    }
+    let multi = map
+        .get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            let mut seen: HashSet<(String, u64)> = HashSet::new();
+            entries.iter().any(|entry| {
+                let Some(obj) = entry.as_object() else {
+                    return false;
+                };
+                let Some(host) = obj.get("host").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some(port) = obj.get("port").and_then(Value::as_u64) else {
+                    return false;
+                };
+                !seen.insert((host.to_owned(), port))
+            })
+        });
+    let version = if multi {
+        crate::trust::TRUST_FORMAT_VERSION
+    } else {
+        crate::trust::TRUST_BASE_FORMAT_VERSION
+    };
+    map.insert("version".to_owned(), Value::from(version));
 }
 
 /// Keeps a merged group tree drawable: a path whose parent the other side removed
@@ -1078,6 +1145,100 @@ mod tests {
                 .get("allow_insecure_http")
                 .is_none(),
             "must never synthesize confirmation for an unconfirmed URL"
+        );
+    }
+
+    #[test]
+    fn concurrent_multi_algorithm_known_hosts_rebase_upgrades_version_to_v2_without_dropping() {
+        use crate::trust::{HostKey, HostTrust, TRUST_BASE_FORMAT_VERSION, TRUST_FORMAT_VERSION};
+
+        let make_key = |alg: &str, seed: u8| {
+            let fp = shellune_core::sha256_fingerprint(&[seed; 32]).expect("fp");
+            HostKey::new(alg, fp, format!("{alg} AAAA-{seed}")).expect("key")
+        };
+        let rsa = make_key("ssh-rsa", 1);
+        let ed = make_key("ssh-ed25519", 2);
+
+        // Start from an empty v1 baseline; ours adds ssh-rsa (v1), theirs adds ssh-ed25519 (v1).
+        let base = HostTrust::new();
+        assert_eq!(base.version(), TRUST_BASE_FORMAT_VERSION);
+
+        let mut ours = base.clone();
+        ours.accept("web.example", 22, &rsa, 100).expect("rsa");
+        assert_eq!(ours.effective_version(), TRUST_BASE_FORMAT_VERSION);
+
+        let mut theirs = base.clone();
+        theirs.accept("web.example", 22, &ed, 200).expect("ed");
+        assert_eq!(theirs.effective_version(), TRUST_BASE_FORMAT_VERSION);
+
+        let touched = Touched {
+            known_hosts: true,
+            ..Touched::default()
+        };
+        let (rebased, dropped) = rebase_state(
+            &LocalState {
+                known_hosts: base.clone(),
+                ..LocalState::default()
+            },
+            &LocalState {
+                known_hosts: ours,
+                ..LocalState::default()
+            },
+            &LocalState {
+                known_hosts: theirs.clone(),
+                ..LocalState::default()
+            },
+            touched,
+        );
+        assert!(
+            dropped.is_empty(),
+            "must not drop local trust edits: {dropped:?}"
+        );
+        assert_eq!(rebased.known_hosts.version(), TRUST_FORMAT_VERSION);
+        assert_eq!(rebased.known_hosts.entries_for("web.example", 22).len(), 2);
+        assert!(
+            rebased
+                .known_hosts
+                .entry_for("web.example", 22, "ssh-rsa")
+                .is_some()
+        );
+        assert!(
+            rebased
+                .known_hosts
+                .entry_for("web.example", 22, "ssh-ed25519")
+                .is_some()
+        );
+
+        // Identical key accepted concurrently at different timestamps also rebases cleanly.
+        let mut ours_same = base.clone();
+        ours_same.accept("web.example", 22, &ed, 150).expect("ed");
+        let (rebased_same, dropped_same) = rebase_state(
+            &LocalState {
+                known_hosts: base,
+                ..LocalState::default()
+            },
+            &LocalState {
+                known_hosts: ours_same,
+                ..LocalState::default()
+            },
+            &LocalState {
+                known_hosts: theirs,
+                ..LocalState::default()
+            },
+            touched,
+        );
+        assert!(dropped_same.is_empty(), "{dropped_same:?}");
+        assert_eq!(
+            rebased_same.known_hosts.version(),
+            TRUST_BASE_FORMAT_VERSION
+        );
+        assert_eq!(
+            rebased_same
+                .known_hosts
+                .entry_for("web.example", 22, "ssh-ed25519")
+                .expect("kept")
+                .accepted_unix(),
+            150
         );
     }
 }

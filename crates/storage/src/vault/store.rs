@@ -653,13 +653,18 @@ impl VaultStore {
         secrets: &dyn SecretStore,
     ) -> Result<KeySource, VaultStoreError> {
         match source {
-            UnsealSource::LocalMachine => match secrets.load_app(AppSecret::VaultLocalUnseal) {
-                Ok(Some(secret)) => Ok(KeySource::LocalMachine(secret)),
-                Ok(None) => Err(VaultStoreError::NoLocalSecret),
-                Err(error) => Err(VaultStoreError::SystemStore {
-                    reason: error.to_string(),
-                }),
-            },
+            UnsealSource::LocalMachine => {
+                if self.has_local_master_passphrase() {
+                    return Err(VaultStoreError::NoLocalSecret);
+                }
+                match secrets.load_app(AppSecret::VaultLocalUnseal) {
+                    Ok(Some(secret)) => Ok(KeySource::LocalMachine(secret)),
+                    Ok(None) => Err(VaultStoreError::NoLocalSecret),
+                    Err(error) => Err(VaultStoreError::SystemStore {
+                        reason: error.to_string(),
+                    }),
+                }
+            }
             UnsealSource::LocalSecret(secret) => {
                 let _ = crypto::decode_local_key(secret)?;
                 Ok(KeySource::LocalMachine(secret.clone()))
