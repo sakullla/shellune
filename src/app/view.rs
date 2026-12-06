@@ -8794,7 +8794,11 @@ impl ShelluneView {
             self.window_bounds = Some(saved);
             AppHub::update_window_bounds(id, saved, cx);
         }
-        self.publish_own_workspace_to_hub();
+        if self.layout_persist {
+            self.publish_own_workspace_to_hub();
+        } else if self.startup == startup::Startup::Splash {
+            self.seed_splash_workspace_in_hub();
+        }
         self.sync_hub_transfer_summary(cx);
         if self.hub_sync.borrow().initialized {
             self.applying_hub_broadcast = true;
@@ -8894,7 +8898,9 @@ impl ShelluneView {
     pub fn open_new_window(&mut self, cx: &mut Context<Self>) {
         // Ensure this window's latest layout and bounds are published in `hub_workspaces`
         // before the new window opens and checkpoints `workspace.json` (R5).
-        self.publish_own_workspace_to_hub();
+        if self.layout_persist {
+            self.publish_own_workspace_to_hub();
+        }
         let data_root = self.store.root().to_path_buf();
         let secrets = Some(self.secrets.clone());
         let online = self.mcp.online;

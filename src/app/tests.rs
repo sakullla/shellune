@@ -77095,3 +77095,207 @@ async fn t7_a2_connecting_attempt_tab_move_rejected_and_busy_window_woken_on_ter
         "refused quit unconditionally activates and wakes background busy Window 2"
     );
 }
+
+#[gpui::test]
+async fn t7_a3_confirm_close_app_and_close_all_sessions_preserve_all_window_tabs_on_quit(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::SavedWindowBounds;
+
+    let dir = TempDir::new("t7-a3-confirm-close-quit");
+    seed(
+        &dir.store(),
+        vec![stored_host("busy-node", "10.88.0.1", 22, "ops", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    let b1 = SavedWindowBounds::new(80, 90, 960, 640, false).expect("b1");
+    let b2 = SavedWindowBounds::new(1080, 90, 920, 620, false).expect("b2");
+    vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            let _ = view.attach_local_session_for_test(b"w1-keep-on-quit", Some(window), cx);
+            view.set_window_bounds_for_test(b1, cx);
+            view.open_new_window(cx);
+        });
+    });
+    vcx1.run_until_parked();
+
+    let (_, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Window 2 opens a live remote session with an active transfer and checkpoints its layout.
+    let s2 = live_remote(&mut vcx2, &view2);
+    let (_files2, _transfers2) = open_transfers(&mut vcx2, &view2, s2);
+    click(&mut vcx2, "files.upload");
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/confirm-quit.bin");
+            view.submit_files_change_for_test(cx);
+            view.set_window_bounds_for_test(b2, cx);
+        });
+    });
+    vcx2.run_until_parked();
+
+    // Quit is refused because Window 2 has an active transfer.
+    assert!(!cx.update(crate::app::allow_termination));
+    vcx2.run_until_parked();
+    assert!(vcx2.update(|_window, app| view2.read(app).closing_app_for_test()));
+
+    // Simulate `confirm_close_app`: Window 2 calls `close_all_sessions` (which turns
+    // `layout_persist = false` and empties its live tabs) before `cx.quit()` fires `begin_app_quit`.
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| view.close_all_sessions(cx));
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).workspace().layout().tabs().len()),
+        0,
+        "close_all_sessions cleared Window 2's live tabs"
+    );
+
+    // Fire `begin_app_quit` and tear down both windows.
+    cx.update(crate::app::AppHub::begin_app_quit);
+    vcx1.update(|window, _app| window.remove_window());
+    vcx2.run_until_parked();
+    vcx2.update(|window, _app| window.remove_window());
+    cx.run_until_parked();
+
+    let saved = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .expect("workspace.json preserved after confirmed multi-window quit");
+    assert_eq!(
+        saved.windows().len(),
+        2,
+        "both windows must remain in workspace.json after confirm_close_app + begin_app_quit"
+    );
+    assert_eq!(saved.windows()[0].bounds(), Some(b1));
+    assert_eq!(saved.windows()[1].bounds(), Some(b2));
+    assert_eq!(
+        saved.windows()[0].tabs().len(),
+        1,
+        "Window 1's tab survives confirmed quit"
+    );
+    assert_eq!(
+        saved.windows()[1].tabs().len(),
+        1,
+        "Window 2's previously published tab must NOT be overwritten with an empty workspace after close_all_sessions"
+    );
+}
+
+#[gpui::test]
+async fn t7_a3_splash_window_tabs_preserved_when_sibling_checkpoints(cx: &mut TestAppContext) {
+    use shellune_core::{
+        PaneNode, PaneTarget, PanelConfig, SavedWindowBounds, TerminalMode, WindowWorkspace,
+        WorkspaceSnapshot, WorkspaceTab,
+    };
+
+    let dir = TempDir::new("t7-a3-splash-sibling-checkpoint");
+    let w0_bounds = SavedWindowBounds::new(60, 70, 900, 620, false).expect("w0");
+    let w1_bounds = SavedWindowBounds::new(980, 70, 900, 620, false).expect("w1");
+    let tab0 = WorkspaceTab::new(
+        "Splash Window 0 Tab",
+        PaneNode::leaf(PaneTarget::Local { shell: None }, TerminalMode::Classic),
+    )
+    .expect("tab0");
+    let tab1 = WorkspaceTab::new(
+        "Restored Window 1 Tab",
+        PaneNode::leaf(PaneTarget::Local { shell: None }, TerminalMode::Classic),
+    )
+    .expect("tab1");
+    let ws0 = WindowWorkspace::new(vec![tab0], PanelConfig::default())
+        .expect("ws0")
+        .with_bounds(Some(w0_bounds))
+        .expect("ws0 bounds");
+    let ws1 = WindowWorkspace::new(vec![tab1], PanelConfig::default())
+        .expect("ws1")
+        .with_bounds(Some(w1_bounds))
+        .expect("ws1 bounds");
+    let initial = WorkspaceSnapshot::from_windows(vec![ws0, ws1]).expect("v2 snapshot");
+    shellune_storage::WorkspaceStore::at(dir.path())
+        .save(&initial)
+        .expect("save initial 2-window snapshot");
+
+    // Open Window 0 in `Startup::Splash` (empty live tabs, `layout_persist == false`),
+    // and register it without advancing splash completion yet.
+    let handle0 = cx.add_window(|_window, cx| {
+        ShelluneView::launching_for_test(cx, Workspace::new(), HostStore::at(dir.path()))
+    });
+    let mut vcx0 = gpui::VisualTestContext::from_window(handle0.into(), cx);
+    vcx0.simulate_resize(design_window());
+    // Draw a single frame so `render()` registers Window 0 in `AppHub` while still on Splash.
+    vcx0.refresh().expect("refresh w0");
+    let view0 = handle0.root(&mut vcx0).expect("view0");
+    vcx0.update(|_window, app| {
+        assert!(
+            !view0.read(app).layout_persist_enabled(),
+            "Window 0 starts in Startup::Splash with layout_persist == false"
+        );
+    });
+
+    // Open restored Window 1 and immediately checkpoint while Window 0 is STILL on Splash!
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::for_restored_window(
+            cx,
+            HostStore::at(dir.path()),
+            shellune_storage::TrustStore::at(dir.path()),
+            1,
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.refresh().expect("refresh w1");
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, _cx| view.checkpoint_layout_for_test());
+    });
+
+    let after_sibling_checkpoint = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .expect("snapshot readable after sibling checkpoint during splash");
+    assert_eq!(
+        after_sibling_checkpoint.windows().len(),
+        2,
+        "sibling checkpoint while Window 0 is on Splash must keep both windows"
+    );
+    assert_eq!(
+        after_sibling_checkpoint.windows()[0].tabs().len(),
+        1,
+        "Window 0's saved tab must NOT be erased by empty Startup::Splash registration"
+    );
+    assert_eq!(
+        after_sibling_checkpoint.windows()[1].tabs().len(),
+        1,
+        "Window 1's restored tab is preserved"
+    );
+
+    // Even quitting mid-Splash preserves Window 0's saved tab!
+    cx.update(crate::app::AppHub::begin_app_quit);
+    let after_quit = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .expect("snapshot readable after quit during splash");
+    assert_eq!(after_quit.windows().len(), 2);
+    assert_eq!(after_quit.windows()[0].tabs().len(), 1);
+    assert_eq!(after_quit.windows()[1].tabs().len(), 1);
+}

@@ -394,6 +394,17 @@ impl AppHub {
             });
 
         for (data_root, entries) in by_root {
+            let existing_published: HashMap<WindowId, WindowWorkspace> = cx
+                .try_global::<Self>()
+                .and_then(|hub| hub.roots.get(&data_root))
+                .map(|root| {
+                    root.workspaces
+                        .borrow()
+                        .iter()
+                        .map(|(_, wid, ws)| (*wid, ws.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut captured: Vec<(usize, WindowId, WindowWorkspace)> = Vec::new();
             let mut any_persist = false;
             for (num, wid, handle) in entries {
@@ -402,8 +413,15 @@ impl AppHub {
                 {
                     if persist {
                         any_persist = true;
+                        captured.push((num, wid, ws));
+                    } else if let Some(prev) = existing_published.get(&wid) {
+                        // A window whose `layout_persist` was turned off (e.g. by
+                        // `close_all_sessions` during `confirm_close_app` or still on
+                        // `Startup::Splash`) must keep its previously published layout
+                        // instead of overwriting `workspace.json` with an empty window (R5).
+                        any_persist = true;
+                        captured.push((num, wid, prev.clone()));
                     }
-                    captured.push((num, wid, ws));
                 }
             }
             if any_persist && !captured.is_empty() {

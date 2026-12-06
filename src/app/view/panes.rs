@@ -153,6 +153,37 @@ impl ShelluneView {
             .map(|ws| (ws, self.layout_persist))
     }
 
+    /// Pre-seeds this window's previously persisted [`WindowWorkspace`] into `hub_workspaces`
+    /// while the window is still on `Startup::Splash` (`layout_persist == false`), so a sibling
+    /// window checkpointing before splash completes never drops this window's saved tabs (R5).
+    ///
+    /// Does nothing if `workspace.json` is missing/damaged or if an entry is already present.
+    pub(super) fn seed_splash_workspace_in_hub(&self) {
+        let Some(wid) = self.window_id else {
+            return;
+        };
+        if self
+            .hub_workspaces
+            .borrow()
+            .iter()
+            .any(|(_, id, _)| *id == wid)
+        {
+            return;
+        }
+        let target_index = self.restore_window_index.unwrap_or(0);
+        let Ok(snapshot) = WorkspaceStore::at(self.store.root()).load() else {
+            return;
+        };
+        let Some(saved_window) = snapshot.windows().get(target_index).cloned() else {
+            return;
+        };
+        let mut shared = self.hub_workspaces.borrow_mut();
+        if !shared.iter().any(|(_, id, _)| *id == wid) {
+            shared.push((self.window_number, wid, saved_window));
+            shared.sort_by_key(|(num, _, _)| *num);
+        }
+    }
+
     /// Writes the multi-window v2 layout (including per-window device-local bounds)
     /// when a user edit is allowed to (R5).
     ///
@@ -161,7 +192,6 @@ impl ShelluneView {
     /// sockets or process handles.
     pub(super) fn checkpoint_layout(&mut self) {
         if !self.layout_persist {
-            self.publish_own_workspace_to_hub();
             return;
         }
         let Ok(own_window) = self.workspace.capture_window_workspace(self.window_bounds) else {
