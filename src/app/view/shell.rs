@@ -105,10 +105,6 @@ pub enum BarControl {
     Close,
     /// The terminal/files switch.
     Files,
-    /// Split the active pane side by side.
-    SplitRight,
-    /// Split the active pane one above the other.
-    SplitDown,
     /// Toggle the Runbook notes session side panel (R1, R2).
     Notes,
     /// Toggle the Built-in AI Assistant session side panel (R1, R5).
@@ -488,9 +484,6 @@ impl ShelluneView {
             self.allows(id, shellune_core::Capability::Files) && self.files.can_browse(id);
         let files_open = self.files.is_open(id);
         let unsaved = self.unsaved.iter().any(|(session, _)| *session == id);
-        // A desktop surface is shown in the same tab and by the same bar; only a
-        // session that has neither a terminal nor a picture has nothing to open.
-        let has_terminal = self.pane_for(id).is_some() || self.desktop_for(id).is_some();
         // While the connection card or an active failure/reconnecting banner is on screen,
         // that surface is the single place stating the status and next action; the bar
         // avoids duplicating the status chip or repeating Reconnect/Close until dismissed (R5).
@@ -717,14 +710,34 @@ impl ShelluneView {
         if let Some(button) = files_button {
             right.push(button.into_any_element());
         }
-        if has_terminal {
-            right.extend(
-                self.split_buttons(cx)
-                    .into_iter()
-                    .map(IntoElement::into_any_element),
+        // One combined side-panel button on the session bar: the side panel itself
+        // switches between AI Assistant and Runbook Notes, while Split Right/Down and
+        // direct Notes access live cleanly in `session.more`.
+        if self.ai_enabled {
+            let panel_active = self.session_side_panel.is_some();
+            let ai_title = copy::ai_for(self.workspace.locale()).panel_title;
+            let tooltip = if self.notes_enabled {
+                format!(
+                    "{ai_title} / {}",
+                    copy::notes_for(self.workspace.locale()).title
+                )
+            } else {
+                ai_title.to_owned()
+            };
+            right.push(
+                self.bar_icon("session.ai", Icon::Sparkle, tooltip, panel_active)
+                    .size(metrics.hit_target())
+                    .flex_none()
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        if view.session_side_panel == Some(super::SessionSidePanel::Notes) {
+                            view.notes_close_side_panel(cx);
+                        } else {
+                            view.toggle_ai_side_panel(cx);
+                        }
+                    }))
+                    .into_any_element(),
             );
-        }
-        if self.notes_enabled {
+        } else if self.notes_enabled {
             let notes_active = self.session_side_panel == Some(super::SessionSidePanel::Notes);
             let tooltip = copy::notes_for(self.workspace.locale()).title.to_owned();
             right.push(
@@ -733,19 +746,6 @@ impl ShelluneView {
                     .flex_none()
                     .on_click(cx.listener(|view, _event, _window, cx| {
                         view.toggle_notes_side_panel(cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        if self.ai_enabled {
-            let ai_active = self.session_side_panel == Some(super::SessionSidePanel::Ai);
-            let tooltip = copy::ai_for(self.workspace.locale()).panel_title.to_owned();
-            right.push(
-                self.bar_icon("session.ai", Icon::Sparkle, tooltip, ai_active)
-                    .size(metrics.hit_target())
-                    .flex_none()
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.toggle_ai_side_panel(cx);
                     }))
                     .into_any_element(),
             );
@@ -815,7 +815,6 @@ impl ShelluneView {
         let ended = status.phase().is_over();
         let browsable =
             self.allows(id, shellune_core::Capability::Files) && self.files.can_browse(id);
-        let has_terminal = self.pane_for(id).is_some() || self.desktop_for(id).is_some();
         let mut controls = Vec::new();
         if can_reconnect {
             controls.push(BarControl::Reconnect);
@@ -829,14 +828,10 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
-        if has_terminal && self.workspace.layout().active_pane().is_some() {
-            controls.extend([BarControl::SplitRight, BarControl::SplitDown]);
-        }
-        if self.notes_enabled {
-            controls.push(BarControl::Notes);
-        }
         if self.ai_enabled {
             controls.push(BarControl::Ai);
+        } else if self.notes_enabled {
+            controls.push(BarControl::Notes);
         }
         controls
     }
@@ -870,8 +865,6 @@ impl ShelluneView {
                 BarControl::SaveHost => "session.save_host",
                 BarControl::Close => "session.close",
                 BarControl::Files => "session.files",
-                BarControl::SplitRight => "pane.split.right",
-                BarControl::SplitDown => "pane.split.down",
                 BarControl::Notes => "session.notes",
                 BarControl::Ai => "session.ai",
             })

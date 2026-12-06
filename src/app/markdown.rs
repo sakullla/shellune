@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -21,7 +22,9 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
     StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px, size,
 };
-use shellune_core::{MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code};
+use shellune_core::{
+    MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code, parse_markdown,
+};
 
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy::{self, Locale};
@@ -44,11 +47,105 @@ const TASK_CHECKBOX_TOP_OFFSET: f32 = 2.0;
 /// Size of the check icon inside a checked task checkbox, before zoom.
 const TASK_CHECK_ICON_SIZE: f32 = 10.0;
 
-/// Minimum width of a table cell so narrow columns remain readable, before zoom.
-const TABLE_CELL_MIN_WIDTH: f32 = 72.0;
+/// Minimum width of a table cell when a wide table (4+ columns) scrolls horizontally,
+/// before zoom.
+const TABLE_WIDE_CELL_WIDTH: f32 = 120.0;
+
+/// Tables with at most this many columns fit the container width directly so cells
+/// wrap naturally instead of clipping or overflowing horizontally.
+const TABLE_FIT_MAX_COLUMNS: usize = 3;
 
 /// Translucent accent fill opacity for partial Markdown text selections.
 const SELECTION_FILL_ALPHA: f32 = 0.28;
+
+/// Maximum cached parsed Markdown AST documents per UI thread.
+const MARKDOWN_AST_CACHE_CAP: usize = 128;
+
+/// Maximum cached syntax-highlighted code blocks per UI thread.
+const SYNTAX_SPAN_CACHE_CAP: usize = 256;
+
+struct BoundedCache<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key.clone())
+        {
+            entry.insert(value);
+            return;
+        }
+        if self.order.len() >= self.cap
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.map.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+type SyntaxCacheKey = (Option<String>, String);
+type SyntaxSpanCache = BoundedCache<SyntaxCacheKey, Rc<Vec<StyledSpan>>>;
+
+thread_local! {
+    static MARKDOWN_AST_CACHE: RefCell<BoundedCache<String, Rc<Vec<MdBlock>>>> =
+        RefCell::new(BoundedCache::new(MARKDOWN_AST_CACHE_CAP));
+    static SYNTAX_SPAN_CACHE: RefCell<SyntaxSpanCache> =
+        RefCell::new(BoundedCache::new(SYNTAX_SPAN_CACHE_CAP));
+}
+
+/// Parses `content` into Markdown blocks with a bounded UI-thread cache so repeated
+/// renders (scroll, hover, keystrokes, streaming ticks) do not re-parse unchanged
+/// assistant messages or Runbook notes every frame.
+#[must_use]
+pub fn parse_markdown_cached(content: &str) -> Rc<Vec<MdBlock>> {
+    MARKDOWN_AST_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().map.get(content) {
+            return Rc::clone(hit);
+        }
+        let parsed = Rc::new(parse_markdown(content));
+        cache
+            .borrow_mut()
+            .insert(content.to_owned(), Rc::clone(&parsed));
+        parsed
+    })
+}
+
+fn highlight_spans_cached(language: Option<&str>, code: &str) -> Rc<Vec<StyledSpan>> {
+    let key = (language.map(str::to_owned), code.to_owned());
+    SYNTAX_SPAN_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&key) {
+            return hit;
+        }
+        let spans = Rc::new(
+            highlight_code(language, code)
+                .into_iter()
+                .filter(|span| span.end > span.start)
+                .map(|span| StyledSpan {
+                    len: span.end - span.start,
+                    kind: StyledSpanKind::Syntax(span.kind),
+                })
+                .collect(),
+        );
+        cache.borrow_mut().insert(key, Rc::clone(&spans));
+        spans
+    })
+}
 
 /// What a press on one of a code block's buttons asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,7 +548,10 @@ fn task_checkbox(
     }
 }
 
-/// Draws a bordered, horizontally scrollable GFM pipe table.
+/// Draws a bordered GFM pipe table. Tables up to 3 columns fit the container width
+/// directly so cell text wraps cleanly inside each column without colliding into the
+/// next column; wider tables (4+ columns) use a definite minimum width inside an
+/// `overflow_x_scroll()` container so cells still wrap cleanly within their own column.
 fn table_block(
     headers: &[Vec<MdInline>],
     alignments: &[TableAlign],
@@ -465,10 +565,37 @@ fn table_block(
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
     let cell_align = |col: usize, cell: Div| -> Div {
         match alignments.get(col).copied().unwrap_or(TableAlign::Left) {
-            TableAlign::Left => cell.justify_start(),
-            TableAlign::Center => cell.justify_center(),
-            TableAlign::Right => cell.justify_end(),
+            TableAlign::Left => cell.text_left(),
+            TableAlign::Center => cell.text_center(),
+            TableAlign::Right => cell.text_right(),
         }
+    };
+
+    let build_cell = |col: usize, cell_id: SharedString, inlines: &[MdInline]| -> Div {
+        let selector = cell_id.clone();
+        let mut cell = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::NARROW))
+            .whitespace_normal()
+            .debug_selector(move || selector.to_string())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(selectable_inlines(cell_id, inlines, options)),
+            );
+        if col > 0 {
+            cell = cell
+                .border_l_1()
+                .border_color(theme::swatch(palette::BORDER));
+        }
+        cell_align(col, cell)
     };
 
     let mut header_row = div()
@@ -483,22 +610,19 @@ fn table_block(
     for col in 0..col_count {
         let inlines = headers.get(col).map(Vec::as_slice).unwrap_or(&[]);
         let cell_id = SharedString::from(format!("{block_id}.th.{col}"));
-        let mut cell = div()
-            .flex()
-            .flex_1()
-            .min_w(metrics.scale(TABLE_CELL_MIN_WIDTH))
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::NARROW))
-            .child(selectable_inlines(cell_id, inlines, options));
-        if col > 0 {
-            cell = cell
-                .border_l_1()
-                .border_color(theme::swatch(palette::BORDER));
-        }
-        header_row = header_row.child(cell_align(col, cell));
+        header_row = header_row.child(build_cell(col, cell_id, inlines));
     }
 
-    let mut table_inner = div().flex().flex_col().min_w_full().child(header_row);
+    let wide = col_count > TABLE_FIT_MAX_COLUMNS;
+    let mut table_inner = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .when(wide, |inner| {
+            inner.min_w(metrics.scale(TABLE_WIDE_CELL_WIDTH) * col_count as f32)
+        })
+        .child(header_row);
 
     for (row_idx, row) in rows.iter().enumerate() {
         let mut tr = div()
@@ -513,33 +637,23 @@ fn table_block(
         for col in 0..col_count {
             let inlines = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
             let cell_id = SharedString::from(format!("{block_id}.tr.{row_idx}.{col}"));
-            let mut cell = div()
-                .flex()
-                .flex_1()
-                .min_w(metrics.scale(TABLE_CELL_MIN_WIDTH))
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::NARROW))
-                .child(selectable_inlines(cell_id, inlines, options));
-            if col > 0 {
-                cell = cell
-                    .border_l_1()
-                    .border_color(theme::swatch(palette::BORDER));
-            }
-            tr = tr.child(cell_align(col, cell));
+            tr = tr.child(build_cell(col, cell_id, inlines));
         }
         table_inner = table_inner.child(tr);
     }
 
-    let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
-    div()
+    let frame = div()
         .w_full()
         .min_w_0()
         .rounded(px(radius::MEDIUM))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
         .bg(theme::swatch(palette::CANVAS))
-        .overflow_hidden()
-        .child(
+        .overflow_hidden();
+
+    if wide {
+        let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
+        frame.child(
             div()
                 .id(scroll_id)
                 .w_full()
@@ -547,6 +661,9 @@ fn table_block(
                 .overflow_x_scroll()
                 .child(table_inner),
         )
+    } else {
+        frame.child(table_inner)
+    }
 }
 
 /// Style attributes inherited down nested inline spans.
@@ -677,19 +794,11 @@ fn selectable_code(
     block: &NoteCodeBlock,
     options: &MarkdownOptions,
 ) -> SelectableTextElement {
-    let syntax_spans = highlight_code(block.language.as_deref(), &block.code);
-    let spans = syntax_spans
-        .into_iter()
-        .filter(|span| span.end > span.start)
-        .map(|span| StyledSpan {
-            len: span.end - span.start,
-            kind: StyledSpanKind::Syntax(span.kind),
-        })
-        .collect();
+    let spans = highlight_spans_cached(block.language.as_deref(), &block.code);
     SelectableTextElement::new(
         block_id,
         block.code.clone(),
-        spans,
+        (*spans).clone(),
         Vec::new(),
         options.locale,
         options.selection.clone(),

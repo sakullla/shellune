@@ -3156,7 +3156,7 @@ impl ShelluneView {
         let more_count = more_items.len();
         actions = actions
             .child(
-                components::compact_button(strings.edit, Variant::Primary, metrics)
+                components::compact_button(strings.edit, Variant::Secondary, metrics)
                     .id("notes.detail.edit")
                     .debug_selector(|| "notes.detail.edit".to_owned())
                     .on_click(cx.listener(move |this, _event, _window, cx| {

@@ -26,8 +26,13 @@ use security_framework::passwords::{
 use security_framework::passwords_options::{AccessControlOptions, PasswordOptions};
 use shellune_core::SecretString;
 
-use super::{BiometricAuthenticator, BiometricCapability, BiometricError, VerificationPrompt};
+use super::{
+    BiometricAuthenticator, BiometricCapability, BiometricError, CapabilityCache,
+    VerificationPrompt,
+};
 use crate::credentials::SERVICE;
+
+static CAPABILITY_CACHE: CapabilityCache = CapabilityCache::new();
 
 // LAContext lives in LocalAuthentication; linking the framework is what makes
 // the class visible to the runtime lookup below.
@@ -115,15 +120,24 @@ impl SystemAuthenticator {
             None
         }
     }
-}
 
-impl BiometricAuthenticator for SystemAuthenticator {
-    fn capability(&self) -> BiometricCapability {
+    fn probe_capability() -> BiometricCapability {
         match Self::strongest_policy() {
             Some(POLICY_BIOMETRICS) => BiometricCapability::Biometrics,
             Some(_) => BiometricCapability::SystemUserVerification,
             None => BiometricCapability::Unavailable,
         }
+    }
+
+    /// Warms the LocalAuthentication capability cache on a background thread.
+    pub fn warm_capability() {
+        CAPABILITY_CACHE.warm(Self::probe_capability);
+    }
+}
+
+impl BiometricAuthenticator for SystemAuthenticator {
+    fn capability(&self) -> BiometricCapability {
+        CAPABILITY_CACHE.get_or_refresh(Self::probe_capability)
     }
 
     fn verify(&self, prompt: &VerificationPrompt) -> Result<(), BiometricError> {

@@ -2,8 +2,8 @@
 //! and non-loopback `http://` risk guard enforcement (R5).
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use shellune_core::{
@@ -109,7 +109,17 @@ pub fn resolve_endpoint_url(provider: &AiProviderConfig) -> Result<String, AiErr
     Ok(url)
 }
 
-/// Builds a fresh per-request `ureq::Agent` configured with rustls + system
+fn shared_tls_config() -> ureq::tls::TlsConfig {
+    static TLS: OnceLock<ureq::tls::TlsConfig> = OnceLock::new();
+    TLS.get_or_init(|| {
+        ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build()
+    })
+    .clone()
+}
+
+/// Builds a per-request `ureq::Agent` configured with a cached rustls + system
 /// certificate verifier, environment proxy (bypassing loopback and `NO_PROXY`),
 /// zero redirects (to avoid leaking API keys or downgrading HTTPS to HTTP),
 /// and streaming-friendly per-read idle timeouts.
@@ -143,11 +153,7 @@ pub(crate) fn agent_for(
         .max_redirects(0)
         .proxy(proxy)
         .user_agent(format!("Shellune/{}", env!("CARGO_PKG_VERSION")))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(shared_tls_config())
         .timeout_connect(Some(timeouts.connect))
         .timeout_recv_response(Some(timeouts.response_headers))
         .timeout_recv_body(None)

@@ -15,6 +15,11 @@ use super::{BiometricAuthenticator, BiometricCapability, BiometricError, Verific
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemAuthenticator;
 
+impl SystemAuthenticator {
+    /// No-op on Linux where capability is a constant with no system IPC.
+    pub fn warm_capability() {}
+}
+
 impl BiometricAuthenticator for SystemAuthenticator {
     fn capability(&self) -> BiometricCapability {
         // Because `verify()` cannot raise a standalone desktop verification

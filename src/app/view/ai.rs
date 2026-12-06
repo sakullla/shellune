@@ -23,7 +23,7 @@ use shellune_ai::{
 };
 use shellune_core::{
     AiProtocol, AiProviderConfig, AiProviderId, NoteId, SecretString,
-    ai_requires_insecure_http_confirmation, parse_markdown,
+    ai_requires_insecure_http_confirmation,
 };
 use shellune_storage::{AiHistoryMessage, AiMessageRole};
 use shellune_terminal::BlockStatus;
@@ -39,7 +39,7 @@ use crate::app::ai::{
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
-use crate::app::markdown::{MarkdownOptions, render_markdown};
+use crate::app::markdown::{MarkdownOptions, parse_markdown_cached, render_markdown};
 use crate::app::nav::Destination;
 use crate::app::notes::now_unix;
 use crate::app::text_area::TextArea;
@@ -67,7 +67,7 @@ const AI_MODAL_CHAT_MIN_HEIGHT: f32 = 128.0;
 const AI_MODAL_CHAT_CHROME: f32 = 294.0;
 
 /// Maximum height of the inline attached context chip preview card, before zoom.
-const AI_CHIP_PREVIEW_MAX_HEIGHT: f32 = 112.0;
+const AI_CHIP_PREVIEW_MAX_HEIGHT: f32 = 76.0;
 
 /// Maximum characters shown inside an inline attached context chip preview.
 const AI_CHIP_PREVIEW_MAX_CHARS: usize = 600;
@@ -83,6 +83,10 @@ const AI_FOLLOW_SLACK: f32 = 24.0;
 
 /// The widest a message bubble is drawn, as a share of the transcript.
 const AI_BUBBLE_SHARE: f32 = 0.88;
+
+/// Minimum interval between intermediate streaming UI repaints (~30 fps).
+/// First token and stream completion always paint immediately with zero delay.
+const AI_STREAM_PAINT_INTERVAL: Duration = Duration::from_millis(33);
 
 /// How `ai_dispatch` records the user turn in device-local history (R4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +202,16 @@ impl AiStreamQueue {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.items.push_back(msg);
+            match msg {
+                AiStreamMsg::Delta(delta) => {
+                    if let Some(AiStreamMsg::Delta(tail)) = state.items.back_mut() {
+                        tail.push_str(&delta);
+                    } else {
+                        state.items.push_back(AiStreamMsg::Delta(delta));
+                    }
+                }
+                other => state.items.push_back(other),
+            }
             state.waiter.take()
         };
         if let Some(tx) = waiter {
@@ -220,15 +233,16 @@ impl AiStreamQueue {
         }
     }
 
-    async fn next(&self) -> Option<AiStreamMsg> {
+    /// Drains all currently queued stream messages in one batch, waiting only when empty.
+    async fn next_batch(&self) -> Option<Vec<AiStreamMsg>> {
         loop {
             let rx = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(item) = state.items.pop_front() {
-                    return Some(item);
+                if !state.items.is_empty() {
+                    return Some(state.items.drain(..).collect());
                 }
                 if state.closed {
                     return None;
@@ -810,13 +824,23 @@ impl ShelluneView {
         });
         // Send is available only while there is something to send; changing text
         // also re-arms the `/` slash command popover if it was dismissed earlier.
+        // Only notify the root window when Send enablement or `/` slash visibility
+        // actually changes, so normal typing never re-renders the whole workspace.
         cx.observe(&area, |this, area, cx| {
             let text = area.read(cx).text();
+            let has_text = !text.trim().is_empty();
+            let slash_active = text.starts_with('/');
             if this.ai_panel.slash_dismissed_text.as_deref() != Some(text) {
                 this.ai_panel.slash_dismissed_text = None;
                 this.ai_panel.slash_highlight = 0;
             }
-            cx.notify();
+            let send_toggled = has_text != this.ai_panel.prompt_has_text;
+            let slash_changed = slash_active || this.ai_panel.prompt_slash_active;
+            this.ai_panel.prompt_has_text = has_text;
+            this.ai_panel.prompt_slash_active = slash_active;
+            if send_toggled || slash_changed {
+                cx.notify();
+            }
         })
         .detach();
         // Shift+Tab leaves the composer for the transcript, whose keys scroll it;
@@ -1391,15 +1415,14 @@ impl ShelluneView {
         let cancel = Arc::new(AtomicBool::new(false));
         let session_id = self.active;
         self.ai_panel.clear_start_error();
-        self.ai_panel.stream = Some(AiStreamState {
+        self.ai_panel.stream = Some(AiStreamState::new(
             request_id,
-            cancel: Arc::clone(&cancel),
-            conversation_id: conv_id,
+            Arc::clone(&cancel),
+            conv_id,
             scope,
             session_id,
-            provider_id: provider.id(),
-            partial: String::new(),
-        });
+            provider.id(),
+        ));
 
         let queue = AiStreamQueue::new();
         let worker_queue = Arc::clone(&queue);
@@ -1422,10 +1445,10 @@ impl ShelluneView {
         });
 
         cx.spawn(async move |view, cx| {
-            while let Some(msg) = queue.next().await {
+            while let Some(batch) = queue.next_batch().await {
                 let keep_going = view
                     .update(cx, |this, cx| {
-                        this.handle_ai_stream_msg(request_id, msg, cx)
+                        this.handle_ai_stream_batch(request_id, batch, cx)
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -1437,6 +1460,97 @@ impl ShelluneView {
 
         cx.notify();
         Ok(())
+    }
+
+    fn handle_ai_stream_batch(
+        &mut self,
+        request_id: u64,
+        batch: Vec<AiStreamMsg>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut saw_delta = false;
+        let mut finished_result: Option<Result<StreamResponse, AiError>> = None;
+        for msg in batch {
+            match msg {
+                AiStreamMsg::Delta(delta) => {
+                    let Some(active) = self.ai_panel.stream.as_mut() else {
+                        return false;
+                    };
+                    if active.request_id != request_id {
+                        return false;
+                    }
+                    active.partial.push_str(&delta);
+                    saw_delta = true;
+                }
+                AiStreamMsg::Finished(result) => {
+                    finished_result = Some(result);
+                }
+            }
+        }
+
+        if let Some(result) = finished_result {
+            return self.handle_ai_stream_msg(request_id, AiStreamMsg::Finished(result), cx);
+        }
+
+        if !saw_delta {
+            return true;
+        }
+
+        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
+        let conversation = self.ai_conversation_id();
+        let Some(active) = self.ai_panel.stream.as_mut() else {
+            return false;
+        };
+        if active.request_id != request_id {
+            return false;
+        }
+        let visible = active.conversation_id == conversation;
+        if !visible {
+            return true;
+        }
+
+        let now = std::time::Instant::now();
+        let paint_now = active
+            .last_paint
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= AI_STREAM_PAINT_INTERVAL);
+        if paint_now {
+            active.last_paint = Some(now);
+            active.paint_scheduled = false;
+            self.ai_panel.sync_transcript(&conversation, slack);
+            let _ = self.ai_panel.new_content();
+            cx.notify();
+        } else if !active.paint_scheduled {
+            let remaining = active
+                .last_paint
+                .map(|prev| {
+                    AI_STREAM_PAINT_INTERVAL.saturating_sub(now.saturating_duration_since(prev))
+                })
+                .unwrap_or(AI_STREAM_PAINT_INTERVAL);
+            active.paint_scheduled = true;
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(remaining).await;
+                let _ = view.update(cx, |this, cx| {
+                    let Some(active) = this.ai_panel.stream.as_mut() else {
+                        return;
+                    };
+                    if active.request_id != request_id {
+                        return;
+                    }
+                    active.paint_scheduled = false;
+                    active.last_paint = Some(std::time::Instant::now());
+                    let active_conv = active.conversation_id.clone();
+                    let conversation = this.ai_conversation_id();
+                    if active_conv == conversation {
+                        let slack = this.metrics().scale(AI_FOLLOW_SLACK);
+                        this.ai_panel.sync_transcript(&conversation, slack);
+                        let _ = this.ai_panel.new_content();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        true
     }
 
     fn handle_ai_stream_msg(
@@ -1764,6 +1878,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::TIGHT))
+            .pr(metrics.scale(spacing::TIGHT))
             .when(in_side_panel, |d| d.flex_1().min_h_0().overflow_y_scroll())
             .when(!in_side_panel, |d| {
                 d.min_h(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT).min(modal_chat_max))
@@ -1839,8 +1954,13 @@ impl ShelluneView {
                 lines = lines.child(self.render_ai_message(idx, msg, cx));
             }
         }
-        if let Some(partial) = partial {
-            lines = lines.child(self.ai_streaming_bubble(partial));
+        if let Some(stream) = self
+            .ai_panel
+            .stream
+            .as_ref()
+            .filter(|stream| stream.conversation_id == conv_id)
+        {
+            lines = lines.child(self.ai_streaming_bubble(stream));
         }
         root = root.child(
             div()
@@ -2013,13 +2133,15 @@ impl ShelluneView {
         };
         div()
             .absolute()
-            .left(px(0.0))
-            .right(px(0.0))
-            .bottom(metrics.scale(spacing::TIGHT))
+            .right(metrics.scale(spacing::TIGHT))
+            .bottom(metrics.scale(spacing::HAIRLINE))
             .flex()
-            .justify_center()
             .child(
                 components::floating_bar(metrics)
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded_full()
+                    .border_color(theme::swatch(palette::BORDER_STRONG))
                     .id("ai.transcript.jump")
                     .debug_selector(|| "ai.transcript.jump".to_owned())
                     .cursor_pointer()
@@ -2542,7 +2664,7 @@ impl ShelluneView {
     }
 
     /// The reply still arriving, drawn as the assistant's message is drawn.
-    fn ai_streaming_bubble(&self, partial: &str) -> Div {
+    fn ai_streaming_bubble(&self, stream: &AiStreamState) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
@@ -2562,8 +2684,8 @@ impl ShelluneView {
                     )
                     .child(components::loading_indicator(metrics)),
             );
-        if !partial.trim().is_empty() {
-            let blocks = parse_markdown(partial);
+        if !stream.partial.trim().is_empty() {
+            let blocks = stream.parsed_partial();
             let options = MarkdownOptions::new("ai.stream", locale)
                 .with_selection(self.markdown_selection.clone());
             bubble = bubble.child(render_markdown(&blocks, &options, metrics));
@@ -2769,8 +2891,8 @@ impl ShelluneView {
                     .flex_none()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::HALF))
-                    .p(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .p(metrics.scale(spacing::HALF))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
@@ -3160,9 +3282,11 @@ impl ShelluneView {
             .debug_selector(|| "ai.send".to_owned());
             match blocked {
                 Some(reason) => send.tooltip(components::tooltip(reason)),
-                None => send.on_click(cx.listener(|this, _event, _window, cx| {
-                    this.ai_send_prompt(cx);
-                })),
+                None => send
+                    .tooltip(components::tooltip(self.ai_send_shortcut_tooltip()))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ai_send_prompt(cx);
+                    })),
             }
         };
 
@@ -3202,42 +3326,6 @@ impl ShelluneView {
                 .child(action_button),
         );
 
-        let (send_keys, newline_keys) = if self.ai_send_on_enter {
-            let shift_enter = if cfg!(target_os = "macos") {
-                "⇧↵"
-            } else {
-                "Shift+↵"
-            };
-            ("↵", shift_enter)
-        } else {
-            let mod_enter = if cfg!(target_os = "macos") {
-                "⌘↵"
-            } else {
-                "Ctrl+↵"
-            };
-            (mod_enter, "↵")
-        };
-        let slash_label = strings
-            .slash_hint
-            .strip_prefix("/ ")
-            .unwrap_or(strings.slash_hint);
-        let hint = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HALF))
-            .debug_selector(|| "ai.send_hint".to_owned())
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
-            .child(components::kbd(send_keys, metrics))
-            .child(strings.send_hint)
-            .child(div().w(metrics.scale(spacing::HAIRLINE)))
-            .child(components::kbd(newline_keys, metrics))
-            .child(strings.newline_hint)
-            .child(div().w(metrics.scale(spacing::HAIRLINE)))
-            .child(components::kbd("/", metrics))
-            .child(slash_label);
         div()
             .flex()
             .flex_col()
@@ -3299,7 +3387,30 @@ impl ShelluneView {
             }))
             .children(slash_popover)
             .child(card)
-            .child(hint)
+    }
+
+    /// Hover tooltip for the Send button summarizing the active send/newline/slash shortcuts.
+    fn ai_send_shortcut_tooltip(&self) -> String {
+        let strings = copy::ai_for(self.workspace.locale());
+        let (send_keys, newline_keys) = if self.ai_send_on_enter {
+            let shift_enter = if cfg!(target_os = "macos") {
+                "⇧↵"
+            } else {
+                "Shift+↵"
+            };
+            ("↵", shift_enter)
+        } else {
+            let mod_enter = if cfg!(target_os = "macos") {
+                "⌘↵"
+            } else {
+                "Ctrl+↵"
+            };
+            (mod_enter, "↵")
+        };
+        format!(
+            "{send_keys} {} · {newline_keys} {} · {}",
+            strings.send_hint, strings.newline_hint, strings.slash_hint
+        )
     }
 
     fn render_ai_message(&self, idx: usize, msg: &AiHistoryMessage, cx: &mut Context<Self>) -> Div {
@@ -3439,7 +3550,7 @@ impl ShelluneView {
 
         // The reply as Markdown: each code block once, where it was written, with
         // Copy, Insert and Run (Run always behind the terminal's confirmation).
-        let blocks = parse_markdown(&content);
+        let blocks = parse_markdown_cached(&content);
         let options = self.markdown_options(format!("ai.msg.{idx}"), cx);
         bubble = bubble.child(render_markdown(&blocks, &options, metrics));
 
@@ -3457,14 +3568,7 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
         let save_body = content.to_owned();
-        let first_line = content
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("AI Note")
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .to_owned();
+        let suggested_title = ai_suggested_note_title(content);
         let kind = PickerKind::AiAppendNote(idx);
         let has_notes = !self.notes.notes().is_empty();
         let (items, targets) = if self.picker_is_open(kind) {
@@ -3505,7 +3609,11 @@ impl ShelluneView {
                     .id(("ai.msg.save_note", idx))
                     .debug_selector(move || format!("ai.msg.{idx}.save_note"))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_ai_reply_as_note_draft(first_line.clone(), save_body.clone(), cx);
+                        this.open_ai_reply_as_note_draft(
+                            suggested_title.clone(),
+                            save_body.clone(),
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -5228,18 +5336,19 @@ impl ShelluneView {
                     .default_provider_id()
                     .ok_or_else(|| "the AI provider fixture is empty".to_owned())?;
                 let scope = self.ai_scope_key();
-                self.ai_panel.stream = Some(AiStreamState {
-                    request_id: 0,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    conversation_id: conversation,
+                let mut stream = AiStreamState::new(
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    conversation,
                     scope,
-                    session_id: self.active,
+                    self.active,
                     provider_id,
-                    partial: "Static fixture text standing for a reply that is still \
+                );
+                stream.partial = "Static fixture text standing for a reply that is still \
                               arriving: compare the upstream timeout with the gateway's \
                               before changing the retry policy, then"
-                        .to_owned(),
-                });
+                    .to_owned();
+                self.ai_panel.stream = Some(stream);
                 // Read from the top, as a reader's wheel leaves it: a fresh handle at
                 // offset zero has no pending jump to the end, and the reader no
                 // longer follows the reply, which is marked as unseen.
@@ -5872,6 +5981,7 @@ fn ai_inline_problem(
 fn ai_bubble_row(is_assistant: bool) -> Div {
     div()
         .flex()
+        .flex_none()
         .w_full()
         .min_w_0()
         .when(is_assistant, |row| row.justify_start())
@@ -5880,21 +5990,88 @@ fn ai_bubble_row(is_assistant: bool) -> Div {
 
 /// A message in the transcript: a reply takes the whole width on the panel's own
 /// canvas with no card of its own, so its Markdown and code blocks get every pixel;
-/// the user's own words keep a tinted bubble no wider than most of the width.
+/// the user's own words keep a definite-width tinted bubble on the right so Taffy
+/// measures wrapped text at its real width instead of inflating its height.
 fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
     let bubble = div()
         .flex()
         .flex_col()
+        .flex_none()
         .min_w_0()
         .gap(metrics.scale(spacing::HAIRLINE));
     if is_assistant {
         bubble.w_full().py(metrics.scale(spacing::HALF))
     } else {
         bubble
-            .max_w(relative(AI_BUBBLE_SHARE))
+            .w(relative(AI_BUBBLE_SHARE))
             .p(metrics.scale(spacing::TIGHT))
             .rounded(px(radius::MEDIUM))
             .bg(theme::swatch(palette::ACCENT_TINT))
+    }
+}
+
+/// Picks a readable default note title from an AI Markdown reply:
+/// prefers the first Markdown heading, then the first non-fence prose line,
+/// then the first non-comment command inside a code block, never a fence marker
+/// such as `` ```sh ``.
+fn ai_suggested_note_title(content: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let mut in_fence = false;
+    let mut first_heading: Option<String> = None;
+    let mut first_prose: Option<String> = None;
+    let mut first_code: Option<String> = None;
+
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_fence {
+            if first_code.is_none() && !trimmed.starts_with('#') {
+                first_code = Some(trimmed.to_owned());
+            }
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '*' | '_' | ' '))
+        {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let clean = rest.trim_start_matches('#').trim();
+            if !clean.is_empty() && first_heading.is_none() {
+                first_heading = Some(clean.to_owned());
+                break;
+            }
+            continue;
+        }
+        if first_prose.is_none() {
+            let clean = trimmed
+                .trim_start_matches(['>', '-', '*', '+'])
+                .trim()
+                .trim_matches('`')
+                .trim();
+            if !clean.is_empty() {
+                first_prose = Some(clean.to_owned());
+            }
+        }
+    }
+
+    let picked = first_heading
+        .or(first_prose)
+        .or(first_code)
+        .unwrap_or_else(|| "AI Note".to_owned());
+    let mut chars = picked.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
     }
 }
 
@@ -5908,5 +6085,29 @@ fn block_duration(duration: Duration) -> String {
     } else {
         let secs = duration.as_secs();
         format!("{} m {:02} s", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod note_title_tests {
+    use super::ai_suggested_note_title;
+
+    #[test]
+    fn skips_code_fences_and_picks_prose_or_heading_or_command() {
+        let fenced_first =
+            "```sh\nsudo find /var -type f\n```\n\n递归列出 /var 下最大的 10 个普通文件。";
+        assert_eq!(
+            ai_suggested_note_title(fenced_first),
+            "递归列出 /var 下最大的 10 个普通文件。"
+        );
+
+        let with_heading = "```sh\necho hi\n```\n## Disk Usage\nDetails here";
+        assert_eq!(ai_suggested_note_title(with_heading), "Disk Usage");
+
+        let code_only = "```bash\n# comment\nsystemctl restart nginx\n```";
+        assert_eq!(
+            ai_suggested_note_title(code_only),
+            "systemctl restart nginx"
+        );
     }
 }

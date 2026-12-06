@@ -21517,11 +21517,12 @@ async fn a_single_pane_has_no_frame_and_a_split_marks_each_pane(cx: &mut TestApp
         "a lone pane is the session: no pane header repeats it"
     );
     assert!(
-        cx.debug_bounds("pane.split.right").is_some()
-            && cx.debug_bounds("pane.split.down").is_some(),
-        "the split buttons are in the head, so no pane needs a strip for them"
+        cx.debug_bounds("pane.split.right").is_none()
+            && cx.debug_bounds("pane.split.down").is_none(),
+        "split controls live in session.more instead of cluttering the bottom bar"
     );
-    click(cx, "pane.split.right");
+    click(cx, "session.more");
+    click(cx, "session.more.split_right");
     assert_eq!(
         cx.update(|_window, app| view.read(app).active_leaf_sessions_for_test())
             .len(),
@@ -22525,9 +22526,13 @@ async fn the_session_bar_and_file_row_controls_are_pointer_targets_too(cx: &mut 
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
     smallest_text_size(&view, cx);
-    // The session bar: closing the session, splitting the pane it shows, and the tab
-    // that holds it.
-    for selector in ["session.tab.close.0", "pane.split.right", "pane.split.down"] {
+    // The session bar: closing the tab, opening the side panel, searching, and the menu.
+    for selector in [
+        "session.tab.close.0",
+        "session.ai",
+        "terminal.search",
+        "session.more",
+    ] {
         assert_pointer_target(cx, selector);
     }
 
@@ -22572,7 +22577,8 @@ async fn the_split_nudge_buttons_are_targets_larger_than_the_band_they_sit_in(
     let (view, cx) = remote_view(cx);
     live_remote(cx, &view);
     smallest_text_size(&view, cx);
-    click(cx, "pane.split.right");
+    click(cx, "session.more");
+    click(cx, "session.more.split_right");
     assert_nudges_of_one_split(cx, &view);
 }
 
@@ -22583,7 +22589,8 @@ async fn the_stacked_split_nudges_are_targets_too(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     live_remote(cx, &view);
     smallest_text_size(&view, cx);
-    click(cx, "pane.split.down");
+    click(cx, "session.more");
+    click(cx, "session.more.split_down");
     assert_nudges_of_one_split(cx, &view);
 }
 
@@ -41127,17 +41134,22 @@ async fn the_terminal_bar_keeps_files_split_search_and_more_and_its_tools_are_in
         );
     }
     assert_bar_controls_inside(cx, &drawn_bar_controls(true));
-    let split = bounds_of(cx, "pane.split.down");
+    let side_panel_btn = bounds_of(cx, "session.ai");
     let search = bounds_of(cx, "terminal.search");
     let more = bounds_of(cx, "session.more");
     assert!(
-        split.right() <= search.left() + px(0.5) && search.right() <= more.left() + px(0.5),
-        "the bar reads split, search, more: {split:?} {search:?} {more:?}"
+        cx.debug_bounds("session.notes").is_none(),
+        "AI and Notes share one combined side-panel button on the session bar"
+    );
+    assert!(
+        side_panel_btn.right() <= search.left() + px(0.5)
+            && search.right() <= more.left() + px(0.5),
+        "the bar reads side-panel, search, more: {side_panel_btn:?} {search:?} {more:?}"
     );
     if let Some(files) = cx.debug_bounds("session.files") {
         assert!(
-            files.right() <= split.left() + px(0.5),
-            "files come before split: {files:?} {split:?}"
+            files.right() <= side_panel_btn.left() + px(0.5),
+            "files come before side-panel: {files:?} {side_panel_btn:?}"
         );
     }
 
@@ -41998,23 +42010,24 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
     );
     click(cx, "session.more");
     assert!(cx.debug_bounds("session.more.menu").is_some());
-    for entry in [
-        "session.more.split_right",
-        "session.more.split_down",
-        "session.more.reconnect",
-    ] {
+    assert!(
+        cx.debug_bounds("session.more.reconnect").is_none(),
+        "reconnect is not offered for a live session"
+    );
+    for entry in ["session.more.split_right", "session.more.split_down"] {
         assert!(
-            cx.debug_bounds(entry).is_none(),
-            "{entry} is on the bar, so the menu does not repeat it"
+            cx.debug_bounds(entry).is_some(),
+            "{entry} lives in session.more instead of cluttering the bottom bar"
         );
     }
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
 
-    // The window can be dragged narrower than the old 720 minimum, and the split keeps
-    // half of it: 440 wide is where the pane's bar still has controls it cannot fit.
-    cx.simulate_resize(tiny_window());
+    // The simplified session bar keeps only one trailing button (`session.ai`) on a
+    // local shell, so a split pane needs to get very narrow (170px per half at 340px
+    // total) before even that last control overflows into `session.more`.
+    cx.simulate_resize(size(px(340.0), px(480.0)));
     largest_text_size(&view, cx);
     cx.run_until_parked();
     redraw(cx);
@@ -42046,19 +42059,9 @@ async fn a_narrow_split_bar_keeps_the_session_menu_and_offers_what_it_hides_ther
         "a narrow side-by-side pane has no room for every control"
     );
     assert!(
-        left_out.contains(&"pane.split.down"),
+        left_out.contains(&"session.ai"),
         "the last control is the first to give way: {left_out:?}"
     );
-    for selector in ["pane.split.right", "pane.split.down"] {
-        if left_out.contains(&selector) {
-            continue;
-        }
-        let bounds = bounds_of(cx, selector);
-        assert!(
-            wholly_inside(bounds, bar) && on_the_line(bounds, context),
-            "{selector} is left on the bar, so it is whole on its line: {bounds:?} in {bar:?}"
-        );
-    }
 
     // Every one of them is in the menu, and the entry does what the control does.
     click(cx, "session.more");
@@ -44374,8 +44377,9 @@ async fn narrow_split_bar_marks_session_more_overflow_and_inactive_pane_closes_d
         "no overflow indicator when all bar controls fit"
     );
 
-    // Narrow the window so controls fold into session.more, and verify the visual indicator.
-    cx.simulate_resize(tiny_window());
+    // Narrow the window so even the single trailing control folds into session.more,
+    // and verify the visual overflow indicator.
+    cx.simulate_resize(size(px(340.0), px(480.0)));
     largest_text_size(&view, cx);
     cx.run_until_parked();
     redraw(cx);
@@ -65537,8 +65541,8 @@ fn the_send_shortcut_streams_a_reply_and_a_failed_turn_can_be_retried(cx: &mut T
     });
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("ai.send_hint").is_some(),
-        "the send keys are shown"
+        cx.debug_bounds("ai.send_hint").is_none(),
+        "shortcut hint stays in the Send tooltip instead of consuming a footer row"
     );
 
     // Nothing typed: the shortcut sends nothing.
@@ -72323,7 +72327,6 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
         "ai.attach.trigger",
         "ai.send",
         "ai.toolbar",
-        "ai.send_hint",
     ] {
         assert_inside_bounds(bounds_of(cx, selector), ai_side, selector);
     }
@@ -72331,6 +72334,13 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
     let empty_chat = bounds_of(cx, "ai.empty_chat");
     let ai_toolbar = bounds_of(cx, "ai.toolbar");
     let composer = bounds_of(cx, "ai.composer");
+    let notes_tab = bounds_of(cx, "ai.side.switch_notes");
+    let seg_track = bounds_of(cx, "side_panel.segmented");
+    assert_inside_bounds(notes_tab, seg_track, "ai.side.switch_notes");
+    assert!(
+        f32::from(notes_tab.size.width) >= 60.0,
+        "side panel Notes segment should keep its full label width: {notes_tab:?}"
+    );
     assert!(
         f32::from(empty_chat.size.width) >= f32::from(transcript.size.width) * 0.85,
         "AI empty state must fill transcript width: empty={empty_chat:?} transcript={transcript:?}"
@@ -72342,6 +72352,10 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
     assert!(
         !rects_overlap(composer, ai_toolbar),
         "AI composer card and bottom provider toolbar must not overlap"
+    );
+    assert!(
+        cx.debug_bounds("ai.send_hint").is_none(),
+        "AI shortcut hint row should not consume vertical space in the side panel"
     );
 
     // 2. Docked Runbook Notes empty state: search bar must expand and empty state must fill width.
@@ -72416,4 +72430,74 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
     ] {
         assert_inside_bounds(bounds_of(cx, selector), notes_side, selector);
     }
+}
+
+#[gpui::test]
+fn settings_mcp_keys_and_ai_user_bubble_never_collapse_into_vertical_single_char_columns(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("taffy-vertical-collapse-guard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["OpenAI"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(crate::app::copy::Locale::Chinese, cx);
+            view.set_ai_enabled(true, cx);
+            view.set_notes_enabled(true, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Settings -> Keyboard Shortcuts: `已修改 0 项` must stay horizontal, not 1-char vertical.
+    click(cx, "settings.category.keys");
+    let keys_count = bounds_of(cx, "settings.keys.count");
+    assert!(
+        f32::from(keys_count.size.width) >= 100.0 && f32::from(keys_count.size.height) <= 36.0,
+        "settings.keys.count collapsed vertically: {keys_count:?}"
+    );
+
+    // 2. Settings -> Local MCP Server: preset path hint must stay horizontal, not 1-char vertical.
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    let mcp_path = bounds_of(cx, "settings.mcp.preset.path");
+    assert!(
+        f32::from(mcp_path.size.width) >= 160.0 && f32::from(mcp_path.size.height) <= 48.0,
+        "settings.mcp.preset.path collapsed vertically: {mcp_path:?}"
+    );
+
+    // 3. AI user prompt bubble keeps tight compact height (never inflated to 300px+ from
+    //    Taffy 0.9 measuring a max-width-only flex child at 1-char width).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "OpenAI-model",
+        &[
+            "| 字段 | 含义 |\n| --- | --- |\n| `Loaded: loaded (...; enabled)` | systemd 已加载服务配置，enabled 表示开机自动启动 |\n| `Active: active (running)` | Nginx 当前正在运行，inactive 表示已停止 |\n",
+        ],
+    ));
+    click(cx, "ai.example.1");
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+    let user_bubble = bounds_of(cx, "ai.msg.0");
+    assert!(
+        f32::from(user_bubble.size.height) <= 110.0,
+        "single-line user prompt bubble inflated vertically: {user_bubble:?}"
+    );
+    let cell0 = bounds_of(cx, "ai.msg.1.md.0.tr.0.0");
+    let cell1 = bounds_of(cx, "ai.msg.1.md.0.tr.0.1");
+    assert!(
+        cell0.right() <= cell1.left() + px(0.5),
+        "table column 0 must never overlap column 1: cell0={cell0:?} cell1={cell1:?}"
+    );
+    assert!(
+        f32::from(cell1.size.width) >= 100.0 && f32::from(cell0.size.height) >= 24.0,
+        "table cells should wrap cleanly with readable width: cell0={cell0:?} cell1={cell1:?}"
+    );
 }

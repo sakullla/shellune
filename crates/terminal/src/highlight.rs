@@ -1,34 +1,47 @@
 //! Colours for the parts of plain output a reader looks for.
 //!
-//! A server's banner, a log tail or a `ping` says where something is and whether it
-//! went wrong in plain text: an address, a link, an "error". Other SSH clients colour
-//! those; a terminal that draws them in the same ink as everything else makes the
-//! reader find them by reading every line.
+//! A server's banner, a log tail, `systemctl status`, `ip addr`, `docker ps` or a `ping`
+//! says where something is, when it happened, and whether it went right or wrong in plain
+//! text. Other SSH clients and log highlighters colour those tokens automatically; a
+//! terminal that draws them in the same ink as everything else makes the reader scan
+//! every character manually.
 //!
 //! Only text the program left in the default foreground is touched: a program that
 //! coloured its own output keeps its colours, and the alternate screen (an editor, a
-//! pager, `htop`) is never recoloured - its layout is the program's. The colours are
-//! the palette's own slots, so the light theme maps them like any other ANSI colour.
+//! pager, `htop`) is never recoloured - its layout is the program's. Every highlight maps
+//! to a slot in the ANSI palette so both dark and light terminal themes preserve contrast.
 
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use alacritty_terminal::vte::ansi::Rgb;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 use crate::palette::ANSI;
 
 /// What a highlighted span is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// An IPv4 or IPv6 address, with a port or a prefix length when one follows.
+    /// An IPv4, IPv6 or MAC address, with an optional `:port` or `/prefix`.
     Address,
-    /// An `http`, `https`, `ssh` or `ftp` link.
+    /// An `http`, `https`, `ws`, `wss`, `ssh`, `ftp` or `sftp` link.
     Link,
-    /// A word that says something failed.
+    /// An ISO-8601, syslog, common-log or `HH:MM:SS` timestamp.
+    Timestamp,
+    /// A Unix or Windows filesystem path.
+    Path,
+    /// A UUID, hex memory pointer (`0x...`) or Git/Docker hex hash.
+    Identifier,
+    /// A word or HTTP 5xx code that says something failed.
     Failure,
-    /// A word that says something needs a look.
+    /// A word or HTTP 4xx code that says something needs attention or is degraded.
     Warning,
+    /// A word or HTTP 2xx code that says something succeeded or is healthy.
+    Success,
+    /// A structured log level (`INFO`/`DEBUG`/`TRACE`), HTTP verb or HTTP 3xx code.
+    Info,
+    /// A size, latency, transfer rate or percentage metric.
+    Metric,
 }
 
 impl Kind {
@@ -38,41 +51,159 @@ impl Kind {
         match self {
             Self::Address => ANSI[6],
             Self::Link => ANSI[4],
+            Self::Timestamp => ANSI[8],
+            Self::Path => ANSI[14],
+            Self::Identifier => ANSI[5],
             Self::Failure => ANSI[1],
             Self::Warning => ANSI[3],
+            Self::Success => ANSI[2],
+            Self::Info => ANSI[12],
+            Self::Metric => ANSI[11],
         }
     }
 }
 
-static PATTERNS: LazyLock<[(Kind, Regex); 4]> = LazyLock::new(|| {
-    let compile = |pattern: &str| Regex::new(pattern).expect("a valid highlight pattern");
-    [
+#[derive(Clone, Copy)]
+enum MatchMode {
+    /// Highlight the full regex match.
+    Full,
+    /// Highlight only a specific capture group (e.g. HTTP status code without its prefix).
+    Capture(usize),
+    /// Filesystem path: verify leading boundary and trim trailing sentence punctuation.
+    PathToken,
+    /// Long lowercase hex hash: require at least one digit and one hex letter `a-f`.
+    HexHash,
+}
+
+struct Rule {
+    kind: Kind,
+    regex: Regex,
+    mode: MatchMode,
+}
+
+struct Matcher {
+    /// Single-pass DFA pre-filter over all rules so non-matching lines exit immediately
+    /// and matching lines only invoke `find_iter`/`captures_iter` for triggered rules.
+    set: RegexSet,
+    rules: Vec<Rule>,
+}
+
+static MATCHER: LazyLock<Matcher> = LazyLock::new(|| {
+    let specs: &[(Kind, MatchMode, &str)] = &[
         (
             Kind::Link,
-            compile(r#"\b(?:https?|ssh|ftp)://[^\s<>"'`]+[^\s<>"'`.,;:!?)\]}]"#),
+            MatchMode::Full,
+            r#"\b(?:https?|wss?|s?ftp|ssh)://[^\s<>"'`]+[^\s<>"'`.,;:!?)\]}]"#,
         ),
         (
             Kind::Address,
-            compile(concat!(
+            MatchMode::Full,
+            concat!(
                 // IPv4, each octet 0-255, with an optional :port or /prefix.
                 r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)",
                 r"(?::\d{1,5}|/\d{1,2})?\b",
+                // Bracketed IPv6 with port, e.g. [::1]:8080 or [fe80::1]:443.
+                r"|\[(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\]:\d{1,5}",
                 // IPv6 written in full or with "::" - never a clock: a time has at
                 // most two colons and no hex letters.
-                r"|(?:\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}\b)",
+                r"|(?:\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}(?:/\d{1,3})?\b)",
                 r"|(?:\b(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?(?:/\d{1,3})?)",
                 r"|(?:::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})(?:/\d{1,3})?\b)",
-            )),
+                // MAC addresses (colon or hyphen separated).
+                r"|(?:\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b)",
+                r"|(?:\b(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}\b)",
+            ),
+        ),
+        (
+            Kind::Timestamp,
+            MatchMode::Full,
+            concat!(
+                // ISO-8601 date with optional time, fractional seconds and timezone.
+                r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)?\b",
+                // Nginx / Apache common log timestamp: 06/Dec/2026:05:00:04 +0000.
+                r"|\b\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}(?: [+-]\d{4})?\b",
+                // Syslog / journalctl / SSH login banner: Sun Nov 22 12:32:11 2026 or Dec  6 05:00:04.
+                r"|\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:\s+\d{4})?\b",
+                // Standalone 24-hour clock HH:MM:SS(.frac).
+                r"|\b(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d{1,6})?\b",
+            ),
+        ),
+        (
+            Kind::Path,
+            MatchMode::PathToken,
+            concat!(
+                // Unix absolute paths with at least two segments (/etc/hosts, /var/log/syslog).
+                r"/(?:[A-Za-z0-9._~+-]+/)+[A-Za-z0-9._~+-]*",
+                // Home or explicit relative Unix paths (~/.ssh/config, ./deploy.sh, ../env).
+                r"|(?:\.{1,2}|~)/[A-Za-z0-9._~+/-]+",
+                // Windows drive paths (C:\Users\admin\app.log).
+                r#"|[A-Za-z]:\\(?:[^\s<>"'`|?*]+\\)*[^\s<>"'`|?*]+"#,
+            ),
+        ),
+        (
+            Kind::Identifier,
+            MatchMode::Full,
+            r"\b(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|0[xX][0-9A-Fa-f]{4,16})\b",
+        ),
+        (Kind::Identifier, MatchMode::HexHash, r"\b[0-9a-f]{12,64}\b"),
+        (
+            Kind::Failure,
+            MatchMode::Full,
+            r"(?i)\b(?:error|errors|err|failed|failure|fail|fatal|critical|crit|emerg|emergency|alert|panic|exception|traceback|denied|refused|unreachable|timeout|timedout|oom|oomkilled|killed|segfault|corrupt|corrupted|unauthorized|forbidden|crash|crashed|crashloopbackoff|imagepullbackoff|errimagepull|evicted|aborted|dead|broken|invalid)\b",
         ),
         (
             Kind::Failure,
-            compile(r"(?i)\b(?:error|errors|failed|failure|fatal|denied|refused|panic)\b"),
+            MatchMode::Capture(1),
+            r#"(?i)(?:HTTP/\d(?:\.\d)?["']?\s+|\b(?:status|code|http_status)\s*[=:]\s*)(5\d{2})\b"#,
         ),
         (
             Kind::Warning,
-            compile(r"(?i)\b(?:warning|warn|deprecated)\b"),
+            MatchMode::Full,
+            r"(?i)\b(?:warning|warnings|warn|deprecated|caution|retry|retrying|pending|degraded|skipped|inactive|disabled|stopped|offline|disconnected|unhealthy|terminating|containercreating|slow|false)\b",
         ),
-    ]
+        (
+            Kind::Warning,
+            MatchMode::Capture(1),
+            r#"(?i)(?:HTTP/\d(?:\.\d)?["']?\s+|\b(?:status|code|http_status)\s*[=:]\s*)(4\d{2})\b"#,
+        ),
+        (
+            Kind::Success,
+            MatchMode::Full,
+            r"(?i)\b(?:ok|success|succeeded|successful|passed|active|running|enabled|healthy|ready|connected|established|listening|accepted|allowed|online|completed|synced|true)\b",
+        ),
+        (
+            Kind::Success,
+            MatchMode::Capture(1),
+            r#"(?i)(?:HTTP/\d(?:\.\d)?["']?\s+|\b(?:status|code|http_status)\s*[=:]\s*)(2\d{2})\b"#,
+        ),
+        (
+            Kind::Info,
+            MatchMode::Full,
+            r"\b(?:INFO|NOTICE|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|(?i:debug|trace))\b",
+        ),
+        (
+            Kind::Info,
+            MatchMode::Capture(1),
+            r#"(?i)(?:HTTP/\d(?:\.\d)?["']?\s+|\b(?:status|code|http_status)\s*[=:]\s*)(3\d{2})\b"#,
+        ),
+        (
+            Kind::Metric,
+            MatchMode::Full,
+            r"\b\d+(?:\.\d+)?(?:%|\s?(?:[KMGTPE]i?B|kB|[KMGTPE]i|B/s|[KMGTPE]i?B/s|[KMGTPE]bps|Mbps|Gbps|Kbps|ms|us|µs|μs|ns)\b)",
+        ),
+    ];
+
+    let set = RegexSet::new(specs.iter().map(|(_, _, pattern)| *pattern))
+        .expect("valid highlight pattern set");
+    let rules = specs
+        .iter()
+        .map(|(kind, mode, pattern)| Rule {
+            kind: *kind,
+            regex: Regex::new(pattern).expect("a valid highlight pattern"),
+            mode: *mode,
+        })
+        .collect();
+    Matcher { set, rules }
 });
 
 /// Why an OSC 8 target is not opened (R1).
@@ -163,23 +294,134 @@ pub fn is_openable_http_url(url: &str) -> bool {
         && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
+/// Refines a candidate filesystem path token: verifies its leading delimiter boundary
+/// and trims trailing sentence punctuation so paths inside prose or parentheses stay crisp.
+fn refine_path_span(line: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let bytes = line.as_bytes();
+    if range.start > 0 {
+        let prev = bytes[range.start - 1];
+        if !matches!(
+            prev,
+            b' ' | b'\t'
+                | b'('
+                | b'['
+                | b'{'
+                | b'"'
+                | b'\''
+                | b'='
+                | b':'
+                | b','
+                | b';'
+                | b'`'
+                | b'<'
+        ) {
+            return None;
+        }
+    }
+    let mut end = range.end;
+    while end > range.start {
+        if matches!(
+            bytes[end - 1],
+            b'.' | b','
+                | b';'
+                | b':'
+                | b'!'
+                | b'?'
+                | b')'
+                | b']'
+                | b'}'
+                | b'"'
+                | b'\''
+                | b'>'
+                | b'`'
+        ) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    let trimmed = &line[range.start..end];
+    if trimmed.len() < 3 || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(range.start..end)
+}
+
+/// Whether `token` looks like a genuine Git/Docker hex hash rather than a pure decimal
+/// number (e.g. file byte size) or pure word.
+fn is_mixed_hex_hash(token: &str) -> bool {
+    let mut has_digit = false;
+    let mut has_hex_alpha = false;
+    for byte in token.bytes() {
+        if byte.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(byte, b'a'..=b'f') {
+            has_hex_alpha = true;
+        }
+        if has_digit && has_hex_alpha {
+            return true;
+        }
+    }
+    false
+}
+
 /// The highlighted spans of one line, as byte ranges, in order and without overlap.
 ///
-/// A link wins over the address inside it, and an earlier span over a later one that
-/// starts inside it.
+/// Higher-priority categories win over inner tokens: a link wins over its host address
+/// and path, a filesystem path wins over words or hashes inside it, and an address wins
+/// over clock-like substrings inside IPv6/MAC notation.
 #[must_use]
 pub fn spans(line: &str) -> Vec<(Range<usize>, Kind)> {
+    if line.is_empty() || line.bytes().all(|b| b.is_ascii_whitespace()) {
+        return Vec::new();
+    }
+    let matcher = &*MATCHER;
+    let matched = matcher.set.matches(line);
+    if !matched.matched_any() {
+        return Vec::new();
+    }
     let mut found: Vec<(Range<usize>, Kind)> = Vec::new();
-    for (kind, pattern) in PATTERNS.iter() {
-        for hit in pattern.find_iter(line) {
-            let range = hit.range();
-            if found
-                .iter()
-                .any(|(taken, _)| taken.start < range.end && range.start < taken.end)
-            {
-                continue;
+    let mut push_non_overlapping = |range: Range<usize>, kind: Kind| {
+        if range.is_empty() {
+            return;
+        }
+        if found
+            .iter()
+            .any(|(taken, _)| taken.start < range.end && range.start < taken.end)
+        {
+            return;
+        }
+        found.push((range, kind));
+    };
+    for rule_index in matched.iter() {
+        let rule = &matcher.rules[rule_index];
+        match rule.mode {
+            MatchMode::Full => {
+                for hit in rule.regex.find_iter(line) {
+                    push_non_overlapping(hit.range(), rule.kind);
+                }
             }
-            found.push((range, *kind));
+            MatchMode::Capture(group) => {
+                for captures in rule.regex.captures_iter(line) {
+                    if let Some(hit) = captures.get(group) {
+                        push_non_overlapping(hit.range(), rule.kind);
+                    }
+                }
+            }
+            MatchMode::PathToken => {
+                for hit in rule.regex.find_iter(line) {
+                    if let Some(range) = refine_path_span(line, hit.range()) {
+                        push_non_overlapping(range, rule.kind);
+                    }
+                }
+            }
+            MatchMode::HexHash => {
+                for hit in rule.regex.find_iter(line) {
+                    if is_mixed_hex_hash(hit.as_str()) {
+                        push_non_overlapping(hit.range(), rule.kind);
+                    }
+                }
+            }
         }
     }
     found.sort_by_key(|(range, _)| range.start);
@@ -198,16 +440,19 @@ mod tests {
     }
 
     #[test]
-    fn an_address_in_a_login_banner_is_found() {
+    fn an_address_and_timestamp_in_a_login_banner_are_found() {
         assert_eq!(
             kinds("Last login: Sun Nov 22 12:32:11 2026 from 103.100.176.124"),
-            [("103.100.176.124", Kind::Address)],
-            "the clock is not an address"
+            [
+                ("Sun Nov 22 12:32:11 2026", Kind::Timestamp),
+                ("103.100.176.124", Kind::Address),
+            ],
+            "the clock is a timestamp, never an address"
         );
     }
 
     #[test]
-    fn ports_prefixes_and_ipv6_belong_to_the_address() {
+    fn ports_prefixes_ipv6_and_mac_belong_to_address() {
         assert_eq!(
             kinds("listen 0.0.0.0:22 and 10.0.0.0/8"),
             [("0.0.0.0:22", Kind::Address), ("10.0.0.0/8", Kind::Address)]
@@ -216,7 +461,17 @@ mod tests {
             kinds("inet6 fe80::1c2b:3aff:fe4d:5e6f/64 scope link"),
             [("fe80::1c2b:3aff:fe4d:5e6f/64", Kind::Address)]
         );
-        assert_eq!(kinds("ping ::1"), [("::1", Kind::Address)]);
+        assert_eq!(
+            kinds("bind [::1]:8080 and ::1"),
+            [("[::1]:8080", Kind::Address), ("::1", Kind::Address)]
+        );
+        assert_eq!(
+            kinds("link/ether 00:1a:2b:3c:4d:5e brd AA-BB-CC-DD-EE-FF"),
+            [
+                ("00:1a:2b:3c:4d:5e", Kind::Address),
+                ("AA-BB-CC-DD-EE-FF", Kind::Address),
+            ]
+        );
     }
 
     #[test]
@@ -226,24 +481,111 @@ mod tests {
     }
 
     #[test]
-    fn a_link_keeps_its_address_and_drops_trailing_punctuation() {
+    fn a_link_keeps_its_address_and_path_and_drops_trailing_punctuation() {
         assert_eq!(
-            kinds("see https://10.0.0.5:8443/status."),
-            [("https://10.0.0.5:8443/status", Kind::Link)]
+            kinds("see https://10.0.0.5:8443/var/status. and wss://ws.example.com/live"),
+            [
+                ("https://10.0.0.5:8443/var/status", Kind::Link),
+                ("wss://ws.example.com/live", Kind::Link),
+            ]
         );
     }
 
     #[test]
-    fn failures_and_warnings_are_whole_words() {
+    fn failures_warnings_success_and_info_are_whole_words() {
         assert_eq!(
-            kinds("Error: connection refused; warning: retrying"),
+            kinds("Error: connection refused; warning: retrying; status active"),
             [
                 ("Error", Kind::Failure),
                 ("refused", Kind::Failure),
-                ("warning", Kind::Warning)
+                ("warning", Kind::Warning),
+                ("retrying", Kind::Warning),
+                ("active", Kind::Success),
             ]
         );
-        assert!(kinds("errorless terror warnings_off").is_empty());
+        assert_eq!(
+            kinds("INFO DEBUG GET /api/v1/health HTTP/1.1 200 OK"),
+            [
+                ("INFO", Kind::Info),
+                ("DEBUG", Kind::Info),
+                ("GET", Kind::Info),
+                ("/api/v1/health", Kind::Path),
+                ("200", Kind::Success),
+                ("OK", Kind::Success),
+            ]
+        );
+        assert!(kinds("errorless terror warnings_off info get post").is_empty());
+    }
+
+    #[test]
+    fn timestamps_paths_identifiers_and_metrics_highlight_real_ops_output() {
+        // Nginx common access log line
+        assert_eq!(
+            kinds(
+                r#"192.168.1.10 - - [06/Dec/2026:05:00:04 +0000] "POST /api/v1/jobs HTTP/1.1" 502 552 12.4ms"#
+            ),
+            [
+                ("192.168.1.10", Kind::Address),
+                ("06/Dec/2026:05:00:04 +0000", Kind::Timestamp),
+                ("POST", Kind::Info),
+                ("/api/v1/jobs", Kind::Path),
+                ("502", Kind::Failure),
+                ("12.4ms", Kind::Metric),
+            ]
+        );
+
+        // systemd status + path keeps error/hash words inside paths unified as Path
+        assert_eq!(
+            kinds("Loaded: loaded (/lib/systemd/system/nginx.service; enabled)"),
+            [
+                ("/lib/systemd/system/nginx.service", Kind::Path),
+                ("enabled", Kind::Success),
+            ]
+        );
+        assert_eq!(
+            kinds("tail /var/log/nginx/error.log and ~/.ssh/config and C:\\Users\\ops\\app.log"),
+            [
+                ("/var/log/nginx/error.log", Kind::Path),
+                ("~/.ssh/config", Kind::Path),
+                ("C:\\Users\\ops\\app.log", Kind::Path),
+            ]
+        );
+        // Slash fractions / pairs in prose are not paths
+        assert!(kinds("ratio 10/20 read/write yes/no").is_empty());
+
+        // UUID, hex pointer, Docker/Git SHA vs pure decimal byte size
+        assert_eq!(
+            kinds(
+                "2026-12-06T05:00:04.123Z req=550e8400-e29b-41d4-a716-446655440000 ptr=0x7ffd1234abcd cid=c9ed8048e3d5 bytes=158144436400"
+            ),
+            [
+                ("2026-12-06T05:00:04.123Z", Kind::Timestamp),
+                ("550e8400-e29b-41d4-a716-446655440000", Kind::Identifier),
+                ("0x7ffd1234abcd", Kind::Identifier),
+                ("c9ed8048e3d5", Kind::Identifier),
+            ]
+        );
+
+        // Metrics, ping latencies, HTTP status codes and Kubernetes pod states
+        assert_eq!(
+            kinds("64 bytes from 1.1.1.1: time=12.4 ms usage=98.5% mem=512MiB rate=1.2Gbps"),
+            [
+                ("1.1.1.1", Kind::Address),
+                ("12.4 ms", Kind::Metric),
+                ("98.5%", Kind::Metric),
+                ("512MiB", Kind::Metric),
+                ("1.2Gbps", Kind::Metric),
+            ]
+        );
+        assert_eq!(
+            kinds("status=404 code=301 pod=CrashLoopBackOff next=Terminating"),
+            [
+                ("404", Kind::Warning),
+                ("301", Kind::Info),
+                ("CrashLoopBackOff", Kind::Failure),
+                ("Terminating", Kind::Warning),
+            ]
+        );
     }
 
     #[test]

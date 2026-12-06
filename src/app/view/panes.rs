@@ -2066,52 +2066,6 @@ impl ShelluneView {
             .is_some_and(|tab| matches!(tab.root(), Node::Leaf(_)) && tab.zoomed().is_none())
     }
 
-    /// The split buttons, for the head of whichever tab is on screen (R5).
-    ///
-    /// They sit in the head rather than in one pane's own strip: splitting is a
-    /// session-level action that acts on the active pane, and a button drawn inside the
-    /// pane it would split is one more copy of the pane chrome (R12).
-    ///
-    /// Each button is its own control, so a bar too narrow for both leaves the second
-    /// out whole instead of cutting it (R3).
-    pub(super) fn split_buttons(&self, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
-        let Some(pane) = self.workspace.layout().active_pane() else {
-            return Vec::new();
-        };
-        let strings = self.strings();
-        let control = self.metrics().hit_target();
-        let right_tip = match self.keymap.label("pane.split-right") {
-            Some(shortcut) => format!("{} ({shortcut})", strings.pane_split_right),
-            None => strings.pane_split_right.to_owned(),
-        };
-        let down_tip = match self.keymap.label("pane.split-down") {
-            Some(shortcut) => format!("{} ({shortcut})", strings.pane_split_down),
-            None => strings.pane_split_down.to_owned(),
-        };
-        vec![
-            self.pane_icon(
-                pane,
-                "split.right",
-                Icon::SplitRight,
-                right_tip,
-                cx,
-                |this, window, cx| this.split_active(SplitAxis::LeftRight, window, cx),
-            )
-            .size(control)
-            .flex_none(),
-            self.pane_icon(
-                pane,
-                "split.down",
-                Icon::SplitDown,
-                down_tip,
-                cx,
-                |this, window, cx| this.split_active(SplitAxis::TopBottom, window, cx),
-            )
-            .size(control)
-            .flex_none(),
-        ]
-    }
-
     fn pane_icon(
         &self,
         pane: PaneId,

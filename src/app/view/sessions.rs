@@ -439,18 +439,82 @@ impl ShelluneView {
         let has_right = tab_index.is_some_and(|index| index + 1 < tab_count);
 
         let mut menu = menu_card("session.more.menu", metrics);
-        // What a narrow bar had no room for comes first, in the bar's own order: the
-        // menu always stays on the bar, so every one of its controls is in reach (R3,
-        // R9). The bar's Close is the menu's own close further down.
+        // What a narrow bar had no room for comes first, followed by a single compact
+        // split row (split right / split down) so the bottom bar stays uncluttered while
+        // every action stays one click away without pushing the menu into scrolling (R3, R9).
         let hidden: Vec<BarControl> = self
             .session_bar_hidden(id, cx)
             .into_iter()
             .filter(|control| *control != BarControl::Close)
             .collect();
+        let has_terminal = self.pane_for(id).is_some() || self.desktop_for(id).is_some();
+        let show_split_row = has_terminal && self.workspace.layout().active_pane().is_some();
         for control in &hidden {
             menu = menu.child(self.session_more_bar_entry(id, *control, cx));
         }
-        if !hidden.is_empty() {
+        if show_split_row {
+            let hover = theme::swatch(palette::SURFACE_HOVER);
+            let fg = theme::swatch(palette::TEXT_PRIMARY);
+            let split_button = |selector: &'static str, icon_kind: Icon, label: &'static str| {
+                div()
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .h(metrics.compact_control_height())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .rounded(px(theme::radius::SMALL))
+                    .text_size(metrics.label_size())
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(crate::app::icons::icon(
+                        icon_kind,
+                        metrics.small_icon_size(),
+                        fg,
+                    ))
+                    .child(label)
+            };
+            menu = menu.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(
+                        split_button(
+                            "session.more.split_right",
+                            Icon::SplitRight,
+                            strings.pane_split_right,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.close_session_more(window, cx);
+                                this.split_active(SplitAxis::LeftRight, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        split_button(
+                            "session.more.split_down",
+                            Icon::SplitDown,
+                            strings.pane_split_down,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.close_session_more(window, cx);
+                                this.split_active(SplitAxis::TopBottom, window, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        if !hidden.is_empty() || show_split_row {
             menu = menu.child(menu_divider(metrics));
         }
         // The terminal's own tools - its size, the presentation, copy and the font size
@@ -693,16 +757,6 @@ impl ShelluneView {
                 Icon::Terminal,
             ),
             BarControl::Files => (strings.files_open, "session.more.files", Icon::Folder),
-            BarControl::SplitRight => (
-                strings.pane_split_right,
-                "session.more.split_right",
-                Icon::SplitRight,
-            ),
-            BarControl::SplitDown => (
-                strings.pane_split_down,
-                "session.more.split_down",
-                Icon::SplitDown,
-            ),
             BarControl::Notes => (
                 crate::app::copy::notes_for(self.workspace.locale()).title,
                 "session.more.notes",
@@ -728,8 +782,6 @@ impl ShelluneView {
                             this.reclaim_focus(window, cx);
                         }
                     }
-                    BarControl::SplitRight => this.split_active(SplitAxis::LeftRight, window, cx),
-                    BarControl::SplitDown => this.split_active(SplitAxis::TopBottom, window, cx),
                     BarControl::Notes => this.toggle_notes_side_panel(cx),
                     BarControl::Ai => this.toggle_ai_side_panel(cx),
                 }

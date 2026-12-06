@@ -18895,9 +18895,7 @@ impl ShelluneView {
                         }
                     })
                     .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .flex_none()
                     .items_center()
                     .justify_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
@@ -18918,7 +18916,7 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(div().min_w_0().truncate().child(ai_strings.panel_title));
+                    .child(div().whitespace_nowrap().child(ai_strings.panel_title));
                 if ai_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))
@@ -18958,9 +18956,7 @@ impl ShelluneView {
                         }
                     })
                     .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .flex_none()
                     .items_center()
                     .justify_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
@@ -18981,7 +18977,7 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(div().min_w_0().truncate().child(notes_strings.title));
+                    .child(div().whitespace_nowrap().child(notes_strings.title));
                 if notes_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))
@@ -19015,8 +19011,8 @@ impl ShelluneView {
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
-                        .min_w_0()
                         .max_w_full()
                         .overflow_hidden()
                         .gap(metrics.scale(spacing::HAIRLINE))
@@ -27708,9 +27704,12 @@ const HOST_EXAMPLE_ADDRESS: &str = "10.0.0.12 · root@example.com:22";
 const HOST_EXAMPLE_USER: &str = "root";
 
 fn home_relative(path: &str) -> String {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
+    static HOME_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let home = HOME_DIR.get_or_init(|| {
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default()
+    });
     match path.strip_prefix(home.as_str()) {
         Some(rest) if !home.is_empty() && (rest.starts_with('/') || rest.starts_with('\\')) => {
             format!("~{rest}")

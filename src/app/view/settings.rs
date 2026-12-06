@@ -476,6 +476,9 @@ impl ShelluneView {
         if self.settings_pending_reveal.get() {
             self.apply_settings_reveal();
         }
+        // Compute the visible category once per frame and thread it into the navigation
+        // and every section instead of scanning all categories 12 times per scroll tick.
+        let in_view = self.settings_category_in_view();
 
         // Every category on one page that scrolls: settings are read the way a person
         // reads a document, top to bottom, and the navigation is a table of contents -
@@ -486,10 +489,12 @@ impl ShelluneView {
             .debug_selector(|| "settings.scroll".to_owned())
             .track_scroll(&self.settings_scroll)
             .on_scroll_wheel(cx.listener(|this, _event, _window, cx| {
-                // The reader is scrolling now: the mark follows the page again, and the
-                // page redraws as it moves.
-                this.settings_pending_reveal.set(false);
-                cx.notify();
+                // GPUI's overflow_y_scroll already notifies the view whenever the offset
+                // actually moves; only force an extra notify when releasing a pending
+                // navigation reveal so scrolling at the page ends stays idle.
+                if this.settings_pending_reveal.replace(false) {
+                    cx.notify();
+                }
             }))
             .flex()
             .flex_col()
@@ -504,7 +509,7 @@ impl ShelluneView {
             .pt(metrics.scale(spacing::LOOSE))
             .pr(metrics.scale(spacing::HAIRLINE));
         for category in Category::ALL {
-            sections = sections.child(self.settings_section(category, cx));
+            sections = sections.child(self.settings_section(category, in_view, cx));
         }
         // Room after the last section, so a press on any category - the last ones too -
         // can bring its heading to the top instead of stopping at the end of the page.
@@ -545,7 +550,7 @@ impl ShelluneView {
                     div()
                         .flex_none()
                         .pt(metrics.scale(spacing::LOOSE))
-                        .child(self.settings_navigation(cx)),
+                        .child(self.settings_navigation(in_view, cx)),
                 )
                 .child(sections)
         };
@@ -683,8 +688,15 @@ impl ShelluneView {
             move |bounds, _window, _cx| {
                 let scroll_bounds = scroll.bounds();
                 if scroll_bounds.size.height > px(0.0) {
+                    const ITEM_OFFSET_EPSILON: f32 = 0.5;
                     let content_y = bounds.origin.y - scroll_bounds.origin.y - scroll.offset().y;
-                    offsets.borrow_mut().insert(item, content_y);
+                    let unchanged = offsets
+                        .borrow()
+                        .get(&item)
+                        .is_some_and(|prev| (*prev - content_y).abs() < px(ITEM_OFFSET_EPSILON));
+                    if !unchanged {
+                        offsets.borrow_mut().insert(item, content_y);
+                    }
                 }
             },
             |_bounds, (), _window, _cx| {},
@@ -699,10 +711,15 @@ impl ShelluneView {
 
     /// One category of the page: its title, then each of its settings under its own
     /// small heading and card.
-    fn settings_section(&self, category: Category, cx: &mut Context<Self>) -> Div {
+    fn settings_section(
+        &self,
+        category: Category,
+        active_in_view: Category,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
-        let in_view = self.settings_category_in_view() == category;
+        let in_view = active_in_view == category;
         let shown = self.settings_nav.current();
         let mut section = div()
             .flex()
@@ -861,7 +878,7 @@ impl ShelluneView {
     /// sidebar of the host list (ADR-7): each category has its icon, the chosen one the
     /// selected fill, the accent bar and the medium weight, and its pages are listed under
     /// it, indented to its words.
-    fn settings_navigation(&self, cx: &mut Context<Self>) -> Div {
+    fn settings_navigation(&self, in_view: Category, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let ringed = self.settings_nav_ringed();
@@ -875,7 +892,6 @@ impl ShelluneView {
             .debug_selector(|| "settings.nav".to_owned())
             .child(self.settings_search_button(cx));
         // The mark follows what is on screen, so scrolling the page moves it.
-        let in_view = self.settings_category_in_view();
         for category in Category::ALL {
             let chosen = category == in_view;
             let selector = format!("settings.category.{}", category.id());
@@ -1979,7 +1995,7 @@ impl ShelluneView {
         let platform = self.keymap.platform();
         let matches = self.key_rows(cx);
 
-        let mut rows: Vec<Div> = Vec::new();
+        let mut rows: Vec<Div> = Vec::with_capacity(matches.len() + 5);
         // A saved set that two actions share a combination in is not applied halfway: the
         // defaults are in force and this line says which two actions collided, which is the
         // one place a conflict can really be read (R16).
@@ -2016,9 +2032,14 @@ impl ShelluneView {
                 .child(self.keys_search.clone()),
         );
         rows.push(self.settings_keys_scope(cx));
+        let selected = self.keys_selected.min(matches.len().saturating_sub(1));
+        let reserved_widths = [
+            components::compact_label_reserved_width(ux.keys_change, metrics),
+            components::compact_label_reserved_width(ux.keys_unbind, metrics),
+            components::compact_label_reserved_width(ux.keys_reset, metrics),
+        ];
         for (index, spec) in matches.iter().enumerate() {
-            let selected = self.keys_selected.min(matches.len().saturating_sub(1));
-            rows.push(self.settings_keys_row(spec, index, selected, cx));
+            rows.push(self.settings_keys_row(spec, index, selected, reserved_widths, cx));
         }
         if matches.is_empty() {
             rows.push(
@@ -2136,6 +2157,7 @@ impl ShelluneView {
         spec: &'static keymap::ActionSpec,
         index: usize,
         selected: usize,
+        reserved_widths: [gpui::Pixels; 3],
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -2250,22 +2272,30 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(keys);
                 for (position, control) in controls.iter().copied().enumerate() {
-                    let (name, label, variant) = match control {
-                        super::KeyRowControl::Change => {
-                            ("change", ux.keys_change, components::Variant::Secondary)
-                        }
-                        super::KeyRowControl::Unbind => {
-                            ("unbind", ux.keys_unbind, components::Variant::Ghost)
-                        }
-                        super::KeyRowControl::Reset => {
-                            ("reset", ux.keys_reset, components::Variant::Ghost)
-                        }
+                    let (name, label, variant, reserved) = match control {
+                        super::KeyRowControl::Change => (
+                            "change",
+                            ux.keys_change,
+                            components::Variant::Secondary,
+                            reserved_widths[0],
+                        ),
+                        super::KeyRowControl::Unbind => (
+                            "unbind",
+                            ux.keys_unbind,
+                            components::Variant::Ghost,
+                            reserved_widths[1],
+                        ),
+                        super::KeyRowControl::Reset => (
+                            "reset",
+                            ux.keys_reset,
+                            components::Variant::Ghost,
+                            reserved_widths[2],
+                        ),
                     };
                     // The control the keyboard's cursor is on carries the accent ring, so
                     // the step between Change, Unbind and Restore is visible (R4).
                     let focused = ringed && position == cursor;
                     let selector = format!("settings.keys.{name}.{action}");
-                    let reserved = components::compact_label_reserved_width(label, metrics);
                     let button = components::compact_button(label, variant, metrics)
                         .min_w(reserved)
                         .max_w_full()
@@ -2302,14 +2332,14 @@ impl ShelluneView {
             .min_w_0()
             .items_center()
             .justify_between()
-            .flex_wrap()
             .gap(metrics.scale(spacing::SNUG))
             .px(metrics.scale(spacing::BASE))
             .py(metrics.scale(spacing::TIGHT))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .max_w_full()
+                    .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(|| "settings.keys.count".to_owned())
@@ -2328,6 +2358,7 @@ impl ShelluneView {
                     },
                     metrics,
                 )
+                .flex_none()
                 .px(metrics.scale(spacing::SNUG))
                 .text_size(metrics.caption_size())
                 .min_w(components::compact_label_reserved_width(
@@ -2335,8 +2366,6 @@ impl ShelluneView {
                     metrics,
                 ))
                 .max_w_full()
-                .flex_shrink()
-                .whitespace_normal()
                 .h(gpui::auto())
                 .min_h(metrics.compact_control_height())
                 .id("settings.keys.reset_all")

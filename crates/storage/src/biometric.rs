@@ -27,6 +27,8 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -321,6 +323,125 @@ impl BiometricAuthenticator for ScriptedAuthenticator {
     }
 }
 
+/// Short-TTL stale-while-revalidate cache for platform capability probes.
+///
+/// Windows (`UserConsentVerifier::CheckAvailabilityAsync`) and macOS
+/// (`LAContext::canEvaluatePolicy`) perform synchronous system IPC when queried.
+/// Calling them directly during UI rendering blocks the window thread on every
+/// scroll frame. Caching the last probe with a short TTL keeps steady-state UI
+/// reads non-blocking while refreshing expired results on a background thread so
+/// transient service unavailability still recovers automatically.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(crate) struct CapabilityCache {
+    state: Mutex<CapabilityCacheState>,
+    available_ttl: Duration,
+    unavailable_ttl: Duration,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+struct CapabilityCacheState {
+    cached: Option<(Instant, BiometricCapability)>,
+    refreshing: bool,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+impl CapabilityCache {
+    const DEFAULT_AVAILABLE_TTL: Duration = Duration::from_secs(5);
+    const DEFAULT_UNAVAILABLE_TTL: Duration = Duration::from_secs(2);
+
+    pub(crate) const fn new() -> Self {
+        Self::with_ttls(Self::DEFAULT_AVAILABLE_TTL, Self::DEFAULT_UNAVAILABLE_TTL)
+    }
+
+    const fn with_ttls(available_ttl: Duration, unavailable_ttl: Duration) -> Self {
+        Self {
+            state: Mutex::new(CapabilityCacheState {
+                cached: None,
+                refreshing: false,
+            }),
+            available_ttl,
+            unavailable_ttl,
+        }
+    }
+
+    fn ttl_for(&self, cap: BiometricCapability) -> Duration {
+        if cap.can_verify_user() {
+            self.available_ttl
+        } else {
+            self.unavailable_ttl
+        }
+    }
+
+    /// Triggers an asynchronous warm-up probe if the cache has not been populated yet.
+    pub(crate) fn warm(&'static self, probe: fn() -> BiometricCapability) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.cached.is_some() || guard.refreshing {
+            return;
+        }
+        guard.refreshing = true;
+        drop(guard);
+        self.spawn_refresh(probe);
+    }
+
+    /// Returns a fresh cached capability, or returns the last known value immediately
+    /// while refreshing asynchronously on a background thread once the TTL expires.
+    pub(crate) fn get_or_refresh(
+        &'static self,
+        probe: fn() -> BiometricCapability,
+    ) -> BiometricCapability {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((at, cap)) = guard.cached {
+                if at.elapsed() < self.ttl_for(cap) {
+                    return cap;
+                }
+                if !guard.refreshing {
+                    guard.refreshing = true;
+                    drop(guard);
+                    self.spawn_refresh(probe);
+                }
+                return cap;
+            }
+        }
+        // Cold start (before background warm-up completed): probe once synchronously.
+        let fresh = probe();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.cached = Some((Instant::now(), fresh));
+        guard.refreshing = false;
+        fresh
+    }
+
+    fn spawn_refresh(&'static self, probe: fn() -> BiometricCapability) {
+        let spawned = std::thread::Builder::new()
+            .name("shellune-biometric-probe".to_owned())
+            .spawn(move || {
+                let fresh = probe();
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.cached = Some((Instant::now(), fresh));
+                guard.refreshing = false;
+            });
+        if spawned.is_err() {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.refreshing = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +483,70 @@ mod tests {
             LocalOnlyFallback::for_capability(BiometricCapability::Unavailable),
             LocalOnlyFallback::UnlockedSessionWithConfirmation
         );
+    }
+
+    #[test]
+    fn capability_cache_reuses_fresh_value_and_refreshes_expired_in_background() {
+        static CACHE: CapabilityCache =
+            CapabilityCache::with_ttls(Duration::from_millis(40), Duration::from_millis(20));
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn probe() -> BiometricCapability {
+            let n = CALLS.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                BiometricCapability::Unavailable
+            } else {
+                BiometricCapability::SystemUserVerification
+            }
+        }
+
+        // First call populates the cache; repeated reads within TTL do not re-probe.
+        assert_eq!(
+            CACHE.get_or_refresh(probe),
+            BiometricCapability::Unavailable
+        );
+        assert_eq!(
+            CACHE.get_or_refresh(probe),
+            BiometricCapability::Unavailable
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        // After the short unavailable TTL expires, the caller receives the stale value
+        // immediately without blocking, and the background refresh updates the cache.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            CACHE.get_or_refresh(probe),
+            BiometricCapability::Unavailable
+        );
+        for _ in 0..40 {
+            if CACHE.get_or_refresh(probe) == BiometricCapability::SystemUserVerification {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            CACHE.get_or_refresh(probe),
+            BiometricCapability::SystemUserVerification
+        );
+        assert!(CALLS.load(Ordering::SeqCst) >= 2);
+
+        // `new()` + `warm()` populate the cache asynchronously in the background.
+        static WARMED: CapabilityCache = CapabilityCache::new();
+        static WARM_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn warm_probe() -> BiometricCapability {
+            WARM_CALLS.fetch_add(1, Ordering::SeqCst);
+            BiometricCapability::Biometrics
+        }
+        WARMED.warm(warm_probe);
+        for _ in 0..40 {
+            if WARM_CALLS.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            WARMED.get_or_refresh(warm_probe),
+            BiometricCapability::Biometrics
+        );
+        assert_eq!(WARM_CALLS.load(Ordering::SeqCst), 1);
     }
 }

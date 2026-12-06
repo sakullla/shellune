@@ -201,12 +201,17 @@ fn clipboard_holds(expected: &str, read_back: Option<&str>) -> bool {
 }
 
 /// Returns the best-effort executable path for `shellune mcp-stdio` client config snippets.
-fn current_binary_path() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.to_str().map(str::to_owned))
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or_else(|| "shellune".to_owned())
+fn current_binary_path() -> &'static str {
+    static BINARY_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BINARY_PATH
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned))
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or_else(|| "shellune".to_owned())
+        })
+        .as_str()
 }
 
 impl ShelluneView {
@@ -857,7 +862,7 @@ impl ShelluneView {
             return;
         };
         let binary_path = current_binary_path();
-        let snippet = preset.build_snippet(&binary_path, &endpoint_url, token.expose());
+        let snippet = preset.build_snippet(binary_path, &endpoint_url, token.expose());
         let strings = copy::mcp_for(self.workspace.locale());
         let toast_title = match preset {
             McpClientPreset::GenericHttp => strings.toast_http_config_copied,
@@ -2403,12 +2408,13 @@ impl ShelluneView {
             |label: &'static str, value: String, selector: &'static str, emphasis: Option<Tone>| {
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
+                    .min_w_0()
                     .gap(metrics.scale(spacing::TIGHT))
                     .text_size(metrics.caption_size())
                     .child(
                         div()
+                            .flex_none()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::swatch(palette::TEXT_MUTED))
                             .child(SharedString::from(format!("{label}:"))),
@@ -2416,6 +2422,7 @@ impl ShelluneView {
                     .child(
                         div()
                             .min_w_0()
+                            .truncate()
                             .map(|value_el| match emphasis {
                                 Some(tone) => value_el
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -3059,7 +3066,7 @@ impl ShelluneView {
             .token
             .as_ref()
             .map_or_else(|| "••••••••".to_owned(), masked_token_preview);
-        Some(preset.build_snippet(&current_binary_path(), &endpoint, &masked))
+        Some(preset.build_snippet(current_binary_path(), &endpoint, &masked))
     }
 
     /// One inline notice in the settings card.
@@ -3531,12 +3538,13 @@ impl ShelluneView {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
                     .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .whitespace_normal()
                             .text_size(metrics.caption_size())
@@ -3544,7 +3552,7 @@ impl ShelluneView {
                             .debug_selector(|| "settings.mcp.preset.path".to_owned())
                             .child(SharedString::from(path_hint)),
                     )
-                    .child(components::chip(format_chip, Tone::Neutral, metrics)),
+                    .child(components::chip(format_chip, Tone::Neutral, metrics).flex_none()),
             )
             .child(
                 div()
@@ -3923,7 +3931,6 @@ impl ShelluneView {
             let desc = mcp_tool_description(strings, name);
             div()
                 .flex()
-                .flex_wrap()
                 .items_start()
                 .w_full()
                 .min_w_0()
@@ -3950,6 +3957,7 @@ impl ShelluneView {
                 .when(gated, |row| {
                     row.child(
                         components::chip(strings.tool_needs_approval, Tone::Warning, metrics)
+                            .flex_none()
                             .debug_selector(move || format!("settings.mcp.tool.{name}.approval")),
                     )
                 })

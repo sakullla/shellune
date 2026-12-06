@@ -453,6 +453,7 @@ impl VaultLock {
     /// (the defaults when there are none), the platform's verifier, and a
     /// vault still to be opened.
     fn new(root: &std::path::Path) -> Self {
+        SystemAuthenticator::warm_capability();
         let store = SecurityStore::at(root);
         let (settings, problem) = store.load_reported();
         Self {
@@ -479,9 +480,14 @@ impl VaultLock {
     /// `LocalOnlyFallback` in the storage layer). The query is silent, so
     /// asking it here never surprises anyone.
     fn engaged(&self) -> bool {
+        self.engaged_with(self.authenticator.capability())
+    }
+
+    /// Same check as [`Self::engaged`] using a capability already queried in this frame.
+    fn engaged_with(&self, capability: BiometricCapability) -> bool {
         self.settings.biometric_unlock == Some(true)
             && !self.settings.policy.is_disabled()
-            && self.authenticator.capability().can_verify_user()
+            && capability.can_verify_user()
     }
 
     /// Whether the biometric switch is on in the shape that has no system
@@ -1981,18 +1987,19 @@ impl ShelluneView {
         let narrowed = !needles.is_empty();
         let mut rows = Vec::new();
         let mut push = |entry: &TrustEntry, from_vault: bool| {
-            let haystacks = [
-                entry.host().to_lowercase(),
-                entry.port().to_string(),
-                entry.algorithm().to_lowercase(),
-                entry.fingerprint().to_lowercase(),
-            ];
-            if narrowed
-                && !needles
+            if narrowed {
+                let haystacks = [
+                    entry.host().to_lowercase(),
+                    entry.port().to_string(),
+                    entry.algorithm().to_lowercase(),
+                    entry.fingerprint().to_lowercase(),
+                ];
+                if !needles
                     .iter()
                     .all(|needle| haystacks.iter().any(|text| text.contains(needle)))
-            {
-                return;
+                {
+                    return;
+                }
             }
             rows.push(TrustRow {
                 host: entry.host().to_owned(),
@@ -2043,6 +2050,9 @@ impl ShelluneView {
         } else {
             strings.lock_state_open
         };
+        // Query capability once per frame instead of twice (once inside `engaged()`
+        // and once for the subtitle line below).
+        let capability = self.security.lock.authenticator.capability();
         // "Lock now" is only offered where something can unlock it again: a
         // machine whose system has no verification to ask would turn the
         // button into a one-way door (R4, P1-2).
@@ -2052,7 +2062,7 @@ impl ShelluneView {
                 strings.lock_unlock,
                 Variant::Primary,
             ))
-        } else if lock.verifying || !lock.engaged() {
+        } else if lock.verifying || !lock.engaged_with(capability) {
             None
         } else {
             Some(("security.lock.now", strings.lock_now, Variant::Secondary))
@@ -2081,11 +2091,6 @@ impl ShelluneView {
                 )
             });
         let status_row = self.settings_row("lock-status", status, "", status_control);
-        // The capability is asked silently as the page draws: it decides what
-        // the page may promise, it never raises a prompt, and it is not cached
-        // anywhere - a system whose answer is busy this moment is not folded
-        // into a permanent "unavailable" (R4, T4's handoff).
-        let capability = self.security.lock.authenticator.capability();
         let capability_line = match capability {
             BiometricCapability::Biometrics => strings.lock_capability_biometrics,
             BiometricCapability::SystemUserVerification => strings.lock_capability_system,

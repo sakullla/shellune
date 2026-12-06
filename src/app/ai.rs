@@ -4,15 +4,19 @@
 //!
 //! Deliberately contains zero external MCP Client state or configuration (R9).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gpui::{Entity, FocusHandle, Pixels, ScrollHandle, px};
 
 use shellune_ai::{ContextChip, ExplicitContext};
 use shellune_core::{
-    AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem, SessionId,
+    AiProtocol, AiProviderBook, AiProviderConfig, AiProviderId, AiProviderProblem, MdBlock,
+    SessionId, parse_markdown,
 };
 use shellune_storage::{
     AiConversation, AiHistoryBook, AiHistoryMessage, AiHistoryStore, AiProviderStore,
@@ -619,9 +623,52 @@ pub struct AiStreamState {
     pub provider_id: AiProviderId,
     /// Accumulated assistant text received so far.
     pub partial: String,
+    /// Cached parsed Markdown AST for `partial`, invalidated only when `partial.len()` grows.
+    cached_markdown: RefCell<(usize, Rc<Vec<MdBlock>>)>,
+    /// Last time a streaming delta triggered a full UI repaint (for frame pacing).
+    pub last_paint: Option<Instant>,
+    /// Whether a throttled flush timer is already scheduled to paint buffered deltas.
+    pub paint_scheduled: bool,
 }
 
 impl AiStreamState {
+    /// Creates a fresh streaming state with an empty partial buffer and AST cache.
+    #[must_use]
+    pub fn new(
+        request_id: u64,
+        cancel: Arc<AtomicBool>,
+        conversation_id: String,
+        scope: String,
+        session_id: Option<SessionId>,
+        provider_id: AiProviderId,
+    ) -> Self {
+        Self {
+            request_id,
+            cancel,
+            conversation_id,
+            scope,
+            session_id,
+            provider_id,
+            partial: String::new(),
+            cached_markdown: RefCell::new((0, Rc::new(Vec::new()))),
+            last_paint: None,
+            paint_scheduled: false,
+        }
+    }
+
+    /// Returns parsed Markdown blocks for the current `partial` text, reusing the
+    /// cached AST whenever `partial` has not grown since the last render.
+    #[must_use]
+    pub fn parsed_partial(&self) -> Rc<Vec<MdBlock>> {
+        let len = self.partial.len();
+        let mut cache = self.cached_markdown.borrow_mut();
+        if cache.0 != len {
+            cache.1 = Rc::new(parse_markdown(&self.partial));
+            cache.0 = len;
+        }
+        Rc::clone(&cache.1)
+    }
+
     /// Signals immediate cancellation of the in-flight streaming request.
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Release);
@@ -669,6 +716,11 @@ pub struct AiPanelState {
     pub slash_highlight: usize,
     /// Composer text for which the user explicitly dismissed the `/` slash menu with Escape.
     pub slash_dismissed_text: Option<String>,
+    /// Last observed non-empty state of `prompt`, so typing normal text does not trigger
+    /// full-window re-renders on every keystroke.
+    pub prompt_has_text: bool,
+    /// Last observed `/` slash-command active state of `prompt`.
+    pub prompt_slash_active: bool,
     /// Multi-line prompt composer (lazily created with GPUI context).
     pub prompt: Option<Entity<TextArea>>,
     /// In-flight streaming request, if any.
@@ -727,6 +779,8 @@ impl AiPanelState {
             preview_chip: None,
             slash_highlight: 0,
             slash_dismissed_text: None,
+            prompt_has_text: false,
+            prompt_slash_active: false,
             prompt: None,
             stream: None,
             next_request_id: 1,

@@ -23,24 +23,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::core::{HSTRING, factory};
 use windows_future::IAsyncOperation;
 
-use super::{BiometricAuthenticator, BiometricCapability, BiometricError, VerificationPrompt};
+use super::{
+    BiometricAuthenticator, BiometricCapability, BiometricError, CapabilityCache,
+    VerificationPrompt,
+};
+
+static CAPABILITY_CACHE: CapabilityCache = CapabilityCache::new();
 
 /// The system's own user verification, by way of Windows Hello consent.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemAuthenticator;
 
 impl SystemAuthenticator {
-    fn availability(&self) -> windows::core::Result<UserConsentVerifierAvailability> {
+    /// Warms the Windows Hello availability cache on a background thread so UI
+    /// rendering never waits on WinRT activation or IPC.
+    pub fn warm_capability() {
+        CAPABILITY_CACHE.warm(Self::probe_capability);
+    }
+
+    fn availability() -> windows::core::Result<UserConsentVerifierAvailability> {
         ensure_com_apartment();
         // CheckAvailabilityAsync asks the device, not the user: no prompt.
         let operation = UserConsentVerifier::CheckAvailabilityAsync()?;
-        wait(operation)
+        wait_fast(operation)
     }
-}
 
-impl BiometricAuthenticator for SystemAuthenticator {
-    fn capability(&self) -> BiometricCapability {
-        match self.availability() {
+    fn probe_capability() -> BiometricCapability {
+        match Self::availability() {
             Ok(UserConsentVerifierAvailability::Available) => {
                 // Windows does not say whether Hello will answer with a
                 // sensor or a PIN, so this is user verification, not a
@@ -49,6 +58,12 @@ impl BiometricAuthenticator for SystemAuthenticator {
             }
             _ => BiometricCapability::Unavailable,
         }
+    }
+}
+
+impl BiometricAuthenticator for SystemAuthenticator {
+    fn capability(&self) -> BiometricCapability {
+        CAPABILITY_CACHE.get_or_refresh(Self::probe_capability)
     }
 
     fn verify(&self, prompt: &VerificationPrompt) -> Result<(), BiometricError> {
@@ -103,6 +118,23 @@ fn consent(
         unsafe { interop.RequestVerificationForWindowAsync(window, message)? }
     };
     wait(operation)
+}
+
+/// Waits for a short non-interactive WinRT operation with progressive backoff
+/// (1ms -> 2ms -> 4ms -> 8ms) so quick capability checks finish promptly.
+fn wait_fast<T: windows::core::RuntimeType>(
+    operation: IAsyncOperation<T>,
+) -> windows::core::Result<T> {
+    let mut context = Context::from_waker(Waker::noop());
+    let mut future = std::pin::pin!(operation.into_future());
+    let mut delay_ms = 1u64;
+    loop {
+        if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms = (delay_ms * 2).min(8);
+    }
 }
 
 /// Waits for a WinRT operation on the calling thread.

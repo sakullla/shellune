@@ -7,6 +7,11 @@ use super::{BiometricAuthenticator, BiometricCapability, BiometricError, Verific
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemAuthenticator;
 
+impl SystemAuthenticator {
+    /// No-op on platforms without a system verification adapter.
+    pub fn warm_capability() {}
+}
+
 impl BiometricAuthenticator for SystemAuthenticator {
     fn capability(&self) -> BiometricCapability {
         BiometricCapability::Unavailable
