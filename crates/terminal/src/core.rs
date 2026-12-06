@@ -17,6 +17,7 @@
 //! * a snapshot is a faithful picture of the grid: hidden cells stay hidden, wide
 //!   characters occupy two columns, and a selection is reported per cell.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
@@ -1986,6 +1987,22 @@ impl TerminalCore {
         self.snapshot().http_link_at(row, column)
     }
 
+    /// The declared OSC 8 link under the pointer. Ordinary hover probes only
+    /// the cell under the pointer before collecting a linked target's visible spans.
+    #[must_use]
+    pub fn hyperlink_at(&self, row: usize, column: usize) -> Option<DetectedLink> {
+        if row >= self.grid.rows || column >= self.grid.cols {
+            return None;
+        }
+        let mut point = self.grid_point(row, column);
+        let grid = self.term.grid();
+        if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            point.column.0 = point.column.0.checked_sub(1)?;
+        }
+        grid[point].hyperlink()?;
+        self.snapshot().hyperlink_at(row, column)
+    }
+
     /// The link at viewport `(row, column)`: an OSC 8 hyperlink on either screen,
     /// else recognized `http(s)://` text on the primary screen (R1).
     #[must_use]
@@ -2266,21 +2283,8 @@ impl TerminalCore {
         // Which cells the program left in the default ink: only those may be
         // highlighted, so a program's own colours always win.
         let highlight = self.highlight && !content.mode.contains(TermMode::ALT_SCREEN);
-        let mut plain = if highlight {
-            vec![false; self.grid.rows * self.grid.cols]
-        } else {
-            Vec::new()
-        };
-        let mut has_plain = if highlight {
-            vec![false; self.grid.rows]
-        } else {
-            Vec::new()
-        };
-        let mut has_non_space = if highlight {
-            vec![false; self.grid.rows]
-        } else {
-            Vec::new()
-        };
+        let mut ink = RowHighlighter::default();
+        let mut current_row = 0;
 
         for indexed in content.display_iter {
             let point = indexed.point;
@@ -2288,9 +2292,14 @@ impl TerminalCore {
             let Some(viewport) = point_to_viewport(display_offset, point) else {
                 continue;
             };
-            let Some(row) = rows.get_mut(viewport.line) else {
+            if viewport.line >= rows.len() {
                 continue;
-            };
+            }
+            if highlight && viewport.line != current_row {
+                ink.finish(&mut rows[current_row]);
+                current_row = viewport.line;
+            }
+            let row = &mut rows[viewport.line];
             // A wide character already covers the next column, so its spacer is
             // not drawn: drawing it would push the rest of the row one cell right.
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -2312,12 +2321,10 @@ impl TerminalCore {
                     cell.fg,
                     alacritty_terminal::vte::ansi::Color::Named(NamedColor::Foreground)
                 ) && !cell.flags.contains(Flags::INVERSE);
-                plain[viewport.line * self.grid.cols + row.cells.len()] = is_plain;
-                if is_plain {
-                    has_plain[viewport.line] = true;
-                }
+                ink.plain.push(is_plain);
+                ink.has_plain |= is_plain;
                 if !hidden && ((cell.c != ' ' && cell.c != '\t') || cell.zerowidth().is_some()) {
-                    has_non_space[viewport.line] = true;
+                    ink.text_cells = row.cells.len() + 1;
                 }
             }
             let mut foreground = palette::resolve(cell.fg, content.colors);
@@ -2366,18 +2373,7 @@ impl TerminalCore {
         }
 
         if highlight {
-            let mut line_buf = String::with_capacity(self.grid.cols);
-            let mut owner_buf = Vec::with_capacity(self.grid.cols);
-            for (row_index, (row, plain)) in rows
-                .iter_mut()
-                .zip(plain.chunks(self.grid.cols))
-                .enumerate()
-            {
-                if !has_non_space[row_index] || !has_plain[row_index] {
-                    continue;
-                }
-                highlight_row(row, plain, &mut line_buf, &mut owner_buf);
-            }
+            ink.finish(&mut rows[current_row]);
         }
 
         let images = self.visible_images(display_offset);
@@ -2514,8 +2510,22 @@ impl TerminalCore {
     /// started them.
     #[must_use]
     pub fn command_blocks(&self) -> Vec<CommandBlock> {
+        self.recent_command_blocks(usize::MAX)
+            .1
+            .map(Cow::into_owned)
+            .collect()
+    }
+
+    /// Returns the retained count and up to `limit` newest blocks, oldest first.
+    pub fn recent_command_blocks(
+        &self,
+        limit: usize,
+    ) -> (
+        usize,
+        impl DoubleEndedIterator<Item = Cow<'_, CommandBlock>>,
+    ) {
         self.sync_running_output();
-        self.blocks.blocks()
+        self.blocks.recent(limit)
     }
 
     /// A number that differs after every block add, update or eviction (R5).
@@ -3641,35 +3651,48 @@ fn merge_effects(into: &mut TerminalEffects, next: TerminalEffects) {
     }
 }
 
-/// Colours the highlighted spans of one drawn row, in the cells left in default ink,
-/// reusing the caller's scratch buffers to avoid per-row heap allocations.
-fn highlight_row(row: &mut RenderedRow, plain: &[bool], line: &mut String, owner: &mut Vec<usize>) {
-    line.clear();
-    for cell in &row.cells {
-        line.push_str(cell.text.as_str());
-    }
-    let spans = crate::highlight::spans(line);
-    if spans.is_empty() {
-        return;
-    }
-    owner.clear();
-    for (index, cell) in row.cells.iter().enumerate() {
-        owner.extend(std::iter::repeat_n(index, cell.text.len()));
-    }
-    for (range, kind) in spans {
-        let colour = kind.colour();
-        let first = owner.get(range.start).copied();
-        let last = owner.get(range.end.saturating_sub(1)).copied();
-        let (Some(first), Some(last)) = (first, last) else {
-            continue;
-        };
-        // A span the program coloured even in part is the program's.
-        if !(first..=last).all(|index| plain.get(index).copied().unwrap_or(false)) {
-            continue;
+/// Scratch space for one display row, reused across the viewport.
+#[derive(Default)]
+struct RowHighlighter {
+    plain: Vec<bool>,
+    has_plain: bool,
+    text_cells: usize,
+    line: String,
+    spans: Vec<(Range<usize>, crate::highlight::Kind)>,
+}
+
+impl RowHighlighter {
+    fn finish(&mut self, row: &mut RenderedRow) {
+        if self.has_plain && self.text_cells > 0 {
+            self.line.clear();
+            for cell in &row.cells[..self.text_cells] {
+                self.line.push_str(&cell.text);
+            }
+            crate::highlight::spans_into(&self.line, &mut self.spans);
+            // Walk the ordered UTF-8 spans and rendered cells together. Keep the
+            // last cell available in case two matches touch the same grapheme.
+            let mut col = 0;
+            let mut byte = 0;
+            for (range, kind) in &self.spans {
+                while byte + row.cells[col].text.len() <= range.start {
+                    byte += row.cells[col].text.len();
+                    col += 1;
+                }
+                let first = col;
+                while byte + row.cells[col].text.len() < range.end {
+                    byte += row.cells[col].text.len();
+                    col += 1;
+                }
+                if self.plain[first..=col].iter().all(|plain| *plain) {
+                    for cell in &mut row.cells[first..=col] {
+                        cell.foreground = kind.colour();
+                    }
+                }
+            }
         }
-        for cell in &mut row.cells[first..=last] {
-            cell.foreground = colour;
-        }
+        self.plain.clear();
+        self.text_cells = 0;
+        self.has_plain = false;
     }
 }
 
@@ -5449,6 +5472,8 @@ mod tests {
         let links = terminal.snapshot().rows[0].links.clone();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].columns, 0..3);
+        assert_eq!(terminal.hyperlink_at(0, 1), terminal.link_at(0, 0));
+        assert_eq!(terminal.hyperlink_at(0, 3), None);
     }
 
     #[test]

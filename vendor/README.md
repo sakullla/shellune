@@ -9,6 +9,7 @@ re-run the check each one names before accepting the upgrade.
 
 | patch | files | why |
 | --- | --- | --- |
+| Window movement | `src/window.rs` | reuse the drawn frame during same-display moves while still notifying bounds observers. Check by dragging, resizing, and moving between displays with different scale factors |
 | Desktop image tiles | `src/window.rs`, `src/platform/windows/shaders.hlsl`, `src/platform/mac/shaders.metal` | adjoining desktop tiles share physical pixel edges and enlarged cursors sample only their own atlas image |
 | Remote desktop frames and cursors | `src/assets.rs`, `src/platform/mac/{bitmap_cursor,metal_atlas,platform}.rs` | immutable shared BGRA tiles, retirement of replaced atlas keys, and hit-tested native AppKit bitmap cursors |
 | Frame readback | `src/platform.rs`, `src/window.rs`, `src/platform/windows/{window,directx_renderer}.rs` | the capture tool reads the frame a hidden window rendered |

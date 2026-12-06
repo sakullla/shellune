@@ -6522,6 +6522,7 @@ dependencies = [
  "futures-channel",
  "gpui",
  "image",
+ "indexmap",
  "libc",
  "notify-rust",
  "portable-pty",

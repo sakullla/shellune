@@ -26,7 +26,7 @@ use shellune_core::{
     ai_requires_insecure_http_confirmation,
 };
 use shellune_storage::{AiHistoryMessage, AiMessageRole};
-use shellune_terminal::BlockStatus;
+use shellune_terminal::{BlockStatus, CommandBlockId};
 
 use super::ShelluneView;
 use super::notes::AI_MODAL_WIDTH;
@@ -144,7 +144,7 @@ fn ai_slash_commands(locale: copy::Locale) -> [AiSlashCommand; 5] {
 enum AiAttachAction {
     Selection,
     HostMetadata,
-    CommandBlock(CommandBlockContext),
+    CommandBlock(CommandBlockId),
     Note(NoteId),
     Disabled,
 }
@@ -3040,17 +3040,10 @@ impl ShelluneView {
         });
 
         // Group 2: Recent commands
-        if has_active_terminal {
-            let blocks = self
-                .active_pane()
-                .map(|pane| pane.read(cx).command_blocks())
-                .unwrap_or_default();
+        if let Some(pane) = self.active_pane().filter(|_| has_active_terminal) {
+            let (_, blocks) = pane.read(cx).recent_command_blocks(AI_ATTACH_BLOCKS);
             let mut added_blocks = 0usize;
-            for (idx, block) in blocks.iter().rev().take(AI_ATTACH_BLOCKS).enumerate() {
-                let exit_code = match block.status {
-                    BlockStatus::Exited(code) => Some(code),
-                    BlockStatus::Running | BlockStatus::Unknown => None,
-                };
+            for (idx, block) in blocks.rev().enumerate() {
                 let (status, tone) = match block.status {
                     BlockStatus::Running => (strings.block_running.to_owned(), Tone::Accent),
                     BlockStatus::Unknown => (strings.block_ended.to_owned(), Tone::Neutral),
@@ -3077,12 +3070,7 @@ impl ShelluneView {
                     item = item.detail(block_duration(duration));
                 }
                 items.push(item);
-                actions.push(AiAttachAction::CommandBlock(CommandBlockContext {
-                    command: block.command.clone(),
-                    output: block.output.clone(),
-                    exit_code,
-                    cwd: None,
-                }));
+                actions.push(AiAttachAction::CommandBlock(block.id));
                 added_blocks += 1;
             }
             if added_blocks == 0 {
@@ -3161,7 +3149,26 @@ impl ShelluneView {
         match actions.swap_remove(index) {
             AiAttachAction::Selection => self.ai_attach_active_selection(cx),
             AiAttachAction::HostMetadata => self.ai_attach_active_host_metadata(cx),
-            AiAttachAction::CommandBlock(block) => self.ai_attach_command_block(block, cx),
+            AiAttachAction::CommandBlock(id) => {
+                if let Some(block) = self
+                    .active_pane()
+                    .and_then(|pane| pane.read(cx).command_block(id))
+                {
+                    let exit_code = match block.status {
+                        BlockStatus::Exited(code) => Some(code),
+                        BlockStatus::Running | BlockStatus::Unknown => None,
+                    };
+                    self.ai_attach_command_block(
+                        CommandBlockContext {
+                            command: block.command,
+                            output: block.output,
+                            exit_code,
+                            cwd: None,
+                        },
+                        cx,
+                    );
+                }
+            }
             AiAttachAction::Note(note_id) => self.ai_attach_note_inline(note_id, cx),
             AiAttachAction::Disabled => {}
         }
@@ -3424,7 +3431,7 @@ impl ShelluneView {
         } else {
             strings.role_user
         };
-        let content = msg.content.clone();
+        let content = SharedString::new(msg.content.as_str());
         let copied = content.clone();
         let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
         let is_copied = self.is_copied_feedback(copy_key.as_ref());
@@ -3511,7 +3518,7 @@ impl ShelluneView {
                 }))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     cx.stop_propagation();
-                    this.copy_text_with_feedback(copied.clone(), copy_key_click.clone(), cx);
+                    this.copy_text_with_feedback(copied.to_string(), copy_key_click.clone(), cx);
                 }))
             });
 
@@ -3543,7 +3550,7 @@ impl ShelluneView {
                         .whitespace_normal()
                         .text_size(metrics.body_size())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(SharedString::from(content)),
+                        .child(content),
                 ),
             );
         }
@@ -3556,19 +3563,18 @@ impl ShelluneView {
 
         // R3, R5: Save AI reply as new note (pre-filled editor for review) or append to existing note.
         if self.notes_enabled {
-            bubble = bubble.child(self.ai_note_actions(idx, &content, cx));
+            bubble = bubble.child(self.ai_note_actions(idx, content, cx));
         }
         ai_bubble_row(true).child(bubble)
     }
 
     /// A reply's quieter actions: save it as a note (opening the pre-filled editor
     /// for review), or append it to one picked from the notes, latest first (R3, R5).
-    fn ai_note_actions(&self, idx: usize, content: &str, cx: &mut Context<Self>) -> Div {
+    fn ai_note_actions(&self, idx: usize, content: SharedString, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
-        let save_body = content.to_owned();
-        let suggested_title = ai_suggested_note_title(content);
+        let save_body = content.clone();
         let kind = PickerKind::AiAppendNote(idx);
         let has_notes = !self.notes.notes().is_empty();
         let (items, targets) = if self.picker_is_open(kind) {
@@ -3577,7 +3583,7 @@ impl ShelluneView {
             (Vec::new(), Vec::new())
         };
         let count = self.notes.notes().len();
-        let addition = content.to_owned();
+        let addition = content;
         let append = components::compact_button_with_state(
             strings.append_to_note,
             Variant::Ghost,
@@ -3610,8 +3616,8 @@ impl ShelluneView {
                     .debug_selector(move || format!("ai.msg.{idx}.save_note"))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.open_ai_reply_as_note_draft(
-                            suggested_title.clone(),
-                            save_body.clone(),
+                            ai_suggested_note_title(&save_body),
+                            save_body.to_string(),
                             cx,
                         );
                     })),

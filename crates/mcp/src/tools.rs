@@ -1088,17 +1088,20 @@ fn tool_ok_serialize<T: Serialize>(value: &T) -> Value {
 }
 
 fn tool_ok(structured: Value) -> Value {
+    tool_response(structured, false)
+}
+
+fn tool_response(structured: Value, is_error: bool) -> Value {
     let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
-    json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text
-            }
-        ],
-        "structuredContent": structured,
-        "isError": false
-    })
+    let content = Value::Object(serde_json::Map::from_iter([
+        ("type".into(), Value::from("text")),
+        ("text".into(), Value::String(text)),
+    ]));
+    Value::Object(serde_json::Map::from_iter([
+        ("content".into(), Value::Array(vec![content])),
+        ("structuredContent".into(), structured),
+        ("isError".into(), Value::Bool(is_error)),
+    ]))
 }
 
 fn tool_backend_error(error: &McpBackendError) -> Value {
@@ -1125,15 +1128,5 @@ fn tool_structured_error(code: &str, message: &str, reason: Option<&str>) -> Val
         root.insert("error".to_owned(), Value::Object(error_obj));
         root
     });
-    let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
-    json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text
-            }
-        ],
-        "structuredContent": structured,
-        "isError": true
-    })
+    tool_response(structured, true)
 }

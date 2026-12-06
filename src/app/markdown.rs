@@ -11,7 +11,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -22,6 +22,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
     StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px, size,
 };
+use indexmap::{Equivalent, IndexMap};
 use shellune_core::{
     MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code, parse_markdown,
 };
@@ -64,43 +65,50 @@ const MARKDOWN_AST_CACHE_CAP: usize = 128;
 /// Maximum cached syntax-highlighted code blocks per UI thread.
 const SYNTAX_SPAN_CACHE_CAP: usize = 256;
 
+// Source bytes limit how much history a thread can pin. Syntax entries also
+// charge the allocated span buffer, which can be larger than the source.
+const CACHE_BYTE_BUDGET: usize = 4 * 1024 * 1024;
+
 struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
+    entries: IndexMap<K, (V, usize)>,
+    bytes: usize,
     cap: usize,
 }
 
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
+impl<K: Eq + Hash, V> BoundedCache<K, V> {
     fn new(cap: usize) -> Self {
         Self {
-            map: HashMap::with_capacity(cap),
-            order: VecDeque::with_capacity(cap),
+            entries: IndexMap::new(),
+            bytes: 0,
             cap,
         }
     }
 
-    fn get(&self, key: &K) -> Option<V> {
-        self.map.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key.clone())
-        {
-            entry.insert(value);
+    /// Called only after a lookup misses.
+    fn insert(&mut self, key: K, value: V, bytes: usize) {
+        if bytes > CACHE_BYTE_BUDGET {
             return;
         }
-        if self.order.len() >= self.cap
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.map.remove(&evicted);
+        while self.entries.len() >= self.cap || self.bytes + bytes > CACHE_BYTE_BUDGET {
+            let (_, (_, evicted_bytes)) = self.entries.shift_remove_index(0).unwrap();
+            self.bytes -= evicted_bytes;
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        self.entries.insert(key, (value, bytes));
+        self.bytes += bytes;
     }
 }
 
-type SyntaxCacheKey = (Option<String>, String);
+type SyntaxCacheKey = (Option<Box<str>>, SharedString);
 type SyntaxSpanCache = BoundedCache<SyntaxCacheKey, Rc<Vec<StyledSpan>>>;
+
+#[derive(Hash)]
+struct SyntaxLookup<'a>(Option<&'a str>, &'a str);
+
+impl Equivalent<SyntaxCacheKey> for SyntaxLookup<'_> {
+    fn equivalent(&self, key: &SyntaxCacheKey) -> bool {
+        self.0 == key.0.as_deref() && self.1 == key.1.as_ref()
+    }
+}
 
 thread_local! {
     static MARKDOWN_AST_CACHE: RefCell<BoundedCache<String, Rc<Vec<MdBlock>>>> =
@@ -109,41 +117,47 @@ thread_local! {
         RefCell::new(BoundedCache::new(SYNTAX_SPAN_CACHE_CAP));
 }
 
-/// Parses `content` into Markdown blocks with a bounded UI-thread cache so repeated
-/// renders (scroll, hover, keystrokes, streaming ticks) do not re-parse unchanged
-/// assistant messages or Runbook notes every frame.
+/// Parses Markdown once for repeated draws of the same source.
 #[must_use]
 pub fn parse_markdown_cached(content: &str) -> Rc<Vec<MdBlock>> {
     MARKDOWN_AST_CACHE.with(|cache| {
-        if let Some(hit) = cache.borrow().map.get(content) {
-            return Rc::clone(hit);
+        let mut cache = cache.borrow_mut();
+        if let Some((parsed, _)) = cache.entries.get(content) {
+            return Rc::clone(parsed);
         }
         let parsed = Rc::new(parse_markdown(content));
-        cache
-            .borrow_mut()
-            .insert(content.to_owned(), Rc::clone(&parsed));
+        if content.len() <= CACHE_BYTE_BUDGET {
+            cache.insert(content.to_owned(), Rc::clone(&parsed), content.len());
+        }
         parsed
     })
 }
 
-fn highlight_spans_cached(language: Option<&str>, code: &str) -> Rc<Vec<StyledSpan>> {
-    let key = (language.map(str::to_owned), code.to_owned());
+fn highlighted_code(language: Option<&str>, code: &str) -> (SharedString, Rc<Vec<StyledSpan>>) {
     SYNTAX_SPAN_CACHE.with(|cache| {
-        if let Some(hit) = cache.borrow().get(&key) {
-            return hit;
+        let mut cache = cache.borrow_mut();
+        if let Some((key, (spans, _))) = cache.entries.get_key_value(&SyntaxLookup(language, code))
+        {
+            return (key.1.clone(), Rc::clone(spans));
         }
-        let spans = Rc::new(
+        let spans: Rc<Vec<_>> = Rc::new(
             highlight_code(language, code)
                 .into_iter()
-                .filter(|span| span.end > span.start)
                 .map(|span| StyledSpan {
                     len: span.end - span.start,
                     kind: StyledSpanKind::Syntax(span.kind),
                 })
                 .collect(),
         );
-        cache.borrow_mut().insert(key, Rc::clone(&spans));
-        spans
+        let text = SharedString::new(code);
+        let bytes =
+            code.len() + language.map_or(0, str::len) + spans.capacity() * size_of::<StyledSpan>();
+        cache.insert(
+            (language.map(Box::from), text.clone()),
+            Rc::clone(&spans),
+            bytes,
+        );
+        (text, spans)
     })
 }
 
@@ -780,8 +794,8 @@ fn selectable_inlines(
     );
     SelectableTextElement::new(
         block_id,
-        text,
-        spans,
+        text.into(),
+        Rc::new(spans),
         links,
         options.locale,
         options.selection.clone(),
@@ -794,11 +808,11 @@ fn selectable_code(
     block: &NoteCodeBlock,
     options: &MarkdownOptions,
 ) -> SelectableTextElement {
-    let spans = highlight_spans_cached(block.language.as_deref(), &block.code);
+    let (text, spans) = highlighted_code(block.language.as_deref(), &block.code);
     SelectableTextElement::new(
         block_id,
-        block.code.clone(),
-        (*spans).clone(),
+        text,
+        spans,
         Vec::new(),
         options.locale,
         options.selection.clone(),
@@ -824,8 +838,8 @@ fn syntax_token(kind: SyntaxKind) -> theme::Token {
 pub struct SelectableTextElement {
     element_id: ElementId,
     block_id: SharedString,
-    plain_text: String,
-    spans: Vec<StyledSpan>,
+    plain_text: SharedString,
+    spans: Rc<Vec<StyledSpan>>,
     links: Vec<LinkSpan>,
     locale: Locale,
     selection: Option<MarkdownSelectionHandle>,
@@ -841,15 +855,15 @@ struct SelectableTextState {
 impl SelectableTextElement {
     fn new(
         block_id: SharedString,
-        plain_text: String,
-        spans: Vec<StyledSpan>,
+        plain_text: SharedString,
+        spans: Rc<Vec<StyledSpan>>,
         links: Vec<LinkSpan>,
         locale: Locale,
         selection: Option<MarkdownSelectionHandle>,
         on_copy_link: Option<LinkCopyHandler>,
     ) -> Self {
         let element_id = ElementId::Name(SharedString::from(format!("sel.{block_id}")));
-        let styled = StyledText::new(SharedString::from(plain_text.clone()));
+        let styled = StyledText::new(plain_text.clone());
         Self {
             element_id,
             block_id,
@@ -871,7 +885,7 @@ impl SelectableTextElement {
         let mut runs = Vec::with_capacity(self.spans.len());
         let mut covered = 0usize;
 
-        for span in &self.spans {
+        for span in self.spans.iter() {
             if span.len == 0 {
                 continue;
             }
@@ -1017,8 +1031,7 @@ impl Element for SelectableTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         if !self.plain_text.is_empty() {
             let runs = self.build_runs(window);
-            self.styled =
-                StyledText::new(SharedString::from(self.plain_text.clone())).with_runs(runs);
+            self.styled = StyledText::new(self.plain_text.clone()).with_runs(runs);
         }
         self.styled.request_layout(None, inspector_id, window, cx)
     }
@@ -1324,6 +1337,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 .child(SharedString::from(language))
         });
     if let Some(actions) = options.actions.as_ref() {
+        let action_block = Rc::new(block.clone());
         let copy_selector = format!("{prefix}.code.copy.{index}");
         let copied =
             options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
@@ -1343,7 +1357,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 copied,
                 true,
                 Variant::Ghost,
-                block,
+                &action_block,
                 &prefix,
                 actions,
                 metrics,
@@ -1359,7 +1373,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 false,
                 actions.live_terminal,
                 Variant::Secondary,
-                block,
+                &action_block,
                 &prefix,
                 actions,
                 metrics,
@@ -1375,7 +1389,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 false,
                 actions.live_terminal,
                 Variant::Secondary,
-                block,
+                &action_block,
                 &prefix,
                 actions,
                 metrics,
@@ -1423,7 +1437,7 @@ fn code_button(
     show_check: bool,
     enabled: bool,
     variant: Variant,
-    block: &NoteCodeBlock,
+    block: &Rc<NoteCodeBlock>,
     prefix: &SharedString,
     actions: &CodeActions,
     metrics: Metrics,
@@ -1474,6 +1488,26 @@ fn code_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_code_shares_text_and_spans_only_for_the_same_language() {
+        let (first_text, first) = highlighted_code(Some("sh"), "echo $HOME");
+        let (again_text, again) = highlighted_code(Some("sh"), "echo $HOME");
+        assert_eq!(first_text.as_ptr(), again_text.as_ptr());
+        assert!(Rc::ptr_eq(&first, &again));
+        let (_, plain) = highlighted_code(None, "echo $HOME");
+        assert!(!Rc::ptr_eq(&first, &plain));
+    }
+
+    #[test]
+    fn cache_evicts_by_bytes_and_skips_oversized_entries() {
+        let mut cache = BoundedCache::new(2);
+        cache.insert("one", (), CACHE_BYTE_BUDGET - 1);
+        cache.insert("two", (), 2);
+        cache.insert("oversized", (), CACHE_BYTE_BUDGET + 1);
+        assert_eq!(cache.entries.keys().copied().collect::<Vec<_>>(), ["two"]);
+        assert_eq!(cache.bytes, 2);
+    }
 
     #[test]
     fn only_http_and_https_urls_are_safe() {

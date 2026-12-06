@@ -160,6 +160,12 @@ impl Emitter {
 // Shared scanning primitives
 // ---------------------------------------------------------------------------
 
+fn is_keyword_ignore_ascii_case(word: &str, keywords: &[&str]) -> bool {
+    keywords
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
 fn find_eol(code: &str, start: usize) -> usize {
     code[start..]
         .find('\n')
@@ -627,8 +633,7 @@ fn tokenize_powershell(code: &str, emit: &mut Emitter) {
             while end < bytes.len() && is_ident_continue(bytes[end]) {
                 end += 1;
             }
-            let lower = code[i..end].to_ascii_lowercase();
-            if PWSH_KEYWORDS.contains(&lower.as_str()) {
+            if is_keyword_ignore_ascii_case(&code[i..end], PWSH_KEYWORDS) {
                 emit.push(i, end, SyntaxKind::Keyword);
             }
             i = end;
@@ -801,10 +806,9 @@ fn tokenize_yaml_line(line: &str, base: usize, emit: &mut Emitter) {
             while end < bytes.len() && is_ident_continue(bytes[end]) {
                 end += 1;
             }
-            let lower = line[i..end].to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+            if is_keyword_ignore_ascii_case(
+                &line[i..end],
+                &["true", "false", "null", "yes", "no", "on", "off"],
             ) && bytes
                 .get(end)
                 .is_none_or(|&c| matches!(c, b' ' | b'\t' | b',' | b']' | b'}' | b'#'))
@@ -1149,8 +1153,7 @@ fn tokenize_sql(code: &str, emit: &mut Emitter) {
             while end < bytes.len() && is_ident_continue(bytes[end]) {
                 end += 1;
             }
-            let lower = code[i..end].to_ascii_lowercase();
-            if SQL_KEYWORDS.contains(&lower.as_str()) {
+            if is_keyword_ignore_ascii_case(&code[i..end], SQL_KEYWORDS) {
                 emit.push(i, end, SyntaxKind::Keyword);
             }
             i = end;
@@ -1354,8 +1357,9 @@ fn tokenize_dockerfile(code: &str, emit: &mut Emitter) {
             while end < bytes.len() && is_ident_continue(bytes[end]) {
                 end += 1;
             }
-            let lower = code[i..end].to_ascii_lowercase();
-            if (at_line_start && DOCKERFILE_INSTRUCTIONS.contains(&lower.as_str())) || lower == "as"
+            let word = &code[i..end];
+            if (at_line_start && is_keyword_ignore_ascii_case(word, DOCKERFILE_INSTRUCTIONS))
+                || word.eq_ignore_ascii_case("as")
             {
                 emit.push(i, end, SyntaxKind::Keyword);
             }

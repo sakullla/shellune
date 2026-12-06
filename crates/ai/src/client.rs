@@ -182,6 +182,13 @@ pub struct AiClient {
     timeouts: AiTimeouts,
 }
 
+fn wire_message(role: ChatRole, content: String) -> Value {
+    Value::Object(Map::from_iter([
+        ("role".into(), Value::from(role.as_str())),
+        ("content".into(), Value::String(content)),
+    ]))
+}
+
 impl AiClient {
     /// Creates a client with default timeouts.
     #[must_use]
@@ -216,37 +223,26 @@ impl AiClient {
             None => DEFAULT_SYSTEM_PROMPT,
         };
 
-        let mut conversation: Vec<ChatMessage> = request
-            .history
-            .iter()
-            .filter(|msg| msg.role != ChatRole::System && !msg.content.trim().is_empty())
-            .cloned()
-            .collect();
-
+        let mut messages = Vec::with_capacity(request.history.len() + 2);
+        if provider.protocol() == AiProtocol::OpenAiCompatible && !system_text.is_empty() {
+            messages.push(wire_message(ChatRole::System, system_text.to_owned()));
+        }
+        let system_messages = messages.len();
+        for msg in &request.history {
+            if msg.role != ChatRole::System && !msg.content.trim().is_empty() {
+                messages.push(wire_message(msg.role, msg.content.clone()));
+            }
+        }
         let current_user = assemble_user_prompt(&request.prompt, &request.context);
         if !current_user.is_empty() {
-            conversation.push(ChatMessage::user(current_user));
+            messages.push(wire_message(ChatRole::User, current_user));
         }
-
-        if conversation.is_empty() {
+        if messages.len() == system_messages {
             return Err(AiError::EmptyRequest);
         }
 
         match provider.protocol() {
             AiProtocol::OpenAiCompatible => {
-                let mut messages = Vec::with_capacity(conversation.len() + 1);
-                if !system_text.is_empty() {
-                    messages.push(json!({
-                        "role": ChatRole::System.as_str(),
-                        "content": system_text,
-                    }));
-                }
-                for msg in conversation {
-                    messages.push(json!({
-                        "role": msg.role.as_str(),
-                        "content": msg.content,
-                    }));
-                }
                 let mut body = Map::new();
                 body.insert(
                     "model".to_owned(),
@@ -263,22 +259,13 @@ impl AiClient {
                 Ok(Value::Object(body))
             }
             AiProtocol::OpenAiResponses => {
-                let input: Vec<Value> = conversation
-                    .into_iter()
-                    .map(|msg| {
-                        json!({
-                            "role": msg.role.as_str(),
-                            "content": msg.content,
-                        })
-                    })
-                    .collect();
                 let mut body = Map::new();
                 body.insert(
                     "model".to_owned(),
                     Value::String(provider.model().to_owned()),
                 );
                 body.insert("stream".to_owned(), Value::Bool(true));
-                body.insert("input".to_owned(), Value::Array(input));
+                body.insert("input".to_owned(), Value::Array(messages));
                 if !system_text.is_empty() {
                     body.insert(
                         "instructions".to_owned(),
@@ -294,15 +281,6 @@ impl AiClient {
                 Ok(Value::Object(body))
             }
             AiProtocol::Anthropic => {
-                let messages: Vec<Value> = conversation
-                    .into_iter()
-                    .map(|msg| {
-                        json!({
-                            "role": msg.role.as_str(),
-                            "content": msg.content,
-                        })
-                    })
-                    .collect();
                 let mut body = Map::new();
                 body.insert(
                     "model".to_owned(),
@@ -361,6 +339,7 @@ impl AiClient {
             ),
         })?;
 
+        drop(payload);
         let agent = agent_for(&url, self.timeouts, Arc::clone(&cancel))
             .map_err(|err| scrub_error(err, api_key))?;
         let _cancel_guard = CancelGuard::start(agent.clone(), Arc::clone(&cancel));
@@ -369,7 +348,7 @@ impl AiClient {
             &agent,
             provider.protocol(),
             &url,
-            &body_bytes,
+            body_bytes,
             api_key,
             &cancel,
             ResponseMode::Chat,
@@ -425,6 +404,7 @@ impl AiClient {
             ),
         })?;
 
+        drop(payload);
         let probe_timeouts = AiTimeouts {
             connect: self.timeouts.connect.min(DEFAULT_TEST_CONNECTION_TIMEOUT),
             response_headers: self
@@ -468,7 +448,7 @@ impl AiClient {
                 &agent,
                 provider.protocol(),
                 &url,
-                &body_bytes,
+                body_bytes,
                 api_key,
                 cancel,
                 ResponseMode::ConnectionProbe,
@@ -499,7 +479,7 @@ fn send_and_read_response<F>(
     agent: &ureq::Agent,
     protocol: AiProtocol,
     url: &str,
-    body_bytes: &[u8],
+    body_bytes: Vec<u8>,
     api_key: Option<&SecretString>,
     cancel: &AtomicBool,
     mode: ResponseMode,
@@ -535,7 +515,7 @@ where
         }
     }
 
-    let response = match req.send(body_bytes) {
+    let response = match req.send(body_bytes.as_slice()) {
         Ok(response) => response,
         Err(error) => {
             if cancel.load(Ordering::Acquire) {
@@ -544,6 +524,8 @@ where
             return Err(classify_transport_error(error, api_key));
         }
     };
+
+    drop(body_bytes);
 
     if cancel.load(Ordering::Acquire) {
         return Err(AiError::Cancelled);

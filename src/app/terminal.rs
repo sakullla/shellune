@@ -17,6 +17,7 @@
 //! * resizing measures the real element bounds and then tells the grid and the PTY
 //!   the same character size.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -4727,8 +4728,23 @@ impl TerminalPane {
 
     /// Command blocks recorded from shell integration, including a running one (R6, R8).
     #[must_use]
+    #[cfg(test)]
     pub fn command_blocks(&self) -> Vec<CommandBlock> {
         self.core.command_blocks()
+    }
+
+    pub fn recent_command_blocks(
+        &self,
+        limit: usize,
+    ) -> (
+        usize,
+        impl DoubleEndedIterator<Item = Cow<'_, CommandBlock>>,
+    ) {
+        self.core.recent_command_blocks(limit)
+    }
+
+    pub fn command_block(&self, id: CommandBlockId) -> Option<CommandBlock> {
+        self.core.command_block(id)
     }
 
     /// Why a block's rerun is not offered, in the pane's language; `None` when the
@@ -6608,16 +6624,20 @@ impl TerminalPane {
         // A program's OSC 8 link is shown on plain hover, so its target can be read
         // before anything is opened; recognized text only lights up with the
         // modifier that opens it, as before (R1).
+        let modifier_active = Self::link_modifier_active(&modifiers);
         let next = if self.drag.is_none() {
-            self.last_hover_position
-                .and_then(|pos| self.hit_test_link(pos))
-                .filter(|link| {
-                    link.kind == LinkKind::Osc8 || Self::link_modifier_active(&modifiers)
-                })
+            self.last_hover_position.and_then(|pos| {
+                if modifier_active {
+                    self.hit_test_link(pos)
+                } else {
+                    let (row, column) = self.strict_cell_at(pos)?;
+                    self.core.hyperlink_at(row, column)
+                }
+            })
         } else {
             None
         };
-        let armed = next.is_some() && Self::link_modifier_active(&modifiers);
+        let armed = next.is_some() && modifier_active;
         if self.hovered_link == next && self.link_armed == armed {
             return false;
         }

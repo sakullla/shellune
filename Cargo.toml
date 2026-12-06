@@ -39,6 +39,7 @@ test = false
 
 [dependencies]
 gpui = "=0.2.2"
+indexmap = "2"
 shellune-ai = { path = "crates/ai" }
 shellune-core = { path = "crates/core" }
 shellune-mcp = { path = "crates/mcp" }

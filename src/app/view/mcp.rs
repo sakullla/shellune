@@ -1313,13 +1313,10 @@ impl ShelluneView {
         cx: &Context<Self>,
     ) -> Result<McpCommandBlocksResponse, McpBackendError> {
         let (_, pane, _) = self.resolve_live_terminal(session_id, cx)?;
-        let all_blocks = pane.read(cx).command_blocks();
-        let total_blocks = all_blocks.len();
+        let (total_blocks, recent) = pane.read(cx).recent_command_blocks(limit);
         let truncated = total_blocks > limit;
-        let start = total_blocks.saturating_sub(limit);
-        let blocks = all_blocks[start..]
-            .iter()
-            .map(|block| McpCommandBlock::from_terminal_block(block, max_output_bytes))
+        let blocks = recent
+            .map(|block| McpCommandBlock::from_terminal_block(&block, max_output_bytes))
             .collect();
         Ok(McpCommandBlocksResponse {
             session_id: session_id.to_owned(),

@@ -12,7 +12,7 @@
 //! to a slot in the ANSI palette so both dark and light terminal themes preserve contrast.
 
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use alacritty_terminal::vte::ansi::Rgb;
 use regex::{Regex, RegexSet};
@@ -77,7 +77,8 @@ enum MatchMode {
 
 struct Rule {
     kind: Kind,
-    regex: Regex,
+    pattern: &'static str,
+    regex: OnceLock<Regex>,
     mode: MatchMode,
 }
 
@@ -199,7 +200,8 @@ static MATCHER: LazyLock<Matcher> = LazyLock::new(|| {
         .iter()
         .map(|(kind, mode, pattern)| Rule {
             kind: *kind,
-            regex: Regex::new(pattern).expect("a valid highlight pattern"),
+            pattern,
+            regex: OnceLock::new(),
             mode: *mode,
         })
         .collect();
@@ -372,51 +374,59 @@ fn is_mixed_hex_hash(token: &str) -> bool {
 /// over clock-like substrings inside IPv6/MAC notation.
 #[must_use]
 pub fn spans(line: &str) -> Vec<(Range<usize>, Kind)> {
+    let mut found = Vec::new();
+    spans_into(line, &mut found);
+    found
+}
+
+pub(crate) fn spans_into(line: &str, found: &mut Vec<(Range<usize>, Kind)>) {
+    found.clear();
     if line.is_empty() || line.bytes().all(|b| b.is_ascii_whitespace()) {
-        return Vec::new();
+        return;
     }
     let matcher = &*MATCHER;
     let matched = matcher.set.matches(line);
     if !matched.matched_any() {
-        return Vec::new();
+        return;
     }
-    let mut found: Vec<(Range<usize>, Kind)> = Vec::new();
-    let mut push_non_overlapping = |range: Range<usize>, kind: Kind| {
-        if range.is_empty() {
-            return;
-        }
-        if found
-            .iter()
-            .any(|(taken, _)| taken.start < range.end && range.start < taken.end)
-        {
-            return;
-        }
-        found.push((range, kind));
-    };
     for rule_index in matched.iter() {
         let rule = &matcher.rules[rule_index];
+        let regex = rule
+            .regex
+            .get_or_init(|| Regex::new(rule.pattern).expect("a valid highlight pattern"));
+        // Regex iterators already yield disjoint matches within a rule.
+        let prior = found.len();
+        let mut push_non_overlapping = |range: Range<usize>, kind: Kind| {
+            if !range.is_empty()
+                && !found[..prior]
+                    .iter()
+                    .any(|(taken, _)| taken.start < range.end && range.start < taken.end)
+            {
+                found.push((range, kind));
+            }
+        };
         match rule.mode {
             MatchMode::Full => {
-                for hit in rule.regex.find_iter(line) {
+                for hit in regex.find_iter(line) {
                     push_non_overlapping(hit.range(), rule.kind);
                 }
             }
             MatchMode::Capture(group) => {
-                for captures in rule.regex.captures_iter(line) {
+                for captures in regex.captures_iter(line) {
                     if let Some(hit) = captures.get(group) {
                         push_non_overlapping(hit.range(), rule.kind);
                     }
                 }
             }
             MatchMode::PathToken => {
-                for hit in rule.regex.find_iter(line) {
+                for hit in regex.find_iter(line) {
                     if let Some(range) = refine_path_span(line, hit.range()) {
                         push_non_overlapping(range, rule.kind);
                     }
                 }
             }
             MatchMode::HexHash => {
-                for hit in rule.regex.find_iter(line) {
+                for hit in regex.find_iter(line) {
                     if is_mixed_hex_hash(hit.as_str()) {
                         push_non_overlapping(hit.range(), rule.kind);
                     }
@@ -424,8 +434,7 @@ pub fn spans(line: &str) -> Vec<(Range<usize>, Kind)> {
             }
         }
     }
-    found.sort_by_key(|(range, _)| range.start);
-    found
+    found.sort_unstable_by_key(|(range, _)| range.start);
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 //! Nothing in this module writes a shell startup file. Recognising markers is
 //! not an installer.
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -1225,15 +1226,24 @@ impl BlockBook {
         self.finished.last()
     }
 
-    /// Finished blocks, then the running one when a command has actually started.
-    pub(crate) fn blocks(&self) -> Vec<CommandBlock> {
-        let mut blocks = self.finished.clone();
-        if let Some(open) = &self.open
-            && open.phase != Phase::Prompt
-        {
-            blocks.push(open.snapshot());
-        }
-        blocks
+    /// Returns the full count and the requested tail in chronological order.
+    /// Finished blocks can be borrowed directly. Only the running block needs a snapshot.
+    pub(crate) fn recent(
+        &self,
+        limit: usize,
+    ) -> (
+        usize,
+        impl DoubleEndedIterator<Item = Cow<'_, CommandBlock>>,
+    ) {
+        let open = self.listed_open();
+        let total = self.finished.len() + usize::from(open.is_some());
+        let skip = total.saturating_sub(limit).min(self.finished.len());
+        let finished = self.finished[skip..].iter().map(Cow::Borrowed);
+        let running = open
+            .filter(|_| limit > 0)
+            .into_iter()
+            .map(|block| Cow::Owned(block.snapshot()));
+        (total, finished.chain(running))
     }
 
     /// Blocks whose command or output matches a query, limited by `filter`.
@@ -1533,6 +1543,22 @@ mod tests {
     fn run(book: &mut BlockBook, command: &str, output: &str, code: i32) {
         start(book, command);
         finish_with(book, output, code);
+    }
+
+    #[test]
+    fn recent_blocks_borrow_only_the_requested_tail_including_a_running_command() {
+        let mut book = BlockBook::default();
+        run(&mut book, "first", "one", 0);
+        run(&mut book, "second", "two", 0);
+        start(&mut book, "third");
+
+        let (count, mut recent) = book.recent(2);
+        assert_eq!(count, 3);
+        assert!(matches!(recent.next(), Some(Cow::Borrowed(block)) if block.command == "second"));
+        assert!(matches!(recent.next(), Some(Cow::Owned(block)) if block.command == "third"));
+        assert!(recent.next().is_none());
+        assert_eq!(book.recent(0).1.count(), 0);
+        assert_eq!(book.recent(1).1.next().unwrap().command, "third");
     }
 
     #[test]
@@ -1976,8 +2002,8 @@ mod tests {
         // Nor is an end marker that arrives at a bare prompt: no command ran.
         assert!(!book.finish(None, ExitCodeField::Missing, now));
         assert_eq!(
-            book.blocks()
-                .into_iter()
+            book.recent(usize::MAX)
+                .1
                 .filter(|block| !block.command.is_empty())
                 .map(|block| block.status)
                 .collect::<Vec<_>>(),

@@ -165,12 +165,12 @@ pub(crate) struct DispatchContext {
 
 /// Handles one `POST /mcp` JSON-RPC payload (single message or batch array).
 pub(crate) async fn handle_post_jsonrpc(
-    body_bytes: &[u8],
+    body_bytes: Vec<u8>,
     header_session_id: Option<&str>,
     ctx: &DispatchContext,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> PostOutcome {
-    let parsed: Value = match serde_json::from_slice(body_bytes) {
+    let parsed: Value = match serde_json::from_slice(&body_bytes) {
         Ok(value) => value,
         Err(error) => {
             return PostOutcome::BadJson(jsonrpc_error(
@@ -180,6 +180,8 @@ pub(crate) async fn handle_post_jsonrpc(
             ));
         }
     };
+
+    drop(body_bytes);
 
     match parsed {
         Value::Object(_) => {
@@ -247,7 +249,7 @@ async fn handle_single_message(
     ctx: &DispatchContext,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> PostOutcome {
-    let Some(obj) = msg.as_object() else {
+    let Value::Object(mut obj) = msg else {
         return PostOutcome::JsonResponse {
             body: jsonrpc_error(
                 Value::Null,
@@ -259,7 +261,7 @@ async fn handle_single_message(
     };
 
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let id = obj.remove("id").unwrap_or(Value::Null);
         return PostOutcome::JsonResponse {
             body: jsonrpc_error(
                 id,
@@ -270,7 +272,8 @@ async fn handle_single_message(
         };
     }
 
-    let id = obj.get("id").cloned();
+    let id = obj.remove("id");
+    let mut params = obj.remove("params").unwrap_or(Value::Null);
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         // A JSON-RPC response from the client (result/error without method) is accepted silently.
         if obj.contains_key("result") || obj.contains_key("error") {
@@ -287,8 +290,6 @@ async fn handle_single_message(
             session_id: header_session_id.map(str::to_owned),
         };
     };
-
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     // `initialize` creates a new MCP session and issues `Mcp-Session-Id`.
     if method == "initialize" {
@@ -380,7 +381,7 @@ async fn handle_single_message(
             }
         }
         "tools/call" => {
-            let Some(params_obj) = params.as_object() else {
+            let Some(params_obj) = params.as_object_mut() else {
                 return PostOutcome::JsonResponse {
                     body: jsonrpc_error(
                         req_id,
@@ -390,6 +391,7 @@ async fn handle_single_message(
                     session_id: Some(session.id),
                 };
             };
+            let arguments = params_obj.remove("arguments").unwrap_or(Value::Null);
             let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
                 return PostOutcome::JsonResponse {
                     body: jsonrpc_error(
@@ -400,10 +402,6 @@ async fn handle_single_message(
                     session_id: Some(session.id),
                 };
             };
-            let arguments = params_obj
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
 
             let mut session_closed_rx = session.closed_tx.subscribe();
             let caller = McpCallerInfo {
@@ -449,11 +447,11 @@ async fn handle_single_message(
 }
 
 pub(crate) fn jsonrpc_result(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
-    })
+    Value::Object(serde_json::Map::from_iter([
+        ("jsonrpc".into(), Value::from("2.0")),
+        ("id".into(), id),
+        ("result".into(), result),
+    ]))
 }
 
 pub(crate) fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {

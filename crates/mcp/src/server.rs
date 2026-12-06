@@ -689,20 +689,18 @@ async fn handle_connection(
 
                 let session_header = req.header("mcp-session-id");
                 let outcome =
-                    handle_post_jsonrpc(&body, session_header, &state.dispatch, &mut shutdown_rx)
+                    handle_post_jsonrpc(body, session_header, &state.dispatch, &mut shutdown_rx)
                         .await;
 
                 let write_res = match outcome {
                     PostOutcome::JsonResponse { body, session_id } => {
-                        let json_bytes = serde_json::to_vec(&body).unwrap_or_default();
                         let mut extra: Vec<(&str, &str)> = vec![("Connection", conn_header)];
                         if let Some(sid) = session_id.as_deref() {
                             extra.push(("Mcp-Session-Id", sid));
                         }
                         if prefers_only_sse(req.header("accept")) {
-                            let mut sse = Vec::with_capacity(json_bytes.len() + 32);
-                            sse.extend_from_slice(b"event: message\ndata: ");
-                            sse.extend_from_slice(&json_bytes);
+                            let mut sse = b"event: message\ndata: ".to_vec();
+                            serde_json::to_writer(&mut sse, &body).expect("JSON value writes to Vec");
                             sse.extend_from_slice(b"\n\n");
                             write_raw_response(
                                 reader.get_mut(),
@@ -714,6 +712,7 @@ async fn handle_connection(
                             )
                             .await
                         } else {
+                            let json_bytes = serde_json::to_vec(&body).unwrap_or_default();
                             write_json_response(
                                 reader.get_mut(),
                                 200,

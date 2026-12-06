@@ -1069,7 +1069,7 @@ impl Window {
             let mut cx = cx.to_async();
             move |_, _| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx, true))
                     .log_err();
             }
         }));
@@ -1077,7 +1077,7 @@ impl Window {
             let mut cx = cx.to_async();
             move || {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx, false))
                     .log_err();
             }
         }));
@@ -1102,8 +1102,7 @@ impl Window {
                             .clone()
                             .retain(&(), |callback| callback(window, cx));
 
-                        window.bounds_changed(cx);
-                        window.refresh();
+                        window.bounds_changed(cx, true);
 
                         SystemWindowTabController::update_last_active(cx, window.handle.id);
                     })
@@ -1675,12 +1674,22 @@ impl Window {
         })
     }
 
-    fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
-        self.display_id = self.platform_window.display().map(|display| display.id());
-
-        self.refresh();
+    fn bounds_changed(&mut self, cx: &mut App, force_refresh: bool) {
+        let scale = self.platform_window.scale_factor();
+        let size = self.platform_window.content_size();
+        let display = self.platform_window.display().map(|display| display.id());
+        // The compositor can move the existing frame while its drawing coordinates
+        // stay the same. Observers still receive every move in screen coordinates.
+        if force_refresh
+            || scale != self.scale_factor
+            || size != self.viewport_size
+            || display != self.display_id
+        {
+            self.scale_factor = scale;
+            self.viewport_size = size;
+            self.display_id = display;
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()
