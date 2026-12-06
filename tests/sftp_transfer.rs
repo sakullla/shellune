@@ -1807,7 +1807,7 @@ fn a_resumed_upload_that_loses_the_connection_names_the_original_partial() {
     }
     let server = shared().as_ref().expect("a server");
     let (mut session, mut link) = live_with_link(server);
-    let (mut recorder, held) = hold_upload(server, &mut link, "resume-loss", 8 * 1024 * 1024);
+    let (mut recorder, held) = hold_upload(server, &mut link, "resume-loss", 24 * 1024 * 1024);
     let resumed = start_from(
         &mut link,
         TransferDirection::Upload,
