@@ -57,6 +57,20 @@ pub enum ConnectError {
     },
     /// The server rejected the credentials that were offered.
     AuthRejected,
+    /// The server rejected a post-quantum hybrid key (`ssh-mldsa44-ed25519` /
+    /// `ssh-mldsa87-p384`), likely because the server predates OpenSSH 10.6+ or
+    /// has not authorized this public key (R1).
+    PostQuantumKeyRejected {
+        /// Standard composite algorithm that was offered.
+        algorithm: String,
+    },
+    /// The `StrictPostQuantum` security profile refused a handshake because the
+    /// server did not negotiate post-quantum KEX (`mlkem768x25519-sha256`) and
+    /// modern AEAD ciphers (R2).
+    StrictPostQuantumRequired {
+        /// What the transport reported during negotiation.
+        reason: String,
+    },
     /// The user cancelled an interactive authentication prompt (`keyboard-interactive`).
     AuthChallengeCancelled,
     /// An interactive authentication prompt (`keyboard-interactive`) timed out.
@@ -164,6 +178,12 @@ impl ConnectError {
                 "The server key cannot be compared; connect with a client that supports it."
             }
             Self::AuthRejected => "Check the credentials, or change the authentication method.",
+            Self::PostQuantumKeyRejected { .. } => {
+                "Ensure the remote server runs OpenSSH 10.6+ with this public key authorized, or switch this host to an Ed25519 key."
+            }
+            Self::StrictPostQuantumRequired { .. } => {
+                "Upgrade the remote SSH server to support mlkem768x25519-sha256, or set this host's SSH security profile to Modern."
+            }
             Self::AuthChallengeCancelled => {
                 "Connect again and complete the interactive authentication prompt."
             }
@@ -228,9 +248,13 @@ impl ConnectError {
             Self::HostKeyUnsupported { reason } => SessionFailure::ConnectionFailed {
                 reason: reason.clone(),
             },
-            Self::AuthRejected | Self::AuthChallengeCancelled | Self::AuthChallengeTimedOut => {
-                SessionFailure::AuthenticationFailed
-            }
+            Self::AuthRejected
+            | Self::PostQuantumKeyRejected { .. }
+            | Self::AuthChallengeCancelled
+            | Self::AuthChallengeTimedOut => SessionFailure::AuthenticationFailed,
+            Self::StrictPostQuantumRequired { reason } => SessionFailure::ConnectionFailed {
+                reason: reason.clone(),
+            },
             // The credentials could not be used at all, so the connection never
             // reached the server: saying "the server rejected them" would be wrong.
             Self::KeyUnreadable { reason, .. }
@@ -265,6 +289,7 @@ impl ConnectError {
         matches!(
             self,
             Self::AuthRejected
+                | Self::PostQuantumKeyRejected { .. }
                 | Self::AuthChallengeCancelled
                 | Self::AuthChallengeTimedOut
                 | Self::KeyUnreadable { .. }
@@ -288,7 +313,9 @@ impl ConnectError {
                 stored: stored.clone(),
                 presented: presented.fingerprint.clone(),
             }),
-            Self::AuthRejected => Some(SecurityError::CredentialsRejected),
+            Self::AuthRejected | Self::PostQuantumKeyRejected { .. } => {
+                Some(SecurityError::CredentialsRejected)
+            }
             Self::AgentUnavailable { agent, .. } => {
                 Some(SecurityError::AgentUnavailable { agent: *agent })
             }
@@ -308,6 +335,7 @@ impl ConnectError {
             Self::Refused { .. }
             | Self::TimedOut { .. }
             | Self::Unreachable { .. }
+            | Self::StrictPostQuantumRequired { .. }
             | Self::HostKeyUndecided { .. }
             | Self::HostKeyUnsupported { .. }
             | Self::AuthChallengeCancelled
@@ -350,6 +378,14 @@ impl fmt::Display for ConnectError {
             Self::AuthRejected => {
                 formatter.write_str("the server rejected the offered credentials")
             }
+            Self::PostQuantumKeyRejected { algorithm } => write!(
+                formatter,
+                "the server rejected the post-quantum {algorithm} key (requires OpenSSH 10.6+ or a classical Ed25519 key)"
+            ),
+            Self::StrictPostQuantumRequired { reason } => write!(
+                formatter,
+                "strict post-quantum security profile rejected this connection (server does not support mlkem768x25519-sha256 + AEAD): {reason}"
+            ),
             Self::AuthChallengeCancelled => {
                 formatter.write_str("interactive authentication was cancelled")
             }

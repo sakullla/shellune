@@ -17,17 +17,23 @@
 //! Requests and answers are the domain values from shellune-core, which is what lets
 //! the browser's state machine be tested without a server at all.
 
+use std::path::PathBuf;
+
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config, SftpSession};
-use russh_sftp::protocol::{FileAttributes, FileType, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use shellune_core::{
     BrowseFailure, BrowseRequest, BrowseResponse, DirEntry, DirectoryListing, FileKind,
     MutationAction, MutationOutcome, MutationStep, is_single_name, join_path,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use crate::session::Command;
+
+/// Chunk size for temp-file download/upload operations (64 KiB).
+const FILE_OP_CHUNK: usize = 64 * 1024;
 
 /// The subsystem name a directory listing needs.
 pub const SFTP_SUBSYSTEM: &str = "sftp";
@@ -55,7 +61,126 @@ pub(crate) enum ChannelFailure {
     },
 }
 
-/// The connection thread's side of the file browser.
+/// Snapshot of a remote file's size, mtime, and permissions used for conflict checks (R9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFileMeta {
+    /// File size in bytes.
+    pub size: u64,
+    /// Last-modified time in Unix seconds, when reported by the server.
+    pub modified_unix: Option<u64>,
+    /// POSIX permission bits (`mode & 0o7777`), when reported by the server.
+    pub permissions: Option<u32>,
+}
+
+/// Returns `true` when the remote file's size or mtime differs from the snapshot
+/// taken before editing (R9).
+#[must_use]
+pub fn remote_file_changed(expected: &RemoteFileMeta, actual: &RemoteFileMeta) -> bool {
+    expected.size != actual.size || expected.modified_unix != actual.modified_unix
+}
+
+/// High-level SFTP file creation and external-edit temp-file operations (R9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileOpRequest {
+    /// Creates a new empty regular file inside `directory` without clobbering existing entries.
+    CreateEmptyFile {
+        /// Request identifier echoed in the response.
+        request: u64,
+        /// Remote parent directory.
+        directory: String,
+        /// Single file name (must not contain path separators).
+        name: String,
+    },
+    /// Downloads a remote file to a controlled local temp path and captures its metadata snapshot.
+    DownloadToTemp {
+        /// Request identifier echoed in the response.
+        request: u64,
+        /// Remote file path to read.
+        remote_path: String,
+        /// Local temp file destination path.
+        local_temp_path: PathBuf,
+        /// Optional maximum byte limit (e.g. for preview/external edit safety).
+        max_bytes: Option<u64>,
+    },
+    /// Uploads an edited local temp file back to `remote_path`, guarding against concurrent
+    /// remote edits via `(size, modified_unix)` comparison unless `force` is `true`.
+    UploadFromTemp {
+        /// Request identifier echoed in the response.
+        request: u64,
+        /// Local edited temp file path.
+        local_temp_path: PathBuf,
+        /// Remote destination path.
+        remote_path: String,
+        /// Snapshot recorded when the file was downloaded.
+        expected: RemoteFileMeta,
+        /// When `true`, bypasses the mtime/size conflict check after user confirmation.
+        force: bool,
+    },
+}
+
+impl FileOpRequest {
+    /// Request identifier echoed by the matching [`FileOpResponse`].
+    #[must_use]
+    pub const fn request(&self) -> u64 {
+        match self {
+            Self::CreateEmptyFile { request, .. }
+            | Self::DownloadToTemp { request, .. }
+            | Self::UploadFromTemp { request, .. } => *request,
+        }
+    }
+}
+
+/// Answer to one [`FileOpRequest`] (R9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileOpResponse {
+    /// A new empty file was created at `path`.
+    EmptyFileCreated {
+        /// Request identifier.
+        request: u64,
+        /// Full remote path of the created file.
+        path: String,
+    },
+    /// The remote file was downloaded to `local_temp_path` with snapshot `meta`.
+    DownloadedToTemp {
+        /// Request identifier.
+        request: u64,
+        /// Remote path that was downloaded.
+        remote_path: String,
+        /// Local temp path written.
+        local_temp_path: PathBuf,
+        /// Remote metadata snapshot for conflict checking on upload-back.
+        meta: RemoteFileMeta,
+    },
+    /// The edited temp file was uploaded back to `remote_path`; `meta` is the refreshed snapshot.
+    UploadedFromTemp {
+        /// Request identifier.
+        request: u64,
+        /// Remote path updated.
+        remote_path: String,
+        /// Refreshed remote metadata after upload.
+        meta: RemoteFileMeta,
+    },
+    /// Upload-back was aborted because the remote file changed since download.
+    Conflict {
+        /// Request identifier.
+        request: u64,
+        /// Remote path that changed.
+        remote_path: String,
+        /// Metadata snapshot recorded when editing began.
+        expected: RemoteFileMeta,
+        /// Current remote metadata observed before upload.
+        actual: RemoteFileMeta,
+    },
+    /// The operation failed without completing.
+    Failed {
+        /// Request identifier.
+        request: u64,
+        /// Why the operation failed.
+        failure: BrowseFailure,
+    },
+}
+
+/// The connection thread's side of the file browser and SFTP file operations.
 ///
 /// The session builds it before the connection exists, so the browser's channels are
 /// in place whether or not a connection ever needs them.
@@ -64,6 +189,32 @@ pub(crate) struct Wiring {
     pub requests: UnboundedReceiver<BrowseRequest>,
     /// Where the answers go back to the browser.
     pub responses: UnboundedSender<BrowseResponse>,
+    /// File-create and temp-edit requests.
+    pub op_requests: UnboundedReceiver<FileOpRequest>,
+    /// File-create and temp-edit responses.
+    pub op_responses: UnboundedSender<FileOpResponse>,
+}
+
+/// Creates a connected `(FileLink, Wiring)` pair for one SSH connection.
+pub(crate) fn channel() -> (FileLink, Wiring) {
+    let (requests_tx, requests_rx) = unbounded_channel();
+    let (responses_tx, responses_rx) = unbounded_channel();
+    let (op_requests_tx, op_requests_rx) = unbounded_channel();
+    let (op_responses_tx, op_responses_rx) = unbounded_channel();
+    let link = FileLink {
+        requests: requests_tx,
+        responses: responses_rx,
+        op_requests: op_requests_tx,
+        op_responses: op_responses_rx,
+        closed: false,
+    };
+    let wiring = Wiring {
+        requests: requests_rx,
+        responses: responses_tx,
+        op_requests: op_requests_rx,
+        op_responses: op_responses_tx,
+    };
+    (link, wiring)
 }
 
 /// The application's side of one browsable connection.
@@ -74,18 +225,25 @@ pub(crate) struct Wiring {
 pub struct FileLink {
     requests: UnboundedSender<BrowseRequest>,
     responses: UnboundedReceiver<BrowseResponse>,
+    op_requests: UnboundedSender<FileOpRequest>,
+    op_responses: UnboundedReceiver<FileOpResponse>,
     closed: bool,
 }
 
 impl FileLink {
     /// A link over the two channels the session created for it.
+    #[cfg(test)]
     pub(crate) fn new(
         requests: UnboundedSender<BrowseRequest>,
         responses: UnboundedReceiver<BrowseResponse>,
     ) -> Self {
+        let (op_requests, _op_req_rx) = unbounded_channel();
+        let (_op_resp_tx, op_responses) = unbounded_channel();
         Self {
             requests,
             responses,
+            op_requests,
+            op_responses,
             closed: false,
         }
     }
@@ -115,6 +273,27 @@ impl FileLink {
         responses
     }
 
+    /// Sends one [`FileOpRequest`] (`CreateEmptyFile`, `DownloadToTemp`, `UploadFromTemp`).
+    pub fn send_op(&mut self, request: FileOpRequest) -> bool {
+        if self.closed {
+            return false;
+        }
+        if self.op_requests.send(request).is_err() {
+            self.closed = true;
+            return false;
+        }
+        true
+    }
+
+    /// Every [`FileOpResponse`] that arrived since the last call.
+    pub fn drain_ops(&mut self) -> Vec<FileOpResponse> {
+        let mut responses = Vec::new();
+        while let Ok(response) = self.op_responses.try_recv() {
+            responses.push(response);
+        }
+        responses
+    }
+
     /// Stops asking; used when the file view or its session is closed.
     pub fn close(&mut self) {
         self.closed = true;
@@ -127,7 +306,7 @@ impl FileLink {
     }
 }
 
-/// Serves browse requests until the connection ends.
+/// Serves browse and file-operation requests until the connection ends.
 ///
 /// The loop is deliberately separate from the terminal: while a directory is being
 /// read the shell keeps reading and writing through its own channel, because both
@@ -136,24 +315,300 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
     let Wiring {
         mut requests,
         responses,
+        mut op_requests,
+        op_responses,
     } = wiring;
     let mut session: Option<SftpSession> = None;
-    while let Some(request) = requests.recv().await {
-        let number = request.request();
-        let response = match answer(&mut session, &commands, request).await {
-            Ok(response) => response,
-            Err(failure) => BrowseResponse::Failed {
-                request: number,
-                failure,
-            },
-        };
-        if responses.send(response).is_err() {
-            break;
+    let mut browse_open = true;
+    let mut ops_open = true;
+    while browse_open || ops_open {
+        tokio::select! {
+            request = requests.recv(), if browse_open => {
+                let Some(request) = request else {
+                    browse_open = false;
+                    continue;
+                };
+                let number = request.request();
+                let response = match answer(&mut session, &commands, request).await {
+                    Ok(response) => response,
+                    Err(failure) => BrowseResponse::Failed {
+                        request: number,
+                        failure,
+                    },
+                };
+                if responses.send(response).is_err() {
+                    browse_open = false;
+                }
+            }
+            op = op_requests.recv(), if ops_open => {
+                let Some(op) = op else {
+                    ops_open = false;
+                    continue;
+                };
+                let response = answer_op(&mut session, &commands, op).await;
+                if op_responses.send(response).is_err() {
+                    ops_open = false;
+                }
+            }
         }
     }
     if let Some(session) = session {
         let _ = session.close().await;
     }
+}
+
+async fn answer_op(
+    session: &mut Option<SftpSession>,
+    commands: &UnboundedSender<Command>,
+    request: FileOpRequest,
+) -> FileOpResponse {
+    let number = request.request();
+    let result = match request {
+        FileOpRequest::CreateEmptyFile {
+            directory, name, ..
+        } => match open_session(session, commands).await {
+            Ok(sftp) => create_empty_file(sftp, &directory, &name, number).await,
+            Err(failure) => Err(failure),
+        },
+        FileOpRequest::DownloadToTemp {
+            remote_path,
+            local_temp_path,
+            max_bytes,
+            ..
+        } => match open_session(session, commands).await {
+            Ok(sftp) => {
+                download_to_temp(sftp, remote_path, local_temp_path, max_bytes, number).await
+            }
+            Err(failure) => Err(failure),
+        },
+        FileOpRequest::UploadFromTemp {
+            local_temp_path,
+            remote_path,
+            expected,
+            force,
+            ..
+        } => match open_session(session, commands).await {
+            Ok(sftp) => {
+                upload_from_temp(sftp, local_temp_path, remote_path, expected, force, number).await
+            }
+            Err(failure) => Err(failure),
+        },
+    };
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(BrowseFailure::is_connection_lost)
+    {
+        *session = None;
+    }
+    match result {
+        Ok(response) => response,
+        Err(failure) => FileOpResponse::Failed {
+            request: number,
+            failure,
+        },
+    }
+}
+
+async fn create_empty_file(
+    session: &SftpSession,
+    directory: &str,
+    name: &str,
+    request: u64,
+) -> Result<FileOpResponse, BrowseFailure> {
+    if !is_single_name(name) {
+        return Err(BrowseFailure::Refused {
+            reason: format!("invalid file name '{name}'"),
+        });
+    }
+    let path = join_path(directory, name);
+    match session.try_exists(&path).await {
+        Ok(true) => return Err(BrowseFailure::AlreadyExists { path }),
+        Ok(false) => {}
+        Err(error) => return Err(describe(&error, &path)),
+    }
+    let mut file = session
+        .open_with_flags(
+            &path,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|error| describe(&error, &path))?;
+    let _ = file.shutdown().await;
+    Ok(FileOpResponse::EmptyFileCreated { request, path })
+}
+
+fn meta_from_sftp(metadata: &russh_sftp::client::fs::Metadata) -> RemoteFileMeta {
+    RemoteFileMeta {
+        size: metadata.size.unwrap_or(0),
+        modified_unix: metadata.mtime.map(u64::from),
+        permissions: metadata.permissions.map(|mode| mode & 0o7777),
+    }
+}
+
+async fn download_to_temp(
+    session: &SftpSession,
+    remote_path: String,
+    local_temp_path: PathBuf,
+    max_bytes: Option<u64>,
+    request: u64,
+) -> Result<FileOpResponse, BrowseFailure> {
+    let metadata = session
+        .metadata(&remote_path)
+        .await
+        .map_err(|error| describe(&error, &remote_path))?;
+    if metadata.is_dir() {
+        return Err(BrowseFailure::Refused {
+            reason: format!("{remote_path} is a directory"),
+        });
+    }
+    let meta = meta_from_sftp(&metadata);
+    if let Some(limit) = max_bytes
+        && meta.size > limit
+    {
+        return Err(BrowseFailure::Refused {
+            reason: format!(
+                "{remote_path} ({} bytes) exceeds the limit of {limit} bytes",
+                meta.size
+            ),
+        });
+    }
+    if let Some(parent) = local_temp_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| BrowseFailure::Refused {
+                reason: format!("could not create temp directory: {error}"),
+            })?;
+    }
+    let mut remote = session
+        .open(&remote_path)
+        .await
+        .map_err(|error| describe(&error, &remote_path))?;
+    let mut local = tokio::fs::File::create(&local_temp_path)
+        .await
+        .map_err(|error| BrowseFailure::Refused {
+            reason: format!("could not create local temp file: {error}"),
+        })?;
+    let mut buf = vec![0u8; FILE_OP_CHUNK];
+    let mut copied: u64 = 0;
+    loop {
+        let read = remote
+            .read(&mut buf)
+            .await
+            .map_err(|error| BrowseFailure::ConnectionLost {
+                reason: error.to_string(),
+            })?;
+        if read == 0 {
+            break;
+        }
+        copied = copied.saturating_add(read as u64);
+        if let Some(limit) = max_bytes
+            && copied > limit
+        {
+            drop(local);
+            let _ = tokio::fs::remove_file(&local_temp_path).await;
+            return Err(BrowseFailure::Refused {
+                reason: format!("{remote_path} exceeded the limit of {limit} bytes while reading"),
+            });
+        }
+        local
+            .write_all(&buf[..read])
+            .await
+            .map_err(|error| BrowseFailure::Refused {
+                reason: format!("failed writing local temp file: {error}"),
+            })?;
+    }
+    local
+        .flush()
+        .await
+        .map_err(|error| BrowseFailure::Refused {
+            reason: format!("failed flushing local temp file: {error}"),
+        })?;
+    Ok(FileOpResponse::DownloadedToTemp {
+        request,
+        remote_path,
+        local_temp_path,
+        meta,
+    })
+}
+
+async fn upload_from_temp(
+    session: &SftpSession,
+    local_temp_path: PathBuf,
+    remote_path: String,
+    expected: RemoteFileMeta,
+    force: bool,
+    request: u64,
+) -> Result<FileOpResponse, BrowseFailure> {
+    let current = session
+        .metadata(&remote_path)
+        .await
+        .map_err(|error| describe(&error, &remote_path))?;
+    if current.is_dir() {
+        return Err(BrowseFailure::Refused {
+            reason: format!("{remote_path} is a directory"),
+        });
+    }
+    let actual = meta_from_sftp(&current);
+    if !force && remote_file_changed(&expected, &actual) {
+        return Ok(FileOpResponse::Conflict {
+            request,
+            remote_path,
+            expected,
+            actual,
+        });
+    }
+    let mut local = tokio::fs::File::open(&local_temp_path)
+        .await
+        .map_err(|error| BrowseFailure::Refused {
+            reason: format!("could not read local temp file: {error}"),
+        })?;
+    let mut remote = session
+        .open_with_flags(
+            &remote_path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|error| describe(&error, &remote_path))?;
+    let mut buf = vec![0u8; FILE_OP_CHUNK];
+    loop {
+        let read = local
+            .read(&mut buf)
+            .await
+            .map_err(|error| BrowseFailure::Refused {
+                reason: format!("failed reading local temp file: {error}"),
+            })?;
+        if read == 0 {
+            break;
+        }
+        remote
+            .write_all(&buf[..read])
+            .await
+            .map_err(|error| BrowseFailure::ConnectionLost {
+                reason: error.to_string(),
+            })?;
+    }
+    remote
+        .flush()
+        .await
+        .map_err(|error| BrowseFailure::ConnectionLost {
+            reason: error.to_string(),
+        })?;
+    let _ = remote.shutdown().await;
+    drop(remote);
+
+    let refreshed = session
+        .metadata(&remote_path)
+        .await
+        .map(|meta| meta_from_sftp(&meta))
+        .unwrap_or(actual);
+    Ok(FileOpResponse::UploadedFromTemp {
+        request,
+        remote_path,
+        meta: refreshed,
+    })
 }
 
 /// What one answered request produced.
@@ -663,5 +1118,68 @@ mod tests {
             "a closed link must not promise an answer"
         );
         assert!(link.drain().is_empty());
+    }
+
+    #[test]
+    fn remote_file_changed_detects_size_and_mtime_differences() {
+        let base = RemoteFileMeta {
+            size: 128,
+            modified_unix: Some(1_700_000_000),
+            permissions: Some(0o644),
+        };
+        assert!(!remote_file_changed(&base, &base));
+        assert!(remote_file_changed(
+            &base,
+            &RemoteFileMeta {
+                size: 129,
+                ..base.clone()
+            }
+        ));
+        assert!(remote_file_changed(
+            &base,
+            &RemoteFileMeta {
+                modified_unix: Some(1_700_000_001),
+                ..base.clone()
+            }
+        ));
+        assert!(!remote_file_changed(
+            &base,
+            &RemoteFileMeta {
+                permissions: Some(0o600),
+                ..base.clone()
+            }
+        ));
+    }
+
+    #[test]
+    fn file_link_routes_file_ops_and_stops_when_closed() {
+        let (mut link, mut wiring) = channel();
+        let req = FileOpRequest::CreateEmptyFile {
+            request: 7,
+            directory: "/tmp".to_owned(),
+            name: "new.txt".to_owned(),
+        };
+        assert!(link.send_op(req.clone()));
+        assert_eq!(wiring.op_requests.try_recv().ok(), Some(req));
+        wiring
+            .op_responses
+            .send(FileOpResponse::EmptyFileCreated {
+                request: 7,
+                path: "/tmp/new.txt".to_owned(),
+            })
+            .expect("send response");
+        assert_eq!(
+            link.drain_ops(),
+            vec![FileOpResponse::EmptyFileCreated {
+                request: 7,
+                path: "/tmp/new.txt".to_owned(),
+            }]
+        );
+        link.close();
+        assert!(!link.send_op(FileOpRequest::CreateEmptyFile {
+            request: 8,
+            directory: "/tmp".to_owned(),
+            name: "other.txt".to_owned(),
+        }));
     }
 }

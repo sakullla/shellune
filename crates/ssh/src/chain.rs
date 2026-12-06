@@ -16,7 +16,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
@@ -24,8 +25,8 @@ use std::time::Duration;
 use russh::client::{self, Handler};
 use russh::{Channel, ChannelMsg, Disconnect};
 use shellune_core::{
-    AuthMethod, ConnectionPolicy, HostConfig, HostId, SecretString, X11Forwarding,
-    connection_jump_fault,
+    AuthMethod, ConnectionPolicy, HostConfig, HostId, SecretString, SshSecurityProfile,
+    X11Forwarding, connection_jump_fault,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -33,12 +34,13 @@ use tokio::sync::{oneshot, watch};
 use crate::agent::{self, AgentForwardGate, AgentForwardStatus};
 use crate::error::{ChainFailure, ConnectError, HopLocation};
 use crate::forwarding::{self, ForwardLink};
-use crate::hostkey::{HostKeyPrompt, KnownHostKey, PresentedKey};
+use crate::hostkey::{HostKeyPrompt, HostKeyVerdict, KnownHostKey, KnownHostKeys, PresentedKey};
+use crate::security::{self, NegotiatedSecurity};
 use crate::session::{
     AUTH_CHALLENGE_TIMEOUT, AuthChallenge, ChallengeContext, ChallengeSlot, Command, DialFailure,
-    HandshakeProgress, HandshakeStage, Material, PtySize, ShellRequest, ShellRequestQueue,
-    TERM_VALUE, authenticate, client_config, disconnect_detail, finish_dial, open_exec_channel,
-    open_sftp_channel,
+    HandshakeProgress, HandshakeStage, Material, PtySize, SharedSshTransport, SharedTransportInner,
+    ShellRequest, ShellRequestQueue, ShellSession, TERM_VALUE, authenticate, disconnect_detail,
+    finish_dial, open_exec_channel, open_sftp_channel, spawn_additional_shell,
 };
 use crate::sftp::{self, ChannelFailure, FileLink};
 use crate::transfer::{self, TransferLink};
@@ -66,6 +68,10 @@ pub struct HopAuth {
     pub auth: AuthMethod,
     /// What the trust records say about this hop before the attempt.
     pub known: KnownHostKey,
+    /// Optional multi-algorithm trust set overriding legacy `known` (R3).
+    known_keys: Option<KnownHostKeys>,
+    /// Optional per-hop SSH transport security profile override (R2).
+    security_profile: Option<SshSecurityProfile>,
 }
 
 impl HopAuth {
@@ -76,7 +82,31 @@ impl HopAuth {
             host_id,
             auth,
             known,
+            known_keys: None,
+            security_profile: None,
         }
+    }
+
+    /// Attaches a multi-algorithm [`KnownHostKeys`] trust set for this hop (R3).
+    #[must_use]
+    pub fn with_known_keys(mut self, known_keys: KnownHostKeys) -> Self {
+        self.known_keys = Some(known_keys);
+        self
+    }
+
+    /// Overrides the SSH transport security profile for this hop (R2).
+    #[must_use]
+    pub fn with_security_profile(mut self, profile: SshSecurityProfile) -> Self {
+        self.security_profile = Some(profile);
+        self
+    }
+
+    /// Effective multi-algorithm trust set for this hop.
+    #[must_use]
+    pub fn effective_known_keys(&self) -> KnownHostKeys {
+        self.known_keys
+            .clone()
+            .unwrap_or_else(|| KnownHostKeys::from(self.known.clone()))
     }
 }
 
@@ -175,6 +205,8 @@ pub struct ChainRequest {
     auth_challenge_timeout: Duration,
     /// Whether the target is asked which system it runs once its shell is up.
     probe_platform: bool,
+    /// Default SSH transport security profile for hops that do not override it (R2).
+    security_profile: SshSecurityProfile,
 }
 
 impl ChainRequest {
@@ -192,7 +224,15 @@ impl ChainRequest {
             forward_agent: false,
             auth_challenge_timeout: AUTH_CHALLENGE_TIMEOUT,
             probe_platform: false,
+            security_profile: SshSecurityProfile::Modern,
         }
+    }
+
+    /// Sets the default SSH transport security profile for hops without a per-host override (R2).
+    #[must_use]
+    pub fn with_security_profile(mut self, profile: SshSecurityProfile) -> Self {
+        self.security_profile = profile;
+        self
     }
 
     /// The same chain, asking the target which operating system it runs once its
@@ -268,14 +308,14 @@ pub struct ChainSession {
     trust: Arc<AnswerSlot>,
     proxy: Arc<AnswerSlot>,
     challenge: Arc<ChallengeSlot>,
-    cancel: Cancel,
     size: PtySize,
     closed: bool,
-    /// The chain thread, kept so the close can wait for its goodbye instead of
-    /// firing into the dark (R7).
-    worker: Option<thread::JoinHandle<()>>,
-    /// Who the chain was to, in the form error messages use: user@host:port.
-    target: String,
+    /// Reference-counted transport keeping the chain worker, target SSH handle,
+    /// intermediate jump hops, SFTP, transfers, forwards, and sibling multiplexed
+    /// shells alive until the final holder drops (R10).
+    transport: Option<SharedSshTransport>,
+    /// Per-hop negotiated security telemetry captured from `Handler::kex_done` (R2).
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
     /// What the close could not confirm, in the order it happened (R7).
     close_notes: Vec<String>,
     files: Option<FileLink>,
@@ -298,12 +338,7 @@ impl ChainSession {
         let trust = Arc::new(AnswerSlot::new());
         let proxy = Arc::new(AnswerSlot::new());
         let challenge = Arc::new(ChallengeSlot::new());
-        let (file_requests, file_request_rx) = unbounded_channel();
-        let (file_responses, file_response_rx) = unbounded_channel();
-        let files = sftp::Wiring {
-            requests: file_request_rx,
-            responses: file_responses,
-        };
+        let (file_link, files) = sftp::channel();
         let (transfer_commands, transfer_command_rx) = unbounded_channel();
         let (transfer_events, transfer_event_rx) = unbounded_channel();
         let transfers = transfer::Wiring {
@@ -321,22 +356,13 @@ impl ChainSession {
         let size = request.size.clamped();
         let open_commands = commands.clone();
         let failure_sender = events_tx.clone();
-        let attempt = Attempt {
-            events: events_tx,
-            trust: Arc::clone(&trust),
-            proxy: Arc::clone(&proxy),
-            challenge: Arc::clone(&challenge),
-            cancel: cancel.clone(),
-            open_commands,
-            size,
-            policy: request.policy,
-            open_shell: request.open_shell,
-            probe_platform: request.probe_platform,
-            auth_challenge_timeout: request.auth_challenge_timeout,
-            x11: x11_gate,
-            agent_forward: agent_forward_gate,
-            shell_requests,
-        };
+        let negotiated = Arc::new(Mutex::new(Vec::<NegotiatedSecurity>::new()));
+        let active_extra_shells = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = Arc::clone(&alive);
+        let (weak_tx, weak_rx) = oneshot::channel::<Weak<SharedTransportInner>>();
+        let attempt_negotiated = Arc::clone(&negotiated);
+        let attempt_extra_shells = Arc::clone(&active_extra_shells);
 
         let worker_cancel = cancel.clone();
         let target = request
@@ -345,14 +371,40 @@ impl ChainSession {
             .find(|host| host.id() == request.target)
             .map(|host| format!("{}@{}:{}", host.user(), host.address(), host.port().get()))
             .unwrap_or_else(|| "the chain target".to_owned());
+        let worker_trust = Arc::clone(&trust);
+        let worker_proxy = Arc::clone(&proxy);
+        let worker_challenge = Arc::clone(&challenge);
+        let attempt_cancel = cancel.clone();
         let worker = thread::Builder::new()
             .name("shellune-ssh-chain".to_owned())
             .spawn(move || {
+                let transport_weak = weak_rx.blocking_recv().unwrap_or_else(|_| Weak::new());
+                let attempt = Attempt {
+                    events: events_tx,
+                    trust: worker_trust,
+                    proxy: worker_proxy,
+                    challenge: worker_challenge,
+                    cancel: attempt_cancel,
+                    open_commands,
+                    size,
+                    policy: request.policy,
+                    open_shell: request.open_shell,
+                    probe_platform: request.probe_platform,
+                    auth_challenge_timeout: request.auth_challenge_timeout,
+                    x11: x11_gate,
+                    agent_forward: agent_forward_gate,
+                    shell_requests,
+                    negotiated: attempt_negotiated,
+                    active_extra_shells: attempt_extra_shells,
+                    alive: Arc::clone(&worker_alive),
+                    transport_weak,
+                };
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(4)
                     .enable_all()
                     .build();
                 let Ok(runtime) = runtime else {
+                    worker_alive.store(false, Ordering::SeqCst);
                     let _ = failure_sender.send(ChainEvent::Failed(ChainFailure::NotDialed {
                         host_id: request.target,
                         message: "the SSH runtime could not be started. Nothing was connected and no command was run.".to_owned(),
@@ -361,16 +413,16 @@ impl ChainSession {
                 };
                 runtime.block_on(async move {
                     let running = run_chain(
-                    request,
-                    command_rx,
-                    attempt,
-                    files,
-                    transfers,
-                    forward_events,
-                    forward_gate,
-                    x11_events,
-                    agent_forward_events,
-                );
+                        request,
+                        command_rx,
+                        attempt,
+                        files,
+                        transfers,
+                        forward_events,
+                        forward_gate,
+                        x11_events,
+                        agent_forward_events,
+                    );
                     tokio::pin!(running);
                     tokio::select! {
                         _ = &mut running => {},
@@ -380,9 +432,23 @@ impl ChainSession {
                             }
                         }
                     }
+                    worker_alive.store(false, Ordering::SeqCst);
                 });
             })
             .expect("the SSH chain thread can be created");
+
+        let transport = SharedSshTransport::new(Arc::new(SharedTransportInner::new(
+            commands.clone(),
+            cancel,
+            Some(worker),
+            target,
+            CHAIN_CLOSE_ACK_TIMEOUT,
+            "chained connection",
+            Arc::clone(&negotiated),
+            active_extra_shells,
+            alive,
+        )));
+        let _ = weak_tx.send(transport.downgrade());
 
         Self {
             input_budget: Default::default(),
@@ -391,16 +457,47 @@ impl ChainSession {
             trust,
             proxy,
             challenge,
-            cancel,
             size,
             closed: false,
-            worker: Some(worker),
-            target,
+            transport: Some(transport),
+            negotiated,
             close_notes: Vec::new(),
-            files: Some(FileLink::new(file_requests, file_response_rx)),
+            files: Some(file_link),
             transfers: Some(TransferLink::new(transfer_commands, transfer_event_rx)),
             forwards: Some(forward_link),
         }
+    }
+
+    /// Reference-counted handle to this chain's target SSH transport (R10).
+    #[must_use]
+    pub fn shared_transport(&self) -> Option<SharedSshTransport> {
+        self.transport.clone()
+    }
+
+    /// Opens an additional multiplexed PTY shell channel on the target hop without
+    /// re-dialing the jump chain (R10).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chain or its underlying transport is already closed.
+    pub fn open_additional_shell(
+        &self,
+        size: PtySize,
+        term: Option<&str>,
+    ) -> Result<ShellSession, String> {
+        let Some(transport) = self.transport.as_ref() else {
+            return Err("the SSH connection is no longer open".to_owned());
+        };
+        transport.open_additional_shell(size, term)
+    }
+
+    /// Per-hop negotiated security telemetry captured from `Handler::kex_done` (R2).
+    #[must_use]
+    pub fn negotiated_security(&self) -> Vec<NegotiatedSecurity> {
+        self.negotiated
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default()
     }
 
     /// Takes the forwarding side of the target connection, once.
@@ -523,7 +620,8 @@ impl ChainSession {
         self.size
     }
 
-    /// Stops the attempt and every process it started.
+    /// Stops the primary shell (and the entire chain when no sibling shells or
+    /// [`SharedSshTransport`] holders remain).
     ///
     /// A trust or ProxyCommand question that was open stops being answerable
     /// as part of the same call.
@@ -532,41 +630,22 @@ impl ChainSession {
             return;
         }
         self.closed = true;
-        // The flag is published before the open question is dropped. A hop that
-        // wakes because its answer disappeared must already see the attempt as
-        // cancelled, or it can report an unanswered identity instead.
-        self.cancel.fire();
-        self.trust.close();
-        self.proxy.close();
-        self.challenge.close();
-        let _ = self.commands.send(Command::Close);
-        // The worker answers the close by ending: its own one-second grace for an
-        // orderly disconnect bounds a healthy answer, so a worker that outlives
-        // the bound underneath it is stuck, not busy. The chain is disconnected
-        // locally either way; what must not vanish is the fact that the goodbye
-        // was never confirmed, and the note names the target (R7).
-        if let Some(worker) = self.worker.take() {
-            let deadline = std::time::Instant::now() + CHAIN_CLOSE_ACK_TIMEOUT;
-            loop {
-                if worker.is_finished() {
-                    if worker.join().is_err() {
-                        self.close_notes.push(format!(
-                            "the chained connection to {} ended in a panic while it closed",
-                            self.target
-                        ));
-                    }
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    self.close_notes.push(format!(
-                        "the chained connection to {} did not confirm its close within {} ms; the session is disconnected locally but the worker may still be finishing",
-                        self.target,
-                        CHAIN_CLOSE_ACK_TIMEOUT.as_millis()
-                    ));
-                    break;
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
+        // Close any open handshake prompts; if no sibling shells exist,
+        // `transport.release()` fires `cancel` before dropping slots.
+        let _ = self.commands.send(Command::ClosePrimaryShell);
+        if let Some(transport) = self.transport.take() {
+            // Publish cancel BEFORE dropping open prompt slots when this is the
+            // final holder so a waiting hop observes cancellation instead of an
+            // undecided identity.
+            transport.fire_stop_if_unique();
+            self.trust.close();
+            self.proxy.close();
+            self.challenge.close();
+            self.close_notes.extend(transport.release());
+        } else {
+            self.trust.close();
+            self.proxy.close();
+            self.challenge.close();
         }
     }
 
@@ -683,7 +762,8 @@ impl AnswerSlot {
 struct PlannedHop {
     location: HopLocation,
     auth: AuthMethod,
-    known: KnownHostKey,
+    known: KnownHostKeys,
+    security_profile: SshSecurityProfile,
     proxy_template: Option<String>,
 }
 
@@ -700,7 +780,7 @@ struct LiveHop {
 
 struct HopHandler {
     location: HopLocation,
-    known: KnownHostKey,
+    known: KnownHostKeys,
     events: crate::output::Sender<ChainEvent>,
     trust: Arc<AnswerSlot>,
     cancel: Cancel,
@@ -715,6 +795,8 @@ struct HopHandler {
     agent_forward: Arc<AgentForwardGate>,
     /// Ordered shell channel request queue so X11 and agent replies never collide.
     shell_requests: Arc<ShellRequestQueue>,
+    /// Shared per-hop negotiated security list populated on `kex_done` (R2).
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
 }
 
 impl HopHandler {
@@ -728,6 +810,28 @@ impl HopHandler {
 impl Handler for HopHandler {
     type Error = ConnectError;
 
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let hop_label = self.location.to_string();
+        let entry = NegotiatedSecurity::from_kex_names(hop_label.clone(), names);
+        if let Ok(mut list) = self.negotiated.lock() {
+            if let Some(existing) = list.iter_mut().find(|item| item.hop_label == hop_label) {
+                let preserved_auth = existing.auth_method.clone();
+                *existing = NegotiatedSecurity {
+                    auth_method: preserved_auth,
+                    ..entry
+                };
+            } else {
+                list.push(entry);
+            }
+        }
+        Ok(())
+    }
+
     async fn check_server_key(
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
@@ -740,25 +844,20 @@ impl Handler for HopHandler {
             });
             return Ok(false);
         };
-        match &self.known {
-            KnownHostKey::Trusted { fingerprint } if *fingerprint == presented.fingerprint => {
-                Ok(true)
-            }
-            KnownHostKey::Trusted { fingerprint } => {
+        match self.known.verdict(&presented) {
+            HostKeyVerdict::Trusted => Ok(true),
+            HostKeyVerdict::Changed {
+                stored_fingerprint, ..
+            } => {
                 self.record(ConnectError::HostKeyChanged {
-                    stored: fingerprint.clone(),
+                    stored: stored_fingerprint,
                     presented,
                 });
                 Ok(false)
             }
-            KnownHostKey::Changed { fingerprint, .. } => {
-                self.record(ConnectError::HostKeyChanged {
-                    stored: fingerprint.clone(),
-                    presented,
-                });
-                Ok(false)
+            HostKeyVerdict::Unknown | HostKeyVerdict::AdditionalAlgorithm { .. } => {
+                self.ask_trust(presented).await
             }
-            KnownHostKey::Unknown => self.ask_trust(presented).await,
         }
     }
 
@@ -924,6 +1023,14 @@ struct Attempt {
     agent_forward: Arc<AgentForwardGate>,
     /// Ordered shell channel request queue for the target hop.
     shell_requests: Arc<ShellRequestQueue>,
+    /// Shared per-hop negotiated security telemetry.
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
+    /// Number of additional multiplexed shells currently running on the target hop.
+    active_extra_shells: Arc<AtomicUsize>,
+    /// Whether the target transport is still accepting commands/channels.
+    alive: Arc<AtomicBool>,
+    /// Weak reference to [`SharedTransportInner`] for lifecycle reference counting.
+    transport_weak: Weak<SharedTransportInner>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,7 +1079,12 @@ async fn connect_chain(
     mut agent_forward_events: UnboundedReceiver<AgentForwardStatus>,
 ) -> Result<(), ChainFailure> {
     let cancel = &attempt.cancel;
-    let planned = plan_chain(&request.hosts, request.target, request.auth)?;
+    let planned = plan_chain(
+        &request.hosts,
+        request.target,
+        request.auth,
+        request.security_profile,
+    )?;
     let count = planned.len();
     let mut live = Vec::with_capacity(count);
     for (index, hop) in planned.into_iter().enumerate() {
@@ -1055,6 +1167,7 @@ fn plan_chain(
     hosts: &[HostConfig],
     target: HostId,
     auth: Vec<HopAuth>,
+    default_profile: SshSecurityProfile,
 ) -> Result<Vec<PlannedHop>, ChainFailure> {
     if let Some(fault) = connection_jump_fault(hosts, target) {
         return Err(ChainFailure::NotDialed {
@@ -1115,10 +1228,16 @@ fn plan_chain(
                 ),
             });
         };
+        let known = entry.effective_known_keys();
+        let security_profile = entry
+            .security_profile
+            .or_else(|| host.security_profile())
+            .unwrap_or(default_profile);
         planned.push(PlannedHop {
             location: locate(host, index),
             auth: entry.auth,
-            known: entry.known,
+            known,
+            security_profile,
             proxy_template: host.proxy_command().map(str::to_owned),
         });
     }
@@ -1228,6 +1347,7 @@ async fn open_hop(
     let recorded = Arc::new(Mutex::new(None));
     let progress = Arc::new(HandshakeProgress::default());
     let lost = gate.subscribe_lost();
+    let hop_profile = hop.security_profile;
     let handler = HopHandler {
         location: location.clone(),
         known: hop.known,
@@ -1240,10 +1360,14 @@ async fn open_hop(
         x11,
         agent_forward,
         shell_requests,
+        negotiated: Arc::clone(&attempt.negotiated),
     };
     // The same mapping a direct session uses, so a hop and a direct connection cannot
-    // probe differently (R20).
-    let config = Arc::new(client_config(&attempt.policy));
+    // probe differently (R2, R20).
+    let config = Arc::new(security::client_config_with_profile(
+        &attempt.policy,
+        hop_profile,
+    ));
     let stream = opened.stream;
     let dial = finish_dial(
         client::connect_stream(config, stream, handler),
@@ -1268,7 +1392,19 @@ async fn open_hop(
                 DialFailure::Timeout => ConnectError::TimedOut {
                     target: location.target(),
                 },
-                DialFailure::Attempt(error) => take_recorded(&recorded).unwrap_or(error),
+                DialFailure::Attempt(error) => {
+                    if let Some(recorded_error) = take_recorded(&recorded) {
+                        recorded_error
+                    } else if hop_profile == SshSecurityProfile::StrictPostQuantum
+                        && security::is_strict_pq_negotiation_failure(&error)
+                    {
+                        ConnectError::StrictPostQuantumRequired {
+                            reason: error.to_string(),
+                        }
+                    } else {
+                        error
+                    }
+                }
             };
             drop_ingress(opened.proxy, opened.bridge).await;
             if cancel.is_cancelled() {
@@ -1305,18 +1441,28 @@ async fn open_hop(
         cancel: cancel.clone(),
         timeout: attempt.auth_challenge_timeout,
     };
-    if let Err(error) = authenticate(&mut handle, &location.user, material, &challenge_ctx).await {
-        let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
-        drop_ingress(opened.proxy, opened.bridge).await;
-        if cancel.is_cancelled() {
-            return Err(ChainFailure::Cancelled {
-                hop: Some(Box::new(location)),
-            });
-        }
-        return Err(ChainFailure::Hop {
-            hop: Box::new(location),
-            error: Box::new(error),
-        });
+    let auth_method_label =
+        match authenticate(&mut handle, &location.user, material, &challenge_ctx).await {
+            Ok(label) => label,
+            Err(error) => {
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+                drop_ingress(opened.proxy, opened.bridge).await;
+                if cancel.is_cancelled() {
+                    return Err(ChainFailure::Cancelled {
+                        hop: Some(Box::new(location)),
+                    });
+                }
+                return Err(ChainFailure::Hop {
+                    hop: Box::new(location),
+                    error: Box::new(error),
+                });
+            }
+        };
+    let hop_label = location.to_string();
+    if let Ok(mut list) = attempt.negotiated.lock()
+        && let Some(entry) = list.iter_mut().find(|item| item.hop_label == hop_label)
+    {
+        entry.auth_method = Some(auth_method_label);
     }
     if events.send(ChainEvent::HopReady(location.clone())).is_err() {
         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
@@ -1580,7 +1726,8 @@ async fn drive_shell_inner(
     let cancel = &attempt.cancel;
     let size = attempt.size;
     let open_commands = attempt.open_commands.clone();
-    let mut forwards = forwarding::ForwardLoop::new(forward_events, gate, open_commands.clone());
+    let mut forwards =
+        forwarding::ForwardLoop::new(forward_events, Arc::clone(&gate), open_commands.clone());
     let report_x11 = |status: X11Status| {
         let _ = events.send(ChainEvent::X11 {
             hop: location.clone(),
@@ -1594,6 +1741,7 @@ async fn drive_shell_inner(
         });
     };
 
+    let mut primary_channel_num: Option<u32> = None;
     let shell = if attempt.open_shell {
         // The local display is checked before the request is sent, so a machine with
         // no X server says so at once instead of leaving a remote program to fail on
@@ -1647,10 +1795,11 @@ async fn drive_shell_inner(
                 }),
             })?;
         let channel_num = channel.id().number();
+        primary_channel_num = Some(channel_num);
         attempt.shell_requests.begin_shell(channel_num);
         attempt.x11.shell_requests(channel_num, prepared.is_some());
         let size = size.clamped();
-        attempt.shell_requests.push(ShellRequest::Pty);
+        attempt.shell_requests.push(channel_num, ShellRequest::Pty);
         channel
             .request_pty(
                 true,
@@ -1672,7 +1821,7 @@ async fn drive_shell_inner(
         // authority file while it prepares the session's environment, which happens
         // before the shell starts.
         if let Some(prepared) = prepared {
-            attempt.shell_requests.push(ShellRequest::X11);
+            attempt.shell_requests.push(channel_num, ShellRequest::X11);
             let requested = channel
                 .request_x11(
                     true,
@@ -1698,7 +1847,9 @@ async fn drive_shell_inner(
             }
         }
         if agent_ready_to_request && attempt.agent_forward.arm() {
-            attempt.shell_requests.push(ShellRequest::AgentForward);
+            attempt
+                .shell_requests
+                .push(channel_num, ShellRequest::AgentForward);
             if let Err(error) = channel.agent_forward(true).await {
                 attempt.agent_forward.fail(
                     error.to_string(),
@@ -1706,7 +1857,9 @@ async fn drive_shell_inner(
                 );
             }
         }
-        attempt.shell_requests.push(ShellRequest::Shell);
+        attempt
+            .shell_requests
+            .push(channel_num, ShellRequest::Shell);
         channel
             .request_shell(true)
             .await
@@ -1755,11 +1908,13 @@ async fn drive_shell_inner(
             tokio::select! {
                 biased;
                 index = hop_ended(jumps) => {
+                    attempt.alive.store(false, Ordering::SeqCst);
                     forwards.shutdown(handle).await;
                     return Err(hop_disconnected(&jumps[index]));
                 }
                 changed = carrier_lost.changed() => {
                     if changed.is_err() || carrier_lost.borrow().is_some() {
+                        attempt.alive.store(false, Ordering::SeqCst);
                         // The target carrier also drops when a jump in front of
                         // it drops. Name that jump when it has reported, or
                         // reports before the wait ends.
@@ -1771,12 +1926,16 @@ async fn drive_shell_inner(
                 _ = cancel.cancelled() => {
                     let _ = write_half.eof().await;
                     let _ = write_half.close().await;
+                    if let Some(num) = primary_channel_num.take() {
+                        attempt.shell_requests.finish_channel(num);
+                    }
                     forwards.shutdown(handle).await;
                     let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                     return Ok(());
                 }
                 result = &mut input_task => {
                     let reason = match result { Ok(Err(reason)) => reason, _ => "the SSH input worker stopped".to_owned() };
+                    attempt.alive.store(false, Ordering::SeqCst);
                     return Err(ChainFailure::Hop { hop: Box::new(location.clone()), error: Box::new(ConnectError::Disconnected { reason }) });
                 }
                 status = agent_forward_events.recv(), if agent_open => {
@@ -1814,6 +1973,9 @@ async fn drive_shell_inner(
                     let Some(command) = command else {
                         let _ = write_half.eof().await;
                         let _ = write_half.close().await;
+                        if let Some(num) = primary_channel_num.take() {
+                            attempt.shell_requests.finish_channel(num);
+                        }
                         forwards.shutdown(handle).await;
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(());
@@ -1822,12 +1984,47 @@ async fn drive_shell_inner(
                         continue;
                     };
                     match command {
-                        Command::Close => {
+                        Command::ClosePrimaryShell => {
                             let _ = write_half.eof().await;
                             let _ = write_half.close().await;
+                            if let Some(num) = primary_channel_num.take() {
+                                attempt.shell_requests.finish_channel(num);
+                            }
+                            if attempt.active_extra_shells.load(Ordering::SeqCst) > 0
+                                || attempt.transport_weak.strong_count() > 0
+                            {
+                                break;
+                            }
                             forwards.shutdown(handle).await;
                             let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                             return Ok(());
+                        }
+                        Command::Close => {
+                            let _ = write_half.eof().await;
+                            let _ = write_half.close().await;
+                            if let Some(num) = primary_channel_num.take() {
+                                attempt.shell_requests.finish_channel(num);
+                            }
+                            forwards.shutdown(handle).await;
+                            let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+                            return Ok(());
+                        }
+                        Command::OpenShell {
+                            size,
+                            term,
+                            commands: shell_cmds,
+                            events: shell_events,
+                        } => {
+                            spawn_additional_shell(
+                                Arc::clone(handle),
+                                Arc::clone(&attempt.shell_requests),
+                                Arc::clone(&attempt.active_extra_shells),
+                                gate.subscribe_lost(),
+                                size,
+                                term,
+                                shell_cmds,
+                                shell_events,
+                            );
                         }
                         Command::Write(bytes) => {
                             if let Err(error) = input.send(bytes) {
@@ -1867,6 +2064,13 @@ async fn drive_shell_inner(
                 message = read_half.wait() => match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                         if events.data(&data, ChainEvent::Data).await.is_err() {
+                            if attempt.active_extra_shells.load(Ordering::SeqCst) > 0
+                                || attempt.transport_weak.strong_count() > 1
+                            {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                break;
+                            }
                             forwards.shutdown(handle).await;
                             return Ok(());
                         }
@@ -1885,6 +2089,14 @@ async fn drive_shell_inner(
                             return Err(hop_disconnected(&jumps[index]));
                         }
                         let _ = events.send(ChainEvent::Exited { code: exit_code });
+                        if let Some(num) = primary_channel_num.take() {
+                            attempt.shell_requests.finish_channel(num);
+                        }
+                        if attempt.active_extra_shells.load(Ordering::SeqCst) > 0
+                            || attempt.transport_weak.strong_count() > 1
+                        {
+                            break;
+                        }
                         forwards.shutdown(handle).await;
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(());
@@ -1900,11 +2112,13 @@ async fn drive_shell_inner(
         tokio::select! {
             biased;
             index = hop_ended(jumps) => {
+                attempt.alive.store(false, Ordering::SeqCst);
                 forwards.shutdown(handle).await;
                 return Err(hop_disconnected(&jumps[index]));
             }
             changed = carrier_lost.changed() => {
                 if changed.is_err() || carrier_lost.borrow().is_some() {
+                    attempt.alive.store(false, Ordering::SeqCst);
                     let failure = blame_closed(jumps, &location, disconnect_detail(&carrier_lost)).await;
                     forwards.shutdown(handle).await;
                     return Err(failure);
@@ -1950,13 +2164,34 @@ async fn drive_shell_inner(
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(());
                     }
+                    Command::OpenShell {
+                        size,
+                        term,
+                        commands: shell_cmds,
+                        events: shell_events,
+                    } => {
+                        spawn_additional_shell(
+                            Arc::clone(handle),
+                            Arc::clone(&attempt.shell_requests),
+                            Arc::clone(&attempt.active_extra_shells),
+                            gate.subscribe_lost(),
+                            size,
+                            term,
+                            shell_cmds,
+                            shell_events,
+                        );
+                    }
                     Command::Sftp(reply) => {
                         let _ = reply.send(open_sftp_channel(handle).await);
                     }
                     Command::Exec { command, reply } => {
                         let _ = reply.send(open_exec_channel(handle, &command).await);
                     }
-                    Command::Write(_) | Command::Resize(_) | Command::Forward(_) | Command::DirectTcp { .. } => {}
+                    Command::ClosePrimaryShell
+                    | Command::Write(_)
+                    | Command::Resize(_)
+                    | Command::Forward(_)
+                    | Command::DirectTcp { .. } => {}
                 }
             }
         }
@@ -2046,6 +2281,7 @@ async fn release_hop(mut hop: LiveHop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::client_config;
 
     #[test]
     fn every_hop_is_dialled_with_the_policy_the_chain_was_given() {
@@ -2110,6 +2346,7 @@ mod tests {
                 password(bastion.id()),
                 password(web.id()),
             ],
+            SshSecurityProfile::Modern,
         )
         .expect("the chain resolves");
         let names: Vec<&str> = planned
@@ -2131,6 +2368,7 @@ mod tests {
             &[bastion.clone(), web.clone()],
             web.id(),
             vec![password(bastion.id()), password(web.id())],
+            SshSecurityProfile::Modern,
         )
         .expect("duplicates collapse");
         assert_eq!(planned.len(), 2);
@@ -2148,6 +2386,7 @@ mod tests {
             &[gateway.clone(), bastion.clone()],
             gateway.id(),
             Vec::new(),
+            SshSecurityProfile::Modern,
         )
         .expect_err("a loop is not a chain");
         let ChainFailure::NotDialed { message, .. } = error else {
@@ -2160,7 +2399,13 @@ mod tests {
         let missing = HostId::new();
         let mut web = host("web", "10.0.0.3", 22);
         web.set_jumps([missing]);
-        let error = plan_chain(&[web.clone()], web.id(), Vec::new()).expect_err("missing hop");
+        let error = plan_chain(
+            &[web.clone()],
+            web.id(),
+            Vec::new(),
+            SshSecurityProfile::Modern,
+        )
+        .expect_err("missing hop");
         let ChainFailure::NotDialed { message, .. } = error else {
             panic!("expected a pre-dial refusal, got {error:?}");
         };
@@ -2178,6 +2423,7 @@ mod tests {
             &[bastion.clone(), web.clone()],
             web.id(),
             vec![password(bastion.id()), password(web.id())],
+            SshSecurityProfile::Modern,
         )
         .expect_err("both ways is not a chain");
         let message = error.to_string();
@@ -2195,6 +2441,7 @@ mod tests {
             &[bastion.clone(), web.clone()],
             web.id(),
             vec![password(web.id())],
+            SshSecurityProfile::Modern,
         )
         .expect_err("bastion has no credentials");
         let message = error.to_string();

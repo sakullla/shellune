@@ -177,6 +177,10 @@ xattr = { path = "vendor/xattr" }
 # The capture tool needs the rendered frame itself. The patch only exposes a
 # CPU readback of the DirectX back buffer; it does not change rendering.
 gpui = { path = "vendor/gpui" }
+# Minimal patch permitting standard IETF composite post-quantum algorithm names
+# (`ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`) while still rejecting unknown
+# unnamespaced names; see vendor/README.md.
+ssh-key = { path = "vendor/ssh-key" }
 
 [profile.release]
 strip = "symbols"

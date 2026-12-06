@@ -136,6 +136,16 @@ pub enum TransferCommand {
         /// What the user chose.
         choice: OverwriteChoice,
     },
+    /// Pause an active SFTP file transfer, flushing a durable [`ResumeHint`] checkpoint.
+    Pause {
+        /// The task to pause.
+        transfer: TransferId,
+    },
+    /// Resume a paused SFTP file transfer from its verified [`ResumeHint`] checkpoint.
+    Resume {
+        /// The task to resume.
+        transfer: TransferId,
+    },
     /// Stop the task, leaving the target untouched.
     Cancel {
         /// The task to stop.
@@ -146,6 +156,16 @@ pub enum TransferCommand {
 /// One message from the window to a running task.
 enum TaskMessage {
     Decide(OverwriteChoice),
+    Pause,
+    Resume,
+    Cancel,
+}
+
+/// Signal observed between copied chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupt {
+    None,
+    Pause,
     Cancel,
 }
 
@@ -258,6 +278,16 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
                     let _ = sender.send(TaskMessage::Decide(choice));
                 }
             }
+            TransferCommand::Pause { transfer } => {
+                if let Some(sender) = tasks.get(&transfer) {
+                    let _ = sender.send(TaskMessage::Pause);
+                }
+            }
+            TransferCommand::Resume { transfer } => {
+                if let Some(sender) = tasks.get(&transfer) {
+                    let _ = sender.send(TaskMessage::Resume);
+                }
+            }
             TransferCommand::Cancel { transfer } => {
                 if let Some(sender) = tasks.get(&transfer) {
                     let _ = sender.send(TaskMessage::Cancel);
@@ -323,15 +353,54 @@ impl Job {
     /// A cancel, and a channel that is gone because the session ended, mean the same
     /// thing here: nothing was written, so nothing is replaced.
     async fn decide(&mut self) -> Decision {
-        match self.messages.recv().await {
-            Some(TaskMessage::Decide(choice)) => {
-                if choice.replaces() {
-                    Decision::Replace
-                } else {
-                    Decision::Keep
+        loop {
+            match self.messages.recv().await {
+                Some(TaskMessage::Decide(choice)) => {
+                    return if choice.replaces() {
+                        Decision::Replace
+                    } else {
+                        Decision::Keep
+                    };
+                }
+                Some(TaskMessage::Pause | TaskMessage::Resume) => {}
+                Some(TaskMessage::Cancel) | None => return Decision::Cancel,
+            }
+        }
+    }
+
+    /// Polls for a pending cancel or pause command between copied chunks.
+    fn poll_interrupt(&mut self) -> Interrupt {
+        let mut paused = false;
+        loop {
+            match self.messages.try_recv() {
+                Ok(TaskMessage::Cancel) | Err(TryRecvError::Disconnected) => {
+                    return Interrupt::Cancel;
+                }
+                Ok(TaskMessage::Pause) => paused = true,
+                Ok(TaskMessage::Resume) => paused = false,
+                // A decision that arrives after the question was answered is not a
+                // cancellation: the transfer is already running.
+                Ok(TaskMessage::Decide(_)) => {}
+                Err(TryRecvError::Empty) => {
+                    return if paused {
+                        Interrupt::Pause
+                    } else {
+                        Interrupt::None
+                    };
                 }
             }
-            Some(TaskMessage::Cancel) | None => Decision::Cancel,
+        }
+    }
+
+    /// Blocks while paused until either [`TransferCommand::Resume`] (`true`) or
+    /// [`TransferCommand::Cancel`] / channel close (`false`) arrives.
+    async fn wait_while_paused(&mut self) -> bool {
+        loop {
+            match self.messages.recv().await {
+                Some(TaskMessage::Resume) => return true,
+                Some(TaskMessage::Cancel) | None => return false,
+                Some(TaskMessage::Pause | TaskMessage::Decide(_)) => {}
+            }
         }
     }
 
@@ -340,15 +409,7 @@ impl Job {
     /// It is asked between chunks rather than by racing the write, so a chunk that is
     /// already in flight is never abandoned half-sent.
     pub(crate) fn interrupted(&mut self) -> bool {
-        loop {
-            match self.messages.try_recv() {
-                Ok(TaskMessage::Cancel) | Err(TryRecvError::Disconnected) => return true,
-                // A decision that arrives after the question was answered is not a
-                // cancellation: the transfer is already running.
-                Ok(TaskMessage::Decide(_)) => {}
-                Err(TryRecvError::Empty) => return false,
-            }
-        }
+        matches!(self.poll_interrupt(), Interrupt::Cancel)
     }
 }
 
@@ -1055,7 +1116,7 @@ async fn upload_file(
         );
     }
 
-    let (temporary, mut source, mut remote, mut ledger, mut written) = match prepared {
+    let (mut temporary, mut source, mut remote, mut ledger, mut written) = match prepared {
         Some(prepared) => {
             let written = prepared.written;
             job.progress(written, total);
@@ -1077,7 +1138,7 @@ async fn upload_file(
                 Ok(file) => file,
                 Err(error) => return End::Failed(failure_of(&error), None, None),
             };
-            let ledger = Ledger::fresh(job.id, request, identity, temporary.clone());
+            let ledger = Ledger::fresh(job.id, request, identity.clone(), temporary.clone());
             (temporary, source, remote, ledger, 0)
         }
     };
@@ -1085,13 +1146,86 @@ async fn upload_file(
     let mut buffer = vec![0u8; CHUNK];
     let mut reported = Instant::now();
     loop {
-        if job.interrupted() {
-            if remote.flush().await.is_ok() {
-                ledger.mark_confirmed();
+        match job.poll_interrupt() {
+            Interrupt::Cancel => {
+                if remote.flush().await.is_ok() {
+                    ledger.mark_confirmed();
+                }
+                drop(remote);
+                let (residue, resume) =
+                    settle_remote(sftp.session(), &ledger, &temporary, true).await;
+                return End::Cancelled(residue, resume);
             }
-            drop(remote);
-            let (residue, resume) = settle_remote(sftp.session(), &ledger, &temporary, true).await;
-            return End::Cancelled(residue, resume);
+            Interrupt::Pause => {
+                if remote.flush().await.is_ok() {
+                    ledger.mark_confirmed();
+                }
+                drop(remote);
+                drop(source);
+                let hint = if ledger.confirmed_offset() > 0 {
+                    ledger.persist_confirmed().await
+                } else {
+                    None
+                };
+                job.report(TransferUpdate::Paused {
+                    transferred: written,
+                    total,
+                    resume: hint.clone(),
+                });
+                if !job.wait_while_paused().await {
+                    let (residue, resume) =
+                        settle_remote(sftp.session(), &ledger, &temporary, true).await;
+                    return End::Cancelled(residue, resume);
+                }
+                let reopened = if let Some(resume_hint) = hint {
+                    let current_identity = match local_identity(local).await {
+                        Some(current) => current,
+                        None => return End::Failed(TransferFailure::SourceUnreadable, None, None),
+                    };
+                    let mut resume_request = request.clone();
+                    resume_request.resume = Some(resume_hint);
+                    match prepare_upload(sftp, local, &current_identity, &resume_request).await {
+                        Ok(Some(prepared)) => (
+                            prepared.ledger.partial.clone(),
+                            prepared.source,
+                            prepared.destination,
+                            prepared.ledger,
+                            prepared.written,
+                        ),
+                        Ok(None) => {
+                            return End::Failed(
+                                TransferFailure::ResumeRefused {
+                                    reason: ResumeRefusal::Unverifiable,
+                                },
+                                None,
+                                None,
+                            );
+                        }
+                        Err(end) => return end,
+                    }
+                } else {
+                    let reopened_source = match tokio::fs::File::open(local).await {
+                        Ok(file) => file,
+                        Err(_) => {
+                            return End::Failed(TransferFailure::SourceUnreadable, None, None);
+                        }
+                    };
+                    let reopened_remote = match sftp.session().create(&temporary).await {
+                        Ok(file) => file,
+                        Err(error) => return End::Failed(failure_of(&error), None, None),
+                    };
+                    (temporary, reopened_source, reopened_remote, ledger, 0)
+                };
+                temporary = reopened.0;
+                source = reopened.1;
+                remote = reopened.2;
+                ledger = reopened.3;
+                written = reopened.4;
+                job.report(TransferUpdate::Resumed);
+                reported = Instant::now();
+                continue;
+            }
+            Interrupt::None => {}
         }
         let read = match source.read(&mut buffer).await {
             Ok(read) => read,
@@ -1242,7 +1376,7 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
         }
     }
 
-    let (temporary, mut remote, mut destination, mut ledger, mut written) = match prepared {
+    let (mut temporary, mut remote, mut destination, mut ledger, mut written) = match prepared {
         Some(prepared) => {
             let written = prepared.written;
             job.progress(written, total);
@@ -1267,7 +1401,12 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
                     return End::Failed(failure_of(&error), residue, None);
                 }
             };
-            let ledger = Ledger::fresh(job.id, request, identity, temporary.display().to_string());
+            let ledger = Ledger::fresh(
+                job.id,
+                request,
+                identity.clone(),
+                temporary.display().to_string(),
+            );
             (temporary, remote, destination, ledger, 0)
         }
     };
@@ -1275,13 +1414,88 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
     let mut buffer = vec![0u8; CHUNK];
     let mut reported = Instant::now();
     loop {
-        if job.interrupted() {
-            if destination.flush().await.is_ok() {
-                ledger.mark_confirmed();
+        match job.poll_interrupt() {
+            Interrupt::Cancel => {
+                if destination.flush().await.is_ok() {
+                    ledger.mark_confirmed();
+                }
+                drop(destination);
+                let (residue, resume) = settle_local(&ledger, &temporary, true).await;
+                return End::Cancelled(residue, resume);
             }
-            drop(destination);
-            let (residue, resume) = settle_local(&ledger, &temporary, true).await;
-            return End::Cancelled(residue, resume);
+            Interrupt::Pause => {
+                if destination.flush().await.is_ok() {
+                    ledger.mark_confirmed();
+                }
+                drop(destination);
+                drop(remote);
+                let hint = if ledger.confirmed_offset() > 0 {
+                    ledger.persist_confirmed().await
+                } else {
+                    None
+                };
+                job.report(TransferUpdate::Paused {
+                    transferred: written,
+                    total,
+                    resume: hint.clone(),
+                });
+                if !job.wait_while_paused().await {
+                    let (residue, resume) = settle_local(&ledger, &temporary, true).await;
+                    return End::Cancelled(residue, resume);
+                }
+                let reopened = if let Some(resume_hint) = hint {
+                    let current_identity = match remote_identity(sftp.session(), &source_path).await
+                    {
+                        Ok(current) => current,
+                        Err(failure) => return End::Failed(failure, None, None),
+                    };
+                    let mut resume_request = request.clone();
+                    resume_request.resume = Some(resume_hint);
+                    match prepare_download(sftp, &current_identity, &resume_request).await {
+                        Ok(Some(prepared)) => (
+                            PathBuf::from(&prepared.ledger.partial),
+                            prepared.source,
+                            prepared.destination,
+                            prepared.ledger,
+                            prepared.written,
+                        ),
+                        Ok(None) => {
+                            return End::Failed(
+                                TransferFailure::ResumeRefused {
+                                    reason: ResumeRefusal::Unverifiable,
+                                },
+                                None,
+                                None,
+                            );
+                        }
+                        Err(end) => return end,
+                    }
+                } else {
+                    let reopened_dest = match tokio::fs::File::create(&temporary).await {
+                        Ok(file) => file,
+                        Err(_) => {
+                            return End::Failed(TransferFailure::DestinationUnwritable, None, None);
+                        }
+                    };
+                    let reopened_remote = match sftp.session().open(&source_path).await {
+                        Ok(file) => file,
+                        Err(error) => {
+                            let residue = discard_local(&temporary).await;
+                            return End::Failed(failure_of(&error), residue, None);
+                        }
+                    };
+                    (temporary, reopened_remote, reopened_dest, ledger, 0)
+                };
+                temporary = reopened.0;
+                remote = reopened.1;
+                destination = reopened.2;
+                ledger = reopened.3;
+                written = reopened.4;
+                job.report(TransferUpdate::Resumed);
+                reported = Instant::now();
+                continue;
+            }
+            Interrupt::None => {}
         }
         let read = match remote.read(&mut buffer).await {
             Ok(read) => read,

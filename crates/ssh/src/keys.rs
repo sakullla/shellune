@@ -18,16 +18,39 @@
 //! what makes it usable as the vault's duplicate-import key: the same public key
 //! always produces the same string, whatever file it arrived in.
 
-use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData, RsaKeypair};
-use russh::keys::ssh_key::{self, LineEnding, PrivateKey};
+use russh::keys::ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair};
+use russh::keys::ssh_key::{self, Cipher, EcdsaCurve, Kdf, LineEnding, PrivateKey};
 use sha2::{Digest, Sha256};
 use shellune_core::SecretString;
 
+use crate::pqc::{self, CompositeAlgorithm};
+
+/// Default bcrypt-pbkdf round count for encrypted private key exports (R1).
+pub const DEFAULT_BCRYPT_ROUNDS: u32 = 100;
+/// Standard (faster) bcrypt-pbkdf round preset.
+pub const STANDARD_BCRYPT_ROUNDS: u32 = 32;
+/// High-strength bcrypt-pbkdf round preset.
+pub const HIGH_BCRYPT_ROUNDS: u32 = 200;
+/// Minimum allowed bcrypt-pbkdf round count for encrypted exports.
+pub const MIN_BCRYPT_ROUNDS: u32 = 16;
+/// Maximum allowed bcrypt-pbkdf round count for encrypted exports.
+pub const MAX_BCRYPT_ROUNDS: u32 = 1000;
+/// OpenSSH standard bcrypt-pbkdf salt length in bytes.
+const BCRYPT_SALT_LEN: usize = 16;
+
 /// Which kind of managed key to generate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ManagedKeyKind {
-    /// An Ed25519 key, the default choice for new keys.
+    /// Standard IETF post-quantum hybrid `ssh-mldsa44-ed25519` (OpenSSH 10.6+).
+    MlDsa44Ed25519,
+    /// High-security post-quantum hybrid `ssh-mldsa87-p384` (OpenSSH 10.6+).
+    MlDsa87P384,
+    /// An Ed25519 key, universally supported by modern SSH servers.
     Ed25519,
+    /// An ECDSA NIST P-256 key (`ecdsa-sha2-nistp256`).
+    EcdsaP256,
+    /// An ECDSA NIST P-384 key (`ecdsa-sha2-nistp384`).
+    EcdsaP384,
     /// An RSA key of 3072 bits, for servers that still ask for RSA.
     Rsa3072,
     /// An RSA key of 4096 bits, for the sites that demand the larger modulus.
@@ -36,7 +59,93 @@ pub enum ManagedKeyKind {
 
 impl ManagedKeyKind {
     /// The kinds a chooser offers, in the order it shows them.
-    pub const ALL: [Self; 3] = [Self::Ed25519, Self::Rsa3072, Self::Rsa4096];
+    pub const ALL: [Self; 7] = [
+        Self::MlDsa44Ed25519,
+        Self::MlDsa87P384,
+        Self::Ed25519,
+        Self::EcdsaP256,
+        Self::EcdsaP384,
+        Self::Rsa3072,
+        Self::Rsa4096,
+    ];
+
+    /// Whether this key kind uses a post-quantum hybrid composite algorithm.
+    #[must_use]
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(self, Self::MlDsa44Ed25519 | Self::MlDsa87P384)
+    }
+
+    /// Standard OpenSSH / IETF wire algorithm name.
+    #[must_use]
+    pub const fn algorithm_name(self) -> &'static str {
+        match self {
+            Self::MlDsa44Ed25519 => pqc::ALG_MLDSA44_ED25519,
+            Self::MlDsa87P384 => pqc::ALG_MLDSA87_P384,
+            Self::Ed25519 => "ssh-ed25519",
+            Self::EcdsaP256 => "ecdsa-sha2-nistp256",
+            Self::EcdsaP384 => "ecdsa-sha2-nistp384",
+            Self::Rsa3072 | Self::Rsa4096 => "ssh-rsa",
+        }
+    }
+
+    /// Short human-readable label for key creation selectors.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MlDsa44Ed25519 => "ML-DSA-44 + Ed25519",
+            Self::MlDsa87P384 => "ML-DSA-87 + ECDSA P-384",
+            Self::Ed25519 => "Ed25519",
+            Self::EcdsaP256 => "ECDSA P-256",
+            Self::EcdsaP384 => "ECDSA P-384",
+            Self::Rsa3072 => "RSA 3072",
+            Self::Rsa4096 => "RSA 4096",
+        }
+    }
+}
+
+/// Options controlling private key export KDF strength and accompanying `.pub` output (R1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyExportOptions {
+    /// bcrypt-pbkdf rounds for passphrase-encrypted exports (clamped to `16..=1000`).
+    pub bcrypt_rounds: u32,
+    /// Whether to also produce an OpenSSH `.pub` (`authorized_keys`) line.
+    pub include_public_key: bool,
+}
+
+impl Default for KeyExportOptions {
+    fn default() -> Self {
+        Self {
+            bcrypt_rounds: DEFAULT_BCRYPT_ROUNDS,
+            include_public_key: true,
+        }
+    }
+}
+
+impl KeyExportOptions {
+    /// Returns a copy with `bcrypt_rounds` clamped to `[MIN_BCRYPT_ROUNDS, MAX_BCRYPT_ROUNDS]`.
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        let rounds = if self.bcrypt_rounds < MIN_BCRYPT_ROUNDS {
+            MIN_BCRYPT_ROUNDS
+        } else if self.bcrypt_rounds > MAX_BCRYPT_ROUNDS {
+            MAX_BCRYPT_ROUNDS
+        } else {
+            self.bcrypt_rounds
+        };
+        Self {
+            bcrypt_rounds: rounds,
+            include_public_key: self.include_public_key,
+        }
+    }
+}
+
+/// Result of exporting a managed key with [`export_private_key_with_options`].
+#[derive(Debug)]
+pub struct KeyExportBundle {
+    /// OpenSSH private key PEM (encrypted or plain), zeroized on drop.
+    pub private_pem: SecretString,
+    /// Optional `.pub` file contents (`authorized_keys` line with trailing newline).
+    pub public_key: Option<String>,
 }
 
 /// The public material of a managed key, everything the vault keeps about it.
@@ -175,11 +284,10 @@ pub fn import_private_key(
     parse_private_key(pem.expose(), passphrase)
 }
 
-/// Generates a new key of the chosen kind with the library's secure random.
+/// Generates a new key of the chosen kind with an empty comment.
 ///
-/// Ed25519 comes from the library's own generator; RSA names its bit size
-/// explicitly, 3072 or 4096, because "an RSA key" without a size is not a
-/// decision this function is allowed to make for the user.
+/// Use [`generate_with_comment`] when creating a key whose comment should be
+/// preserved in both the OpenSSH PEM and its `authorized_keys` public line.
 ///
 /// # Errors
 ///
@@ -187,11 +295,49 @@ pub fn import_private_key(
 /// which is a random-source or prime-search failure and never a comment on the
 /// caller's input.
 pub fn generate(kind: ManagedKeyKind) -> Result<PrivateKey, ManagedKeyError> {
+    generate_with_comment(kind, "")
+}
+
+/// Generates a new key of the chosen kind and embeds `comment` into both the
+/// OpenSSH private key and its derived `authorized_keys` public line (R1).
+///
+/// # Errors
+///
+/// Returns [`ManagedKeyError::GenerationFailed`] when key generation or encoding fails.
+pub fn generate_with_comment(
+    kind: ManagedKeyKind,
+    comment: &str,
+) -> Result<PrivateKey, ManagedKeyError> {
+    let comment = normalize_comment(comment);
+    match kind {
+        ManagedKeyKind::MlDsa44Ed25519 => {
+            return pqc::generate_composite(CompositeAlgorithm::MlDsa44Ed25519, &comment).map_err(
+                |error| ManagedKeyError::GenerationFailed {
+                    reason: error.to_string(),
+                },
+            );
+        }
+        ManagedKeyKind::MlDsa87P384 => {
+            return pqc::generate_composite(CompositeAlgorithm::MlDsa87P384, &comment).map_err(
+                |error| ManagedKeyError::GenerationFailed {
+                    reason: error.to_string(),
+                },
+            );
+        }
+        _ => {}
+    }
     // The OS random source behind the ssh-key generators; `UnwrapErr` turns its
     // fallible interface into the infallible one the generators ask for.
     let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
     let keypair = match kind {
+        ManagedKeyKind::MlDsa44Ed25519 | ManagedKeyKind::MlDsa87P384 => unreachable!(),
         ManagedKeyKind::Ed25519 => KeypairData::from(Ed25519Keypair::random(&mut rng)),
+        ManagedKeyKind::EcdsaP256 => KeypairData::from(
+            EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP256).map_err(generation_failed)?,
+        ),
+        ManagedKeyKind::EcdsaP384 => KeypairData::from(
+            EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP384).map_err(generation_failed)?,
+        ),
         ManagedKeyKind::Rsa3072 => {
             KeypairData::from(RsaKeypair::random(&mut rng, 3072).map_err(generation_failed)?)
         }
@@ -199,9 +345,51 @@ pub fn generate(kind: ManagedKeyKind) -> Result<PrivateKey, ManagedKeyError> {
             KeypairData::from(RsaKeypair::random(&mut rng, 4096).map_err(generation_failed)?)
         }
     };
-    PrivateKey::new(keypair, "").map_err(|error| ManagedKeyError::GenerationFailed {
+    PrivateKey::new(keypair, comment).map_err(|error| ManagedKeyError::GenerationFailed {
         reason: error.to_string(),
     })
+}
+
+/// Returns a copy of `key` with its OpenSSH comment updated in both the private
+/// key and derived public key (R1).
+///
+/// # Errors
+///
+/// Returns [`ManagedKeyError::EncodingFailed`] if `key` is encrypted or cannot be
+/// reconstructed.
+pub fn update_comment(key: &PrivateKey, comment: &str) -> Result<PrivateKey, ManagedKeyError> {
+    if key.is_encrypted() {
+        return Err(ManagedKeyError::EncryptedWithoutPassphrase);
+    }
+    let normalized = normalize_comment(comment);
+    PrivateKey::new(key.key_data().clone(), normalized).map_err(encoding_failed)
+}
+
+/// Updates the embedded OpenSSH comment of an in-memory PEM and returns the
+/// re-encoded plaintext PEM alongside its refreshed [`ManagedKeyPublic`] (R1).
+///
+/// # Errors
+///
+/// Returns [`ManagedKeyError`] when parsing, decrypting, or re-encoding fails.
+pub fn update_pem_comment(
+    pem: &SecretString,
+    passphrase: Option<&SecretString>,
+    comment: &str,
+) -> Result<(SecretString, ManagedKeyPublic), ManagedKeyError> {
+    let parsed = import_private_key(pem, passphrase)?;
+    let updated = update_comment(&parsed, comment)?;
+    let public = public_data(&updated)?;
+    let body = export_private_key(&updated, None)?;
+    Ok((body, public))
+}
+
+/// Strips CR/LF control characters and outer whitespace so a comment is always
+/// valid on a single `authorized_keys` line.
+fn normalize_comment(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
 }
 
 /// The public material of a key: what the vault stores, what the user compares.
@@ -239,20 +427,28 @@ pub const RSA_RECOMMENDED_BITS: usize = 3072;
 /// list can show about a key's strength without opening the vault.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyProfile {
-    /// A short name a person reads, such as `Ed25519`, `RSA 3072` or
-    /// `ECDSA P-256`.
+    /// A short name a person reads, such as `ML-DSA-44 + Ed25519`, `Ed25519`,
+    /// `RSA 3072` or `ECDSA P-256`.
     pub label: String,
     /// The modulus size of an RSA key; `None` for every other kind.
     pub rsa_bits: Option<usize>,
+    /// Whether the key uses a post-quantum hybrid composite signature algorithm.
+    pub post_quantum: bool,
 }
 
 impl KeyProfile {
     /// Whether the key is of a size worth replacing: an RSA modulus below
-    /// [`RSA_RECOMMENDED_BITS`]. Ed25519 and the ECDSA curves are never legacy.
+    /// [`RSA_RECOMMENDED_BITS`]. Post-quantum, Ed25519 and ECDSA curves are never legacy.
     #[must_use]
     pub fn is_legacy(&self) -> bool {
         self.rsa_bits
             .is_some_and(|bits| bits < RSA_RECOMMENDED_BITS)
+    }
+
+    /// Whether the key uses a post-quantum hybrid composite signature algorithm.
+    #[must_use]
+    pub fn is_post_quantum(&self) -> bool {
+        self.post_quantum
     }
 }
 
@@ -263,12 +459,20 @@ impl KeyProfile {
 #[must_use]
 pub fn profile(authorized_key: &str) -> Option<KeyProfile> {
     let public = ssh_key::PublicKey::from_openssh(authorized_key.trim()).ok()?;
+    if let Some(composite) = pqc::composite_algorithm_of_public(&public) {
+        return Some(KeyProfile {
+            label: composite.label().to_owned(),
+            rsa_bits: None,
+            post_quantum: true,
+        });
+    }
     let data = public.key_data();
     if let Some(rsa) = data.rsa() {
         let bits = rsa.key_size() as usize;
         return Some(KeyProfile {
             label: format!("RSA {bits}"),
             rsa_bits: Some(bits),
+            post_quantum: false,
         });
     }
     let label = if data.is_ed25519() {
@@ -286,10 +490,12 @@ pub fn profile(authorized_key: &str) -> Option<KeyProfile> {
     Some(KeyProfile {
         label,
         rsa_bits: None,
+        post_quantum: false,
     })
 }
 
-/// Exports a private key as OpenSSH text: encrypted with a passphrase, or plain.
+/// Exports a private key as OpenSSH text: encrypted with a passphrase (defaulting to
+/// [`DEFAULT_BCRYPT_ROUNDS`] = 100 bcrypt-pbkdf rounds), or plain.
 ///
 /// An encrypted export always asks for a non-empty passphrase - an encrypted file
 /// with an empty one would only look protected - and the confirmation that a plain
@@ -305,33 +511,95 @@ pub fn export_private_key(
     key: &PrivateKey,
     passphrase: Option<&SecretString>,
 ) -> Result<SecretString, ManagedKeyError> {
+    let options = KeyExportOptions {
+        bcrypt_rounds: DEFAULT_BCRYPT_ROUNDS,
+        include_public_key: false,
+    };
+    export_private_key_with_options(key, passphrase, options).map(|bundle| bundle.private_pem)
+}
+
+/// Exports a private key with configurable bcrypt-pbkdf rounds (defaulting to 100)
+/// and an optional `.pub` (`authorized_keys`) public key file payload (R1).
+///
+/// # Errors
+///
+/// Returns [`ManagedKeyError::EmptyExportPassphrase`] for an encrypted export
+/// with an empty passphrase and [`ManagedKeyError::EncodingFailed`] when encoding
+/// or OS randomness fails.
+pub fn export_private_key_with_options(
+    key: &PrivateKey,
+    passphrase: Option<&SecretString>,
+    options: KeyExportOptions,
+) -> Result<KeyExportBundle, ManagedKeyError> {
+    let options = options.normalized();
     let pem = match passphrase {
         None => key.to_openssh(LineEnding::LF).map_err(encoding_failed)?,
         Some(secret) => {
             if secret.is_empty() {
                 return Err(ManagedKeyError::EmptyExportPassphrase);
             }
-            key.encrypt(&mut ssh_key::getrandom::SysRng, secret.expose())
+            use ssh_key::rand_core::TryRng as _;
+            let mut rng = ssh_key::getrandom::SysRng;
+            let mut salt = vec![0u8; BCRYPT_SALT_LEN];
+            rng.try_fill_bytes(&mut salt)
+                .map_err(|_| encoding_failed(ssh_key::Error::RngFailure))?;
+            let checkint = rng
+                .try_next_u32()
+                .map_err(|_| encoding_failed(ssh_key::Error::RngFailure))?;
+            let kdf = Kdf::Bcrypt {
+                salt,
+                rounds: options.bcrypt_rounds,
+            };
+            key.encrypt_with(Cipher::Aes256Ctr, kdf, checkint, secret.expose())
                 .map_err(encoding_failed)?
                 .to_openssh(LineEnding::LF)
                 .map_err(encoding_failed)?
         }
     };
-    Ok(SecretString::new(pem.as_str().to_owned()))
+    let public_key = if options.include_public_key {
+        let mut line = key.public_key().to_openssh().map_err(encoding_failed)?;
+        line.push('\n');
+        Some(line)
+    } else {
+        None
+    };
+    Ok(KeyExportBundle {
+        private_pem: SecretString::new(pem.as_str().to_owned()),
+        public_key,
+    })
+}
+
+/// Reads the bcrypt-pbkdf round count from an encrypted OpenSSH PEM, if present.
+#[must_use]
+pub fn pem_bcrypt_rounds(pem: &str) -> Option<u32> {
+    let key = PrivateKey::from_openssh(pem).ok()?;
+    match key.kdf() {
+        Kdf::Bcrypt { rounds, .. } => Some(*rounds),
+        _ => None,
+    }
 }
 
 /// The key parsed, but of a kind the vault does not keep.
 fn ensure_supported(key: &PrivateKey) -> Result<(), ManagedKeyError> {
-    let supported = matches!(
-        key.key_data(),
-        KeypairData::Ed25519(_) | KeypairData::Ecdsa(_) | KeypairData::Rsa(_)
-    );
-    if supported {
-        Ok(())
-    } else {
-        Err(ManagedKeyError::UnsupportedAlgorithm {
+    match key.key_data() {
+        KeypairData::Ed25519(_) | KeypairData::Ecdsa(_) | KeypairData::Rsa(_) => Ok(()),
+        KeypairData::Other(_) => {
+            // Strictly accept only validated standard IETF composite PQ algorithms
+            // (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`); reject SLH-DSA, legacy
+            // `@openssh.com` experimental names, and malformed opaque keys (R13).
+            match pqc::validate_composite_private_key(key) {
+                Ok(_) => Ok(()),
+                Err(pqc::CompositeKeyError::UnsupportedAlgorithm(algorithm)) => {
+                    Err(ManagedKeyError::UnsupportedAlgorithm { algorithm })
+                }
+                Err(error) => Err(ManagedKeyError::NotAPrivateKey {
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        _ => Err(ManagedKeyError::UnsupportedAlgorithm {
             algorithm: key.algorithm().to_string(),
-        })
+        }),
     }
 }
 
@@ -549,13 +817,16 @@ bDyRAYE9ypThhYUCF2MUAAAADnZlY3Rvci1lZDI1NTE5AQIDBAUGBw==
         let small = KeyProfile {
             label: "RSA 2048".to_owned(),
             rsa_bits: Some(2048),
+            post_quantum: false,
         };
         let enough = KeyProfile {
             label: "RSA 3072".to_owned(),
             rsa_bits: Some(3072),
+            post_quantum: false,
         };
         assert!(small.is_legacy());
         assert!(!enough.is_legacy());
+        assert!(!small.is_post_quantum());
     }
 
     #[test]
@@ -655,5 +926,114 @@ bDyRAYE9ypThhYUCF2MUAAAADnZlY3Rvci1lZDI1NTE5AQIDBAUGBw==
         let parsed = parse_private_key(ED25519_PEM, None).expect("the vector key parses");
         let transport: russh::keys::PrivateKey = parsed;
         assert_eq!(transport.algorithm().as_str(), "ssh-ed25519");
+    }
+
+    #[test]
+    fn pqc_and_ecdsa_keys_generate_preserve_comments_and_round_trip_with_custom_kdf() {
+        let cases = [
+            (
+                ManagedKeyKind::MlDsa44Ed25519,
+                "ssh-mldsa44-ed25519",
+                "ML-DSA-44 + Ed25519",
+                true,
+            ),
+            (
+                ManagedKeyKind::MlDsa87P384,
+                "ssh-mldsa87-p384",
+                "ML-DSA-87 + ECDSA P-384",
+                true,
+            ),
+            (
+                ManagedKeyKind::EcdsaP256,
+                "ecdsa-sha2-nistp256",
+                "ECDSA P-256",
+                false,
+            ),
+            (
+                ManagedKeyKind::EcdsaP384,
+                "ecdsa-sha2-nistp384",
+                "ECDSA P-384",
+                false,
+            ),
+        ];
+
+        for (kind, expected_alg, expected_label, expected_pq) in cases {
+            let key = generate_with_comment(kind, "alice@workstation")
+                .expect("generate key with comment");
+            assert_eq!(key.comment().as_str(), Ok("alice@workstation"));
+
+            let public = public_data(&key).expect("public data");
+            assert_eq!(public.algorithm, expected_alg);
+            assert!(public.fingerprint.starts_with("SHA256:"));
+            assert!(public.authorized_key.ends_with(" alice@workstation"));
+
+            let key_profile = profile(&public.authorized_key).expect("profile");
+            assert_eq!(key_profile.label, expected_label);
+            assert_eq!(key_profile.is_post_quantum(), expected_pq);
+            assert!(!key_profile.is_legacy());
+
+            // Update comment propagates to both PEM and authorized_keys.
+            let updated = update_comment(&key, "bob@prod\n").expect("update comment");
+            assert_eq!(updated.comment().as_str(), Ok("bob@prod"));
+            let updated_pub = public_data(&updated).expect("updated public");
+            assert_eq!(updated_pub.fingerprint, public.fingerprint);
+            assert!(updated_pub.authorized_key.ends_with(" bob@prod"));
+
+            // Export with custom bcrypt-pbkdf rounds and .pub output.
+            let passphrase = SecretString::new("strong-export-passphrase-!23");
+            let bundle = export_private_key_with_options(
+                &updated,
+                Some(&passphrase),
+                KeyExportOptions {
+                    bcrypt_rounds: 32,
+                    include_public_key: true,
+                },
+            )
+            .expect("export bundle");
+            assert_eq!(pem_bcrypt_rounds(bundle.private_pem.expose()), Some(32));
+            let pub_file = bundle.public_key.expect(".pub file included");
+            assert!(pub_file.ends_with(" bob@prod\n"));
+
+            let reimported =
+                import_private_key(&bundle.private_pem, Some(&passphrase)).expect("reimport");
+            assert_eq!(reimported.comment().as_str(), Ok("bob@prod"));
+            assert_eq!(
+                public_data(&reimported).expect("reimported public"),
+                updated_pub
+            );
+        }
+    }
+
+    #[test]
+    fn default_encrypted_export_uses_100_bcrypt_rounds() {
+        let key = generate(ManagedKeyKind::Ed25519).expect("ed25519");
+        let passphrase = SecretString::new("default-rounds-passphrase");
+        let pem = export_private_key(&key, Some(&passphrase)).expect("encrypted export");
+        assert_eq!(pem_bcrypt_rounds(pem.expose()), Some(DEFAULT_BCRYPT_ROUNDS));
+        let opened = import_private_key(&pem, Some(&passphrase)).expect("decrypt");
+        assert_eq!(
+            public_data(&opened).expect("opened"),
+            public_data(&key).expect("orig")
+        );
+    }
+
+    #[test]
+    fn experimental_openssh_pqc_suffix_is_rejected() {
+        // Construct a syntactically valid OpenSSH opaque key using a legacy
+        // @openssh.com experimental PQ name; keys.rs must reject it (R13).
+        let experimental_alg =
+            ssh_key::Algorithm::new("ssh-mldsa44-ed25519@openssh.com").expect("namespaced name");
+        let opaque_pub = ssh_key::public::OpaquePublicKey::new(vec![1u8; 64], experimental_alg);
+        let opaque_kp = ssh_key::private::OpaqueKeypair::new(vec![2u8; 64], opaque_pub);
+        let experimental = PrivateKey::new(KeypairData::Other(opaque_kp), "exp").expect("key");
+        let pem = experimental.to_openssh(LineEnding::LF).expect("pem");
+        let error =
+            parse_private_key(pem.as_str(), None).expect_err("experimental suffix must be refused");
+        assert_eq!(
+            error,
+            ManagedKeyError::UnsupportedAlgorithm {
+                algorithm: "ssh-mldsa44-ed25519@openssh.com".to_owned(),
+            }
+        );
     }
 }

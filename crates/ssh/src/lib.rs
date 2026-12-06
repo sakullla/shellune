@@ -39,7 +39,9 @@ mod input;
 pub mod keys;
 mod output;
 pub mod platform;
+pub mod pqc;
 mod scp;
+pub mod security;
 pub mod session;
 pub mod sftp;
 pub mod transfer;
@@ -61,14 +63,24 @@ pub use agent::AgentForwardStatus;
 pub use chain::{ChainEvent, ChainRequest, ChainSession, HopAuth};
 pub use error::{ChainFailure, ConnectError, HopLocation};
 pub use forwarding::{ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec};
-pub use hostkey::{HostKeyPrompt, KnownHostKey, PresentedKey};
-pub use keys::{ManagedKeyError, ManagedKeyKind, ManagedKeyPublic};
+pub use hostkey::{
+    HostKeyPrompt, HostKeyVerdict, KnownHostEntry, KnownHostKey, KnownHostKeys, PresentedKey,
+    ssh_randomart, ssh_randomart_from_fingerprint,
+};
+pub use keys::{
+    DEFAULT_BCRYPT_ROUNDS, HIGH_BCRYPT_ROUNDS, KeyExportBundle, KeyExportOptions, ManagedKeyError,
+    ManagedKeyKind, ManagedKeyPublic, STANDARD_BCRYPT_ROUNDS,
+};
 pub use output::OutputReady;
+pub use pqc::{
+    ALG_MLDSA44_ED25519, ALG_MLDSA87_P384, CompositeAlgorithm, CompositeKeyError, CompositeSigner,
+};
+pub use security::{NegotiatedSecurity, client_config_with_profile, preferred_for_profile};
 pub use session::{
     AUTH_CHALLENGE_TIMEOUT, AuthChallenge, AuthChallengePrompt, CONNECT_TIMEOUT, ConnectRequest,
-    PtySize, RemoteEvent, RemoteSession, TERM_VALUE, TrustAnswer,
+    PtySize, RemoteEvent, RemoteSession, SharedSshTransport, ShellSession, TERM_VALUE, TrustAnswer,
 };
-pub use sftp::FileLink;
+pub use sftp::{FileLink, FileOpRequest, FileOpResponse, RemoteFileMeta, remote_file_changed};
 pub use transfer::{TransferCommand, TransferLink, TransferRequest};
 /// What a session's X11 forwarding is doing, and why it is not (R11).
 pub use x11::{X11Failure, X11Status};

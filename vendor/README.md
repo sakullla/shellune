@@ -202,6 +202,33 @@ the dependency here with `[patch.crates-io]`.
 
 Remove this directory and the patch entry once `gpui` no longer pulls in `xattr` 0.2.
 
+## `ssh-key` 0.7.0-rc.11
+
+`russh` 0.64.1 re-exports `ssh-key` `0.7.0-rc.11`, whose `AlgorithmName::new`
+rejects every `Algorithm::Other` name without an `@domain` suffix. That blocks
+parsing and encoding standard unnamespaced IETF composite post-quantum SSH key
+names (`draft-ietf-sshm-composite-sigs`, OpenSSH 10.6+):
+
+- `ssh-mldsa44-ed25519`
+- `ssh-mldsa87-p384`
+
+This copy is the released `0.7.0-rc.11` crate with two minimal patches, routed
+from the root `Cargo.toml` via `[patch.crates-io]`:
+
+- `src/algorithm/name.rs`: allow only `"ssh-mldsa44-ed25519"` and
+  `"ssh-mldsa87-p384"` in `AlgorithmName::new` without `@domain` (and handle
+  them without panicking in `certificate_type()`). Every other unnamespaced
+  unknown algorithm name (such as `"ssh-future9"`) continues to be rejected,
+  and experimental `@openssh.com` PQ suffixes / SLH-DSA are never accepted by
+  Shellune.
+- `src/private/opaque.rs`: implement `Drop` on `OpaquePrivateKeyBytes` to
+  zeroize private key material on drop.
+
+Remove this directory and the patch entry once upstream `ssh-key` (and `russh`)
+natively support `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`. Check after
+re-applying: `cargo test -p shellune-ssh --all-features` (including the
+`ssh-future9` rejection test and composite PQC key round-trip tests).
+
 ## Protocol libraries
 
 There is no `freerdp`, `winpr` or `libvncserver` here, and the build downloads

@@ -19,9 +19,9 @@
 //!   method failing, and the user chooses another one, which is why nothing here
 //!   loops over methods behind the user's back.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -30,17 +30,19 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
 use russh::{Channel, ChannelMsg, Disconnect, MethodKind, MethodSet};
 use shellune_core::{
     AgentKind, AuthMethod, ConnectionPolicy, DEFAULT_CONNECT_TIMEOUT_SECS,
-    DEFAULT_KEEPALIVE_INTERVAL_SECS, HostId, SecretString, X11Forwarding,
+    DEFAULT_KEEPALIVE_INTERVAL_SECS, HostId, SecretString, SshSecurityProfile, X11Forwarding,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::agent::{self, AgentForwardGate, AgentForwardStatus};
 use crate::auth::load_private_key;
 use crate::error::ConnectError;
 use crate::forwarding::{self, ForwardLink};
-use crate::hostkey::{HostKeyPrompt, KnownHostKey, PresentedKey};
+use crate::hostkey::{HostKeyPrompt, HostKeyVerdict, KnownHostKey, KnownHostKeys, PresentedKey};
 use crate::keys::{self, ManagedKeyError};
+use crate::pqc::{self, CompositeSigner};
+use crate::security::{self, NegotiatedSecurity};
 use crate::sftp::{self, ChannelFailure, FileLink};
 use crate::transfer::{self, TransferLink};
 use crate::x11::{self, X11Gate, X11Notice, X11Status};
@@ -182,8 +184,7 @@ pub(crate) enum ShellRequest {
 }
 
 struct ShellRequestQueueInner {
-    shell_channel: Option<u32>,
-    pending: VecDeque<ShellRequest>,
+    channels: HashMap<u32, VecDeque<ShellRequest>>,
 }
 
 pub(crate) struct ShellRequestQueue {
@@ -194,32 +195,509 @@ impl ShellRequestQueue {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(ShellRequestQueueInner {
-                shell_channel: None,
-                pending: VecDeque::new(),
+                channels: HashMap::new(),
             }),
         })
     }
 
     pub(crate) fn begin_shell(&self, channel: u32) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.shell_channel = Some(channel);
-            inner.pending.clear();
+            inner.channels.insert(channel, VecDeque::new());
         }
     }
 
-    pub(crate) fn push(&self, request: ShellRequest) {
+    pub(crate) fn push(&self, channel: u32, request: ShellRequest) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.pending.push_back(request);
+            inner
+                .channels
+                .entry(channel)
+                .or_default()
+                .push_back(request);
         }
     }
 
     pub(crate) fn pop_for(&self, channel: u32) -> Option<ShellRequest> {
         let mut inner = self.inner.lock().ok()?;
-        if inner.shell_channel != Some(channel) {
-            return None;
-        }
-        inner.pending.pop_front()
+        let queue = inner.channels.get_mut(&channel)?;
+        queue.pop_front()
     }
+
+    pub(crate) fn finish_channel(&self, channel: u32) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.channels.remove(&channel);
+        }
+    }
+}
+
+/// Commands routed to a single multiplexed shell channel opened via
+/// [`SharedSshTransport::open_additional_shell`].
+pub(crate) enum ShellCommand {
+    Write(shellune_core::io_budget::InputChunk),
+    Resize(PtySize),
+    Close,
+}
+
+/// Shared lifetime and multiplexing state behind [`SharedSshTransport`].
+pub(crate) struct SharedTransportInner {
+    commands: UnboundedSender<Command>,
+    stop: crate::transport::Cancel,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    target: String,
+    close_ack_timeout: Duration,
+    close_label: &'static str,
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
+    next_shell_id: AtomicU64,
+    active_extra_shells: Arc<AtomicUsize>,
+    alive: Arc<AtomicBool>,
+    shutdown_started: AtomicBool,
+}
+
+impl SharedTransportInner {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        commands: UnboundedSender<Command>,
+        stop: crate::transport::Cancel,
+        worker: Option<thread::JoinHandle<()>>,
+        target: String,
+        close_ack_timeout: Duration,
+        close_label: &'static str,
+        negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
+        active_extra_shells: Arc<AtomicUsize>,
+        alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            commands,
+            stop,
+            worker: Mutex::new(worker),
+            target,
+            close_ack_timeout,
+            close_label,
+            negotiated,
+            next_shell_id: AtomicU64::new(1),
+            active_extra_shells,
+            alive,
+            shutdown_started: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn shutdown(&self) -> Vec<String> {
+        if self.shutdown_started.swap(true, Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        self.stop.fire();
+        let _ = self.commands.send(Command::Close);
+        let mut notes = Vec::new();
+        let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(worker) = worker {
+            let deadline = std::time::Instant::now() + self.close_ack_timeout;
+            loop {
+                if worker.is_finished() {
+                    if worker.join().is_err() {
+                        notes.push(format!(
+                            "the {} to {} ended in a panic while it closed",
+                            self.close_label, self.target
+                        ));
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    notes.push(format!(
+                        "the {} to {} did not confirm its close within {} ms; the session is disconnected locally but the worker may still be finishing",
+                        self.close_label,
+                        self.target,
+                        self.close_ack_timeout.as_millis()
+                    ));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        notes
+    }
+}
+
+impl Drop for SharedTransportInner {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Reference-counted handle to an authenticated SSH transport (R10).
+///
+/// Cloning this handle or opening additional shells via [`Self::open_additional_shell`]
+/// keeps the underlying SSH connection, jump chain, SFTP, transfers, and port forwards
+/// alive even if the primary shell pane or any sibling shell pane closes. The transport
+/// disconnects only when the final holder drops or when the remote connection ends.
+#[derive(Clone)]
+pub struct SharedSshTransport {
+    inner: Arc<SharedTransportInner>,
+}
+
+impl SharedSshTransport {
+    pub(crate) fn new(inner: Arc<SharedTransportInner>) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<SharedTransportInner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    /// Fires the stop signal before releasing resources when `self` is the final strong
+    /// reference; does nothing while sibling shells still share this transport.
+    pub(crate) fn fire_stop_if_unique(&self) {
+        if Arc::strong_count(&self.inner) == 1 {
+            self.inner.stop.fire();
+        }
+    }
+
+    /// Shuts down the underlying transport immediately if `self` is the final strong
+    /// reference; otherwise leaves sibling shells, SFTP, and forwards running untouched.
+    pub(crate) fn release(self) -> Vec<String> {
+        match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner.shutdown(),
+            Err(shared) => {
+                drop(shared);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Target address (`user@host:port`) of this SSH transport.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.inner.target
+    }
+
+    /// Whether the underlying transport is still open and accepting new channels.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.load(Ordering::SeqCst) && !self.inner.commands.is_closed()
+    }
+
+    /// Per-hop negotiated security telemetry captured from `Handler::kex_done` (R2).
+    #[must_use]
+    pub fn negotiated_security(&self) -> Vec<NegotiatedSecurity> {
+        self.inner
+            .negotiated
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of additional multiplexed shells currently active on this transport.
+    #[must_use]
+    pub fn active_additional_shells(&self) -> usize {
+        self.inner.active_extra_shells.load(Ordering::SeqCst)
+    }
+
+    /// Opens a sibling PTY shell channel over this existing SSH transport (R10).
+    ///
+    /// Returns immediately with a [`ShellSession`] that delivers
+    /// [`RemoteEvent::Connected`] once the server accepts the new PTY/shell channel
+    /// (or [`RemoteEvent::Failed`] with [`ConnectError::PtyRejected`] if the server
+    /// refuses due to `MaxSessions` or a dropped connection).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately if the transport is already closed.
+    pub fn open_additional_shell(
+        &self,
+        size: PtySize,
+        term: Option<&str>,
+    ) -> Result<ShellSession, String> {
+        if !self.is_alive() {
+            return Err("the SSH connection is no longer open".to_owned());
+        }
+        let shell_id = self.inner.next_shell_id.fetch_add(1, Ordering::Relaxed);
+        let size = size.clamped();
+        let term = term.unwrap_or(TERM_VALUE).to_owned();
+        let (shell_tx, shell_rx) = unbounded_channel();
+        let (events_tx, events_rx) = crate::output::channel();
+        self.inner
+            .commands
+            .send(Command::OpenShell {
+                size,
+                term,
+                commands: shell_rx,
+                events: events_tx,
+            })
+            .map_err(|_| "the SSH connection is no longer open".to_owned())?;
+        Ok(ShellSession {
+            shell_id,
+            input_budget: Default::default(),
+            commands: shell_tx,
+            events: events_rx,
+            size,
+            closed: false,
+            transport: Some(self.clone()),
+        })
+    }
+}
+
+/// One additional multiplexed shell channel running over a [`SharedSshTransport`] (R10).
+///
+/// Closing or dropping a `ShellSession` closes only its own SSH channel and never
+/// disconnects sibling shells, SFTP, transfers, or port forwards unless this was the
+/// final holder of the underlying transport.
+pub struct ShellSession {
+    shell_id: u64,
+    input_budget: shellune_core::io_budget::InputBudget,
+    commands: UnboundedSender<ShellCommand>,
+    events: crate::output::Receiver<RemoteEvent>,
+    size: PtySize,
+    closed: bool,
+    transport: Option<SharedSshTransport>,
+}
+
+impl ShellSession {
+    /// Unique identifier of this multiplexed shell within its transport.
+    #[must_use]
+    pub fn shell_id(&self) -> u64 {
+        self.shell_id
+    }
+
+    /// Sends bytes to this multiplexed shell.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.try_write(bytes)? {
+            Ok(())
+        } else {
+            Err("terminal input buffer is full; input was not sent".to_owned())
+        }
+    }
+
+    /// Queues input without blocking.
+    pub fn try_write(&mut self, bytes: &[u8]) -> Result<bool, String> {
+        if self.closed || self.commands.is_closed() {
+            return Err("the SSH shell channel is no longer open".to_owned());
+        }
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        let Some(chunk) = self.input_budget.reserve(bytes) else {
+            return Ok(false);
+        };
+        self.commands
+            .send(ShellCommand::Write(chunk))
+            .map(|()| true)
+            .map_err(|_| "the SSH shell channel is no longer open".to_owned())
+    }
+
+    /// Notifies the remote shell of a new terminal size.
+    pub fn resize(&mut self, size: PtySize) -> Result<(), String> {
+        let size = size.clamped();
+        if size == self.size {
+            return Ok(());
+        }
+        self.size = size;
+        self.commands
+            .send(ShellCommand::Resize(size))
+            .map_err(|_| "the SSH shell channel is no longer open".to_owned())
+    }
+
+    /// Wakeup signal for the pane consuming this shell's events.
+    pub fn output_ready(&self) -> crate::OutputReady {
+        self.events.output_ready()
+    }
+
+    /// Drains pending events for this shell.
+    pub fn drain(&mut self) -> Vec<RemoteEvent> {
+        self.events.drain()
+    }
+
+    /// Last reported PTY size.
+    #[must_use]
+    pub fn size(&self) -> PtySize {
+        self.size
+    }
+
+    /// Shared transport backing this shell, allowing further pane splits.
+    #[must_use]
+    pub fn shared_transport(&self) -> Option<SharedSshTransport> {
+        self.transport.clone()
+    }
+
+    /// Per-hop negotiated security telemetry of the underlying transport.
+    #[must_use]
+    pub fn negotiated_security(&self) -> Vec<NegotiatedSecurity> {
+        self.transport
+            .as_ref()
+            .map(SharedSshTransport::negotiated_security)
+            .unwrap_or_default()
+    }
+
+    /// Closes this shell channel without disturbing sibling shells, SFTP, or forwards.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let _ = self.commands.send(ShellCommand::Close);
+        if let Some(transport) = self.transport.take() {
+            let _ = transport.release();
+        }
+    }
+
+    /// Whether [`Self::close`] has been called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+impl Drop for ShellSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Spawns an independent task driving one additional multiplexed shell channel over `handle`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_additional_shell<H: client::Handler + 'static>(
+    handle: Arc<client::Handle<H>>,
+    shell_requests: Arc<ShellRequestQueue>,
+    active_extra_shells: Arc<AtomicUsize>,
+    mut carrier_lost: watch::Receiver<Option<String>>,
+    size: PtySize,
+    term: String,
+    mut commands: UnboundedReceiver<ShellCommand>,
+    events: crate::output::Sender<RemoteEvent>,
+) {
+    active_extra_shells.fetch_add(1, Ordering::SeqCst);
+    tokio::spawn(async move {
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = Guard(active_extra_shells);
+
+        let channel = match handle.channel_open_session().await {
+            Ok(channel) => channel,
+            Err(error) => {
+                let _ = events.send(RemoteEvent::Failed(ConnectError::PtyRejected {
+                    reason: format!("could not open an additional shell channel: {error}"),
+                }));
+                return;
+            }
+        };
+        let channel_num = channel.id().number();
+        shell_requests.begin_shell(channel_num);
+
+        let size = size.clamped();
+        shell_requests.push(channel_num, ShellRequest::Pty);
+        if let Err(error) = channel
+            .request_pty(
+                true,
+                &term,
+                size.cols,
+                size.rows,
+                u32::from(size.pixel_width),
+                u32::from(size.pixel_height),
+                &[] as &[(russh::Pty, u32)],
+            )
+            .await
+        {
+            shell_requests.finish_channel(channel_num);
+            let _ = events.send(RemoteEvent::Failed(ConnectError::PtyRejected {
+                reason: error.to_string(),
+            }));
+            return;
+        }
+        shell_requests.push(channel_num, ShellRequest::Shell);
+        if let Err(error) = channel.request_shell(true).await {
+            shell_requests.finish_channel(channel_num);
+            let _ = events.send(RemoteEvent::Failed(ConnectError::PtyRejected {
+                reason: error.to_string(),
+            }));
+            return;
+        }
+
+        if events.send(RemoteEvent::Connected).is_err() {
+            let _ = channel.eof().await;
+            let _ = channel.close().await;
+            shell_requests.finish_channel(channel_num);
+            return;
+        }
+
+        let (mut read_half, write_half) = channel.split();
+        let write_half = Arc::new(write_half);
+        let (input, mut input_task) = crate::input::writer(Arc::clone(&write_half));
+        let mut exit_code: Option<u32> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                changed = carrier_lost.changed() => {
+                    if changed.is_err() || carrier_lost.borrow().is_some() {
+                        let _ = events.send(RemoteEvent::Failed(ConnectError::Disconnected {
+                            reason: disconnect_detail(&carrier_lost),
+                        }));
+                        break;
+                    }
+                }
+                result = &mut input_task => {
+                    let reason = match result {
+                        Ok(Err(reason)) => reason,
+                        _ => "the SSH input worker stopped".to_owned(),
+                    };
+                    let _ = events.send(RemoteEvent::Failed(ConnectError::Disconnected { reason }));
+                    break;
+                }
+                command = commands.recv() => match command {
+                    Some(ShellCommand::Write(chunk)) => {
+                        if let Err(error) = input.send(chunk) {
+                            let _ = events.send(RemoteEvent::Failed(ConnectError::Disconnected {
+                                reason: error.to_string(),
+                            }));
+                            break;
+                        }
+                    }
+                    Some(ShellCommand::Resize(next)) => {
+                        if let Err(error) = write_half
+                            .window_change(
+                                next.cols,
+                                next.rows,
+                                u32::from(next.pixel_width),
+                                u32::from(next.pixel_height),
+                            )
+                            .await
+                        {
+                            let _ = events.send(RemoteEvent::Failed(ConnectError::Disconnected {
+                                reason: error.to_string(),
+                            }));
+                            break;
+                        }
+                    }
+                    Some(ShellCommand::Close) | None => {
+                        let _ = write_half.eof().await;
+                        let _ = write_half.close().await;
+                        break;
+                    }
+                },
+                message = read_half.wait() => match message {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if events.data(&data, RemoteEvent::Data).await.is_err() {
+                            let _ = write_half.eof().await;
+                            let _ = write_half.close().await;
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status);
+                    }
+                    Some(ChannelMsg::Eof) => {}
+                    Some(ChannelMsg::Close) | None => {
+                        let _ = events.send(RemoteEvent::Exited { code: exit_code });
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        shell_requests.finish_channel(channel_num);
+    });
 }
 
 /// The longest a close waits for the connection worker to confirm its end (R7).
@@ -265,13 +743,7 @@ pub const KEEPALIVE_INTERVAL: Duration =
 /// dead one.
 #[must_use]
 pub fn client_config(policy: &ConnectionPolicy) -> client::Config {
-    client::Config {
-        nodelay: true,
-        keepalive_interval: policy.keepalive_interval(),
-        keepalive_max: policy.keepalive_max(),
-        inactivity_timeout: policy.inactivity_timeout(),
-        ..Default::default()
-    }
+    security::client_config_with_profile(policy, SshSecurityProfile::Modern)
 }
 
 pub(crate) fn disconnect_detail(lost: &tokio::sync::watch::Receiver<Option<String>>) -> String {
@@ -420,6 +892,10 @@ pub struct ConnectRequest {
     /// Whether the connection asks the server which system it runs, once the shell is
     /// up (see [`crate::platform`]).
     probe_platform: bool,
+    /// Optional multi-algorithm host trust set overriding legacy `known` (R3).
+    known_keys: Option<KnownHostKeys>,
+    /// SSH transport security profile controlling preferred KEX/cipher/MAC/hostkey lists (R2).
+    security_profile: SshSecurityProfile,
 }
 
 impl ConnectRequest {
@@ -446,7 +922,37 @@ impl ConnectRequest {
             forward_agent: false,
             auth_challenge_timeout: AUTH_CHALLENGE_TIMEOUT,
             probe_platform: false,
+            known_keys: None,
+            security_profile: SshSecurityProfile::Modern,
         }
+    }
+
+    /// Attaches a multi-algorithm [`KnownHostKeys`] trust set for this attempt (R3).
+    #[must_use]
+    pub fn with_known_keys(mut self, known_keys: KnownHostKeys) -> Self {
+        self.known_keys = Some(known_keys);
+        self
+    }
+
+    /// Selects the SSH transport security profile for this attempt (R2).
+    #[must_use]
+    pub fn with_security_profile(mut self, profile: SshSecurityProfile) -> Self {
+        self.security_profile = profile;
+        self
+    }
+
+    /// Effective multi-algorithm host trust set for this request.
+    #[must_use]
+    pub fn effective_known_keys(&self) -> KnownHostKeys {
+        self.known_keys
+            .clone()
+            .unwrap_or_else(|| KnownHostKeys::from(self.known.clone()))
+    }
+
+    /// Effective SSH transport security profile for this request.
+    #[must_use]
+    pub fn security_profile(&self) -> SshSecurityProfile {
+        self.security_profile
     }
 
     /// The same connection without a shell channel.
@@ -557,7 +1063,18 @@ pub enum RemoteEvent {
 pub(crate) enum Command {
     Write(shellune_core::io_budget::InputChunk),
     Resize(PtySize),
+    /// Closes only the primary shell channel, keeping the underlying transport alive
+    /// when sibling shells, SFTP, or forwards still hold a [`SharedSshTransport`].
+    ClosePrimaryShell,
+    /// Tears down the entire SSH transport (used when the final holder closes).
     Close,
+    /// Opens an additional multiplexed PTY shell channel on this transport (R10).
+    OpenShell {
+        size: PtySize,
+        term: String,
+        commands: UnboundedReceiver<ShellCommand>,
+        events: crate::output::Sender<RemoteEvent>,
+    },
     /// Open an SFTP subsystem channel for the file browser of this connection.
     ///
     /// The channel is opened here because this loop is the only owner of the
@@ -599,7 +1116,6 @@ pub(crate) enum Command {
 pub struct RemoteSession {
     input_budget: shellune_core::io_budget::InputBudget,
     commands: UnboundedSender<Command>,
-    stop: crate::transport::Cancel,
     decisions: UnboundedSender<TrustAnswer>,
     /// Delivers answers (or cancellation) to an open `keyboard-interactive` prompt.
     challenge: Arc<ChallengeSlot>,
@@ -608,11 +1124,11 @@ pub struct RemoteSession {
     events: crate::output::Receiver<RemoteEvent>,
     size: PtySize,
     closed: bool,
-    /// The connection thread, kept so the close can wait for its goodbye instead
-    /// of firing into the dark (R7).
-    worker: Option<thread::JoinHandle<()>>,
-    /// Who the session was to, in the form error messages use: user@host:port.
-    target: String,
+    /// Reference-counted transport keeping the worker, SSH handle, SFTP, forwards,
+    /// and any sibling multiplexed shells alive until the final holder drops (R10).
+    transport: Option<SharedSshTransport>,
+    /// Per-hop negotiated security telemetry captured from `Handler::kex_done` (R2).
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
     /// What the close could not confirm, in the order it happened (R7).
     close_notes: Vec<String>,
     /// The browsable side of this connection, until a file view takes it.
@@ -638,12 +1154,7 @@ impl RemoteSession {
         // The file browser of this connection: requests go to the connection thread,
         // answers come back here. Both exist before the connection does, so a file
         // view opened at any point has somewhere to ask and somewhere to listen.
-        let (file_requests, file_request_rx) = unbounded_channel();
-        let (file_responses, file_response_rx) = unbounded_channel();
-        let files = sftp::Wiring {
-            requests: file_request_rx,
-            responses: file_responses,
-        };
+        let (file_link, files) = sftp::channel();
         // The transfer tasks of this connection: the window sends commands, the tasks
         // report progress and outcomes with the identifier of the task they belong to.
         let (transfer_commands, transfer_command_rx) = unbounded_channel();
@@ -669,14 +1180,23 @@ impl RemoteSession {
         let challenge_worker = Arc::clone(&challenge);
         let challenge_cancel = stop.clone();
         let target = request.target();
+        let negotiated = Arc::new(Mutex::new(Vec::<NegotiatedSecurity>::new()));
+        let worker_negotiated = Arc::clone(&negotiated);
+        let active_extra_shells = Arc::new(AtomicUsize::new(0));
+        let worker_extra_shells = Arc::clone(&active_extra_shells);
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = Arc::clone(&alive);
+        let (weak_tx, weak_rx) = oneshot::channel::<Weak<SharedTransportInner>>();
         let worker = thread::Builder::new()
             .name("shellune-ssh".to_owned())
             .spawn(move || {
+                let transport_weak = weak_rx.blocking_recv().unwrap_or_else(|_| Weak::new());
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build();
                 let Ok(runtime) = runtime else {
+                    worker_alive.store(false, Ordering::SeqCst);
                     let _ = failure_sender.send(RemoteEvent::Failed(ConnectError::Unreachable {
                         reason: "the SSH runtime could not be started".to_owned(),
                     }));
@@ -684,25 +1204,29 @@ impl RemoteSession {
                 };
                 runtime.block_on(async move {
                     let running = run(
-                    request,
-                    Channels {
-                        commands: command_rx,
-                        events,
-                        decisions: decision_rx,
-                        challenge: challenge_worker,
-                        challenge_cancel,
-                        cancelled: cancel_rx,
-                        files,
-                        transfers,
-                        forwards: forward_events,
-                        gate: forward_gate,
-                        x11: x11_gate,
-                        x11_events,
-                        agent_forward: agent_forward_gate,
-                        agent_forward_events,
-                        open: open_commands,
-                    },
-                );
+                        request,
+                        Channels {
+                            commands: command_rx,
+                            events,
+                            decisions: decision_rx,
+                            challenge: challenge_worker,
+                            challenge_cancel,
+                            cancelled: cancel_rx,
+                            files,
+                            transfers,
+                            forwards: forward_events,
+                            gate: forward_gate,
+                            x11: x11_gate,
+                            x11_events,
+                            agent_forward: agent_forward_gate,
+                            agent_forward_events,
+                            open: open_commands,
+                            negotiated: worker_negotiated,
+                            active_extra_shells: worker_extra_shells,
+                            alive: Arc::clone(&worker_alive),
+                            transport_weak,
+                        },
+                    );
                     tokio::pin!(running);
                     tokio::select! {
                         _ = &mut running => {},
@@ -712,27 +1236,72 @@ impl RemoteSession {
                             let _ = tokio::time::timeout(Duration::from_millis(250), &mut running).await;
                         }
                     }
+                    worker_alive.store(false, Ordering::SeqCst);
                 });
             })
             .expect("the SSH thread can be created");
 
+        let transport = SharedSshTransport::new(Arc::new(SharedTransportInner::new(
+            commands.clone(),
+            stop,
+            Some(worker),
+            target,
+            CLOSE_ACK_TIMEOUT,
+            "connection",
+            Arc::clone(&negotiated),
+            active_extra_shells,
+            alive,
+        )));
+        let _ = weak_tx.send(transport.downgrade());
+
         Self {
             input_budget: Default::default(),
             commands,
-            stop,
             decisions,
             challenge,
             cancelled,
             events: event_rx,
             size,
             closed: false,
-            worker: Some(worker),
-            target,
+            transport: Some(transport),
+            negotiated,
             close_notes: Vec::new(),
-            files: Some(FileLink::new(file_requests, file_response_rx)),
+            files: Some(file_link),
             transfers: Some(TransferLink::new(transfer_commands, transfer_event_rx)),
             forwards: Some(forward_link),
         }
+    }
+
+    /// Reference-counted handle to this session's underlying SSH transport (R10).
+    #[must_use]
+    pub fn shared_transport(&self) -> Option<SharedSshTransport> {
+        self.transport.clone()
+    }
+
+    /// Opens an additional multiplexed PTY shell channel over this session's
+    /// authenticated SSH transport (R10).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session or its underlying transport is already closed.
+    pub fn open_additional_shell(
+        &self,
+        size: PtySize,
+        term: Option<&str>,
+    ) -> Result<ShellSession, String> {
+        let Some(transport) = self.transport.as_ref() else {
+            return Err("the SSH connection is no longer open".to_owned());
+        };
+        transport.open_additional_shell(size, term)
+    }
+
+    /// Negotiated transport security telemetry captured from `Handler::kex_done` (R2).
+    #[must_use]
+    pub fn negotiated_security(&self) -> Option<NegotiatedSecurity> {
+        self.negotiated
+            .lock()
+            .ok()
+            .and_then(|list| list.first().cloned())
     }
 
     /// Takes the forwarding side of this connection, once.
@@ -854,7 +1423,8 @@ impl RemoteSession {
         self.size
     }
 
-    /// Ends the session.
+    /// Ends the primary shell (and the underlying transport when no sibling shells
+    /// or [`SharedSshTransport`] holders remain).
     ///
     /// Best effort on purpose: a session that already ended must not turn a clean
     /// close into an error the user has to read.
@@ -863,42 +1433,17 @@ impl RemoteSession {
             return;
         }
         self.closed = true;
-        self.stop.fire();
         self.challenge.close();
-        let _ = self.commands.send(Command::Close);
         // A form that closes while its identity question is on screen must also end
         // the question: otherwise the attempt keeps waiting for an answer nobody can
         // give any more, and the failure it eventually reports is a timeout for a
         // server that answered at once.
         let _ = self.cancelled.send(());
-        // The close is not a fire into the dark: the worker answers it by ending,
-        // because ending is what its orderly disconnect finishes with. The wait is
-        // bounded - the worker itself abandons a stalled socket after a quarter of
-        // a second, so a healthy answer is fast - and a worker that outlives the
-        // bound leaves the session disconnected locally either way, with a note
-        // that names the target instead of vanishing silently (R7).
-        if let Some(worker) = self.worker.take() {
-            let deadline = std::time::Instant::now() + CLOSE_ACK_TIMEOUT;
-            loop {
-                if worker.is_finished() {
-                    if worker.join().is_err() {
-                        self.close_notes.push(format!(
-                            "the connection to {} ended in a panic while it closed",
-                            self.target
-                        ));
-                    }
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    self.close_notes.push(format!(
-                        "the connection to {} did not confirm its close within {} ms; the session is disconnected locally but the worker may still be finishing",
-                        self.target,
-                        CLOSE_ACK_TIMEOUT.as_millis()
-                    ));
-                    break;
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
+        // Close only the primary shell first; if sibling shells still hold a
+        // SharedSshTransport clone, the underlying SSH connection stays alive.
+        let _ = self.commands.send(Command::ClosePrimaryShell);
+        if let Some(transport) = self.transport.take() {
+            self.close_notes.extend(transport.release());
         }
     }
 
@@ -970,6 +1515,10 @@ struct Channels {
     agent_forward: Arc<AgentForwardGate>,
     agent_forward_events: tokio::sync::mpsc::UnboundedReceiver<AgentForwardStatus>,
     open: UnboundedSender<Command>,
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
+    active_extra_shells: Arc<AtomicUsize>,
+    alive: Arc<AtomicBool>,
+    transport_weak: Weak<SharedTransportInner>,
 }
 
 /// Runs one attempt to completion, reporting everything through the event channel.
@@ -1007,6 +1556,10 @@ async fn connect_and_shell(
         agent_forward: agent_forward_gate,
         mut agent_forward_events,
         open: open_commands,
+        negotiated,
+        active_extra_shells,
+        alive,
+        transport_weak,
     } = channels;
     let target = request.target();
     let open_shell = request.open_shell;
@@ -1014,9 +1567,14 @@ async fn connect_and_shell(
     let x11_mode = request.x11;
     let forward_agent = request.forward_agent;
     let challenge_timeout = request.auth_challenge_timeout;
+    let security_profile = request.security_profile;
+    let known_keys = request.effective_known_keys();
     let material = Material::resolve(request.auth).await?;
 
-    let config = Arc::new(client_config(&request.policy));
+    let config = Arc::new(security::client_config_with_profile(
+        &request.policy,
+        security_profile,
+    ));
     let recorded = Arc::new(Mutex::new(None::<ConnectError>));
     let progress = Arc::new(HandshakeProgress::default());
     let shell_requests = ShellRequestQueue::new();
@@ -1024,7 +1582,8 @@ async fn connect_and_shell(
     let handler = ClientHandler {
         host: request.host.clone(),
         port: request.port,
-        known: request.known.clone(),
+        hop_label: target.clone(),
+        known: known_keys,
         events: events.clone(),
         decisions,
         cancelled,
@@ -1034,6 +1593,7 @@ async fn connect_and_shell(
         x11: Arc::clone(&x11_gate),
         agent_forward: Arc::clone(&agent_forward_gate),
         shell_requests: Arc::clone(&shell_requests),
+        negotiated: Arc::clone(&negotiated),
     };
 
     let mut handle = match dial(
@@ -1052,7 +1612,17 @@ async fn connect_and_shell(
             // identity that was refused, that changed, or that was never decided on,
             // so its verdict wins over the transport's own wording.
             let recorded = recorded.lock().ok().and_then(|slot| slot.clone());
-            return Err(recorded.unwrap_or(error));
+            if let Some(recorded) = recorded {
+                return Err(recorded);
+            }
+            if security_profile == SshSecurityProfile::StrictPostQuantum
+                && security::is_strict_pq_negotiation_failure(&error)
+            {
+                return Err(ConnectError::StrictPostQuantumRequired {
+                    reason: error.to_string(),
+                });
+            }
+            return Err(error);
         }
     };
 
@@ -1068,9 +1638,16 @@ async fn connect_and_shell(
         cancel: challenge_cancel,
         timeout: challenge_timeout,
     };
-    authenticate(&mut handle, &request.user, material, &challenge_ctx).await?;
+    let auth_method_label =
+        authenticate(&mut handle, &request.user, material, &challenge_ctx).await?;
+    if let Ok(mut list) = negotiated.lock()
+        && let Some(entry) = list.last_mut()
+    {
+        entry.auth_method = Some(auth_method_label);
+    }
     let handle = Arc::new(handle);
 
+    let mut primary_channel_num: Option<u32> = None;
     let shell = if open_shell {
         // Prepare local X11 and SSH agent prerequisites before opening the shell
         // channel so any local error is reported cleanly without stopping the shell.
@@ -1118,11 +1695,12 @@ async fn connect_and_shell(
                     reason: error.to_string(),
                 })?;
         let channel_num = channel.id().number();
+        primary_channel_num = Some(channel_num);
         shell_requests.begin_shell(channel_num);
         x11_gate.shell_requests(channel_num, prepared.is_some());
 
         let size = request.size.clamped();
-        shell_requests.push(ShellRequest::Pty);
+        shell_requests.push(channel_num, ShellRequest::Pty);
         channel
             .request_pty(
                 true,
@@ -1139,7 +1717,7 @@ async fn connect_and_shell(
             })?;
 
         if let Some(prepared) = prepared {
-            shell_requests.push(ShellRequest::X11);
+            shell_requests.push(channel_num, ShellRequest::X11);
             let requested = channel
                 .request_x11(
                     true,
@@ -1166,7 +1744,7 @@ async fn connect_and_shell(
         }
 
         if agent_ready_to_request && agent_forward_gate.arm() {
-            shell_requests.push(ShellRequest::AgentForward);
+            shell_requests.push(channel_num, ShellRequest::AgentForward);
             if let Err(error) = channel.agent_forward(true).await {
                 agent_forward_gate.fail(
                     error.to_string(),
@@ -1175,7 +1753,7 @@ async fn connect_and_shell(
             }
         }
 
-        shell_requests.push(ShellRequest::Shell);
+        shell_requests.push(channel_num, ShellRequest::Shell);
         channel
             .request_shell(true)
             .await
@@ -1206,7 +1784,8 @@ async fn connect_and_shell(
     // keeps the same path and simply never opens a shell channel.
     tokio::spawn(sftp::serve(files, open_commands.clone()));
     tokio::spawn(transfer::serve(transfers, open_commands.clone()));
-    let mut forwards = forwarding::ForwardLoop::new(forward_events, gate, open_commands);
+    let mut forwards =
+        forwarding::ForwardLoop::new(forward_events, Arc::clone(&gate), open_commands);
 
     if let Some((mut read_half, write_half)) = shell {
         let write_half = Arc::new(write_half);
@@ -1219,6 +1798,7 @@ async fn connect_and_shell(
                 biased;
                 changed = carrier_lost.changed() => {
                     if changed.is_err() || carrier_lost.borrow().is_some() {
+                        alive.store(false, Ordering::SeqCst);
                         forwards.shutdown(&handle).await;
                         return Err(ConnectError::Disconnected {
                             reason: disconnect_detail(&carrier_lost),
@@ -1227,14 +1807,19 @@ async fn connect_and_shell(
                 }
                 result = &mut input_task => {
                     let reason = match result { Ok(Err(reason)) => reason, _ => "the SSH input worker stopped".to_owned() };
+                    alive.store(false, Ordering::SeqCst);
                     return Err(ConnectError::Disconnected { reason });
                 }
                 status = agent_forward_events.recv(), if agent_open => {
                     match status {
                         Some(status) => {
                             if events.send(RemoteEvent::AgentForward(status)).is_err() {
-                                forwards.shutdown(&handle).await;
-                                return Ok(());
+                                if active_extra_shells.load(Ordering::SeqCst) > 0 || transport_weak.strong_count() > 1 {
+                                    agent_open = false;
+                                } else {
+                                    forwards.shutdown(&handle).await;
+                                    return Ok(());
+                                }
                             }
                         }
                         None => agent_open = false,
@@ -1244,8 +1829,12 @@ async fn connect_and_shell(
                     match notice {
                         Some(X11Notice::Status(status)) => {
                             if events.send(RemoteEvent::X11(status)).is_err() {
-                                forwards.shutdown(&handle).await;
-                                return Ok(());
+                                if active_extra_shells.load(Ordering::SeqCst) > 0 || transport_weak.strong_count() > 1 {
+                                    x11_open = false;
+                                } else {
+                                    forwards.shutdown(&handle).await;
+                                    return Ok(());
+                                }
                             }
                         }
                         // A refusal is answered with what the server says about its own
@@ -1255,8 +1844,12 @@ async fn connect_and_shell(
                         Some(X11Notice::Refused) => {
                             let status = x11::refusal_status(&handle).await;
                             if events.send(RemoteEvent::X11(status)).is_err() {
-                                forwards.shutdown(&handle).await;
-                                return Ok(());
+                                if active_extra_shells.load(Ordering::SeqCst) > 0 || transport_weak.strong_count() > 1 {
+                                    x11_open = false;
+                                } else {
+                                    forwards.shutdown(&handle).await;
+                                    return Ok(());
+                                }
                             }
                         }
                         None => x11_open = false,
@@ -1274,12 +1867,47 @@ async fn connect_and_shell(
                         continue;
                     };
                     match command {
-                        Command::Close => {
+                        Command::ClosePrimaryShell => {
                             let _ = write_half.eof().await;
                             let _ = write_half.close().await;
+                            if let Some(num) = primary_channel_num.take() {
+                                shell_requests.finish_channel(num);
+                            }
+                            if active_extra_shells.load(Ordering::SeqCst) > 0
+                                || transport_weak.strong_count() > 0
+                            {
+                                break;
+                            }
                             forwards.shutdown(&handle).await;
                             let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                             return Ok(());
+                        }
+                        Command::Close => {
+                            let _ = write_half.eof().await;
+                            let _ = write_half.close().await;
+                            if let Some(num) = primary_channel_num.take() {
+                                shell_requests.finish_channel(num);
+                            }
+                            forwards.shutdown(&handle).await;
+                            let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+                            return Ok(());
+                        }
+                        Command::OpenShell {
+                            size,
+                            term,
+                            commands: shell_cmds,
+                            events: shell_events,
+                        } => {
+                            spawn_additional_shell(
+                                Arc::clone(&handle),
+                                Arc::clone(&shell_requests),
+                                Arc::clone(&active_extra_shells),
+                                gate.subscribe_lost(),
+                                size,
+                                term,
+                                shell_cmds,
+                                shell_events,
+                            );
                         }
                         Command::Write(bytes) => {
                             if let Err(error) = input.send(bytes) {
@@ -1322,6 +1950,13 @@ async fn connect_and_shell(
                         // as output; the distinction the protocol makes is not one the
                         // pane can draw.
                         if events.data(&data, RemoteEvent::Data).await.is_err() {
+                            if active_extra_shells.load(Ordering::SeqCst) > 0
+                                || transport_weak.strong_count() > 1
+                            {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                break;
+                            }
                             forwards.shutdown(&handle).await;
                             return Ok(());
                         }
@@ -1334,6 +1969,14 @@ async fn connect_and_shell(
                     Some(ChannelMsg::Eof) => {}
                     Some(ChannelMsg::Close) | None => {
                         let _ = events.send(RemoteEvent::Exited { code: exit_code });
+                        if let Some(num) = primary_channel_num.take() {
+                            shell_requests.finish_channel(num);
+                        }
+                        if active_extra_shells.load(Ordering::SeqCst) > 0
+                            || transport_weak.strong_count() > 1
+                        {
+                            break;
+                        }
                         forwards.shutdown(&handle).await;
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(());
@@ -1349,6 +1992,7 @@ async fn connect_and_shell(
             biased;
             changed = carrier_lost.changed() => {
                 if changed.is_err() || carrier_lost.borrow().is_some() {
+                    alive.store(false, Ordering::SeqCst);
                     forwards.shutdown(&handle).await;
                     return Err(ConnectError::Disconnected {
                         reason: disconnect_detail(&carrier_lost),
@@ -1370,14 +2014,35 @@ async fn connect_and_shell(
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(());
                     }
+                    Command::OpenShell {
+                        size,
+                        term,
+                        commands: shell_cmds,
+                        events: shell_events,
+                    } => {
+                        spawn_additional_shell(
+                            Arc::clone(&handle),
+                            Arc::clone(&shell_requests),
+                            Arc::clone(&active_extra_shells),
+                            gate.subscribe_lost(),
+                            size,
+                            term,
+                            shell_cmds,
+                            shell_events,
+                        );
+                    }
                     Command::Sftp(reply) => {
                         let _ = reply.send(open_sftp_channel(&handle).await);
                     }
                     Command::Exec { command, reply } => {
                         let _ = reply.send(open_exec_channel(&handle, &command).await);
                     }
-                    // A pure forward has no shell to write to or resize.
-                    Command::Write(_) | Command::Resize(_) | Command::Forward(_) | Command::DirectTcp { .. } => {}
+                    // No primary shell is open in this multiplexed/forward-only loop.
+                    Command::ClosePrimaryShell
+                    | Command::Write(_)
+                    | Command::Resize(_)
+                    | Command::Forward(_)
+                    | Command::DirectTcp { .. } => {}
                 }
             }
         }
@@ -1513,8 +2178,11 @@ pub(crate) enum Material {
         kind: AgentKind,
         client: agent::DynamicAgent,
     },
-    /// What the automatic method found on this computer, in the order it is tried.
+    /// What the automatic method found on this computer, in the order it is tried:
+    /// host-configured managed keys -> host-configured identity files -> SSH Agent
+    /// -> default `~/.ssh/id_*` keys -> remembered/provided password -> keyboard-interactive.
     Auto {
+        priority_keys: Vec<Arc<russh::keys::PrivateKey>>,
         agent: Option<agent::DynamicAgent>,
         keys: Vec<Arc<russh::keys::PrivateKey>>,
         password: Option<shellune_core::SecretString>,
@@ -1543,6 +2211,8 @@ impl Material {
                 Ok(Self::Key(Arc::new(key)))
             }
             AuthMethod::Auto {
+                managed_keys,
+                preferred_keys,
                 agent: kind,
                 keys,
                 password,
@@ -1550,6 +2220,17 @@ impl Material {
                 // Whatever is not there is skipped, not reported: an agent that is not
                 // running or a key that needs a passphrase is simply not one of the
                 // things this attempt can offer.
+                let mut priority_keys: Vec<Arc<russh::keys::PrivateKey>> = managed_keys
+                    .iter()
+                    .filter_map(|pem| keys::import_private_key(pem, None).ok())
+                    .map(Arc::new)
+                    .collect();
+                priority_keys.extend(
+                    preferred_keys
+                        .iter()
+                        .filter_map(|path| load_private_key(path, None).ok())
+                        .map(Arc::new),
+                );
                 let agent = match kind {
                     Some(kind) => agent::connect(kind).await.ok(),
                     None => None,
@@ -1560,6 +2241,7 @@ impl Material {
                     .map(Arc::new)
                     .collect();
                 Ok(Self::Auto {
+                    priority_keys,
                     agent,
                     keys,
                     password,
@@ -1593,14 +2275,48 @@ fn managed_key_error(error: ManagedKeyError) -> ConnectError {
 /// Stands in the path field of a key error for a key that has no file.
 const MANAGED_KEY_LABEL: &str = "<application key>";
 
-/// Tries the authentication method(s) chosen for this attempt, including
-/// `keyboard-interactive` and `partial_success` multi-step flows (R1).
+/// Authenticates with one in-memory private key, automatically routing standard
+/// composite post-quantum keys (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`) through
+/// [`CompositeSigner`] + `authenticate_publickey_with` (R1).
+async fn authenticate_private_key<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    user: &str,
+    key: Arc<russh::keys::PrivateKey>,
+) -> Result<(AuthResult, String), ConnectError> {
+    if let Some(composite_alg) = pqc::composite_algorithm_of_private(&key) {
+        let mut signer =
+            CompositeSigner::new(Arc::clone(&key)).map_err(|error| ConnectError::KeyInvalid {
+                path: MANAGED_KEY_LABEL.to_owned(),
+                reason: error.to_string(),
+            })?;
+        let public = signer.public_key();
+        let result = handle
+            .authenticate_publickey_with(user, public, None, &mut signer)
+            .await
+            .map_err(|error| ConnectError::Unreachable {
+                reason: error.to_string(),
+            })?;
+        return Ok((result, format!("publickey ({composite_alg})")));
+    }
+    let alg_label = key.algorithm().to_string();
+    let hash_alg = rsa_hash_alg(handle, &key).await;
+    let result = handle
+        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash_alg))
+        .await
+        .map_err(ConnectError::from)?;
+    Ok((result, format!("publickey ({alg_label})")))
+}
+
+/// Tries the authentication method(s) chosen for this attempt, including composite PQ
+/// publickey auth, `keyboard-interactive`, and `partial_success` multi-step flows (R1).
+///
+/// Returns a redacted authentication method label on success (never containing secrets).
 pub(crate) async fn authenticate<H: client::Handler>(
     handle: &mut client::Handle<H>,
     user: &str,
     material: Material,
     challenge: &ChallengeContext,
-) -> Result<(), ConnectError> {
+) -> Result<String, ConnectError> {
     match material {
         Material::Password(password) => {
             let result = handle
@@ -1608,7 +2324,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
                 .await
                 .map_err(ConnectError::from)?;
             match result {
-                AuthResult::Success => Ok(()),
+                AuthResult::Success => Ok("password".to_owned()),
                 AuthResult::Failure {
                     remaining_methods,
                     partial_success,
@@ -1616,7 +2332,12 @@ pub(crate) async fn authenticate<H: client::Handler>(
                     let kbd_offered = remaining_methods.contains(&MethodKind::KeyboardInteractive);
                     let password_still_allowed = remaining_methods.contains(&MethodKind::Password);
                     if kbd_offered && (partial_success || !password_still_allowed) {
-                        finish_keyboard_interactive(handle, user, challenge).await
+                        finish_keyboard_interactive(handle, user, challenge).await?;
+                        Ok(if partial_success {
+                            "password + keyboard-interactive".to_owned()
+                        } else {
+                            "keyboard-interactive".to_owned()
+                        })
                     } else {
                         Err(ConnectError::AuthRejected)
                     }
@@ -1624,20 +2345,26 @@ pub(crate) async fn authenticate<H: client::Handler>(
             }
         }
         Material::Key(key) => {
-            let hash_alg = rsa_hash_alg(handle, &key).await;
-            let result = handle
-                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash_alg))
-                .await
-                .map_err(ConnectError::from)?;
+            let pq_alg = pqc::composite_algorithm_of_private(&key);
+            let (result, method_label) = authenticate_private_key(handle, user, key).await?;
             match result {
-                AuthResult::Success => Ok(()),
+                AuthResult::Success => Ok(method_label),
                 AuthResult::Failure {
                     remaining_methods,
                     partial_success: true,
                 } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
-                    finish_keyboard_interactive(handle, user, challenge).await
+                    finish_keyboard_interactive(handle, user, challenge).await?;
+                    Ok(format!("{method_label} + keyboard-interactive"))
                 }
-                AuthResult::Failure { .. } => Err(ConnectError::AuthRejected),
+                AuthResult::Failure { .. } => {
+                    if let Some(alg) = pq_alg {
+                        Err(ConnectError::PostQuantumKeyRejected {
+                            algorithm: alg.as_str().to_owned(),
+                        })
+                    } else {
+                        Err(ConnectError::AuthRejected)
+                    }
+                }
             }
         }
         Material::Agent { kind, mut client } => {
@@ -1652,18 +2379,20 @@ pub(crate) async fn authenticate<H: client::Handler>(
             }
             for identity in identities {
                 let public = identity.public_key().into_owned();
+                let alg_label = public.algorithm().to_string();
                 let hash_alg = rsa_hash_alg_for_public(handle, &public).await;
                 match handle
                     .authenticate_publickey_with(user, public, hash_alg, &mut client)
                     .await
                 {
-                    Ok(AuthResult::Success) => return Ok(()),
+                    Ok(AuthResult::Success) => return Ok(format!("agent ({alg_label})")),
                     Ok(AuthResult::Failure {
                         remaining_methods,
                         partial_success: true,
                     }) => {
                         if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
-                            return finish_keyboard_interactive(handle, user, challenge).await;
+                            finish_keyboard_interactive(handle, user, challenge).await?;
+                            return Ok(format!("agent ({alg_label}) + keyboard-interactive"));
                         }
                         return Err(ConnectError::AuthRejected);
                     }
@@ -1679,29 +2408,59 @@ pub(crate) async fn authenticate<H: client::Handler>(
             Err(ConnectError::AgentIdentityRejected { agent: kind })
         }
         Material::Auto {
+            priority_keys,
             agent,
             keys,
             password,
         } => {
             let mut partial_done = false;
+            let mut partial_label: Option<String> = None;
             let mut last_remaining: Option<MethodSet> = None;
-            if let Some(mut client) = agent
+
+            // 1 & 2. Host-configured managed keys, then host-configured identity files.
+            for key in priority_keys {
+                let (result, method_label) = authenticate_private_key(handle, user, key).await?;
+                match result {
+                    AuthResult::Success => return Ok(method_label),
+                    AuthResult::Failure {
+                        remaining_methods,
+                        partial_success: true,
+                    } => {
+                        partial_done = true;
+                        partial_label = Some(method_label);
+                        last_remaining = Some(remaining_methods);
+                        break;
+                    }
+                    AuthResult::Failure {
+                        remaining_methods,
+                        partial_success: false,
+                    } => {
+                        last_remaining = Some(remaining_methods);
+                    }
+                }
+            }
+
+            // 3. System SSH agent identities.
+            if !partial_done
+                && let Some(mut client) = agent
                 && let Ok(identities) = client.request_identities().await
             {
                 for identity in identities {
                     let public = identity.public_key().into_owned();
+                    let alg_label = public.algorithm().to_string();
                     let hash_alg = rsa_hash_alg_for_public(handle, &public).await;
                     if let Ok(result) = handle
                         .authenticate_publickey_with(user, public, hash_alg, &mut client)
                         .await
                     {
                         match result {
-                            AuthResult::Success => return Ok(()),
+                            AuthResult::Success => return Ok(format!("agent ({alg_label})")),
                             AuthResult::Failure {
                                 remaining_methods,
                                 partial_success: true,
                             } => {
                                 partial_done = true;
+                                partial_label = Some(format!("agent ({alg_label})"));
                                 last_remaining = Some(remaining_methods);
                                 break;
                             }
@@ -1715,20 +2474,20 @@ pub(crate) async fn authenticate<H: client::Handler>(
                     }
                 }
             }
+
+            // 4. Default ~/.ssh/id_* keys.
             if !partial_done {
                 for key in keys {
-                    let hash_alg = rsa_hash_alg(handle, &key).await;
-                    let result = handle
-                        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash_alg))
-                        .await
-                        .map_err(ConnectError::from)?;
+                    let (result, method_label) =
+                        authenticate_private_key(handle, user, key).await?;
                     match result {
-                        AuthResult::Success => return Ok(()),
+                        AuthResult::Success => return Ok(method_label),
                         AuthResult::Failure {
                             remaining_methods,
                             partial_success: true,
                         } => {
                             partial_done = true;
+                            partial_label = Some(method_label);
                             last_remaining = Some(remaining_methods);
                             break;
                         }
@@ -1741,6 +2500,8 @@ pub(crate) async fn authenticate<H: client::Handler>(
                     }
                 }
             }
+
+            // 5. Remembered or provided password fallback.
             let had_password = password.is_some();
             if let Some(password) = password {
                 let password_allowed = last_remaining
@@ -1752,13 +2513,19 @@ pub(crate) async fn authenticate<H: client::Handler>(
                         .await
                         .map_err(ConnectError::from)?;
                     match result {
-                        AuthResult::Success => return Ok(()),
+                        AuthResult::Success => {
+                            return Ok(match partial_label {
+                                Some(first) => format!("{first} + password"),
+                                None => "password".to_owned(),
+                            });
+                        }
                         AuthResult::Failure {
                             remaining_methods,
                             partial_success,
                         } => {
                             if partial_success {
                                 partial_done = true;
+                                partial_label = Some("password".to_owned());
                             }
                             last_remaining = Some(remaining_methods);
                         }
@@ -1771,7 +2538,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
                     .await
                     .map_err(ConnectError::from)?;
                 match probed {
-                    AuthResult::Success => return Ok(()),
+                    AuthResult::Success => return Ok("none".to_owned()),
                     AuthResult::Failure {
                         remaining_methods,
                         partial_success,
@@ -1783,11 +2550,17 @@ pub(crate) async fn authenticate<H: client::Handler>(
                     }
                 }
             }
+
+            // 6. keyboard-interactive fallback / second factor.
             if let Some(remaining) = last_remaining
                 && remaining.contains(&MethodKind::KeyboardInteractive)
                 && (partial_done || !had_password || !remaining.contains(&MethodKind::Password))
             {
-                return finish_keyboard_interactive(handle, user, challenge).await;
+                finish_keyboard_interactive(handle, user, challenge).await?;
+                return Ok(match partial_label {
+                    Some(first) => format!("{first} + keyboard-interactive"),
+                    None => "keyboard-interactive".to_owned(),
+                });
             }
             Err(ConnectError::AuthRejected)
         }
@@ -1925,7 +2698,8 @@ async fn rsa_hash_alg<H: client::Handler>(
 struct ClientHandler {
     host: String,
     port: u16,
-    known: KnownHostKey,
+    hop_label: String,
+    known: KnownHostKeys,
     events: crate::output::Sender<RemoteEvent>,
     decisions: UnboundedReceiver<TrustAnswer>,
     /// Fires when the caller stopped wanting an answer: the form was closed.
@@ -1939,6 +2713,8 @@ struct ClientHandler {
     agent_forward: Arc<AgentForwardGate>,
     /// Ordered shell channel request queue so X11 and agent replies never collide.
     shell_requests: Arc<ShellRequestQueue>,
+    /// Per-hop negotiated security telemetry populated on `kex_done` (R2).
+    negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
 }
 
 impl ClientHandler {
@@ -1951,6 +2727,27 @@ impl ClientHandler {
 
 impl client::Handler for ClientHandler {
     type Error = ConnectError;
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let entry = NegotiatedSecurity::from_kex_names(self.hop_label.clone(), names);
+        if let Ok(mut list) = self.negotiated.lock() {
+            if let Some(existing) = list.first_mut() {
+                let preserved_auth = existing.auth_method.clone();
+                *existing = NegotiatedSecurity {
+                    auth_method: preserved_auth,
+                    ..entry
+                };
+            } else {
+                list.push(entry);
+            }
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -1967,27 +2764,19 @@ impl client::Handler for ClientHandler {
             return Ok(false);
         };
 
-        match &self.known {
-            KnownHostKey::Trusted { fingerprint } if *fingerprint == presented.fingerprint => {
-                Ok(true)
-            }
-            KnownHostKey::Trusted { fingerprint } => {
-                // A trusted host that answers with another key is a change, even
-                // though the trust store called it trusted a moment ago.
+        match self.known.verdict(&presented) {
+            HostKeyVerdict::Trusted => Ok(true),
+            HostKeyVerdict::Changed {
+                stored_fingerprint, ..
+            } => {
+                // Same-algorithm (or legacy single-record) mismatch is strictly blocked.
                 self.record(ConnectError::HostKeyChanged {
-                    stored: fingerprint.clone(),
+                    stored: stored_fingerprint,
                     presented,
                 });
                 Ok(false)
             }
-            KnownHostKey::Changed { fingerprint, .. } => {
-                self.record(ConnectError::HostKeyChanged {
-                    stored: fingerprint.clone(),
-                    presented,
-                });
-                Ok(false)
-            }
-            KnownHostKey::Unknown => {
+            HostKeyVerdict::Unknown | HostKeyVerdict::AdditionalAlgorithm { .. } => {
                 // The user is asked, and the connect deadline stops here: a
                 // fingerprint that takes a minute to compare is a decision in
                 // progress, not a slow server.
@@ -2170,7 +2959,6 @@ impl ScriptedSession {
             session: Some(RemoteSession {
                 input_budget: Default::default(),
                 commands,
-                stop: crate::transport::Cancel::new(),
                 decisions,
                 challenge: Arc::clone(&challenge),
                 cancelled,
@@ -2180,8 +2968,8 @@ impl ScriptedSession {
                 // A scripted session has no server, so there is no worker whose
                 // goodbye the close could wait for: nothing is dialled, nothing is
                 // disconnected, and the close has nothing to confirm.
-                worker: None,
-                target: "scripted".to_owned(),
+                transport: None,
+                negotiated: Arc::new(Mutex::new(Vec::new())),
                 close_notes: Vec::new(),
                 // A scripted session has no server, so it has no browsable side and no
                 // transfer side: the window's tests supply those answers themselves.
@@ -3462,11 +4250,7 @@ mod tests {
 
         for auth in [
             AuthMethod::agent(AgentKind::UnixSocket),
-            AuthMethod::Auto {
-                agent: Some(AgentKind::UnixSocket),
-                keys: Vec::new(),
-                password: None,
-            },
+            AuthMethod::auto(Some(AgentKind::UnixSocket), Vec::new(), None),
         ] {
             let mut session = RemoteSession::connect(ConnectRequest::new(
                 "127.0.0.1",

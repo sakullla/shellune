@@ -8,15 +8,22 @@ description = "SSH transport for Shellune: host trust, authentication and a remo
 publish = false
 
 [dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
+# FIPS 204 ML-DSA for standard IETF composite post-quantum SSH keys (R1, R13).
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "arithmetic"] }
 russh = { workspace = true }
 russh-sftp = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 shellune-core = { path = "../core" }
+signature = { version = "3.0.0", default-features = false }
+ssh-encoding = { version = "0.3.0", features = ["alloc", "bigint"] }
 # Managed OpenSSH keys (R1): parsing, generating, exporting and fingerprinting
-# Ed25519, ECDSA and RSA keys. Pinned to the exact release russh re-exports as
-# `russh::keys::ssh_key`, so a key parsed here is the same crate instance russh
-# authenticates with and no copy of it is ever made between the two.
+# Ed25519, ECDSA, RSA, and hybrid post-quantum composite keys. Pinned to the
+# exact release russh re-exports as `russh::keys::ssh_key`, so a key parsed here
+# is the same crate instance russh authenticates with and no copy of it is ever
+# made between the two.
 ssh-key = { version = "=0.7.0-rc.11", features = [
     "ecdsa",
     "ed25519",
