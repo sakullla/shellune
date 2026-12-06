@@ -6,9 +6,11 @@
 
 use shellune_core::{
     HostId, PaneId, PaneNode, PaneTarget, PanelConfig, PendingConnection, RestoredNode,
-    RestoredWorkspace, SessionId, SplitAxis, TabAccent, TabId, TerminalMode, WorkspaceBuildError,
-    WorkspaceIssue, WorkspaceSnapshot, WorkspaceTab, tab_name_in_limits,
+    RestoredWindow, SavedWindowBounds, SessionId, SplitAxis, TabAccent, TabId, TerminalMode,
+    WindowWorkspace, WorkspaceBuildError, WorkspaceIssue, WorkspaceTab, tab_name_in_limits,
 };
+#[cfg(test)]
+use shellune_core::{RestoredWorkspace, WorkspaceSnapshot};
 
 /// Which way a pane moves or grows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,12 @@ impl Tab {
     #[must_use]
     pub fn zoomed(&self) -> Option<PaneId> {
         self.zoomed
+    }
+
+    /// Every session id present in this tab's pane tree, in tree order.
+    #[must_use]
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        sessions_of(&self.root)
     }
 }
 
@@ -755,9 +763,15 @@ impl SessionLayout {
     /// Removes one tab and reports the sessions it held, so the caller can stop
     /// those processes and no others.
     pub fn take_tab(&mut self, id: TabId) -> Vec<SessionId> {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
-            return Vec::new();
-        };
+        self.remove_tab_struct(id)
+            .map(|tab| sessions_of(&tab.root))
+            .unwrap_or_default()
+    }
+
+    /// Removes one tab without stopping its sessions so it can be moved intact to
+    /// another window (R5).
+    pub fn remove_tab_struct(&mut self, id: TabId) -> Option<Tab> {
+        let index = self.tabs.iter().position(|tab| tab.id == id)?;
         let tab = self.tabs.remove(index);
         if self.active == Some(id) {
             self.active = self
@@ -766,22 +780,31 @@ impl SessionLayout {
                 .or_else(|| self.tabs.last())
                 .map(|tab| tab.id);
         }
-        sessions_of(&tab.root)
+        Some(tab)
     }
 
-    /// The snapshot of this layout.
-    ///
-    /// Only ids, the tree, the panel, terminal modes and titles are written.
-    /// `title_of` names a live session. Passwords are not a parameter.
+    /// Inserts a live tab moved from another window, reassigning internal split IDs so
+    /// divider handles never collide with splits already in this window (R5).
+    pub fn insert_tab_struct(&mut self, mut tab: Tab) {
+        let mut seed = self.next_split;
+        reassign_split_ids(&mut tab.root, &mut seed);
+        self.next_split = seed;
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.active = Some(id);
+    }
+
+    /// Captures this layout as a single [`WindowWorkspace`] with optional persisted bounds.
     ///
     /// # Errors
     ///
-    /// Returns the build error when a title is blank or an id is repeated.
-    pub fn capture(
+    /// Returns the build error when a title is blank, bounds are invalid, or an id is repeated.
+    pub fn capture_window(
         &self,
         mut title_of: impl FnMut(SessionId) -> String,
         panel: PanelConfig,
-    ) -> Result<WorkspaceSnapshot, WorkspaceBuildError> {
+        bounds: Option<SavedWindowBounds>,
+    ) -> Result<WindowWorkspace, WorkspaceBuildError> {
         let mut tabs = Vec::new();
         for tab in &self.tabs {
             let title = anchor_session(tab)
@@ -796,15 +819,33 @@ impl SessionLayout {
             saved.set_accent(tab.accent);
             tabs.push(saved);
         }
-        let mut snapshot = WorkspaceSnapshot::new(tabs, panel)?;
-        snapshot.set_active_tab(self.active);
-        Ok(snapshot)
+        let mut window = WindowWorkspace::new(tabs, panel)?.with_bounds(bounds)?;
+        window.set_active_tab(self.active);
+        Ok(window)
     }
 
-    /// Installs a restored snapshot as pending panes.
+    /// The snapshot of this layout.
+    ///
+    /// Only ids, the tree, the panel, terminal modes and titles are written.
+    /// `title_of` names a live session. Passwords are not a parameter.
+    ///
+    /// # Errors
+    ///
+    /// Returns the build error when a title is blank or an id is repeated.
+    #[cfg(test)]
+    pub fn capture(
+        &self,
+        title_of: impl FnMut(SessionId) -> String,
+        panel: PanelConfig,
+    ) -> Result<WorkspaceSnapshot, WorkspaceBuildError> {
+        let window = self.capture_window(title_of, panel, None)?;
+        WorkspaceSnapshot::from_windows(vec![window])
+    }
+
+    /// Installs one restored window's layout as pending panes.
     ///
     /// Every leaf has no session. The caller must not start one from this.
-    pub fn install_restored(&mut self, restored: RestoredWorkspace) {
+    pub fn install_restored_window(&mut self, restored: &RestoredWindow) {
         self.armed = None;
         self.adopted = None;
         self.notices.clear();
@@ -843,6 +884,22 @@ impl SessionLayout {
             .active_tab()
             .filter(|id| self.tabs.iter().any(|tab| tab.id == *id))
             .or_else(|| self.tabs.first().map(|tab| tab.id));
+    }
+
+    /// Installs a restored snapshot as pending panes.
+    ///
+    /// Every leaf has no session. The caller must not start one from this.
+    #[cfg(test)]
+    pub fn install_restored(&mut self, restored: RestoredWorkspace) {
+        if let Some(first) = restored.windows().first() {
+            self.install_restored_window(first);
+        } else {
+            self.armed = None;
+            self.adopted = None;
+            self.notices.clear();
+            self.tabs.clear();
+            self.active = None;
+        }
     }
 
     /// Marks remote leaves whose host is gone, and clears that mark when it returns.
@@ -1002,6 +1059,18 @@ fn find_session(node: &Node, session: SessionId) -> Option<PaneId> {
         Node::Split { first, second, .. } => {
             find_session(first, session).or_else(|| find_session(second, session))
         }
+    }
+}
+
+fn reassign_split_ids(node: &mut Node, seed: &mut u64) {
+    if let Node::Split {
+        id, first, second, ..
+    } = node
+    {
+        *id = *seed;
+        *seed = seed.saturating_add(1);
+        reassign_split_ids(first, seed);
+        reassign_split_ids(second, seed);
     }
 }
 

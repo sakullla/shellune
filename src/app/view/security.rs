@@ -5805,6 +5805,7 @@ impl ShelluneView {
                     self.security.content = None;
                 } else {
                     self.security.content = Some(content);
+                    self.publish_hub_vault_state(cx);
                 }
                 if let Some(dialog) = self.security.dialog.take() {
                     dialog.zeroize_sensitive_inputs(cx);
@@ -6187,8 +6188,13 @@ impl ShelluneView {
         if self.security.content.is_some() || self.security.warming {
             return;
         }
+        if self.hub_vault.borrow().initialized {
+            self.apply_hub_vault_synced(cx);
+            return;
+        }
         if self.security.lock.engaged() {
             self.security.lock.locked = true;
+            self.publish_hub_vault_locked(cx);
             cx.notify();
             return;
         }
@@ -6254,6 +6260,7 @@ impl ShelluneView {
                 // `host-<uuid>` entry (R4): those go with the host's own
                 // deletion, untick, form save or use-time migration.
                 self.security.content = Some(content);
+                self.publish_hub_vault_state(cx);
                 if let Some(first) = first_live_key
                     && let Some(draft) = self.hosts.draft_mut()
                     && draft.auth() == shellune_core::AuthMethodKind::ManagedKey
@@ -6326,6 +6333,87 @@ impl ShelluneView {
         self.vault_open_quietly(cx);
     }
 
+    /// Publishes Vault locked state to [`AppHub`] and broadcasts to sibling windows (R5).
+    pub(super) fn publish_hub_vault_locked(&self, cx: &mut Context<Self>) {
+        if self.applying_hub_broadcast {
+            return;
+        }
+        self.hub_vault.borrow_mut().mark_locked();
+        self.broadcast_hub(crate::app::hub::HubBroadcast::VaultLocked, cx);
+    }
+
+    /// Publishes current Vault lock policy and unlocked content to [`AppHub`] and sibling windows (R5).
+    pub(super) fn publish_hub_vault_state(&self, cx: &mut Context<Self>) {
+        if self.applying_hub_broadcast {
+            return;
+        }
+        self.hub_vault.borrow_mut().publish(
+            self.security.lock.locked,
+            self.security.lock.settings.policy,
+            self.security.lock.settings.biometric_unlock == Some(true),
+            self.security.lock.local_master_configured,
+            self.security.content.clone(),
+            self.security.local_unseal_secret.clone(),
+        );
+        self.broadcast_hub(crate::app::hub::HubBroadcast::VaultSynced, cx);
+    }
+
+    /// Applies a Vault lock broadcast received from a sibling window without re-broadcasting (R5).
+    pub(super) fn apply_hub_vault_locked(&mut self, cx: &mut Context<Self>) {
+        let cancel_reason = self.security_strings().lock_cancelled.to_owned();
+        self.security.vault_epoch = self.security.vault_epoch.wrapping_add(1);
+        self.security.verify_epoch = self.security.verify_epoch.wrapping_add(1);
+        self.security.warming = false;
+        self.security.lock.verifying = false;
+        if !self.security.lock.pending.is_empty() {
+            self.security_abort_pending(&cancel_reason, cx);
+        }
+        self.security.local_unseal_secret = None;
+        self.secrets.clear_cache();
+        self.security.lock.locked = true;
+        self.security.lock.idle_deadline = None;
+        self.security.lock.idle_generation += 1;
+        self.security.operation_granted = false;
+        self.security.content = None;
+        self.security.revealed = false;
+        cx.notify();
+    }
+
+    /// Applies a Vault unlock/content/settings broadcast received from a sibling window (R5).
+    pub(super) fn apply_hub_vault_synced(&mut self, cx: &mut Context<Self>) {
+        let (locked, policy, biometric, has_local_master, content, unseal) = {
+            let state = self.hub_vault.borrow();
+            if !state.initialized {
+                return;
+            }
+            (
+                state.locked,
+                state.policy,
+                state.biometric,
+                state.has_local_master,
+                state.content.clone(),
+                state.local_unseal_secret.clone(),
+            )
+        };
+        if let Some(policy) = policy {
+            self.security.lock.settings.policy = policy;
+        }
+        if let Some(biometric) = biometric {
+            self.security.lock.settings.biometric_unlock = Some(biometric);
+        }
+        if let Some(has_master) = has_local_master {
+            self.security.lock.local_master_configured = has_master;
+        }
+        if locked {
+            self.apply_hub_vault_locked(cx);
+        } else {
+            self.security.lock.locked = false;
+            self.security.content = content;
+            self.security.local_unseal_secret = unseal;
+            cx.notify();
+        }
+    }
+
     /// Locks the vault now: the opened content leaves memory and the next
     /// secret read waits for one verification. Established sessions keep what
     /// they already have - a lock governs what may be read from now on, and
@@ -6361,6 +6449,7 @@ impl ShelluneView {
                 cx,
             );
         }
+        self.publish_hub_vault_locked(cx);
         cx.notify();
     }
 
@@ -6855,6 +6944,7 @@ impl ShelluneView {
                 self.vault_open_quietly(cx);
             }
         }
+        self.publish_hub_vault_state(cx);
         cx.notify();
     }
 
@@ -7286,6 +7376,7 @@ impl ShelluneView {
             return;
         }
         self.security.lock.problem = None;
+        self.publish_hub_vault_state(cx);
         cx.notify();
     }
 
@@ -7349,6 +7440,7 @@ impl ShelluneView {
             return;
         }
         self.security.lock.problem = None;
+        self.publish_hub_vault_state(cx);
         cx.notify();
     }
     pub(super) fn security_set_lock_policy(&mut self, every: bool, cx: &mut Context<Self>) {
@@ -7436,6 +7528,7 @@ impl ShelluneView {
                         // at the next poll (ADR-4).
                         self.security_touch(cx);
                         self.resume_deferred_sync(cx);
+                        self.publish_hub_vault_state(cx);
                     }
                     if self.security.content.is_none() {
                         // The rest of the queue needs the file open; it waits
@@ -10143,6 +10236,7 @@ impl ShelluneView {
     /// a test can change the verifier first and watch what a machine like
     /// that would really do (R3, R4).
     pub fn security_relaunch_for_test(&mut self, cx: &mut Context<Self>) {
+        *self.hub_vault.borrow_mut() = crate::app::hub::SharedVaultState::default();
         self.security.vault_epoch = self.security.vault_epoch.wrapping_add(1);
         self.security.warming = false;
         self.security.content = None;
@@ -10206,6 +10300,7 @@ impl ShelluneView {
         SecurityStore::at(self.store.root())
             .save(&self.security.lock.settings)
             .expect("the lock settings are written");
+        self.publish_hub_vault_state(cx);
         cx.notify();
     }
 

@@ -1169,6 +1169,16 @@ pub struct Strings {
     pub tab_menu_move_left: &'static str,
     /// Tab menu: move this tab toward the end.
     pub tab_menu_move_right: &'static str,
+    /// Tab menu: detach this tab into a fresh window without disconnecting (R5).
+    pub tab_menu_move_to_new_window: &'static str,
+    /// Tab menu: move this tab into an existing sibling window `{number}` (R5).
+    pub tab_menu_move_to_window: &'static str,
+    /// Action label for opening a fresh window (R5).
+    pub new_window: &'static str,
+    /// Secondary description for opening a fresh window (R5).
+    pub new_window_hint: &'static str,
+    /// Drag hint shown when a tab is dragged vertically out of the tab strip (R5).
+    pub tab_drag_tear_off_hint: &'static str,
     /// Tab menu: give this tab a name of its own.
     pub tab_menu_rename: &'static str,
     /// Title of the tab-name dialog.
@@ -1923,6 +1933,11 @@ pub static ENGLISH: Strings = Strings {
     pane_resize_more: "Grow pane",
     tab_menu_move_left: "Move tab left",
     tab_menu_move_right: "Move tab right",
+    tab_menu_move_to_new_window: "Move to new window",
+    tab_menu_move_to_window: "Move to window #{number}",
+    new_window: "New window",
+    new_window_hint: "Open another Shellune window sharing hosts, settings and Vault",
+    tab_drag_tear_off_hint: "Release to open in new window",
     tab_menu_rename: "Rename tab\u{2026}",
     tab_rename_title: "Rename tab",
     tab_rename_placeholder: "Tab name",
@@ -2567,6 +2582,11 @@ pub static CHINESE: Strings = Strings {
     pane_resize_more: "放大尺寸",
     tab_menu_move_left: "标签左移",
     tab_menu_move_right: "标签右移",
+    tab_menu_move_to_new_window: "移至新窗口",
+    tab_menu_move_to_window: "移至窗口 #{number}",
+    new_window: "新建窗口",
+    new_window_hint: "打开一个新的 Shellune 窗口，共享主机、配置与 Vault",
+    tab_drag_tear_off_hint: "松开以在新窗口打开",
     tab_menu_rename: "重命名标签\u{2026}",
     tab_rename_title: "重命名标签",
     tab_rename_placeholder: "标签名称",

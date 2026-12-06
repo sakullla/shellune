@@ -64,6 +64,10 @@ impl ShelluneView {
         &mut self,
         read: Result<shellune_core::WorkspaceSnapshot, String>,
     ) {
+        if self.skip_workspace_restore {
+            self.layout_persist = true;
+            return;
+        }
         match read {
             Err(error) => {
                 self.layout_persist = false;
@@ -77,9 +81,18 @@ impl ShelluneView {
                 // A pane may name a host or a connection of another protocol; both are
                 // saved records, so a restore asks the book about either one.
                 let restored = snapshot.restore(|id| self.book.contains_connection(id));
-                let section = restored.panel().section();
-                let visible = restored.panel().visible();
-                self.workspace.install_restored(restored);
+                let target_index = self.restore_window_index.unwrap_or(0);
+                let Some(window_restored) = restored.windows().get(target_index) else {
+                    return;
+                };
+                if let Some(bounds) = window_restored.bounds()
+                    && self.window_bounds.is_none()
+                {
+                    self.window_bounds = Some(bounds);
+                }
+                let section = window_restored.panel().section();
+                let visible = window_restored.panel().visible();
+                self.workspace.install_restored_window(window_restored);
                 if visible {
                     match section {
                         PanelSection::Hosts => {
@@ -103,16 +116,33 @@ impl ShelluneView {
         }
     }
 
-    /// Writes the layout when a user edit is allowed to.
+    /// Writes the multi-window v2 layout (including per-window device-local bounds)
+    /// when a user edit is allowed to (R5).
     ///
-    /// Window shutdown turns persistence off first, so closing the window cannot
+    /// Window shutdown turns persistence off first, so closing the last window cannot
     /// replace the saved tree with an empty one. The snapshot has no secrets,
     /// sockets or process handles.
     pub(super) fn checkpoint_layout(&mut self) {
         if !self.layout_persist {
             return;
         }
-        let Ok(snapshot) = self.workspace.capture_snapshot() else {
+        let Ok(own_window) = self.workspace.capture_window_workspace(self.window_bounds) else {
+            return;
+        };
+        let windows = if let Some(wid) = self.window_id {
+            let mut shared = self.hub_workspaces.borrow_mut();
+            if let Some((num, _, slot)) = shared.iter_mut().find(|(_, id, _)| *id == wid) {
+                *num = self.window_number;
+                *slot = own_window;
+            } else {
+                shared.push((self.window_number, wid, own_window));
+            }
+            shared.sort_by_key(|(num, _, _)| *num);
+            shared.iter().map(|(_, _, w)| w.clone()).collect::<Vec<_>>()
+        } else {
+            vec![own_window]
+        };
+        let Ok(snapshot) = WorkspaceSnapshot::from_windows(windows) else {
             return;
         };
         if let Err(error) = WorkspaceStore::at(self.store.root()).save(&snapshot) {

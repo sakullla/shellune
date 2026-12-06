@@ -224,7 +224,7 @@ impl FileSort {
 }
 
 /// One browsable session: the remote connection, the local disk, and both views.
-struct SessionFiles {
+pub(crate) struct SessionFiles {
     remote: Box<dyn BrowseChannel>,
     local: Box<dyn BrowseChannel>,
     /// None until the user opens the file view for this session.
@@ -285,6 +285,14 @@ struct SessionFiles {
     local_pending: VecDeque<String>,
     /// Remote deletions still to send, one at a time (R14).
     remote_pending: VecDeque<String>,
+}
+
+impl SessionFiles {
+    /// Whether this session's remote file browser is currently open.
+    #[must_use]
+    pub(crate) fn is_open(&self) -> bool {
+        self.remote_browser.is_some()
+    }
 }
 
 /// Every browsable session and which of them show a file view.
@@ -370,6 +378,18 @@ impl FileViews {
         if let Some(files) = self.sessions.get_mut(&session) {
             files.local = channel;
         }
+    }
+
+    /// Detaches one session's live file browser state so it can move intact to another
+    /// window without closing its SFTP channel (R5).
+    pub(crate) fn take_session(&mut self, session: SessionId) -> Option<SessionFiles> {
+        self.pending_ops.retain(|(id, _, _)| *id != session);
+        self.sessions.remove(&session)
+    }
+
+    /// Re-attaches a session's live file browser state transferred from another window (R5).
+    pub(crate) fn insert_session(&mut self, session: SessionId, files: SessionFiles) {
+        self.sessions.insert(session, files);
     }
 
     /// Whether this session has a connection that can browse directories.

@@ -2708,7 +2708,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
         bindings.len(),
         Destination::PAGES.len()
             + 1
-            + 6
+            + 7
             + 8
             + crate::app::TAB_JUMP_COUNT
             + 2
@@ -2721,8 +2721,8 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 2
             + 6
             + 10,
-        "three pages and the settings comma, next and previous, zoom, new shell, language \
-         and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
+        "three pages and the settings comma, next and previous, zoom, new shell, new window, \
+         language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
          tabs overview; one jump per tab digit; split right and split down, zoom pane, focus mode, \
          focus, resize and move in four directions, move tab left and right; the keyboard's upload \
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
@@ -16279,7 +16279,7 @@ async fn a_macos_close_hides_the_window_and_keeps_its_sessions(cx: &mut TestAppC
             .first()
             .and_then(|handle| handle.downcast::<ShelluneView>())
             .expect("the test window shows the shell");
-        app.set_global(crate::app::MainWindow(Some(handle)));
+        crate::app::AppHub::register_window_for_test(app, handle);
         crate::app::reopen_main_window(app).expect("the hidden window comes back");
     });
     cx.run_until_parked();
@@ -16311,7 +16311,7 @@ fn ask_application<R>(cx: &mut TestAppContext, ask: impl FnOnce(&mut gpui::App) 
             .first()
             .and_then(|handle| handle.downcast::<ShelluneView>())
             .expect("the test window shows the shell");
-        app.set_global(crate::app::MainWindow(Some(handle)));
+        crate::app::AppHub::register_window_for_test(app, handle);
         ask(app)
     })
 }
@@ -75484,5 +75484,880 @@ async fn t6_auto_reconnect_failed_attempt_keeps_terminal_and_countdown_banner_vi
     assert!(
         vcx2.debug_bounds("terminal.failure").is_some(),
         "exhausted auto-reconnect cleanly shows the Ended banner"
+    );
+}
+
+// ===========================================================================
+// T7 Multi-Window AppHub, Live Tab Transfer, Geometry Clamping & Full-Surface
+// Cross-Theme/Locale/Zoom/720x480 Regressions (R5, R12, R14)
+// ===========================================================================
+
+#[test]
+fn t7_display_clamping_min_size_and_multi_window_reopen_decisions() {
+    use crate::app::{
+        MIN_WINDOW_SIZE, ReopenChoice, clamp_saved_bounds, gpui_window_bounds_to_saved,
+        reopen_choice_multi,
+    };
+    use gpui::{Bounds, Point, WindowBounds, WindowId, px, size};
+    use shellune_core::SavedWindowBounds;
+
+    let primary = Bounds::new(Point::new(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)));
+    let left_secondary = Bounds::new(
+        Point::new(px(-1920.0), px(0.0)),
+        size(px(1920.0), px(1080.0)),
+    );
+    let displays = [primary, left_secondary];
+
+    // 1. Undersized window is clamped up to 720x480 minimum.
+    let small = SavedWindowBounds::new(100, 100, 420, 300, false).expect("valid");
+    let clamped_small = clamp_saved_bounds(small, &displays);
+    assert_eq!(
+        gpui_window_bounds_to_saved(clamped_small),
+        Some(SavedWindowBounds::new(100, 100, 720, 480, false).expect("valid")),
+        "saved bounds smaller than 720x480 must clamp to MIN_WINDOW_SIZE"
+    );
+    assert_eq!(MIN_WINDOW_SIZE, (720.0, 480.0));
+
+    // 2. Negative multi-monitor coordinates on left display are preserved.
+    let on_left = SavedWindowBounds::new(-1400, 120, 1024, 700, false).expect("valid");
+    let clamped_left = clamp_saved_bounds(on_left, &displays);
+    assert_eq!(
+        gpui_window_bounds_to_saved(clamped_left),
+        Some(on_left),
+        "valid negative coordinates on a secondary display must be preserved"
+    );
+
+    // 3. Unplugged external display (far off-screen) is clamped onto the nearest surviving display.
+    let unplugged = SavedWindowBounds::new(4200, 1900, 1100, 720, false).expect("valid");
+    let clamped_unplugged = clamp_saved_bounds(unplugged, &[primary]);
+    let restored = gpui_window_bounds_to_saved(clamped_unplugged).expect("saved");
+    assert!(restored.x >= 0 && restored.x + restored.width as i32 <= 1920);
+    assert!(restored.y >= 0 && restored.y + restored.height as i32 <= 1080);
+
+    // 4. Maximized state is preserved while clamping oversized geometry to display dimensions.
+    let maximized = SavedWindowBounds::new(50, 50, 2600, 1600, true).expect("valid");
+    let clamped_max = clamp_saved_bounds(maximized, &[primary]);
+    assert!(matches!(clamped_max, WindowBounds::Maximized(_)));
+    let max_saved = gpui_window_bounds_to_saved(clamped_max).expect("saved");
+    assert!(max_saved.maximized);
+    assert_eq!(max_saved.width, 1920);
+    assert_eq!(max_saved.height, 1080);
+
+    // 5. Multi-window reopen choice prefers last_active, falls back to surviving sibling, else OpenMain.
+    let w1 = WindowId::from(10_u64);
+    let w2 = WindowId::from(20_u64);
+    assert_eq!(
+        reopen_choice_multi(Some(w2), &[w1, w2], &[w1, w2]),
+        ReopenChoice::Activate(w2)
+    );
+    assert_eq!(
+        reopen_choice_multi(Some(w2), &[w1, w2], &[w1]),
+        ReopenChoice::Activate(w1)
+    );
+    assert_eq!(
+        reopen_choice_multi(Some(w2), &[w1, w2], &[]),
+        ReopenChoice::OpenMain
+    );
+}
+
+#[gpui::test]
+async fn t7_app_hub_multi_window_creation_termination_and_single_window_close_isolation(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-hub-multi-window");
+    seed(
+        &dir.store(),
+        vec![stored_host("app-node", "10.10.0.1", 22, "ops", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("window1 registered in AppHub");
+
+    // 1. Open Window 2 via ShelluneView::open_new_window (same path as menu / shortcut / palette).
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.open_new_window(cx));
+    });
+    vcx1.run_until_parked();
+
+    let siblings = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)
+    });
+    assert_eq!(
+        siblings.len(),
+        1,
+        "opening a new window registers a sibling in AppHub"
+    );
+    let (win2_id, win2_num, handle2) = siblings[0];
+    assert!(
+        win2_num >= 2,
+        "second window gets a distinct display number"
+    );
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // 2. Verify window options enforce 720x480 minimum window size.
+    let min_size = vcx1.update(|_window, app| {
+        let bounds = crate::app::hub::initial_window_bounds(None, 0, app);
+        crate::app::shellune_window_options(bounds, app).window_min_size
+    });
+    assert_eq!(
+        min_size,
+        Some(gpui::size(gpui::px(720.0), gpui::px(480.0))),
+        "WindowOptions must set window_min_size to 720x480"
+    );
+
+    // 3. Attach live sessions in both windows; add an active transfer ONLY in Window 2.
+    let s1 = vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"win1-session", Some(window), cx)
+        })
+    });
+    vcx1.run_until_parked();
+
+    let s2 = live_remote(&mut vcx2, &view2);
+    let (_files2, _transfers2) = open_transfers(&mut vcx2, &view2, s2);
+    click(&mut vcx2, "files.upload");
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/multi.bin");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    vcx2.run_until_parked();
+
+    // Cross-window transfer summary: Window 1 topbar reflects Window 2's active transfer.
+    vcx1.run_until_parked();
+    assert!(
+        vcx1.debug_bounds("topbar.transfers").is_some(),
+        "Window 1 topbar transfer pill reflects process-wide active transfer from Window 2"
+    );
+
+    // 4. Multi-window on_should_terminate refuses quit while Window 2 has an active transfer
+    //    even though Window 1 itself has zero transfers.
+    let allowed = cx.update(crate::app::allow_termination);
+    assert!(
+        !allowed,
+        "allow_termination must refuse quit when any open window has an active transfer"
+    );
+    vcx2.run_until_parked();
+    assert!(
+        vcx2.update(|_window, app| view2.read(app).closing_app_for_test()),
+        "busy sibling Window 2 displays the close confirmation dialog"
+    );
+    click(&mut vcx2, "app.close.cancel");
+
+    // 5. Closing Window 1 (even on macOS when sibling exists) closes ONLY Window 1 and
+    //    NEVER disconnects Window 2's live session or cancels its transfer.
+    let win1_may_close = vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.on_window_should_close(Platform::MacOs, cx)
+        })
+    });
+    assert!(
+        win1_may_close,
+        "closing a single window when siblings exist performs a real close on macOS instead of hiding the app"
+    );
+    vcx1.update(|window, _app| window.remove_window());
+    vcx2.run_until_parked();
+
+    assert_eq!(
+        vcx2.update(|_window, app| crate::app::AppHub::window_count_for_root(&dir.path(), app)),
+        1,
+        "AppHub unregisters closed Window 1 while keeping Window 2"
+    );
+    assert!(
+        vcx2.update(|_window, app| view2.read(app).open_sessions().contains(&s2)),
+        "Window 2 session survives closing Window 1"
+    );
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).transfer_active_count(s2)),
+        1,
+        "Window 2 active transfer survives closing Window 1"
+    );
+    assert_ne!(s1, s2);
+    assert_ne!(win1_id, win2_id);
+}
+
+#[gpui::test]
+async fn t7_multi_window_live_tab_transfer_menu_and_vertical_tear_off_without_disconnect(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-live-tab-transfer");
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    // Open two live sessions in Window 1 with distinct terminal output.
+    let s1 = vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"alpha-live-output\r\n", Some(window), cx)
+        })
+    });
+    let s2 = vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"beta-live-output\r\n", Some(window), cx)
+        })
+    });
+    vcx1.run_until_parked();
+
+    let (tab1_id, pane1_entity_id, tab2_id, pane2_entity_id) = vcx1.update(|_window, app| {
+        let v = view1.read(app);
+        (
+            v.workspace().tab_of_session(s1).expect("tab1"),
+            v.pane_of(s1).expect("pane1").entity_id(),
+            v.workspace().tab_of_session(s2).expect("tab2"),
+            v.pane_of(s2).expect("pane2").entity_id(),
+        )
+    });
+
+    // 1. Right-click Tab 0 -> tab menu shows "Move to new window" and clicking it moves
+    //    the live session to Window 2 without disconnecting or recreating TerminalPane.
+    let tab0_center = bounds_of(&mut vcx1, "session.tab.0").center();
+    vcx1.simulate_mouse_down(
+        tab0_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx1.simulate_mouse_up(
+        tab0_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx1.run_until_parked();
+    assert!(
+        vcx1.debug_bounds("tab.menu.move_new_window").is_some(),
+        "tab context menu must offer Move to new window"
+    );
+    click(&mut vcx1, "tab.menu.move_new_window");
+    vcx1.run_until_parked();
+
+    let siblings = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)
+    });
+    assert_eq!(siblings.len(), 1, "Move to new window opens Window 2");
+    let (win2_id, win2_num, handle2) = siblings[0];
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Verify Window 1 no longer owns s1, while Window 2 owns the EXACT same live TerminalPane entity!
+    vcx1.update(|_window, app| {
+        let v1 = view1.read(app);
+        assert!(!v1.open_sessions().contains(&s1));
+        assert!(v1.open_sessions().contains(&s2));
+    });
+    vcx2.update(|_window, app| {
+        let v2 = view2.read(app);
+        assert!(v2.open_sessions().contains(&s1));
+        assert_eq!(v2.workspace().tab_of_session(s1), Some(tab1_id));
+        let moved_pane = v2.pane_of(s1).expect("pane1 live in Window 2");
+        assert_eq!(
+            moved_pane.entity_id(),
+            pane1_entity_id,
+            "moving tab across windows must preserve the exact live TerminalPane entity without reconnecting"
+        );
+        assert_eq!(
+            v2.workspace().session(s1).map(|s| s.state().clone()),
+            Some(SessionState::Connected),
+            "moved session remains Connected"
+        );
+        assert!(
+            moved_pane
+                .read(app)
+                .tail_text(10, 4096)
+                .text
+                .contains("alpha-live-output"),
+            "moved terminal preserves live screen buffer"
+        );
+    });
+
+    // 2. Right-click Tab 0 (now s2) in Window 1 -> tab menu offers "Move to window #N" ->
+    //    moves s2 live into Window 2 without disconnecting!
+    let tab_s2_center = bounds_of(&mut vcx1, "session.tab.0").center();
+    vcx1.simulate_mouse_down(
+        tab_s2_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx1.simulate_mouse_up(
+        tab_s2_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx1.run_until_parked();
+    let move_selector: &'static str =
+        Box::leak(format!("tab.menu.move_window.{win2_num}").into_boxed_str());
+    assert!(
+        vcx1.debug_bounds(move_selector).is_some(),
+        "tab context menu must list sibling window #{win2_num}"
+    );
+    click(&mut vcx1, move_selector);
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    vcx2.update(|_window, app| {
+        let v2 = view2.read(app);
+        assert!(v2.open_sessions().contains(&s1));
+        assert!(v2.open_sessions().contains(&s2));
+        assert_eq!(
+            v2.pane_of(s2).expect("pane2").entity_id(),
+            pane2_entity_id,
+            "Move to window #N preserves live pane entity without disconnect"
+        );
+        assert_eq!(v2.workspace().tab_of_session(s2), Some(tab2_id));
+    });
+
+    // 3. Vertical tear-off drag (>40px downward off tab strip) in Window 2 detaches Tab 0 into Window 3!
+    let drag_start = bounds_of(&mut vcx2, "session.tab.0").center();
+    let drag_end = gpui::point(drag_start.x, drag_start.y + gpui::px(72.0));
+    vcx2.simulate_mouse_down(drag_start, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx2.run_until_parked();
+    vcx2.simulate_mouse_move(
+        drag_end,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::none(),
+    );
+    vcx2.run_until_parked();
+    vcx2.simulate_mouse_up(drag_end, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx2.run_until_parked();
+
+    let total_windows =
+        vcx2.update(|_window, app| crate::app::AppHub::window_count_for_root(&dir.path(), app));
+    assert_eq!(
+        total_windows, 3,
+        "vertical tear-off drag (>40px) detaches tab into a third window"
+    );
+    let win3_handle = vcx2.update(|_window, app| {
+        crate::app::AppHub::windows_for_root(&dir.path(), app)
+            .into_iter()
+            .find(|(id, _, _)| *id != win1_id && *id != win2_id)
+            .map(|(_, h, _)| h)
+            .expect("Window 3 handle")
+    });
+    let mut vcx3 = gpui::VisualTestContext::from_window(win3_handle.into(), cx);
+    vcx3.run_until_parked();
+    let view3 = win3_handle.root(&mut vcx3).expect("view3");
+    vcx3.update(|_window, app| {
+        let v3 = view3.read(app);
+        assert!(v3.open_sessions().contains(&s1));
+        assert_eq!(
+            v3.pane_of(s1).expect("pane1 in Window 3").entity_id(),
+            pane1_entity_id,
+            "vertical tear-off preserves exact live TerminalPane entity without disconnect"
+        );
+    });
+
+    // Also cover test helper paths cleanly.
+    vcx3.update(|_window, app| {
+        view3.update(app, |view, cx| {
+            view.move_tab_to_window_for_test(tab1_id, win2_id, cx);
+        });
+    });
+    vcx3.run_until_parked();
+    vcx2.run_until_parked();
+    vcx2.update(|_window, app| {
+        assert!(view2.read(app).open_sessions().contains(&s1));
+        view2.update(app, |view, cx| {
+            view.move_tab_to_new_window_for_test(tab1_id, cx);
+        });
+    });
+    vcx2.run_until_parked();
+}
+
+#[gpui::test]
+async fn t7_multi_window_geometry_persistence_and_zero_leak_into_portable_backup(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::SavedWindowBounds;
+
+    let dir = TempDir::new("t7-geometry-persist");
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            let _ = view.attach_local_session_for_test(b"w1", Some(window), cx);
+            view.open_new_window(cx);
+        });
+    });
+    vcx1.run_until_parked();
+
+    let (_, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    let b1 = SavedWindowBounds::new(111, 222, 1024, 680, false).expect("valid");
+    let b2 = SavedWindowBounds::new(1234, 88, 960, 620, true).expect("valid");
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.set_window_bounds_for_test(b1, cx);
+            assert_eq!(view.window_bounds_for_test(), Some(b1));
+        });
+    });
+    vcx2.update(|window, app| {
+        view2.update(app, |view, cx| {
+            let _ = view.attach_local_session_for_test(b"w2", Some(window), cx);
+            view.set_window_bounds_for_test(b2, cx);
+            view.checkpoint_layout_for_test();
+        });
+    });
+
+    // Reload workspace.json v2 and verify BOTH windows + their SavedWindowBounds persisted.
+    let saved = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .expect("v2 multi-window snapshot saved");
+    assert_eq!(saved.version(), shellune_core::WORKSPACE_FORMAT_VERSION);
+    assert_eq!(saved.windows().len(), 2);
+    assert_eq!(saved.windows()[0].bounds(), Some(b1));
+    assert_eq!(saved.windows()[1].bounds(), Some(b2));
+    assert_eq!(saved.windows()[0].tabs().len(), 1);
+    assert_eq!(saved.windows()[1].tabs().len(), 1);
+
+    // Verify device-local window coordinates NEVER leak into portable backup / sync payload (R5, R12).
+    let local = shellune_storage::LocalData::at(dir.path())
+        .load()
+        .expect("load local data");
+    let options = shellune_storage::ExportOptions::new(shellune_storage::Platform::current());
+    let outcome = shellune_storage::ShelluneData::export_from_vault(&local, &options, None, None)
+        .expect("export portable data");
+    let encoded = serde_json::to_string(&outcome.document).expect("serialize portable data");
+    assert!(
+        !encoded.contains("1234") && !encoded.contains("maximized") && !encoded.contains("bounds"),
+        "device-local window coordinates must NEVER leak into portable backup or WebDAV sync"
+    );
+}
+
+#[gpui::test]
+async fn t7_multi_window_cross_window_store_preferences_keymap_and_vault_lock_sync(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-cross-window-sync");
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.open_new_window(cx));
+    });
+    vcx1.run_until_parked();
+    let (_, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // 1. Store sync: save a host in Window 1's store and notify -> Window 2 immediately reloads it.
+    let mut book = shellune_storage::HostBook::new();
+    book.insert(stored_host("synced-host", "10.20.30.40", 22, "admin", None))
+        .expect("insert host");
+    dir.store().save(&book).expect("save hosts");
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.broadcast_hub(crate::app::hub::HubBroadcast::Stores, cx);
+        });
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+    let w2_has_host = vcx2.update(|_window, app| {
+        view2
+            .read(app)
+            .workspace()
+            .hosts()
+            .items()
+            .iter()
+            .any(|h| h.name() == "synced-host")
+    });
+    assert!(w2_has_host, "store edits broadcast across sibling windows");
+
+    // 2. Preferences + locale + zoom + theme + keymap sync: edit in Window 1 -> Window 2 follows.
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.set_capture_locale(Locale::Chinese, cx);
+            view.set_theme_choice_for_test(theme::ThemeChoice::Light, cx);
+            view.set_zoom_for_test(theme::Zoom::Comfortable, cx);
+            view.set_keymap_for_test("window.new", "ctrl-alt-y", cx);
+        });
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+    let expected_new_win_label =
+        vcx1.update(|_window, app| view1.read(app).keymap_label_for_test("window.new"));
+    vcx2.update(|_window, app| {
+        let v2 = view2.read(app);
+        assert_eq!(
+            v2.workspace().locale(),
+            Locale::Chinese,
+            "locale change syncs immediately to sibling Window 2"
+        );
+        assert_eq!(
+            v2.theme_choice(),
+            theme::ThemeChoice::Light,
+            "theme change syncs immediately to sibling Window 2"
+        );
+        assert_eq!(
+            v2.workspace().zoom(),
+            theme::Zoom::Comfortable,
+            "zoom change syncs immediately to sibling Window 2"
+        );
+        assert_eq!(
+            v2.keymap_label_for_test("window.new"),
+            expected_new_win_label,
+            "keymap override syncs immediately to sibling Window 2"
+        );
+    });
+
+    // 3. Vault lock sync: configure lock policy and lock in Window 1 -> Window 2 immediately locks!
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.security_lock_settings_for_test(shellune_storage::LockPolicy::UnlockVault, cx);
+            view.security_lock_now_for_test(cx);
+        });
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+    assert!(
+        vcx2.update(|_window, app| view2.read(app).security_locked_for_test()),
+        "locking the Vault in Window 1 immediately locks sibling Window 2"
+    );
+}
+
+#[gpui::test]
+fn t7_multi_window_mcp_singleton_aggregation_approval_routing_and_close_survival(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-mcp-multi-window");
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    // Open Window 2 sharing the same data_root.
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.open_new_window(cx));
+    });
+    vcx1.run_until_parked();
+    let (win2_id, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Attach live terminal sessions in BOTH windows with distinct output markers.
+    let s1 = vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"win1-mcp-marker\r\n", Some(window), cx)
+        })
+    });
+    let s2 = vcx2.update(|window, app| {
+        view2.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"win2-mcp-marker\r\n", Some(window), cx)
+        })
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    // Start MCP from Window 1; Window 2 immediately observes the running singleton server.
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.set_mcp_enabled(true, cx));
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    let (port, token) = vcx1.update(|_window, app| {
+        let v = view1.read(app);
+        (
+            v.mcp_bound_port_for_test().expect("bound port"),
+            v.mcp_token_for_test().expect("token").to_owned(),
+        )
+    });
+    assert!(
+        vcx2.update(|_window, app| view2.read(app).mcp_running()),
+        "Window 2 shares the process-singleton MCP server started from Window 1"
+    );
+
+    let sid = mcp_initialize_session(&mut vcx1, port, &token);
+
+    // 1. list_sessions aggregates BOTH Window 1 and Window 2 sessions.
+    let rx_list = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"list_sessions","arguments":{}}
+        })
+        .to_string(),
+    );
+    let list_reply = pump_until_mcp_reply(&mut vcx1, &rx_list).expect("list_sessions");
+    let list_json: serde_json::Value = serde_json::from_str(&list_reply.body).expect("json");
+    let session_ids: Vec<String> = list_json["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .filter_map(|s| s["session_id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        session_ids.contains(&s1.to_string()) && session_ids.contains(&s2.to_string()),
+        "MCP list_sessions must aggregate sessions across all open windows: {session_ids:?}"
+    );
+
+    // 2. read_terminal_output reaches Session s2 in Window 2 even though MCP was started in Window 1.
+    let rx_read = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"read_terminal_output","arguments":{
+                "session_id": s2.to_string(),
+                "max_lines": 10,
+                "max_bytes": 1024
+            }}
+        })
+        .to_string(),
+    );
+    let read_reply = pump_until_mcp_reply(&mut vcx1, &rx_read).expect("read_terminal_output");
+    let read_json: serde_json::Value = serde_json::from_str(&read_reply.body).expect("json");
+    assert!(
+        read_json["result"]["structuredContent"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("win2-mcp-marker"),
+        "MCP read_terminal_output must read sibling Window 2 session"
+    );
+
+    // 3. Approval banner routes ONLY to the currently active window and follows focus!
+    vcx1.update(|_window, app| crate::app::AppHub::note_window_active(win1_id, app));
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    let rx_insert = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"insert_terminal_text","arguments":{
+                "session_id": s2.to_string(),
+                "text": "echo across-windows"
+            }}
+        })
+        .to_string(),
+    );
+    wait_for_mcp_approval(&mut vcx1, &view1, "mcp.approval.approve");
+    vcx2.run_until_parked();
+    assert!(
+        vcx1.debug_bounds("mcp.approval.banner").is_some(),
+        "active Window 1 renders the MCP approval banner"
+    );
+    assert!(
+        vcx2.debug_bounds("mcp.approval.banner").is_none(),
+        "inactive Window 2 must not duplicate the MCP approval banner"
+    );
+
+    // Switch focus to Window 2 -> approval banner immediately moves to Window 2!
+    vcx2.update(|_window, app| crate::app::AppHub::note_window_active(win2_id, app));
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+    assert!(
+        vcx2.debug_bounds("mcp.approval.banner").is_some(),
+        "switching focus to Window 2 moves the MCP approval banner to Window 2"
+    );
+    click(&mut vcx2, "mcp.approval.approve");
+    let insert_reply = pump_until_mcp_reply(&mut vcx2, &rx_insert).expect("insert approved");
+    let insert_json: serde_json::Value = serde_json::from_str(&insert_reply.body).expect("json");
+    assert_eq!(insert_json["result"]["isError"].as_bool(), Some(false));
+
+    // 4. Closing Window 1 does NOT kill the singleton MCP server while Window 2 stays open!
+    vcx1.update(|window, _app| window.remove_window());
+    vcx2.run_until_parked();
+    assert!(
+        vcx2.update(|_window, app| view2.read(app).mcp_running()),
+        "closing Window 1 must keep process-singleton MCP running for Window 2"
+    );
+    let rx_after = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"list_sessions","arguments":{}}
+        })
+        .to_string(),
+    );
+    let after_reply = pump_until_mcp_reply(&mut vcx2, &rx_after).expect("list after close");
+    let after_json: serde_json::Value = serde_json::from_str(&after_reply.body).expect("json");
+    let remaining: Vec<String> = after_json["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .filter_map(|s| s["session_id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(remaining, vec![s2.to_string()]);
+}
+
+#[gpui::test]
+async fn t7_cross_surface_dark_light_zh_en_zoom_and_720x480_narrow_layout_regression(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-full-surface-matrix");
+    seed(
+        &dir.store(),
+        vec![stored_host("edge-gw", "10.0.1.9", 22, "root", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, vcx) = cx.add_window_view(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets,
+        )
+    });
+    vcx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(480.0)));
+    vcx.run_until_parked();
+    let _s1 = vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"narrow-check\r\n", Some(window), cx)
+        })
+    });
+    vcx.run_until_parked();
+
+    let themes = [theme::ThemeChoice::Dark, theme::ThemeChoice::Light];
+    let locales = [Locale::English, Locale::Chinese];
+    let zooms = theme::Zoom::ALL;
+
+    for choice in themes {
+        for locale in locales {
+            for zoom in zooms {
+                vcx.update(|_window, app| {
+                    view.update(app, |view, cx| {
+                        view.set_theme_choice_for_test(choice, cx);
+                        view.set_capture_locale(locale, cx);
+                        view.set_zoom_for_test(zoom, cx);
+                    });
+                });
+                vcx.run_until_parked();
+
+                // Verify topbar & hosts tab stay cleanly inside the 720x480 narrow viewport.
+                let hosts_tab = vcx
+                    .debug_bounds("nav.hosts")
+                    .expect("hosts tab rendered at 720x480");
+                let settings_btn = vcx
+                    .debug_bounds("nav.settings")
+                    .expect("settings button rendered at 720x480");
+                assert!(
+                    f32::from(hosts_tab.size.width) > 0.0 && f32::from(hosts_tab.size.height) > 0.0,
+                    "hosts tab must not collapse ({choice:?}, {locale:?}, {zoom:?})"
+                );
+                assert!(
+                    f32::from(settings_btn.right()) <= 720.5,
+                    "settings button must stay inside 720px narrow window ({choice:?}, {locale:?}, {zoom:?})"
+                );
+            }
+        }
+    }
+
+    // Also verify Hosts Home and Settings render cleanly at 720x480 in Chinese 115% Light.
+    click(vcx, "nav.hosts");
+    assert!(
+        vcx.debug_bounds("hosts.more").is_some(),
+        "Hosts toolbar stays reachable at 720x480 115% Chinese"
+    );
+    click(vcx, "nav.settings");
+    assert!(
+        vcx.debug_bounds("settings.category.appearance").is_some(),
+        "Settings navigation stays reachable at 720x480 115% Chinese"
     );
 }

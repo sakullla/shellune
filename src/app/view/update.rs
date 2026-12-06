@@ -132,6 +132,9 @@ impl ShelluneView {
         let Some(backend) = self.update.backend.clone() else {
             return;
         };
+        if !crate::app::hub::AppHub::is_update_leader(self.window_id, self.store.root(), cx) {
+            return;
+        }
         cx.background_executor()
             .spawn(async move { backend.clean_up() })
             .detach();

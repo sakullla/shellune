@@ -12,10 +12,11 @@
 //! * deterministic teardown on disable or controller drop so the `127.0.0.1`
 //!   port is released and pending approvals are cancelled immediately.
 
-use std::cell::{Cell, OnceCell};
-use std::collections::{HashMap, VecDeque};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_channel::oneshot;
 use gpui::{Entity, FocusHandle, ScrollHandle};
@@ -24,12 +25,13 @@ use shellune_mcp::{
     AppendNoteResult, BoxFuture, CreateNoteInput, DEFAULT_APPROVAL_TIMEOUT, ExecuteCommandResult,
     InsertTerminalResult, McpAuditEvent, McpBackend, McpBackendError, McpClientPreset,
     McpCommandBlocksResponse, McpHostSummary, McpNoteDetail, McpNoteSearchResponse,
-    McpServerHandle, McpSessionSummary, PendingApproval, SearchNotesQuery,
+    McpSessionSummary, PendingApproval, SearchNotesQuery,
 };
 use shellune_storage::{McpSettings, McpSettingsStore};
 use shellune_terminal::BoundedTerminalText;
 use uuid::Uuid;
 
+use crate::app::hub::SharedMcpState;
 use crate::app::text_field::TextField;
 
 /// Executor-agnostic async MPSC queue backed by `std::sync::Mutex` and
@@ -460,26 +462,22 @@ impl McpStop {
     }
 }
 
-/// Controller held by `ShelluneView` for the device-local MCP Server (R1, R7, R8, R11).
+/// Window-local controller held by `ShelluneView` pointing at the process-singleton
+/// [`SharedMcpState`] hosted by [`crate::app::hub::AppHub`] (R1, R5, R7, R8, R11).
+///
+/// Closing a single window drops its `McpController` without stopping the shared MCP
+/// server; only explicit disable or closing the last window stops the loopback listener.
 pub struct McpController {
     /// Device-local `mcp.json` store.
     pub store: McpSettingsStore,
-    /// Current device-local settings (`enabled` defaults to `false`, `port` defaults to `0`).
-    pub settings: McpSettings,
+    /// Process-singleton MCP server runtime, pending approvals and audit ring buffer.
+    pub shared: Rc<RefCell<SharedMcpState>>,
     /// Whether this window is allowed to open loopback sockets (false in offline capture).
     pub online: bool,
     /// Load error when `mcp.json` on disk was corrupt, newer, or rejected for secret keys.
     /// While set, saves refuse to overwrite the file on disk.
     pub read_problem: Option<String>,
-    /// Last operational error (e.g. port in use, invalid port, bind/save failure).
-    pub status_error: Option<String>,
-    /// Non-fatal warning when OS keyring persistence failed and an in-memory token is active.
-    pub token_warning: Option<String>,
-    /// Active Bearer Token kept zeroized in memory (`SecretString`) and persisted in `AppSecret::McpToken`.
-    pub token: Option<SecretString>,
-    /// Whether this window already attempted a read-only keyring hydration while stopped.
-    pub token_hydrated: bool,
-    /// Whether the Bearer Token is currently revealed in the MCP Settings page.
+    /// Whether the Bearer Token is currently revealed in this window's MCP Settings page.
     pub token_revealed: bool,
     /// 30-second auto-hide timer running only while `token_revealed` is `true` (R7).
     pub token_reveal_timer: Option<gpui::Task<()>>,
@@ -495,26 +493,10 @@ pub struct McpController {
     pub port_field: Entity<TextField>,
     /// Approval wait timeout passed to `McpServerConfig` (120s default; overridable in tests).
     pub approval_timeout: Duration,
-    /// Running loopback `127.0.0.1` MCP Server and its dedicated Tokio runtime.
-    pub handle: Option<McpServerHandle>,
-    /// Backend RPC queue active while the server is running.
-    pub backend_queue: Option<Arc<McpAsyncQueue<McpBackendCall>>>,
-    /// GPUI task serving [`McpBackendCall`] requests.
-    pub backend_task: Option<gpui::Task<()>>,
-    /// GPUI task receiving [`PendingApproval`] requests from the approval channel.
-    pub approval_task: Option<gpui::Task<()>>,
-    /// Audit event queue active while the server is running (secret-free, device-local).
-    pub audit_queue: Option<Arc<McpAsyncQueue<McpAuditEvent>>>,
-    /// GPUI task receiving [`McpAuditEvent`] records into [`Self::audit_events`].
-    pub audit_task: Option<gpui::Task<()>>,
-    /// Bounded in-memory device-local Recent Activity audit ring buffer (at most 100 entries).
-    pub audit_events: VecDeque<McpAuditEvent>,
     /// Scroll handle of the Recent Activity audit list on the settings page.
     pub audit_scroll: ScrollHandle,
     /// Whether the ambient topbar MCP status popover is currently open (R7).
     pub status_popover_open: bool,
-    /// FIFO queue of live interactive approval prompts awaiting user decision.
-    pub pending_approvals: VecDeque<PendingApproval>,
     /// Explicitly selected request in the multi-item approval queue (`None` = front).
     pub selected_approval: Option<Uuid>,
     /// Request whose `AppendNote` target note inline read-only preview is unfolded.
@@ -523,14 +505,9 @@ pub struct McpController {
     pub approval_note_preview_scroll: ScrollHandle,
     /// Scroll handle for the full content preview inside the approval banner.
     pub approval_scroll: ScrollHandle,
-    /// When each queued approval reached this window, on the GPUI executor clock, so the
-    /// banner can count down the seconds left before the server rejects it.
-    pub approval_received: HashMap<Uuid, Instant>,
     /// The request whose long content the user unfolded; any other front request starts
     /// folded again.
     pub approval_expanded: Option<Uuid>,
-    /// One-second repaint beat that runs only while an approval is waiting.
-    pub approval_ticker: Option<gpui::Task<()>>,
     /// Frozen countdown used only by the static capture fixture.
     #[cfg(feature = "ui-capture")]
     pub capture_approval_seconds_left: Option<u64>,
@@ -546,12 +523,6 @@ pub struct McpController {
     pub focus: OnceCell<Vec<FocusHandle>>,
     /// Whether Tab in the port field already walks on to the page's next stop.
     pub port_tab_wired: Cell<bool>,
-    /// Requests already decided, cancelled or expired, newest last, at most
-    /// [`SETTLED_APPROVAL_MEMORY`]. A press bound to one of them does nothing more.
-    pub settled_approvals: VecDeque<Uuid>,
-    /// Requests that ended on their own (timeout or client cancel) since the window
-    /// last said so.
-    pub expired_unreported: usize,
     /// The request the banner showed when the keyboard last arrived in it or answered
     /// in it; Approve from the keyboard acts only on that request.
     pub approval_key_front: Option<Uuid>,
@@ -567,20 +538,27 @@ pub struct McpController {
 }
 
 impl McpController {
-    /// Loads `mcp.json` safely, defaulting to disabled (`enabled: false`, `port: 0`)
-    /// without starting any network listener (R1, R7).
+    /// Loads `mcp.json` safely, binding to the process-singleton [`SharedMcpState`] for
+    /// this data root without starting any network listener (R1, R5, R7).
     #[must_use]
-    pub fn load(store: McpSettingsStore, online: bool, port_field: Entity<TextField>) -> Self {
+    pub fn load(
+        store: McpSettingsStore,
+        shared: Rc<RefCell<SharedMcpState>>,
+        online: bool,
+        port_field: Entity<TextField>,
+    ) -> Self {
         let (settings, err) = store.load_reported();
+        {
+            let mut state = shared.borrow_mut();
+            if !state.is_running() {
+                state.settings = settings;
+            }
+        }
         Self {
             store,
-            settings,
+            shared,
             online,
             read_problem: err.map(|error| error.to_string()),
-            status_error: None,
-            token_warning: None,
-            token: None,
-            token_hydrated: false,
             token_revealed: false,
             token_reveal_timer: None,
             client_preset: McpClientPreset::ClaudeCode,
@@ -589,23 +567,13 @@ impl McpController {
             probe_generation: 0,
             port_field,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
-            handle: None,
-            backend_queue: None,
-            backend_task: None,
-            approval_task: None,
-            audit_queue: None,
-            audit_task: None,
-            audit_events: VecDeque::new(),
             audit_scroll: ScrollHandle::new(),
             status_popover_open: false,
-            pending_approvals: VecDeque::new(),
             selected_approval: None,
             approval_note_preview: None,
             approval_note_preview_scroll: ScrollHandle::new(),
             approval_scroll: ScrollHandle::new(),
-            approval_received: HashMap::new(),
             approval_expanded: None,
-            approval_ticker: None,
             #[cfg(feature = "ui-capture")]
             capture_approval_seconds_left: None,
             token_rotate_confirm: false,
@@ -614,8 +582,6 @@ impl McpController {
             tools_scroll: ScrollHandle::new(),
             focus: OnceCell::new(),
             port_tab_wired: Cell::new(false),
-            settled_approvals: VecDeque::new(),
-            expired_unreported: 0,
             approval_key_front: None,
             banner_button_down: false,
             banner_return: None,
@@ -624,163 +590,176 @@ impl McpController {
         }
     }
 
-    /// Remembers that `request_id` has been answered or has ended, forgetting the
-    /// oldest remembered one past [`SETTLED_APPROVAL_MEMORY`].
-    pub fn remember_settled(&mut self, request_id: Uuid) {
-        if self.settled_approvals.contains(&request_id) {
-            return;
-        }
-        if self.settled_approvals.len() >= SETTLED_APPROVAL_MEMORY {
-            self.settled_approvals.pop_front();
-        }
-        self.settled_approvals.push_back(request_id);
+    /// Current device-local MCP settings from the shared state.
+    #[must_use]
+    pub fn settings(&self) -> McpSettings {
+        self.shared.borrow().settings.clone()
     }
 
-    /// Whether `request_id` was already answered or ended in this window.
+    /// Updates device-local MCP settings in the shared state.
+    pub fn set_settings(&self, settings: McpSettings) {
+        self.shared.borrow_mut().settings = settings;
+    }
+
+    /// Last operational error from the shared state.
+    #[must_use]
+    pub fn status_error(&self) -> Option<String> {
+        self.shared.borrow().status_error.clone()
+    }
+
+    /// Sets or clears the operational error in the shared state.
+    pub fn set_status_error(&self, error: Option<String>) {
+        self.shared.borrow_mut().status_error = error;
+    }
+
+    /// Non-fatal keyring warning from the shared state.
+    #[must_use]
+    pub fn token_warning(&self) -> Option<String> {
+        self.shared.borrow().token_warning.clone()
+    }
+
+    /// Sets or clears the keyring warning in the shared state.
+    pub fn set_token_warning(&self, warning: Option<String>) {
+        self.shared.borrow_mut().token_warning = warning;
+    }
+
+    /// Active Bearer Token from the shared state.
+    #[must_use]
+    pub fn token(&self) -> Option<SecretString> {
+        self.shared.borrow().token.clone()
+    }
+
+    /// Updates the Bearer Token in the shared state.
+    pub fn set_token(&self, token: Option<SecretString>) {
+        self.shared.borrow_mut().token = token;
+    }
+
+    /// Remembers that `request_id` has been answered or has ended.
+    #[cfg(test)]
+    pub fn remember_settled(&self, request_id: Uuid) {
+        self.shared.borrow_mut().remember_settled(request_id);
+    }
+
+    /// Whether `request_id` was already answered or ended.
     #[must_use]
     pub fn was_settled(&self, request_id: Uuid) -> bool {
-        self.settled_approvals.contains(&request_id)
+        self.shared.borrow().was_settled(request_id)
     }
 
     /// Whether the loopback MCP Server is currently listening on `127.0.0.1`.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.handle.is_some()
+        self.shared.borrow().is_running()
     }
 
     /// Active Streamable HTTP endpoint URL (`http://127.0.0.1:<port>/mcp`), when running.
     #[must_use]
     pub fn endpoint_url(&self) -> Option<String> {
-        self.handle.as_ref().map(McpServerHandle::endpoint_url)
+        self.shared.borrow().endpoint_url()
     }
 
     /// Bound loopback port, when running.
     #[cfg(test)]
     #[must_use]
     pub fn bound_port(&self) -> Option<u16> {
-        self.handle.as_ref().map(McpServerHandle::port)
+        self.shared.borrow().bound_port()
     }
 
     /// Appends one bounded, secret-free audit record into the device-local ring buffer.
-    pub fn push_audit_event(&mut self, event: McpAuditEvent) {
-        if self.audit_events.len() >= MAX_MCP_AUDIT_EVENTS {
-            self.audit_events.pop_front();
-        }
-        self.audit_events.push_back(event);
+    #[cfg(test)]
+    pub fn push_audit_event(&self, event: McpAuditEvent) {
+        self.shared.borrow_mut().push_audit_event(event);
     }
 
     /// Clears all in-memory Recent Activity audit records.
-    pub fn clear_audit_events(&mut self) {
-        self.audit_events.clear();
+    pub fn clear_audit_events(&self) {
+        self.shared.borrow_mut().clear_audit_events();
     }
 
-    /// Returns the `(0-based index, pending approval)` currently displayed in the
-    /// approval banner, honoring [`Self::selected_approval`] or falling back to front.
+    /// Snapshot of audit events for rendering.
     #[must_use]
-    pub fn displayed_approval(&self) -> Option<(usize, &PendingApproval)> {
+    pub fn audit_events_snapshot(&self) -> Vec<McpAuditEvent> {
+        self.shared.borrow().audit_events.iter().cloned().collect()
+    }
+
+    /// Number of queued pending approvals.
+    #[must_use]
+    pub fn pending_approval_count(&self) -> usize {
+        self.shared.borrow().pending_approvals.len()
+    }
+
+    /// Whether any approval prompt is waiting.
+    #[must_use]
+    pub fn has_pending_approvals(&self) -> bool {
+        !self.shared.borrow().pending_approvals.is_empty()
+    }
+
+    /// Invokes `f` with the `(0-based index, pending approval)` currently displayed in
+    /// the approval banner, honoring [`Self::selected_approval`] or falling back to front.
+    pub fn with_displayed_approval<R>(
+        &self,
+        f: impl FnOnce(usize, &PendingApproval, usize) -> R,
+    ) -> Option<R> {
+        let state = self.shared.borrow();
+        let total = state.pending_approvals.len();
         if let Some(selected) = self.selected_approval
-            && let Some(pos) = self
+            && let Some(pos) = state
                 .pending_approvals
                 .iter()
                 .position(|pending| pending.request_id() == selected)
         {
-            return self.pending_approvals.get(pos).map(|p| (pos, p));
+            return state.pending_approvals.get(pos).map(|p| f(pos, p, total));
         }
-        self.pending_approvals.front().map(|p| (0, p))
+        state.pending_approvals.front().map(|p| f(0, p, total))
     }
 
-    /// Stops the server immediately, cancels all pending approval prompts,
+    /// Request ID of the currently displayed approval, if any.
+    #[must_use]
+    pub fn displayed_approval_id(&self) -> Option<Uuid> {
+        self.with_displayed_approval(|_, p, _| p.request_id())
+    }
+
+    /// Stops the process-singleton server immediately, cancels all pending approval prompts,
     /// closes the backend RPC queue, and releases the `127.0.0.1` port (R1, R7).
     pub fn stop_server(&mut self) {
-        // Drop queued approval prompts first so waiting callers fail immediately.
-        let dropped: Vec<Uuid> = self
-            .pending_approvals
-            .drain(..)
-            .map(|pending| pending.request_id())
-            .collect();
-        for request_id in dropped {
-            self.remember_settled(request_id);
-        }
-        self.forget_settled_approvals();
+        self.shared.borrow_mut().stop_server();
+        self.sync_local_approval_selection();
         self.probe_state = McpProbeState::Idle;
         self.probe_generation = self.probe_generation.wrapping_add(1);
         self.status_popover_open = false;
-        // Close the backend and audit queues and cancel GPUI background tasks.
-        if let Some(queue) = self.backend_queue.take() {
-            queue.close();
-        }
-        if let Some(queue) = self.audit_queue.take() {
-            queue.close();
-        }
-        self.approval_task = None;
-        self.backend_task = None;
-        self.audit_task = None;
-        // Stop the loopback listener and tear down its Tokio runtime.
-        if let Some(handle) = self.handle.take() {
-            handle.stop();
-        }
     }
 
     /// Removes any queued approval prompts whose waiting MCP call has already
     /// timed out or been cancelled. Returns `true` if any item was removed.
-    ///
-    /// Each removed request is remembered as settled and counted once in
-    /// [`Self::expired_unreported`], so the window says it ended exactly once.
     pub fn prune_cancelled_approvals(&mut self) -> bool {
-        let mut ended = Vec::new();
-        self.pending_approvals.retain(|pending| {
-            let cancelled = pending.is_cancelled();
-            if cancelled {
-                ended.push(pending.request_id());
-            }
-            !cancelled
-        });
-        for request_id in &ended {
-            if !self.was_settled(*request_id) {
-                self.expired_unreported += 1;
-            }
-            self.remember_settled(*request_id);
-        }
-        self.forget_settled_approvals();
-        !ended.is_empty()
+        let pruned = self.shared.borrow_mut().prune_cancelled_approvals();
+        self.sync_local_approval_selection();
+        pruned
     }
 
-    /// Drops the arrival times and the unfolded mark of approvals no longer queued,
-    /// and stops the countdown beat once nothing waits.
+    /// Drops window-local approval selection/expansion pointers for approvals no longer queued.
     pub fn forget_settled_approvals(&mut self) {
-        let queued: Vec<Uuid> = self
-            .pending_approvals
-            .iter()
-            .map(PendingApproval::request_id)
-            .collect();
-        self.approval_received.retain(|id, _| queued.contains(id));
-        if self
-            .approval_expanded
-            .is_some_and(|id| !queued.contains(&id))
-        {
+        self.shared.borrow_mut().forget_settled_approvals();
+        self.sync_local_approval_selection();
+    }
+
+    fn sync_local_approval_selection(&mut self) {
+        let state = self.shared.borrow();
+        let has = |id: Uuid| {
+            state
+                .pending_approvals
+                .iter()
+                .any(|pending| pending.request_id() == id)
+        };
+        if self.approval_expanded.is_some_and(|id| !has(id)) {
             self.approval_expanded = None;
         }
-        if self
-            .selected_approval
-            .is_some_and(|id| !queued.contains(&id))
-        {
+        if self.selected_approval.is_some_and(|id| !has(id)) {
             self.selected_approval = None;
         }
-        if self
-            .approval_note_preview
-            .is_some_and(|id| !queued.contains(&id))
-        {
+        if self.approval_note_preview.is_some_and(|id| !has(id)) {
             self.approval_note_preview = None;
         }
-        if queued.is_empty() {
-            self.approval_ticker = None;
-        }
-    }
-}
-
-impl Drop for McpController {
-    fn drop(&mut self) {
-        self.stop_server();
     }
 }
 

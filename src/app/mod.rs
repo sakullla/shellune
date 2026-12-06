@@ -34,6 +34,8 @@ pub mod files;
 pub mod forwarding;
 pub mod glyphs;
 pub mod hosts;
+/// Process-level multi-window coordinator (`AppHub`) and window geometry clamping (R5, R12).
+pub mod hub;
 pub mod icons;
 pub mod keymap;
 pub mod layout;
@@ -71,13 +73,21 @@ pub mod workspace;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub use hub::clamp_saved_bounds;
+pub use hub::{AppHub, MIN_WINDOW_SIZE, gpui_window_bounds_to_saved};
 pub use keymap::TERMINAL_KEY_CONTEXT;
 pub use view::ShelluneView;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use gpui::{
-    App, AppContext, Application, Bounds, Global, KeyBinding, TitlebarOptions, WindowBounds,
-    WindowHandle, WindowId, WindowOptions, px, size,
+    App, AppContext, Application, KeyBinding, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowId, WindowOptions, px, size,
 };
+use shellune_core::SavedWindowBounds;
+use shellune_storage::{HostStore, SecretStore, TrustStore, WorkspaceStore};
 
 use crate::app::keymap::Keymap;
 use crate::app::nav::Platform;
@@ -102,6 +112,7 @@ pub mod actions {
             ToggleLanguage,
             DismissNotice,
             NewLocalShell,
+            NewWindow,
             OpenPalette,
             CloseActiveTab,
             ReconnectSession,
@@ -217,22 +228,12 @@ impl ConnectionWait {
 /// Default window size the layout is designed for.
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1120.0, 720.0);
 
-/// The main window, for as long as the application keeps it (R13).
-///
-/// macOS hides the window on the red button instead of destroying it, so the handle has
-/// to outlive a frame: a Dock click can ask for the window minutes later. Keeping it here
-/// rather than in the view is what lets "one window, never two" be decided before any
-/// window is built.
-struct MainWindow(Option<WindowHandle<ShelluneView>>);
-
-impl Global for MainWindow {}
-
-/// What tapping the application icon has to do (R13).
+/// What tapping the application icon has to do (R5, R13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReopenChoice {
     /// A window this application still owns is alive: bring it back, do not build one.
     Activate(WindowId),
-    /// No window survived the close: only now does the one creation path run.
+    /// No window survived the close: only now does the creation path run.
     OpenMain,
 }
 
@@ -240,8 +241,8 @@ pub enum ReopenChoice {
 ///
 /// `open` is what the application still has. A remembered handle that is no longer in it
 /// is stale - that window was really closed - and must not keep a new window from being
-/// opened. Any other answer would either leave the user with no window at all or put a
-/// second one beside the window that is merely hidden or minimised.
+/// opened.
+#[cfg(test)]
 #[must_use]
 pub fn reopen_choice(main: Option<WindowId>, open: &[WindowId]) -> ReopenChoice {
     match main {
@@ -250,7 +251,27 @@ pub fn reopen_choice(main: Option<WindowId>, open: &[WindowId]) -> ReopenChoice 
     }
 }
 
-/// Starts the Shellune application and opens the main window.
+/// Multi-window reopen decision (R5): prefers `last_active` when still alive, otherwise
+/// falls back to the first surviving registered window, and opens a fresh window only
+/// when none survive.
+#[must_use]
+pub fn reopen_choice_multi(
+    last_active: Option<WindowId>,
+    registered: &[WindowId],
+    open: &[WindowId],
+) -> ReopenChoice {
+    if let Some(id) = last_active
+        && open.contains(&id)
+    {
+        return ReopenChoice::Activate(id);
+    }
+    if let Some(id) = registered.iter().copied().find(|id| open.contains(id)) {
+        return ReopenChoice::Activate(id);
+    }
+    ReopenChoice::OpenMain
+}
+
+/// Starts the Shellune application and restores saved windows (or opens the initial window).
 pub fn run() {
     let application = Application::new().with_assets(icons::Assets);
     // A Dock click or a second launch reaches the application, not a window, so the
@@ -261,77 +282,67 @@ pub fn run() {
         }
     });
     // Cmd+Q and the Dock's Quit end the application without ever closing a window, so
-    // the transfer question has to be asked here or not at all (R9). Only macOS reaches
-    // this; elsewhere the hook is never installed and quitting is unchanged.
+    // the transfer/forward confirmation question has to be asked across every open window
+    // here or not at all (R5, R9).
     application.on_should_terminate(allow_termination);
     application.run(|cx: &mut App| {
+        AppHub::ensure(cx);
         cx.bind_keys(key_bindings(Platform::current()));
-        if let Err(error) = open_main_window(cx) {
+        if let Err(error) = open_startup_windows(cx) {
             eprintln!("shellune: failed to open the main window: {error}");
         }
         cx.activate(true);
     });
 }
 
-/// Answers a request to terminate the application: `true` lets it end (R9).
+/// Answers a request to terminate the application across all open windows: `true` lets it
+/// end (R5, R9).
 ///
-/// The question belongs to the main window, because it is drawn there and lists the
-/// work that would stop. A termination that arrives with no window - the last one was
-/// really closed - has nothing to ask about and is allowed. A window that is already
-/// confirmed, or has nothing running, answers `true` too, so an ordinary quit stays as
-/// quick as it always was.
+/// Iterates every surviving window registered in [`AppHub`] (prioritizing the last active
+/// window first). If any window has active transfers, active forwards, or held writes,
+/// that window is revealed and refuses termination until the user confirms.
 pub fn allow_termination(cx: &mut App) -> bool {
-    let Some(handle) = cx.try_global::<MainWindow>().and_then(|main| main.0) else {
+    let handles = AppHub::all_surviving_handles(cx);
+    if handles.is_empty() {
         return true;
-    };
-    handle
-        .update(cx, |view, window, cx| {
-            view.on_app_should_terminate(window, cx)
-        })
-        // A window that went away between the request and the question cannot be asked,
-        // and there is nothing left to protect.
-        .unwrap_or(true)
+    }
+    for handle in handles {
+        let allowed = handle
+            .update(cx, |view, window, cx| {
+                view.on_app_should_terminate(window, cx)
+            })
+            .unwrap_or(true);
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
-/// Brings the main window back after the application icon is clicked (R13).
-///
-/// A window that survived the close - hidden on macOS, or minimised - is activated. Its
-/// view, terminals, transfers and forwards were never dropped, so nothing reconnects and
-/// no tab is duplicated. Only when no window survives does the shared entry create one,
-/// which is also the path a first launch takes.
+/// Brings the last active (or first surviving) window back after the application icon is
+/// clicked, or opens a fresh window if none survive (R5, R13).
 pub fn reopen_main_window(cx: &mut App) -> Result<(), String> {
     let open: Vec<WindowId> = cx
         .windows()
         .into_iter()
         .map(|handle| handle.window_id())
         .collect();
-    let main = cx.try_global::<MainWindow>().and_then(|main| main.0);
-    match reopen_choice(main.map(|handle| handle.window_id()), &open) {
-        ReopenChoice::Activate(_) => {
-            // The choice only names a window that is in `open`, and every window this
-            // application owns came from `open_main_window`, so the handle is here.
-            let Some(handle) = main else {
-                return Err("the main window handle is missing".to_owned());
+    let last_active = AppHub::last_active(cx);
+    let registered = AppHub::registered_ids(cx);
+    match reopen_choice_multi(last_active, &registered, &open) {
+        ReopenChoice::Activate(target_id) => {
+            let Some(handle) = AppHub::handle_of(target_id, cx) else {
+                return open_startup_windows(cx);
             };
             match handle.update(cx, |view, window, cx| view.reveal_after_reopen(window, cx)) {
                 Ok(()) => {
                     cx.activate(true);
                     Ok(())
                 }
-                // The window went away between the check and the activation. That is the
-                // one case where a reopen still has to create one after all.
-                Err(_) => {
-                    cx.set_global(MainWindow(None));
-                    open_main_window(cx)
-                }
+                Err(_) => open_startup_windows(cx),
             }
         }
-        ReopenChoice::OpenMain => {
-            // A stale handle is dropped before the new window exists: keeping it would
-            // make the next reopen look at a window that is gone.
-            cx.set_global(MainWindow(None));
-            open_main_window(cx)
-        }
+        ReopenChoice::OpenMain => open_startup_windows(cx),
     }
 }
 
@@ -345,9 +356,9 @@ fn initial_floor(choice: theme::ThemeChoice, appearance: gpui::WindowAppearance)
     theme::palette::CANVAS.value(choice.appearance(system_dark))
 }
 
-fn open_main_window(cx: &mut App) -> Result<(), String> {
-    let (width, height) = DEFAULT_WINDOW_SIZE;
-    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+/// Builds standard [`WindowOptions`] enforcing [`MIN_WINDOW_SIZE`] (`720x480`) and
+/// display-clamped `window_bounds` (R5).
+pub(crate) fn shellune_window_options(bounds: WindowBounds, cx: &App) -> WindowOptions {
     // The window is filled with the floor its first frame paints, in the palette the
     // saved theme gives, before that frame exists: a light window no longer opens on
     // a black flash (R7). The platform applies it where it can (Windows).
@@ -355,11 +366,9 @@ fn open_main_window(cx: &mut App) -> Result<(), String> {
         view::saved_theme_choice(),
         cx.window_appearance(),
     )));
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        // No application floor: a narrow window is the window system's business, and
-        // the product is validated at the default size.
-        window_min_size: None,
+    WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
         // Windows and macOS draw no title bar of their own: the top row of the window
         // is the caption (see `view::titlebar`). Linux keeps the system's.
         titlebar: Some(TitlebarOptions {
@@ -375,21 +384,121 @@ fn open_main_window(cx: &mut App) -> Result<(), String> {
         }),
         app_id: Some(product::APP_ID.to_string()),
         ..Default::default()
-    };
+    }
+}
 
-    let handle = cx
-        .open_window(options, |window, cx| {
-            // The window opens on its start: the brand is the first frame and the
-            // stores are read behind it (R7).
+/// Opens the initial window(s) on startup, restoring persisted multi-window bounds and
+/// layouts from `workspace.json` v2 (losslessly supporting v1 single-window snapshots).
+fn open_startup_windows(cx: &mut App) -> Result<(), String> {
+    AppHub::ensure(cx);
+    let data_root = view::default_data_root();
+    let saved_windows: Vec<Option<SavedWindowBounds>> = WorkspaceStore::at(&data_root)
+        .load()
+        .ok()
+        .map(|snapshot| {
+            if snapshot.windows().is_empty() {
+                vec![None]
+            } else {
+                snapshot.windows().iter().map(|w| w.bounds()).collect()
+            }
+        })
+        .unwrap_or_else(|| vec![None]);
+
+    let first_bounds = hub::initial_window_bounds(saved_windows[0], 0, cx);
+    let first_options = shellune_window_options(first_bounds, cx);
+    let first_handle = cx
+        .open_window(first_options, |window, cx| {
             let view = cx.new(ShelluneView::launching);
-            // Give the shell the keyboard before the user clicks anything, so the
-            // navigation shortcuts work in the first frame.
             window.focus(view.read(cx).root_focus());
             view
         })
         .map_err(|error| format!("{error:#}"))?;
-    // Remembered so that a Dock click restores this window instead of building another
-    // one, and so a reopen can tell a hidden window from a closed one (R13).
-    cx.set_global(MainWindow(Some(handle)));
+    let first_saved = gpui_window_bounds_to_saved(first_bounds);
+    AppHub::register_window(first_handle, data_root.clone(), first_saved, cx);
+
+    // Restore additional windows (window index 1..N) with their clamped bounds and layouts.
+    for (idx, saved) in saved_windows.into_iter().enumerate().skip(1) {
+        let bounds = hub::initial_window_bounds(saved, idx, cx);
+        let options = shellune_window_options(bounds, cx);
+        let root_clone = data_root.clone();
+        let handle = cx
+            .open_window(options, move |window, cx| {
+                let view = cx.new(|cx| {
+                    ShelluneView::for_restored_window(
+                        cx,
+                        HostStore::at(root_clone.clone()),
+                        TrustStore::at(root_clone),
+                        idx,
+                    )
+                });
+                window.focus(view.read(cx).root_focus());
+                view
+            })
+            .map_err(|error| format!("{error:#}"))?;
+        AppHub::register_window(
+            handle,
+            data_root.clone(),
+            gpui_window_bounds_to_saved(bounds),
+            cx,
+        );
+    }
     Ok(())
+}
+
+/// Opens an additional Shellune window sharing `data_root`, Vault, stores, preferences,
+/// and singleton MCP server with existing windows (R5).
+pub fn open_additional_window(
+    cx: &mut App,
+    data_root: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
+    saved_bounds: Option<SavedWindowBounds>,
+    online: bool,
+) -> Result<WindowHandle<ShelluneView>, String> {
+    AppHub::ensure(cx);
+    let existing = AppHub::window_count_for_root(&data_root, cx);
+    let bounds = hub::initial_window_bounds(saved_bounds, existing, cx);
+    let options = shellune_window_options(bounds, cx);
+    let shared_secrets = secrets
+        .or_else(|| AppHub::shared_secrets(&data_root, cx))
+        .unwrap_or_else(view::default_secret_store);
+    AppHub::register_secrets(&data_root, Arc::clone(&shared_secrets), cx);
+
+    let root_for_view = data_root.clone();
+    let handle = cx
+        .open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                ShelluneView::for_additional_window(
+                    cx,
+                    HostStore::at(root_for_view.clone()),
+                    TrustStore::at(root_for_view),
+                    shared_secrets,
+                    online,
+                )
+            });
+            window.focus(view.read(cx).root_focus());
+            view
+        })
+        .map_err(|error| format!("{error:#}"))?;
+    let slot = AppHub::register_window(handle, data_root, gpui_window_bounds_to_saved(bounds), cx);
+    let _ = handle.update(cx, |view, window, cx| {
+        view.attach_window_registration(handle.window_id(), slot, window, cx);
+    });
+    Ok(handle)
+}
+
+/// Opens a new window and immediately adopts a live [`view::DetachedTab`] without
+/// disconnecting any of its sessions, files, transfers, or forwards (R5).
+pub(crate) fn open_window_with_detached_tab(
+    cx: &mut App,
+    data_root: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
+    detached: view::DetachedTab,
+    saved_bounds: Option<SavedWindowBounds>,
+    online: bool,
+) -> Result<WindowHandle<ShelluneView>, String> {
+    let handle = open_additional_window(cx, data_root, secrets, saved_bounds, online)?;
+    let _ = handle.update(cx, |view, window, cx| {
+        view.adopt_detached_tab(detached, Some(window), cx);
+    });
+    Ok(handle)
 }

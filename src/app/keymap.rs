@@ -23,11 +23,11 @@ use crate::app::actions::{
     CloseActiveTab, CycleTextSize, DismissNotice, FilesDownload, FilesUpload, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, GoToHosts, GoToLocalShells, GoToSettings,
     MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, MoveTabLeft, MoveTabRight,
-    NewLocalShell, NextDestination, NextTab, OpenPalette, PreviousDestination, PreviousTab,
-    ReconnectSession, ResizePaneDown, ResizePaneLeft, ResizePaneRight, ResizePaneUp, SelectTab1,
-    SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9,
-    SplitPaneDown, SplitPaneRight, TerminalCopy, TerminalPaste, TerminalSearch, ToggleLanguage,
-    ToggleSidebar, ZoomPane,
+    NewLocalShell, NewWindow, NextDestination, NextTab, OpenPalette, PreviousDestination,
+    PreviousTab, ReconnectSession, ResizePaneDown, ResizePaneLeft, ResizePaneRight, ResizePaneUp,
+    SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8,
+    SelectTab9, SplitPaneDown, SplitPaneRight, TerminalCopy, TerminalPaste, TerminalSearch,
+    ToggleLanguage, ToggleSidebar, ZoomPane,
 };
 
 gpui::actions!(
@@ -162,6 +162,8 @@ pub enum DefaultKey {
     Page(Destination),
     /// The platform's new-shell shortcut.
     NewShell,
+    /// The platform's new-window shortcut (Cmd+N on macOS, Ctrl+Alt+N on Windows/Linux).
+    NewWindow,
     /// The platform's command palette shortcut.
     Palette,
     /// The platform's close-session shortcut.
@@ -195,6 +197,10 @@ impl DefaultKey {
             }],
             Self::Page(destination) => vec![destination.keystroke(platform)],
             Self::NewShell => vec![platform.new_shell_keystroke().to_owned()],
+            Self::NewWindow => vec![match platform {
+                Platform::MacOs => "cmd-n".to_owned(),
+                Platform::Windows | Platform::Linux => "ctrl-alt-n".to_owned(),
+            }],
             Self::Palette => vec![platform.palette_keystroke().to_owned()],
             Self::CloseSession => vec![platform.close_tab_keystroke().to_owned()],
             Self::Search => vec![platform.search_keystroke().to_owned()],
@@ -315,6 +321,13 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "New local shell",
         name_zh: "新建本地 Shell",
         defaults: &[DefaultKey::NewShell],
+    },
+    ActionSpec {
+        id: "window.new",
+        context: Context::Shell,
+        name_en: "New window",
+        name_zh: "新建窗口",
+        defaults: &[DefaultKey::NewWindow],
     },
     ActionSpec {
         id: "language.toggle",
@@ -1304,6 +1317,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "nav.previous" => KeyBinding::new(keystroke, PreviousDestination, context),
         "text.size" => KeyBinding::new(keystroke, CycleTextSize, context),
         "shell.new" => KeyBinding::new(keystroke, NewLocalShell, context),
+        "window.new" => KeyBinding::new(keystroke, NewWindow, context),
         "language.toggle" => KeyBinding::new(keystroke, ToggleLanguage, context),
         "notice.dismiss" => KeyBinding::new(keystroke, DismissNotice, context),
         "palette.open" => KeyBinding::new(keystroke, OpenPalette, context),

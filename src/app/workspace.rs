@@ -12,10 +12,12 @@
 //! cannot show a live session, a saved host or a finished transfer that no layer
 //! ever produced.
 
+#[cfg(test)]
+use shellune_core::WorkspaceSnapshot;
 use shellune_core::{
     ForwardRule, HostConfig, HostId, LocalShell, PaneId, PaneTarget, PanelConfig, PanelSection,
-    Session, SessionFailure, SessionId, SessionKind, SessionState, SplitAxis, TabAccent, TabId,
-    Transfer, WorkspaceSnapshot,
+    RestoredWindow, SavedWindowBounds, Session, SessionFailure, SessionId, SessionKind,
+    SessionState, SplitAxis, TabAccent, TabId, Transfer, WindowWorkspace,
 };
 
 use std::collections::BTreeMap;
@@ -967,30 +969,80 @@ impl Workspace {
 
     /// The layout as a snapshot. No password, socket or process is included.
     ///
+    /// Captures this window's layout and optional saved bounds for a v2 snapshot (R5).
+    ///
     /// # Errors
     ///
     /// Returns the reason the tree could not be written.
-    pub fn capture_snapshot(&self) -> Result<WorkspaceSnapshot, String> {
+    pub fn capture_window_workspace(
+        &self,
+        bounds: Option<SavedWindowBounds>,
+    ) -> Result<WindowWorkspace, String> {
         let panel = PanelConfig::new(self.context != PanelSection::None, self.context);
         self.layout
-            .capture(
+            .capture_window(
                 |id| {
                     self.session(id)
                         .map(|session| session.title().to_owned())
                         .unwrap_or_else(|| "Session".to_owned())
                 },
                 panel,
+                bounds,
             )
             .map_err(|error| error.to_string())
     }
 
-    /// Replaces the layout with pending panes from a restore.
+    /// Captures this window as a single-window snapshot.
     ///
-    /// The sessions that are already open are not started or stopped here. A
-    /// restored leaf has no session until the user connects it.
-    pub fn install_restored(&mut self, restored: shellune_core::RestoredWorkspace) {
+    /// # Errors
+    ///
+    /// Returns the reason the tree could not be written.
+    #[cfg(test)]
+    pub fn capture_snapshot(&self) -> Result<WorkspaceSnapshot, String> {
+        let window = self.capture_window_workspace(None)?;
+        WorkspaceSnapshot::from_windows(vec![window]).map_err(|error| error.to_string())
+    }
+
+    /// Replaces the layout with pending panes from a single restored window (R5).
+    pub fn install_restored_window(&mut self, restored: &RestoredWindow) {
         self.context = restored.panel().section();
-        self.layout.install_restored(restored);
+        self.layout.install_restored_window(restored);
+    }
+
+    /// Removes and returns one session record without marking it closed so it can
+    /// be transferred live to another window (R5).
+    pub fn take_session_record(&mut self, id: SessionId) -> Option<Session> {
+        let mut sessions = self.sessions.items().to_vec();
+        let index = sessions.iter().position(|session| session.id() == id)?;
+        let session = sessions.remove(index);
+        self.sessions.replace(SectionStatus::Ready, sessions);
+        self.connection_waits.remove(&id);
+        self.notify_gate.forget(id);
+        Some(session)
+    }
+
+    /// Inserts a live session record transferred from another window (R5).
+    pub fn insert_session_record(&mut self, session: Session) {
+        let mut sessions = self.sessions.items().to_vec();
+        if !sessions
+            .iter()
+            .any(|existing| existing.id() == session.id())
+        {
+            sessions.push(session);
+        }
+        self.sessions.replace(SectionStatus::Ready, sessions);
+    }
+
+    /// Removes and returns unread attention notices for a tab being transferred (R5).
+    pub fn take_tab_unread(&mut self, tab: TabId) -> Option<UnreadNotices> {
+        self.unread.remove(&tab)
+    }
+
+    /// Restores unread attention notices for a tab transferred from another window (R5).
+    pub fn restore_tab_unread(&mut self, tab: TabId, notices: UnreadNotices) {
+        if !notices.is_empty() {
+            self.unread.insert(tab, notices);
+        }
     }
 
     /// Marks only the remote panes whose host is no longer saved.

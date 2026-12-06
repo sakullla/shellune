@@ -956,9 +956,13 @@ impl ShelluneView {
             + usize::from(self.batch_notice().is_some())
     }
 
-    /// Ambient SFTP transfer summary for the topbar pill (R9).
+    /// Ambient SFTP transfer summary for the topbar pill, aggregated across all open windows (R5, R9).
     pub(super) fn transfer_notice(&self) -> Option<(String, Tone)> {
-        let summary = self.transfers.summary();
+        let summary = crate::app::hub::AppHub::aggregated_transfer_summary(
+            &self.hub_transfers,
+            self.window_id,
+            self.transfers.summary(),
+        );
         if !summary.visible() {
             return None;
         }

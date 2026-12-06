@@ -2277,6 +2277,28 @@ impl ShelluneView {
                     .w(metrics.scale(MENU_WIDTH))
                     .child(
                         components::menu_entry(
+                            strings.new_window,
+                            "hosts.more.new_window",
+                            Some(Icon::Maximize),
+                            true,
+                            false,
+                            metrics,
+                        )
+                        .children(
+                            self.keymap
+                                .label("window.new")
+                                .map(|shortcut| components::menu_shortcut(shortcut, metrics)),
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.close_home_menu(cx);
+                                this.open_new_window(cx);
+                            },
+                        )),
+                    )
+                    .child(components::menu_divider(metrics))
+                    .child(
+                        components::menu_entry(
                             strings.import_open,
                             "hosts.import",
                             Some(Icon::Import),

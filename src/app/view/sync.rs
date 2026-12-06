@@ -197,7 +197,8 @@ pub(super) struct SyncCenter {
     /// Bumped by every change; a debounce timer only fires for the newest one.
     change_generation: u64,
     /// Data from the cloud is being adopted: its reloads are not local changes.
-    applying: bool,
+    /// Whether cloud data is currently being adopted into memory (suppresses upload echo).
+    pub(super) applying: bool,
     /// The polling loop is running.
     polling: bool,
     /// Whether this window may reach a server at all. Captures draw the page without.
@@ -772,6 +773,9 @@ impl ShelluneView {
         if !self.sync.automatic() {
             return;
         }
+        if !crate::app::hub::AppHub::is_sync_leader(self.window_id, self.store.root(), cx) {
+            return;
+        }
         self.ensure_sync_polling(cx);
         self.run_sync_job(SyncJob::Auto, cx);
     }
@@ -791,7 +795,12 @@ impl ShelluneView {
     /// [`DEBOUNCE`] after the last such note; while cloud data is being adopted the note
     /// is dropped, so a pull is not sent back.
     pub(super) fn note_data_changed(&mut self, cx: &mut Context<Self>) {
-        if self.sync.applying || !self.sync.automatic() {
+        if self.sync.applying || self.applying_hub_broadcast {
+            return;
+        }
+        // Broadcast persistent store edits to all sibling windows sharing this data root (R5).
+        self.broadcast_hub(crate::app::hub::HubBroadcast::Stores, cx);
+        if !self.sync.automatic() {
             return;
         }
         self.sync.change_generation += 1;

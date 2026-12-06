@@ -144,6 +144,23 @@ impl TransferSummary {
         self.running > 0 || self.paused > 0 || self.awaiting_overwrite > 0 || self.failed > 0
     }
 
+    /// Merges another window's transfer summary into this process-wide summary (R5).
+    pub fn merge(&mut self, other: Self) {
+        self.running = self.running.saturating_add(other.running);
+        self.paused = self.paused.saturating_add(other.paused);
+        self.awaiting_overwrite = self
+            .awaiting_overwrite
+            .saturating_add(other.awaiting_overwrite);
+        self.failed = self.failed.saturating_add(other.failed);
+        if other.has_total {
+            self.transferred_bytes = self
+                .transferred_bytes
+                .saturating_add(other.transferred_bytes);
+            self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
+            self.has_total = true;
+        }
+    }
+
     /// Aggregate completion percentage (`0..=100`) when totals are known.
     #[must_use]
     pub fn percent(self) -> Option<u64> {
@@ -158,6 +175,15 @@ impl TransferSummary {
                 .min(100),
         )
     }
+}
+
+/// Live transfer channel and tasks detached from one window for cross-window tab transfer (R5).
+pub(crate) struct DetachedSessionTransfers {
+    channel: Option<Box<dyn TransferChannel>>,
+    settling: Option<Box<dyn TransferChannel>>,
+    pending_settlement: Option<Vec<TransferId>>,
+    overwrite_all: Option<OverwriteChoice>,
+    tasks: Vec<(Transfer, Option<Pace>)>,
 }
 
 /// The transfers of every session this window can move files on.
@@ -187,6 +213,64 @@ impl TransferViews {
     /// Records that a session's connection can move files.
     pub fn attach(&mut self, session: SessionId, channel: Box<dyn TransferChannel>) {
         self.channels.insert(session, channel);
+    }
+
+    /// Detaches one session's live transfer channel and tasks without cancelling them,
+    /// for cross-window tab transfer (R5).
+    pub(crate) fn take_session(&mut self, session: SessionId) -> Option<DetachedSessionTransfers> {
+        let channel = self.channels.remove(&session);
+        let settling = self.settling.remove(&session);
+        let pending_settlement = self.pending_settlement.remove(&session);
+        let overwrite_all = self.overwrite_all.remove(&session);
+        let tasks_raw: Vec<Transfer> = self.queue.for_session(session).cloned().collect();
+        let mut tasks = Vec::with_capacity(tasks_raw.len());
+        for task in tasks_raw {
+            let id = task.id();
+            self.queue.remove(id);
+            let pace = self.paces.remove(&id);
+            tasks.push((task, pace));
+        }
+        if channel.is_none()
+            && settling.is_none()
+            && pending_settlement.is_none()
+            && overwrite_all.is_none()
+            && tasks.is_empty()
+        {
+            return None;
+        }
+        Some(DetachedSessionTransfers {
+            channel,
+            settling,
+            pending_settlement,
+            overwrite_all,
+            tasks,
+        })
+    }
+
+    /// Re-attaches a session's live transfer channel and tasks transferred from another window (R5).
+    pub(crate) fn insert_session(
+        &mut self,
+        session: SessionId,
+        detached: DetachedSessionTransfers,
+    ) {
+        if let Some(channel) = detached.channel {
+            self.channels.insert(session, channel);
+        }
+        if let Some(settling) = detached.settling {
+            self.settling.insert(session, settling);
+        }
+        if let Some(pending) = detached.pending_settlement {
+            self.pending_settlement.insert(session, pending);
+        }
+        if let Some(choice) = detached.overwrite_all {
+            self.overwrite_all.insert(session, choice);
+        }
+        for (task, pace) in detached.tasks {
+            let id = self.queue.add(task);
+            if let Some(pace) = pace {
+                self.paces.insert(id, pace);
+            }
+        }
     }
 
     /// Whether this session can move files at all.

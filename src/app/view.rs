@@ -41,11 +41,11 @@ use crate::app::actions::{
     CloseActiveTab, CycleTextSize, DismissNotice, FilesDownload, FilesUpload, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, GoToForwards, GoToHosts, GoToLocalShells,
     GoToSessions, GoToSettings, GoToTransfers, MovePaneDown, MovePaneLeft, MovePaneRight,
-    MovePaneUp, MoveTabLeft, MoveTabRight, NewLocalShell, NextDestination, NextTab, OpenPalette,
-    PreviousDestination, PreviousTab, ReconnectSession, ResizePaneDown, ResizePaneLeft,
-    ResizePaneRight, ResizePaneUp, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
-    SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitPaneDown, SplitPaneRight, ToggleLanguage,
-    ToggleSidebar, ZoomPane,
+    MovePaneUp, MoveTabLeft, MoveTabRight, NewLocalShell, NewWindow, NextDestination, NextTab,
+    OpenPalette, PreviousDestination, PreviousTab, ReconnectSession, ResizePaneDown,
+    ResizePaneLeft, ResizePaneRight, ResizePaneUp, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
+    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitPaneDown, SplitPaneRight,
+    ToggleLanguage, ToggleSidebar, ZoomPane,
 };
 use crate::app::ai::{AiHistoryLibrary, AiPanelState, AiProviderEditor, AiProviderLibrary};
 use crate::app::components::{ControlState, Variant};
@@ -62,6 +62,10 @@ use crate::app::hosts::{
     ConnectionChoice, ConnectionDraft, ConnectionField, ConnectionFormField, GroupAction,
     HostDraft, HostField, HostProtocolFilter, HostStatusFilter, HostsPanel, ImportPanel,
     ProtocolDraft, group_path_from_text, import_message, unimported_hosts,
+};
+use crate::app::hub::{
+    AppHub, HubBroadcast, SharedTransferSummaries, SharedVaultState, SharedWindowWorkspaces,
+    gpui_window_bounds_to_saved,
 };
 use crate::app::icons::{self, Icon};
 use crate::app::keymap::{
@@ -243,6 +247,40 @@ struct OpenPane {
     paste_waiting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What it draws: a character terminal, or a surface of another protocol.
     content: PaneContent,
+    /// Window-scoped GPUI observe/subscribe handles dropped automatically when this pane
+    /// detaches to move into another window (R5).
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+/// Complete live ownership of one session detached from its source window for lossless,
+/// zero-disconnect transfer to another window (R5).
+struct LiveSessionBox {
+    session: Session,
+    pane: Option<(EventTag, PaneContent)>,
+    files: Option<crate::app::files::SessionFiles>,
+    files_filter_fields: Vec<(FileSource, Entity<TextField>)>,
+    transfers: Option<crate::app::transfers::DetachedSessionTransfers>,
+    forward_carrier_link: Option<shellune_ssh::ForwardLink>,
+    forward_carrier_attempt: Option<AttemptLink>,
+    session_security: Option<Vec<shellune_ssh::NegotiatedSecurity>>,
+    x11: Option<X11Status>,
+    agent_forward: Option<AgentForwardStatus>,
+    unsaved: Option<HostConfig>,
+    auto_reconnect: Option<AutoReconnectState>,
+    manual_disconnect: bool,
+    diagnostic: bool,
+    banner_closed: Option<String>,
+    active_remote_edits: Vec<RemoteEditSession>,
+    reconnect_screen: Option<(Entity<TerminalPane>, SessionFailure)>,
+    was_desktop_fullscreen: bool,
+}
+
+/// Complete live tab (layout tree + all live session handles) ready to be adopted by
+/// another window without disconnecting any SSH/PTY/Serial/Desktop/SFTP/Forward handle (R5).
+pub(crate) struct DetachedTab {
+    tab: crate::app::layout::Tab,
+    unread: Option<UnreadNotices>,
+    sessions: Vec<LiveSessionBox>,
 }
 
 /// What one open pane draws (R17, R18).
@@ -345,15 +383,22 @@ pub(crate) fn auto_reconnect_blocked(
     )
 }
 
-/// Active pointer drag-to-reorder state for the session tab strip (R11).
+/// Active pointer drag-to-reorder and vertical tear-off state for the session tab strip (R5, R11).
 #[derive(Clone, Copy, Debug)]
 struct TabDrag {
+    tab_id: TabId,
     current_index: usize,
     origin_x: f32,
+    origin_y: f32,
     active: bool,
+    tear_off_ready: bool,
 }
 
 const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
+/// Vertical pointer travel distance away from the tab strip that triggers tab tear-off (R5).
+const TAB_TEAR_OFF_THRESHOLD_PX: f32 = 40.0;
+/// Throttle interval for persisting window bounds to `workspace.json` during move/resize (R5).
+const WINDOW_BOUNDS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
 const SCALE_REFERENCE_PX: f32 = 100.0;
 const REMOTE_PREVIEW_MAX_HEIGHT: f32 = 180.0;
 
@@ -1487,6 +1532,31 @@ pub struct ShelluneView {
     /// This view's window, once it has been drawn: a notification click brings it
     /// forward (R2).
     window_handle: Option<gpui::AnyWindowHandle>,
+    /// Stable window identity registered in [`AppHub`] (R5).
+    window_id: Option<gpui::WindowId>,
+    /// Stable display number (`#1`, `#2`, ...) assigned by [`AppHub`] (R5).
+    window_number: usize,
+    /// Latest observed screen bounds for this window, persisted device-locally (R5).
+    window_bounds: Option<shellune_core::SavedWindowBounds>,
+    /// Whether `observe_window_bounds` has been registered on this window.
+    watching_bounds: bool,
+    /// Monotonic counter throttling bounds persistence writes during interactive resize/drag.
+    bounds_save_generation: u64,
+    /// Guard preventing re-broadcast loops while applying a [`HubBroadcast`].
+    applying_hub_broadcast: bool,
+    /// Last preferences snapshot broadcast to sibling windows for live in-memory sync.
+    last_broadcast_prefs: Option<shellune_storage::Preferences>,
+    /// Process-shared transfer summary table across all windows for this data root (R5).
+    hub_transfers: SharedTransferSummaries,
+    /// Process-shared Vault lock/unseal coordinator for this data root (R5).
+    hub_vault: Rc<RefCell<SharedVaultState>>,
+    /// Process-shared ordered per-window layouts for multi-window `workspace.json` v2 (R5).
+    hub_workspaces: SharedWindowWorkspaces,
+    /// Which window index inside a multi-window `WorkspaceSnapshot` v2 this window restores.
+    restore_window_index: Option<usize>,
+    /// When `true`, skips restoring tabs from `workspace.json` (used for freshly opened
+    /// additional windows and tear-off target windows).
+    skip_workspace_restore: bool,
     /// Where the last session log was saved; the next one is offered there (R3).
     last_log_dir: Option<std::path::PathBuf>,
     /// Whether the operating system asks for reduced motion, as last read. Combined with
@@ -3188,6 +3258,54 @@ impl ShelluneView {
         self.import.preview().map(|preview| preview.hosts().len())
     }
 
+    /// Builds a restored secondary window (`window_index >= 1`) from a multi-window
+    /// `WorkspaceSnapshot` v2 on application launch (R5).
+    pub(crate) fn for_restored_window(
+        cx: &mut Context<Self>,
+        store: HostStore,
+        trust: TrustStore,
+        window_index: usize,
+    ) -> Self {
+        let data_root = store.root().to_path_buf();
+        let secrets = AppHub::shared_secrets(&data_root, cx).unwrap_or_else(default_secrets);
+        AppHub::register_secrets(&data_root, secrets.clone(), cx);
+        let mut view = Self::assemble(cx, Workspace::new(), store, trust, secrets, true);
+        view.restore_window_index = Some(window_index);
+        view.restore_hosts(cx);
+        view.restore_groups();
+        view.restore_trust();
+        view.reload_forwards();
+        view.restore_workspace_layout();
+        view.restore_preferences(cx);
+        view.relabel_fields(cx);
+        view.last_broadcast_prefs = Some(view.current_preferences());
+        view.begin_work(cx);
+        view
+    }
+
+    /// Builds a fresh additional window opened from a menu, shortcut, palette, or tab
+    /// tear-off without duplicating saved tabs from `workspace.json` (R5).
+    pub(crate) fn for_additional_window(
+        cx: &mut Context<Self>,
+        store: HostStore,
+        trust: TrustStore,
+        secrets: std::sync::Arc<dyn SecretStore>,
+        online: bool,
+    ) -> Self {
+        let mut view = Self::assemble(cx, Workspace::new(), store, trust, secrets, online);
+        view.skip_workspace_restore = true;
+        view.layout_persist = true;
+        view.restore_hosts(cx);
+        view.restore_groups();
+        view.restore_trust();
+        view.reload_forwards();
+        view.restore_preferences(cx);
+        view.relabel_fields(cx);
+        view.last_broadcast_prefs = Some(view.current_preferences());
+        view.begin_work(cx);
+        view
+    }
+
     /// Builds the shell with every store, the trust file and the credential store
     /// chosen by the caller.
     ///
@@ -3229,6 +3347,7 @@ impl ShelluneView {
         view.restore_preferences(cx);
         view.relabel_fields(cx);
         view.begin_work(cx);
+        view.last_broadcast_prefs = Some(view.current_preferences());
         view
     }
 
@@ -3440,7 +3559,13 @@ impl ShelluneView {
             view.mcp_port_field_changed(cx);
         })
         .detach();
-        let mcp_controller = McpController::load(mcp_store, online, mcp_port_field);
+        let data_root = store.root().to_path_buf();
+        AppHub::register_secrets(&data_root, secrets.clone(), cx);
+        let hub_mcp = AppHub::mcp_shared(&data_root, cx);
+        let hub_vault = AppHub::vault_shared(&data_root, cx);
+        let hub_transfers = AppHub::transfers_shared(&data_root, cx);
+        let hub_workspaces = AppHub::workspaces_shared(&data_root, cx);
+        let mcp_controller = McpController::load(mcp_store, hub_mcp, online, mcp_port_field);
         // The group tree lives in the same directory as the hosts, and one service
         // writes both so a moved branch and the hosts in it cannot part.
         let group_service = GroupService::at(store.root());
@@ -3449,9 +3574,6 @@ impl ShelluneView {
         let sync_center =
             sync::SyncCenter::new(store.root(), secrets.clone(), workspace.locale(), cx)
                 .online(online);
-        // The device-local lock choices and the vault's device name live beside
-        // the data; both are read once while the store is still borrowed.
-        let data_root = store.root().to_path_buf();
 
         let transfers_scroll = gpui::ScrollHandle::new();
         let mut view = Self {
@@ -3820,6 +3942,18 @@ impl ShelluneView {
             window_active: true,
             notified_focus: None,
             window_handle: None,
+            window_id: None,
+            window_number: 1,
+            window_bounds: None,
+            watching_bounds: false,
+            bounds_save_generation: 0,
+            applying_hub_broadcast: false,
+            last_broadcast_prefs: None,
+            hub_transfers,
+            hub_vault,
+            hub_workspaces,
+            restore_window_index: None,
+            skip_workspace_restore: false,
             last_log_dir: None,
             system_reduces_motion: false,
             layout_persist: false,
@@ -3856,6 +3990,7 @@ impl ShelluneView {
         view.bind_remote_fields(cx);
         view.bind_quick_fields(cx);
         view.bind_forward_fields(cx);
+        view.last_broadcast_prefs = Some(view.current_preferences());
         view
     }
 
@@ -4323,6 +4458,9 @@ impl ShelluneView {
             let shortcuts = shortcuts.clone();
             pane.update(cx, |pane, cx| pane.set_shortcuts(shortcuts, cx));
         }
+        let now_prefs = self.current_preferences();
+        self.last_broadcast_prefs = Some(now_prefs.clone());
+        self.broadcast_hub(HubBroadcast::Preferences(Box::new(now_prefs)), cx);
         if self.saved_preferences.is_some() {
             let now = self.current_preferences();
             match self.write_preferences_file(&now) {
@@ -4452,7 +4590,40 @@ impl ShelluneView {
     fn bind_cleanup(&mut self, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         cx.on_window_closed(move |app| {
-            let _ = view.update(app, |view, cx| view.close_all_sessions(cx));
+            let Some(entity) = view.upgrade() else {
+                return;
+            };
+            let (own_id, data_root) = entity.read_with(app, |view, _| {
+                let own_id = view
+                    .window_id
+                    .or_else(|| view.own_window.map(|h| h.window_id()));
+                (own_id, view.store.root().to_path_buf())
+            });
+            let open_ids: Vec<gpui::WindowId> =
+                app.windows().into_iter().map(|h| h.window_id()).collect();
+            // `on_window_closed` is app-wide: only clean up when THIS window closed,
+            // leaving every sibling window's sessions, transfers and forwards intact (R5).
+            let this_window_gone = match own_id {
+                Some(id) => !open_ids.contains(&id),
+                None => open_ids.is_empty(),
+            };
+            if !this_window_gone {
+                return;
+            }
+            entity.update(app, |view, cx| view.close_all_sessions(cx));
+            if let Some(id) = own_id {
+                AppHub::unregister_window(id, &data_root, app);
+            }
+        })
+        .detach();
+        cx.on_release(|view, app| {
+            if let Some(id) = view
+                .window_id
+                .or_else(|| view.own_window.map(|h| h.window_id()))
+            {
+                let data_root = view.store.root().to_path_buf();
+                AppHub::unregister_window(id, &data_root, app);
+            }
         })
         .detach();
     }
@@ -6433,18 +6604,17 @@ impl ShelluneView {
         // A new terminal takes the place of the last screen a reconnect kept.
         self.forget_reconnect_screen(tag.session);
         // The pane reports what its process does; the entry is observed so the session
-        // list repeats the truth about that one session.
-        cx.observe(&pane, |view, pane, cx| view.sync_pane(pane, cx))
-            .detach();
+        // list repeats the truth about that one session. Subscriptions live inside
+        // `OpenPane` so detaching a tab to another window drops them cleanly (R5).
+        let obs_sub = cx.observe(&pane, |view, pane, cx| view.sync_pane(pane, cx));
         // A remote terminal asks the window to upload what was dropped or pasted.
         let session = tag.session;
-        cx.subscribe(
+        let req_sub = cx.subscribe(
             &pane,
             move |view, pane, request: &terminal::PaneRequest, cx| {
                 view.answer_pane(session, &pane, request.clone(), cx);
             },
-        )
-        .detach();
+        );
         // The pane's toolbar names the shortcuts in force, so a rebound action is
         // described by the key the window really answers (R5).
         let shortcuts = terminal::TerminalShortcuts::of(&self.keymap);
@@ -6467,6 +6637,7 @@ impl ShelluneView {
             focus: pane_focus,
             paste_waiting,
             content: PaneContent::Terminal(pane),
+            _subscriptions: vec![obs_sub, req_sub],
         });
         if focus {
             // A terminal that just opened is what the user asked for: show it, from
@@ -6503,16 +6674,15 @@ impl ShelluneView {
             (pane.phase().clone(), pane.stage(), pane.is_fullscreen())
         };
         let mut previous = shell_state(pane.read(cx));
-        cx.observe(&pane, move |view, pane, cx| {
+        let obs_sub = cx.observe(&pane, move |view, pane, cx| {
             let current = shell_state(pane.read(cx));
             if current != previous {
                 previous = current;
                 view.sync_desktop(pane, cx);
             }
-        })
-        .detach();
+        });
         let session_id = tag.session;
-        cx.subscribe(&pane, move |view, _pane, request, cx| match request {
+        let req_sub = cx.subscribe(&pane, move |view, _pane, request, cx| match request {
             desktop::DesktopPaneRequest::Reconnect => {
                 view.reconnect_session(session_id, cx);
             }
@@ -6527,14 +6697,14 @@ impl ShelluneView {
                     cx,
                 );
             }
-        })
-        .detach();
+        });
         let pane_focus = pane.read(cx).focus_handle().clone();
         self.panes.push(OpenPane {
             tag,
             focus: pane_focus,
             paste_waiting: None,
             content: PaneContent::Desktop(pane.clone()),
+            _subscriptions: vec![obs_sub, req_sub],
         });
         // `pane.start` runs before this observer is registered, so any failure or stage
         // already reported synchronously is copied into the session record immediately.
@@ -8591,6 +8761,542 @@ impl ShelluneView {
         )
     }
 
+    /// Attaches `AppHub` window identity and initial observed bounds to this view (R5).
+    pub(crate) fn attach_window_registration(
+        &mut self,
+        id: gpui::WindowId,
+        number: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_id = Some(id);
+        self.window_number = number;
+        self.own_window = Some(window.window_handle());
+        self.window_handle = Some(window.window_handle());
+        if let Some(saved) = gpui_window_bounds_to_saved(window.window_bounds()) {
+            self.window_bounds = Some(saved);
+            AppHub::update_window_bounds(id, saved, cx);
+        }
+        self.sync_hub_transfer_summary(cx);
+    }
+
+    /// Updates this window's entry in the process-wide transfer summary table and notifies
+    /// sibling windows whenever the summary changes so their topbar transfer pill updates (R5).
+    fn sync_hub_transfer_summary(&self, cx: &mut Context<Self>) {
+        if let Some(wid) = self.window_id {
+            let summary = self.transfers.summary();
+            let changed = {
+                let mut map = self.hub_transfers.borrow_mut();
+                let prev = map.insert(wid, summary);
+                prev != Some(summary)
+            };
+            if changed {
+                AppHub::notify_siblings_for_root(Some(wid), self.store.root(), cx);
+            }
+        }
+    }
+
+    /// Broadcasts `event` to all sibling windows sharing this window's data root (R5).
+    pub(crate) fn broadcast_hub(&self, event: HubBroadcast, cx: &mut Context<Self>) {
+        if self.applying_hub_broadcast {
+            return;
+        }
+        AppHub::broadcast(self.window_id, self.store.root().to_path_buf(), event, cx);
+    }
+
+    /// Applies one [`HubBroadcast`] sent by a sibling window without re-broadcasting (R5).
+    pub(crate) fn apply_hub_broadcast(&mut self, event: HubBroadcast, cx: &mut Context<Self>) {
+        if self.applying_hub_broadcast {
+            return;
+        }
+        self.applying_hub_broadcast = true;
+        match event {
+            HubBroadcast::Stores => {
+                self.sync.applying = true;
+                self.adopt_imported_data(false, cx);
+                self.key_presence.forget();
+                self.sync.applying = false;
+            }
+            HubBroadcast::Preferences(prefs) => {
+                let had_saved = self.saved_preferences.is_some();
+                self.apply_preferences(*prefs, None, cx);
+                if !had_saved {
+                    self.saved_preferences = None;
+                }
+                self.last_broadcast_prefs = Some(self.current_preferences());
+                self.relabel_fields(cx);
+                self.repaint_terminals(cx);
+                let size = self.workspace.local_font_size();
+                self.set_terminal_font_size(size, cx);
+                let shortcuts = terminal::TerminalShortcuts::of(&self.keymap);
+                for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+                    let shortcuts = shortcuts.clone();
+                    pane.update(cx, |pane, cx| pane.set_shortcuts(shortcuts, cx));
+                }
+            }
+            HubBroadcast::VaultLocked => {
+                self.apply_hub_vault_locked(cx);
+            }
+            HubBroadcast::VaultSynced => {
+                self.apply_hub_vault_synced(cx);
+            }
+            HubBroadcast::McpUpdated => {
+                let port_text = self.mcp.settings().port.to_string();
+                self.mcp
+                    .port_field
+                    .update(cx, |field, cx| field.set_text(&port_text, cx));
+                self.mcp.forget_settled_approvals();
+            }
+        }
+        self.applying_hub_broadcast = false;
+        cx.notify();
+    }
+
+    /// Opens an additional Shellune window sharing this window's data directory, Vault,
+    /// stores, preferences, and singleton MCP server (R5).
+    pub fn open_new_window(&mut self, cx: &mut Context<Self>) {
+        let data_root = self.store.root().to_path_buf();
+        let secrets = Some(self.secrets.clone());
+        let online = self.mcp.online;
+        let prefs = self.current_preferences();
+        cx.defer(move |cx| {
+            if let Ok(handle) =
+                crate::app::open_additional_window(cx, data_root, secrets, None, online)
+            {
+                let _ = handle.update(cx, |view, _window, cx| {
+                    view.apply_hub_broadcast(HubBroadcast::Preferences(Box::new(prefs)), cx);
+                    view.checkpoint_layout();
+                });
+            }
+        });
+    }
+
+    /// Detaches one tab and all of its live sessions (terminal/desktop panes, SFTP file
+    /// views, transfers, forwarding carriers, security telemetry, auto-reconnect state)
+    /// from this window WITHOUT disconnecting anything (R5).
+    pub(crate) fn detach_tab(
+        &mut self,
+        tab_id: TabId,
+        cx: &mut Context<Self>,
+    ) -> Option<DetachedTab> {
+        self.tab_menu = None;
+        self.session_menu = None;
+        self.session_more = None;
+        self.tab_drag = None;
+        let tab = self.workspace.layout_mut().remove_tab_struct(tab_id)?;
+        let unread = self.workspace.take_tab_unread(tab_id);
+        let session_ids = tab.session_ids();
+        let mut sessions = Vec::with_capacity(session_ids.len());
+
+        for id in session_ids {
+            if self.closing == Some(id) {
+                self.closing = None;
+            }
+            self.closing_queue.retain(|queued| *queued != id);
+            if self.pane_focus_pending == Some(id) {
+                self.pane_focus_pending = None;
+            }
+            let was_desktop_fullscreen = self.desktop_fullscreen == Some(id);
+            if was_desktop_fullscreen {
+                self.desktop_fullscreen = None;
+            }
+            let Some(session) = self.workspace.take_session_record(id) else {
+                continue;
+            };
+            let pane = self
+                .panes
+                .iter()
+                .position(|open| open.tag.session == id)
+                .map(|idx| {
+                    let open = self.panes.remove(idx);
+                    (open.tag, open.content)
+                });
+            let files = self.files.take_session(id);
+            let mut files_filter_fields = Vec::new();
+            for source in [FileSource::Local, FileSource::Remote] {
+                if let Some(field) = self.files_filter_fields.remove(&(id, source)) {
+                    files_filter_fields.push((source, field));
+                }
+            }
+            let transfers = self.transfers.take_session(id);
+            let forward_carrier_link = self.forwards.take_session_carrier(id);
+            let forward_carrier_attempt = self.forward_carriers.remove(&id);
+            let session_security = self.session_security.remove(&id);
+            let x11 = self.x11.remove(&id);
+            let agent_forward = self.agent_forward.remove(&id);
+            let unsaved = self
+                .unsaved
+                .iter()
+                .position(|(sid, _)| *sid == id)
+                .map(|idx| self.unsaved.remove(idx).1);
+            let auto_reconnect = self.auto_reconnects.remove(&id);
+            let manual_disconnect = self.manual_disconnects.remove(&id);
+            let diagnostic = self.diagnostics.remove(&id);
+            let banner_closed = self.banner_closed.remove(&id);
+            let mut active_remote_edits = Vec::new();
+            self.active_remote_edits.retain(|edit| {
+                if edit.session == id {
+                    active_remote_edits.push(edit.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let reconnect_screen = self.reconnect_screens.remove(&id);
+            sessions.push(LiveSessionBox {
+                session,
+                pane,
+                files,
+                files_filter_fields,
+                transfers,
+                forward_carrier_link,
+                forward_carrier_attempt,
+                session_security,
+                x11,
+                agent_forward,
+                unsaved,
+                auto_reconnect,
+                manual_disconnect,
+                diagnostic,
+                banner_closed,
+                active_remote_edits,
+                reconnect_screen,
+                was_desktop_fullscreen,
+            });
+        }
+
+        if !self.workspace.layout().has_tabs() {
+            self.active = None;
+            self.session_terminal = false;
+            if self.workspace.destination() == Destination::LocalShells {
+                self.workspace.select(Destination::Hosts);
+            }
+        } else {
+            self.sync_layout_focus(cx);
+        }
+        self.sync_hub_transfer_summary(cx);
+        self.checkpoint_layout();
+        cx.notify();
+        Some(DetachedTab {
+            tab,
+            unread,
+            sessions,
+        })
+    }
+
+    /// Adopts a [`DetachedTab`] transferred from another window, re-wiring GPUI pane
+    /// subscriptions and polling loops without disconnecting any live session (R5).
+    pub(crate) fn adopt_detached_tab(
+        &mut self,
+        detached: DetachedTab,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = detached.tab.id();
+        self.workspace.layout_mut().insert_tab_struct(detached.tab);
+        if let Some(unread) = detached.unread {
+            self.workspace.restore_tab_unread(tab_id, unread);
+        }
+
+        let mut needs_files_poll = false;
+        let mut needs_forwards_poll = false;
+        let mut restored_fullscreen = None;
+
+        for item in detached.sessions {
+            let id = item.session.id();
+            self.workspace.insert_session_record(item.session);
+            if let Some((tag, content)) = item.pane {
+                match content {
+                    PaneContent::Terminal(pane) => {
+                        self.attach_pane(tag, pane, false, cx);
+                    }
+                    PaneContent::Desktop(pane) => {
+                        self.attach_desktop(tag, pane, cx);
+                    }
+                }
+            }
+            if let Some(files) = item.files {
+                let open = files.is_open();
+                self.files.insert_session(id, files);
+                if open {
+                    needs_files_poll = true;
+                }
+            }
+            for (source, field) in item.files_filter_fields {
+                self.files_filter_fields.insert((id, source), field);
+            }
+            if let Some(transfers) = item.transfers {
+                self.transfers.insert_session(id, transfers);
+                if self.transfers.any_active() || self.transfers.awaiting_settlement() {
+                    needs_files_poll = true;
+                }
+            }
+            if let Some(link) = item.forward_carrier_link {
+                self.forwards.insert_session_carrier(id, link);
+                needs_forwards_poll = true;
+            }
+            if let Some(attempt_link) = item.forward_carrier_attempt {
+                self.forward_carriers.insert(id, attempt_link);
+            }
+            if let Some(sec) = item.session_security {
+                self.session_security.insert(id, sec);
+            }
+            if let Some(x11) = item.x11 {
+                self.x11.insert(id, x11);
+            }
+            if let Some(agent) = item.agent_forward {
+                self.agent_forward.insert(id, agent);
+            }
+            if let Some(host) = item.unsaved {
+                self.unsaved.push((id, host));
+            }
+            if let Some(reconnect) = item.auto_reconnect {
+                self.auto_reconnects.insert(id, reconnect);
+            }
+            if item.manual_disconnect {
+                self.manual_disconnects.insert(id);
+            }
+            if item.diagnostic {
+                self.diagnostics.insert(id);
+            }
+            if let Some(closed) = item.banner_closed {
+                self.banner_closed.insert(id, closed);
+            }
+            self.active_remote_edits.extend(item.active_remote_edits);
+            if let Some(screen) = item.reconnect_screen {
+                self.reconnect_screens.insert(id, screen);
+            }
+            if item.was_desktop_fullscreen {
+                restored_fullscreen = Some(id);
+            }
+        }
+
+        if needs_files_poll {
+            self.watch_files(cx);
+        }
+        if needs_forwards_poll {
+            self.watch_forwards(cx);
+        }
+        self.desktop_fullscreen = restored_fullscreen;
+        self.workspace.select(Destination::LocalShells);
+        self.workspace
+            .set_context(shellune_core::PanelSection::None);
+        self.session_terminal = true;
+        self.showing_connection_form = false;
+        self.active = self.workspace.layout().active_session();
+        if let Some(active_id) = self.active {
+            if let Some(window) = window {
+                self.activate_in(active_id, window, cx);
+            } else {
+                self.focus_pane(active_id, cx);
+            }
+        }
+        self.sync_hub_transfer_summary(cx);
+        self.checkpoint_layout();
+        cx.notify();
+    }
+
+    /// Detaches `tab_id` from this window and opens a fresh window hosting it without
+    /// disconnecting any session (R5).
+    pub(super) fn move_tab_to_new_window(
+        &mut self,
+        tab_id: TabId,
+        drop_position: Option<gpui::Point<gpui::Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detached) = self.detach_tab(tab_id, cx) else {
+            return;
+        };
+        let data_root = self.store.root().to_path_buf();
+        let secrets = Some(self.secrets.clone());
+        let online = self.mcp.online;
+        let prefs = self.current_preferences();
+        let saved_bounds = drop_position.and_then(|pos| {
+            let base = self.window_bounds;
+            let (base_x, base_y, width, height) = match base {
+                Some(b) => (b.x, b.y, b.width, b.height),
+                None => (
+                    0,
+                    0,
+                    crate::app::DEFAULT_WINDOW_SIZE.0 as u32,
+                    crate::app::DEFAULT_WINDOW_SIZE.1 as u32,
+                ),
+            };
+            shellune_core::SavedWindowBounds::new(
+                base_x.saturating_add(f32::from(pos.x).round() as i32),
+                base_y.saturating_add(f32::from(pos.y).round() as i32),
+                width,
+                height,
+                false,
+            )
+            .ok()
+        });
+        cx.defer(move |cx| {
+            if let Ok(handle) = crate::app::open_window_with_detached_tab(
+                cx,
+                data_root,
+                secrets,
+                detached,
+                saved_bounds,
+                online,
+            ) {
+                let _ = handle.update(cx, |view, _window, cx| {
+                    view.apply_hub_broadcast(HubBroadcast::Preferences(Box::new(prefs)), cx);
+                    view.checkpoint_layout();
+                });
+            }
+        });
+    }
+
+    /// Detaches `tab_id` from this window and moves it live into an existing sibling
+    /// window `target` without disconnecting any session (R5).
+    pub(super) fn move_tab_to_window(
+        &mut self,
+        tab_id: TabId,
+        target: gpui::WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        if Some(target) == self.window_id {
+            return;
+        }
+        let Some(target_handle) = AppHub::handle_of(target, cx) else {
+            return;
+        };
+        let Some(detached) = self.detach_tab(tab_id, cx) else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = target_handle.update(cx, |view, window, cx| {
+                view.adopt_detached_tab(detached, Some(window), cx);
+                window.activate_window();
+            });
+        });
+    }
+
+    /// Records updated window bounds and schedules a throttled write to `workspace.json` (R5).
+    fn on_window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(saved) = gpui_window_bounds_to_saved(window.window_bounds()) else {
+            return;
+        };
+        if self.window_bounds == Some(saved) {
+            return;
+        }
+        self.window_bounds = Some(saved);
+        if let Some(wid) = self.window_id {
+            AppHub::update_window_bounds(wid, saved, cx);
+        }
+        if !self.layout_persist {
+            return;
+        }
+        self.bounds_save_generation = self.bounds_save_generation.wrapping_add(1);
+        let generation = self.bounds_save_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(WINDOW_BOUNDS_SAVE_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |view, _cx| {
+                if view.bounds_save_generation == generation {
+                    view.checkpoint_layout();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Data directory root for tests registering windows in [`AppHub`].
+    #[cfg(test)]
+    pub(crate) fn data_root_for_test(&self) -> std::path::PathBuf {
+        self.store.root().to_path_buf()
+    }
+
+    /// Current window ID registered in [`AppHub`], for tests.
+    #[cfg(test)]
+    pub fn window_id_for_test(&self) -> Option<gpui::WindowId> {
+        self.window_id
+    }
+
+    /// Last observed screen bounds for this window, for tests.
+    #[cfg(test)]
+    pub fn window_bounds_for_test(&self) -> Option<shellune_core::SavedWindowBounds> {
+        self.window_bounds
+    }
+
+    /// Forces `layout_persist` and writes the current multi-window snapshot immediately, for tests.
+    #[cfg(test)]
+    pub fn checkpoint_layout_for_test(&mut self) {
+        self.layout_persist = true;
+        self.checkpoint_layout();
+    }
+
+    /// Triggers vertical tear-off of `tab_id` into a new window directly in tests (R5).
+    #[cfg(test)]
+    pub fn move_tab_to_new_window_for_test(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.move_tab_to_new_window(tab_id, None, cx);
+    }
+
+    /// Moves `tab_id` live into sibling window `target` directly in tests (R5).
+    #[cfg(test)]
+    pub fn move_tab_to_window_for_test(
+        &mut self,
+        tab_id: TabId,
+        target: gpui::WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_tab_to_window(tab_id, target, cx);
+    }
+
+    /// Records synthetic bounds and checkpoints immediately, for multi-window geometry tests.
+    #[cfg(test)]
+    pub fn set_window_bounds_for_test(
+        &mut self,
+        bounds: shellune_core::SavedWindowBounds,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_bounds = Some(bounds);
+        if let Some(wid) = self.window_id {
+            AppHub::update_window_bounds(wid, bounds, cx);
+        }
+        self.layout_persist = true;
+        self.checkpoint_layout();
+    }
+
+    /// Sets the theme choice through the real window path, for tests.
+    #[cfg(test)]
+    pub fn set_theme_choice_for_test(
+        &mut self,
+        choice: theme::ThemeChoice,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_theme(choice, cx);
+    }
+
+    /// Sets the zoom level through the real workspace path, for tests.
+    #[cfg(test)]
+    pub fn set_zoom_for_test(&mut self, zoom: theme::Zoom, cx: &mut Context<Self>) {
+        self.workspace.set_zoom(zoom);
+        cx.notify();
+    }
+
+    /// Rebinds a keymap action through the real persistence & broadcast path, for tests.
+    #[cfg(test)]
+    pub fn set_keymap_for_test(
+        &mut self,
+        action: &'static str,
+        candidate: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.keymap
+            .set(action, candidate)
+            .expect("valid test keymap override");
+        self.keymap_changed(cx);
+    }
+
+    /// Current formatted shortcut label for an action, for tests.
+    #[cfg(test)]
+    pub fn keymap_label_for_test(&self, action: &'static str) -> Option<String> {
+        self.keymap.label(action)
+    }
+
     /// Answers a window close request: hide on macOS, close for real elsewhere (R13).
     ///
     /// Returning false keeps the window alive, and with it this view, its terminals,
@@ -8602,6 +9308,13 @@ impl ShelluneView {
         platform: Platform,
         cx: &mut Context<Self>,
     ) -> bool {
+        // When sibling windows are open, closing one window closes only this window
+        // (even on macOS) instead of hiding the entire application (R5).
+        let has_siblings =
+            !AppHub::sibling_windows(self.window_id, self.store.root(), cx).is_empty();
+        if has_siblings {
+            return self.refuse_app_close(cx);
+        }
         match close_intent(platform, self.app_close_confirmed) {
             CloseIntent::Hide => {
                 self.hide_for_reopen(cx);
@@ -18902,6 +19615,21 @@ impl ShelluneView {
                 .when(!launcher, |menu| menu.child(section(ux.home_hosts_section)))
                 .child(
                     self.menu_item(
+                        Icon::Maximize,
+                        false,
+                        strings.new_window.to_owned(),
+                        self.keymap.label("window.new"),
+                        false,
+                    )
+                    .id("menu.new_window")
+                    .debug_selector(|| "menu.new_window".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.shell_menu_open = false;
+                        this.open_new_window(cx);
+                    })),
+                )
+                .child(
+                    self.menu_item(
                         Icon::Plug,
                         false,
                         strings.quick_connect.to_owned(),
@@ -27412,9 +28140,18 @@ impl ShelluneView {
             .tabs()
             .get(index)
             .and_then(|tab| tab.accent());
+        let tab_id_for_drag = self
+            .workspace
+            .layout()
+            .tabs()
+            .get(index)
+            .map(|tab| tab.id());
         let dragging_this = self
             .tab_drag
             .is_some_and(|drag| drag.active && drag.current_index == index);
+        let tearing_off_this = self
+            .tab_drag
+            .is_some_and(|drag| drag.tear_off_ready && drag.current_index == index);
         let tab = browser_tab(
             ("session.tab", index),
             format!("session.tab.{index}"),
@@ -27430,20 +28167,32 @@ impl ShelluneView {
         .flex_shrink()
         .min_w(self.tab_min_width() + mark_room)
         .when(dragging_this, |tab| {
-            tab.border_1().border_color(theme::swatch(palette::ACCENT))
+            tab.border_1().border_color(if tearing_off_this {
+                theme::swatch(palette::POSITIVE)
+            } else {
+                theme::swatch(palette::ACCENT)
+            })
         })
-        .tooltip(components::tooltip(tooltip))
+        .tooltip(components::tooltip(if tearing_off_this {
+            strings.tab_drag_tear_off_hint.to_owned()
+        } else {
+            tooltip
+        }))
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 if event.click_count == 1
                     && !this.header_compact()
                     && this.workspace.layout().tabs().len() > 1
+                    && let Some(tab_id) = tab_id_for_drag
                 {
                     this.tab_drag = Some(TabDrag {
+                        tab_id,
                         current_index: index,
                         origin_x: f32::from(event.position.x),
+                        origin_y: f32::from(event.position.y),
                         active: false,
+                        tear_off_ready: false,
                     });
                     this.tab_drag_suppress_click = false;
                     cx.notify();
@@ -27792,7 +28541,8 @@ impl ShelluneView {
         self.move_tab(from, to, cx)
     }
 
-    /// Tracks pointer motion while dragging a tab horizontally along the strip (R11).
+    /// Tracks pointer motion while dragging a tab horizontally along the strip or
+    /// vertically off the strip to detach into a new window (R5, R11).
     fn tab_drag_canvas(&self, cx: &mut Context<Self>) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
         let view = cx.entity().downgrade();
         gpui::canvas(
@@ -27804,7 +28554,7 @@ impl ShelluneView {
                         return;
                     }
                     let _ = view_move.update(app, |this, cx| {
-                        this.update_tab_drag(event.position.x, event.pressed_button, cx);
+                        this.update_tab_drag(event.position, event.pressed_button, cx);
                     });
                 });
                 let view_up = view.clone();
@@ -27814,10 +28564,14 @@ impl ShelluneView {
                     {
                         return;
                     }
+                    let position = event.position;
                     let _ = view_up.update(app, |this, cx| {
                         if let Some(drag) = this.tab_drag.take() {
                             if drag.active {
                                 this.tab_drag_suppress_click = true;
+                            }
+                            if drag.tear_off_ready {
+                                this.move_tab_to_new_window(drag.tab_id, Some(position), cx);
                             }
                             cx.notify();
                         }
@@ -27831,7 +28585,7 @@ impl ShelluneView {
 
     fn update_tab_drag(
         &mut self,
-        pointer_x: gpui::Pixels,
+        pointer: gpui::Point<gpui::Pixels>,
         pressed: Option<gpui::MouseButton>,
         cx: &mut Context<Self>,
     ) {
@@ -27843,14 +28597,26 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        let x = f32::from(pointer_x);
+        let x = f32::from(pointer.x);
+        let y = f32::from(pointer.y);
+        let dx = (x - drag.origin_x).abs();
+        let dy = (y - drag.origin_y).abs();
         if !drag.active {
-            if (x - drag.origin_x).abs() < TAB_DRAG_THRESHOLD_PX {
+            if dx < TAB_DRAG_THRESHOLD_PX && dy < TAB_DRAG_THRESHOLD_PX {
                 return;
             }
             drag.active = true;
             self.tab_drag = Some(drag);
             cx.notify();
+        }
+        let tear_off = dy >= TAB_TEAR_OFF_THRESHOLD_PX;
+        if drag.tear_off_ready != tear_off {
+            drag.tear_off_ready = tear_off;
+            self.tab_drag = Some(drag);
+            cx.notify();
+        }
+        if drag.tear_off_ready {
+            return;
         }
         let count = self.workspace.layout().tabs().len();
         if count <= 1 || drag.current_index >= count {
@@ -28863,6 +29629,34 @@ impl Render for ShelluneView {
         if self.persist_preferences() {
             self.note_data_changed(cx);
         }
+        let now_prefs = self.current_preferences();
+        if !self.applying_hub_broadcast && self.last_broadcast_prefs.as_ref() != Some(&now_prefs) {
+            self.last_broadcast_prefs = Some(now_prefs.clone());
+            self.broadcast_hub(HubBroadcast::Preferences(Box::new(now_prefs)), cx);
+        }
+        // Lazily register this window in `AppHub` (covers both production launch and
+        // `TestAppContext::add_window_view` windows) so cross-window sync, transfer
+        // aggregation, and MCP routing always see every open window (R5).
+        if self.window_id.is_none()
+            && let Some(typed_handle) = window.window_handle().downcast::<ShelluneView>()
+        {
+            let initial_bounds = gpui_window_bounds_to_saved(window.window_bounds());
+            let number = AppHub::register_window(
+                typed_handle,
+                self.store.root().to_path_buf(),
+                initial_bounds,
+                cx,
+            );
+            self.attach_window_registration(typed_handle.window_id(), number, window, cx);
+        }
+        self.sync_hub_transfer_summary(cx);
+        if !self.watching_bounds {
+            self.watching_bounds = true;
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.on_window_bounds_changed(window, cx);
+            })
+            .detach();
+        }
         if self.focus_lost_watch.is_none() {
             self.focus_lost_watch = Some(cx.on_focus_lost(window, |view, window, cx| {
                 view.reclaim_focus(window, cx);
@@ -28915,6 +29709,9 @@ impl Render for ShelluneView {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
                 if this.window_active {
+                    if let Some(wid) = this.window_id {
+                        AppHub::note_window_active(wid, cx);
+                    }
                     this.refresh_system_motion(cx);
                     this.follow_notification(cx);
                 }
@@ -29395,6 +30192,9 @@ impl Render for ShelluneView {
             }))
             .on_action(cx.listener(|this, _: &NewLocalShell, window, cx| {
                 this.new_local_shell(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewWindow, _window, cx| {
+                this.open_new_window(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
                 this.toggle_rail(cx);
@@ -30721,6 +31521,16 @@ fn default_update_backend() -> Result<
 #[cfg(test)]
 fn default_secrets() -> std::sync::Arc<dyn SecretStore> {
     std::sync::Arc::new(shellune_storage::MemorySecrets::new())
+}
+
+/// Default data directory root used when opening startup windows (R5).
+pub(crate) fn default_data_root() -> std::path::PathBuf {
+    default_store().root().to_path_buf()
+}
+
+/// Default credential store used when opening additional windows without an explicit override (R5).
+pub(crate) fn default_secret_store() -> std::sync::Arc<dyn SecretStore> {
+    default_secrets()
 }
 
 /// The trust file the shell reads when the caller does not supply one.

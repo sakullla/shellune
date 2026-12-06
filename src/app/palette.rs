@@ -179,6 +179,7 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::GoTo(dest) => format!("goto:{dest:?}"),
         Command::ToggleFavorite(id) => format!("fav:{id}"),
         Command::NewHost => "action:new_host".to_owned(),
+        Command::NewWindow => "action:new_window".to_owned(),
         Command::ImportSshConfig => "action:import_ssh_config".to_owned(),
         Command::OpenVault => "action:open_vault".to_owned(),
         Command::NewVaultCredential => "action:new_vault_credential".to_owned(),
@@ -236,6 +237,8 @@ pub enum Command {
     Connect(HostId),
     /// Marks a saved record of any protocol as a favourite, or clears the mark (R1).
     ToggleFavorite(HostId),
+    /// Opens another Shellune window (R5).
+    NewWindow,
     /// Goes to one page.
     GoTo(Destination),
     /// Opens the form for a new saved host.

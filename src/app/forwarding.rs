@@ -264,6 +264,17 @@ impl ForwardCenter {
         self.book = book;
     }
 
+    /// Detaches a session's forwarding carrier without stopping active listeners,
+    /// for cross-window tab transfer (R5).
+    pub(crate) fn take_session_carrier(&mut self, session: SessionId) -> Option<ForwardLink> {
+        self.carriers.remove(&session)
+    }
+
+    /// Re-attaches a session's forwarding carrier transferred from another window (R5).
+    pub(crate) fn insert_session_carrier(&mut self, session: SessionId, link: ForwardLink) {
+        self.carriers.insert(session, link);
+    }
+
     /// Saved rules, unfiltered.
     #[must_use]
     pub fn book(&self) -> &ForwardBook {
