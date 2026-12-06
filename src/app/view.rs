@@ -306,6 +306,90 @@ struct FileDrag {
     directory: String,
 }
 
+/// Per-session exponential-backoff automatic reconnect state (R10).
+#[derive(Clone, Debug)]
+pub(super) struct AutoReconnectState {
+    pub(super) attempt: u8,
+    pub(super) max_attempts: u8,
+    pub(super) remaining_secs: u16,
+    pub(super) config: shellune_core::AutoReconnectConfig,
+    pub(super) waiting: bool,
+    pub(super) generation: u64,
+}
+
+/// Hard no-retry guard for SSH automatic reconnect (R10).
+///
+/// Strictly forbids automatic reconnect loops on:
+/// - manual user disconnect or explicit cancellation,
+/// - locked Vault (would fail or loop prompting),
+/// - host key identity changed (`HostIdentityChanged`) or rejected (`HostKeyRejected`),
+/// - authentication rejection (`AuthenticationFailed`),
+/// - unrecoverable reconnect refusal (`ReconnectUnavailable`),
+/// - clean shell exits or non-SSH failures.
+#[must_use]
+pub(crate) fn auto_reconnect_blocked(
+    failure: &SessionFailure,
+    vault_locked: bool,
+    manual_disconnect: bool,
+) -> bool {
+    if manual_disconnect || vault_locked {
+        return true;
+    }
+    !matches!(
+        failure,
+        SessionFailure::ConnectionLost
+            | SessionFailure::RemoteIoFailed { .. }
+            | SessionFailure::ConnectionRefused
+            | SessionFailure::TimedOut
+            | SessionFailure::ConnectionFailed { .. }
+    )
+}
+
+/// Active pointer drag-to-reorder state for the session tab strip (R11).
+#[derive(Clone, Copy, Debug)]
+struct TabDrag {
+    current_index: usize,
+    origin_x: f32,
+    active: bool,
+}
+
+const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
+const SCALE_REFERENCE_PX: f32 = 100.0;
+const REMOTE_PREVIEW_MAX_HEIGHT: f32 = 180.0;
+
+/// Maximum byte size allowed for lightweight SFTP text preview / external edit (2 MiB, R9/R14).
+const REMOTE_EDIT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum preview characters rendered inline in the lightweight read-only viewer (R14).
+const REMOTE_PREVIEW_MAX_CHARS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteEditMode {
+    Preview,
+    External,
+}
+
+/// Pending download request before a remote file preview/external edit becomes active.
+#[derive(Clone, Debug)]
+struct PendingRemoteEdit {
+    session: SessionId,
+    mode: RemoteEditMode,
+}
+
+/// Active remote file preview or controlled external-edit session (R9, R14).
+#[derive(Clone, Debug)]
+struct RemoteEditSession {
+    session: SessionId,
+    remote_path: String,
+    local_temp_path: std::path::PathBuf,
+    meta: shellune_ssh::RemoteFileMeta,
+    mode: RemoteEditMode,
+    preview_text: Option<String>,
+    binary_warning: bool,
+    conflict: Option<shellune_ssh::RemoteFileMeta>,
+    uploading: bool,
+    last_error: Option<String>,
+}
+
 /// Active drag of the divider between the terminal and the docked file rail.
 #[derive(Clone, Copy)]
 struct FilesDockDrag {
@@ -467,7 +551,12 @@ pub const FILES_PANEL_WIDTH: f32 = 340.0;
 ///
 /// Both columns of the file view have to fit in half of it, plus the terminal's own
 /// minimum: below this the files take the terminal's place instead of squeezing both.
-pub const DOCK_MIN_WIDTH: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
+/// Minimum viewport width where SFTP docks beside the terminal (R9).
+///
+/// Aligns with [`SIDE_PANEL_DOCK_MIN_WIDTH`] (760px) so standard laptops (1280px–1440px)
+/// dock a single-column remote file tree beside the terminal, while ultra-wide screens
+/// auto-expand to dual-pane and narrow windows (<760px) fall back to full-width view.
+pub const DOCK_MIN_WIDTH: f32 = 760.0;
 /// Minimum terminal width kept beside a docked file rail, before text scale.
 const FILES_MIN_TERMINAL_WIDTH: f32 = 360.0;
 /// Narrowest logical width of the docked AI/Notes side panel, before text scale (R1).
@@ -942,8 +1031,8 @@ pub struct ShelluneView {
     forward_target_port: Entity<TextField>,
     /// Whether forward events are being polled.
     forwards_polling: bool,
-    /// The next dial is a pure forward and must not open a shell.
-    forward_only_dial: bool,
+    /// Host-scoped forward-only dial metadata before the `Attempt` is created (R10).
+    active_forward_dial: Option<(HostId, Vec<ForwardId>)>,
     /// Whether the host dialog shows its advanced settings.
     host_advanced: bool,
     /// The host dialog's jump host picker, while it is open (R3).
@@ -968,8 +1057,6 @@ pub struct ShelluneView {
     /// is done, so the next attempt asks about the new identity instead of failing on
     /// the old record again.
     pub(super) trust_replace_retry: bool,
-    /// Rules waiting for that dial to authenticate.
-    pending_forward_rules: Vec<ForwardId>,
     /// A non-loopback listen waiting for confirmation. Nothing is bound.
     pending_exposure: Option<ForwardId>,
     /// A stop or a delete the user has been asked about and not answered yet.
@@ -1121,6 +1208,28 @@ pub struct ShelluneView {
     palette_query: String,
     /// Cached base palette entries built when opening the palette to avoid per-frame rebuilds.
     palette_cache: Vec<crate::app::palette::Entry>,
+    /// Device-local command palette frecency rankings (R11, R12).
+    palette_frecency: crate::app::palette::FrecencyStore,
+    /// Active mouse drag-to-reorder state on the session tab strip (R11).
+    tab_drag: Option<TabDrag>,
+    /// Suppresses the trailing click immediately after completing a tab drag.
+    tab_drag_suppress_click: bool,
+    /// Pending SFTP temp-file downloads for preview or external edit (R9).
+    pending_remote_edits: HashMap<u64, PendingRemoteEdit>,
+    /// Active SFTP preview / external-edit sessions with controlled temp paths (R9).
+    active_remote_edits: Vec<RemoteEditSession>,
+    /// Pending SFTP temp-file upload-back request IDs mapped to `(session, remote_path)`.
+    pending_remote_uploads: HashMap<u64, (SessionId, String)>,
+    /// Monotonic counter for unique temp file names in the controlled edit directory.
+    next_remote_edit_nonce: u64,
+    /// Global SSH automatic reconnect preference (persisted to `Preferences::auto_reconnect`, R10).
+    auto_reconnect_pref: Option<shellune_core::AutoReconnectConfig>,
+    /// Active per-session exponential-backoff automatic reconnect trackers (R10).
+    auto_reconnects: HashMap<SessionId, AutoReconnectState>,
+    /// Monotonic generation counter cancelling stale auto-reconnect countdown tasks.
+    auto_reconnect_generation: u64,
+    /// Sessions manually disconnected or whose auto-reconnect was explicitly cancelled (R10).
+    manual_disconnects: std::collections::HashSet<SessionId>,
     /// True after keyboard navigation until the pointer physically moves, preventing stationary
     /// hover from stealing the keyboard selection.
     palette_pointer_locked: bool,
@@ -2104,6 +2213,8 @@ impl ShelluneView {
         // session a connected terminal has, not one left halfway through the handshake.
         self.workspace.session_verified_and_authenticated(id);
         self.workspace.session_connected(id);
+        self.auto_reconnects.remove(&id);
+        self.manual_disconnects.remove(&id);
         self.workspace.clear_session_failure();
         if let Some(window) = window {
             let handle = pane.read(cx).focus_handle().clone();
@@ -3530,7 +3641,7 @@ impl ShelluneView {
             forward_target_host,
             forward_target_port,
             forwards_polling: false,
-            forward_only_dial: false,
+            active_forward_dial: None,
             host_advanced: false,
             jump_picker: None,
             open_picker: None,
@@ -3543,7 +3654,6 @@ impl ShelluneView {
             remote_more: false,
             remote_edit_auth: false,
             trust_replace_retry: false,
-            pending_forward_rules: Vec::new(),
             pending_exposure: None,
             forward_confirm: None,
             forward_carriers: HashMap::new(),
@@ -3595,6 +3705,17 @@ impl ShelluneView {
             palette: None,
             palette_query: String::new(),
             palette_cache: Vec::new(),
+            palette_frecency: crate::app::palette::FrecencyStore::load_from_dir(&data_root),
+            tab_drag: None,
+            tab_drag_suppress_click: false,
+            pending_remote_edits: HashMap::new(),
+            active_remote_edits: Vec::new(),
+            pending_remote_uploads: HashMap::new(),
+            next_remote_edit_nonce: 1,
+            auto_reconnect_pref: None,
+            auto_reconnects: HashMap::new(),
+            auto_reconnect_generation: 0,
+            manual_disconnects: std::collections::HashSet::new(),
             palette_pointer_locked: false,
             palette_last_mouse: None,
             pointer_input: false,
@@ -3889,6 +4010,13 @@ impl ShelluneView {
         self.side_panel_width = saved
             .side_panel_width
             .filter(|width| width.is_finite() && *width >= SIDE_PANEL_MIN_WIDTH);
+        self.files_dock_width = saved
+            .files_dock_width
+            .filter(|width| width.is_finite() && *width >= FILES_PANEL_WIDTH);
+        self.files_layout_override = saved.files_dual_pane;
+        self.files
+            .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
+        self.auto_reconnect_pref = saved.auto_reconnect;
         if !self.notes_enabled {
             if self.tool == Some(shell::Tool::Notes) {
                 self.tool = None;
@@ -4008,6 +4136,10 @@ impl ShelluneView {
             notes_enabled: Some(self.notes_enabled),
             ai_enabled: Some(self.ai_enabled),
             side_panel_width: self.side_panel_width,
+            files_dock_width: self.files_dock_width,
+            files_dual_pane: self.files_layout_override,
+            local_show_hidden: Some(self.files.default_show_hidden(FileSource::Local)),
+            remote_show_hidden: Some(self.files.default_show_hidden(FileSource::Remote)),
             ai_send_on_enter: Some(self.ai_send_on_enter),
             notes_sort: Some(self.notes_panel.sort.as_str().to_owned()),
             ssh_security_profile: self.ssh_security_profile_choice.or_else(|| {
@@ -4015,7 +4147,11 @@ impl ShelluneView {
                     .as_ref()
                     .and_then(|saved| saved.ssh_security_profile)
             }),
-            ..self.saved_preferences.clone().unwrap_or_default()
+            auto_reconnect: self.auto_reconnect_pref.or_else(|| {
+                self.saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.auto_reconnect)
+            }),
         }
     }
 
@@ -4805,10 +4941,11 @@ impl ShelluneView {
                     self.home_direct_row_shown() && self.connect_home_direct(false, window, cx)
                 }
             }
-            // Space toggles selection on an SSH host row; F2 edits the record under cursor.
+            // Space toggles selection on any saved record row (SSH/RDP/VNC/Serial, R11);
+            // F2 edits the record under cursor.
             "space" if page_focused => {
                 if let Some(id) = self.active_hosts_cursor()
-                    && self.book.host(id).is_some()
+                    && self.book.connection(id).is_some()
                 {
                     self.toggle_host_selection(id, cx);
                     true
@@ -5037,8 +5174,7 @@ impl ShelluneView {
         ) {
             self.select(Destination::LocalShells, window, cx);
         }
-        self.forward_only_dial = false;
-        self.pending_forward_rules.clear();
+        self.active_forward_dial = None;
         self.park_focused_form();
         self.pending_open_files = Some(id);
         self.open_remote_after_park(&host, cx);
@@ -6979,11 +7115,16 @@ impl ShelluneView {
     }
 
     /// Reconnects a serial pane in-place (keeping its tab and scrollback), optionally
-    /// switching to another detected port path.
+    /// switching to another detected port path or baud rate (R11).
+    ///
+    /// Always releases the active serial handle BEFORE spawning the reopen call so
+    /// exclusive OS locks (`TIOCEXCL` on Unix / exclusive open on Windows) never block
+    /// same-device reconnects or baud rate switches.
     fn reconnect_serial_in_place(
         &mut self,
         session: SessionId,
         override_device: Option<String>,
+        override_baud: Option<u32>,
         cx: &mut Context<Self>,
     ) {
         let host_id = self
@@ -7007,10 +7148,18 @@ impl ShelluneView {
         if let Some(device) = override_device {
             target = target.with_device(device);
         }
+        if let Some(baud) = override_baud {
+            target = target.with_baud(baud);
+        }
         let Some(pane) = self.pane_for(session).cloned() else {
             self.open_serial_port(session, target, cx);
             return;
         };
+        // Release the existing exclusive serial port handle BEFORE spawning open_for (R11).
+        pane.update(cx, |pane, cx| {
+            let _ = pane.release_serial(cx);
+        });
+        let settings_summary = target.settings_summary();
         #[cfg(test)]
         let scripted = self.take_scripted_serial(target.device());
         let device = target.clone();
@@ -7026,7 +7175,12 @@ impl ShelluneView {
             let opened = open.await;
             let _ = this.update(cx, |view, cx| {
                 pane.update(cx, |pane, cx| {
-                    pane.reconnect_serial_with(target.device(), opened, cx);
+                    pane.reconnect_serial_with_settings(
+                        target.device(),
+                        Some(&settings_summary),
+                        opened,
+                        cx,
+                    );
                 });
                 if let Some(failure) = pane.read(cx).state().failure() {
                     view.workspace.session_failed(session, failure);
@@ -7037,6 +7191,145 @@ impl ShelluneView {
             });
         })
         .detach();
+    }
+
+    /// Exposes the transfer views mutably for tests.
+    #[cfg(test)]
+    pub fn transfers_mut_for_test(&mut self) -> &mut TransferViews {
+        &mut self.transfers
+    }
+
+    /// Syncs workspace transfers and notifies the view for tests.
+    #[cfg(test)]
+    pub fn sync_transfer_section_for_test(&mut self, cx: &mut Context<Self>) {
+        self.sync_transfer_section();
+        cx.notify();
+    }
+
+    /// Whether the topbar transfer pill currently has an active/paused/attention summary.
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_transfer_notice_for_test(&self) -> bool {
+        self.transfer_notice().is_some()
+    }
+
+    /// Whether any remote external-edit sessions are currently active.
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_active_remote_edits_for_test(&self) -> bool {
+        !self.active_remote_edits.is_empty()
+    }
+
+    /// Seeds dropped forwarding rules directly in tests.
+    #[cfg(test)]
+    pub fn seed_dropped_forwards_for_test(
+        &mut self,
+        rules: Vec<shellune_core::ForwardRule>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut book = self.forwards.book().clone();
+        let mut ids = Vec::new();
+        for rule in rules {
+            ids.push(rule.id());
+            let _ = book.insert(rule);
+        }
+        self.forwards.replace_book(book);
+        for id in ids {
+            self.forwards.mark_dropped_for_test(id);
+        }
+        self.sync_forward_section();
+        cx.notify();
+    }
+
+    /// Invokes `restart_dropped_forwards` directly in tests.
+    #[cfg(test)]
+    pub fn restart_dropped_forwards_for_test(&mut self, cx: &mut Context<Self>) {
+        self.restart_dropped_forwards(cx);
+    }
+
+    /// Lists every host ID currently targeted by an active or parked forward-only dial.
+    #[cfg(test)]
+    #[must_use]
+    pub fn forward_dial_hosts_for_test(&self) -> Vec<HostId> {
+        let mut out: Vec<HostId> = self
+            .attempts
+            .iter()
+            .filter(|a| a.forward_only)
+            .map(|a| a.target.id())
+            .collect();
+        if let Some((host, _)) = &self.active_forward_dial
+            && !out.contains(host)
+        {
+            out.push(*host);
+        }
+        out
+    }
+
+    /// Read-only access to the host book in tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn book_for_test(&self) -> &HostBook {
+        &self.book
+    }
+
+    /// Current tab anchor session IDs in strip order, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn tab_sessions_for_test(&self) -> Vec<SessionId> {
+        self.tab_sessions()
+    }
+
+    /// Connects a saved connection record directly in tests.
+    #[cfg(test)]
+    pub fn connect_saved_connection_for_test(&mut self, id: HostId, cx: &mut Context<Self>) {
+        self.connect_saved_connection(id, cx);
+    }
+
+    /// Mounts a live `RemoteSession` directly as a connected pane in tests (for real
+    /// `SharedSshTransport` multiplexed split testing).
+    #[cfg(test)]
+    pub fn attach_live_remote_session_for_test(
+        &mut self,
+        host: &HostConfig,
+        session: shellune_ssh::RemoteSession,
+        cx: &mut Context<Self>,
+    ) -> SessionId {
+        let registered = self.workspace.register_remote_session(host);
+        let id = registered.id();
+        let tag = registered.tag();
+        let target = host.target();
+        let grid = GridSize::initial();
+        let font_size = self.workspace.local_font_size();
+        let locale = self.workspace.locale();
+        let terminal_appearance = self.terminal_appearance_now(cx);
+        let pane = cx.new(move |pane_cx| {
+            TerminalPane::start_remote(
+                session,
+                tag,
+                target,
+                grid,
+                font_size,
+                terminal_appearance,
+                locale,
+                pane_cx,
+            )
+        });
+        self.workspace.session_verified_and_authenticated(id);
+        self.workspace.session_connected(id);
+        self.attach_pane(tag, pane, true, cx);
+        self.activate(id, cx);
+        id
+    }
+
+    /// Triggers an in-place serial baud switch in tests.
+    #[cfg(test)]
+    pub fn switch_serial_baud_for_test(
+        &mut self,
+        session: SessionId,
+        baud: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconnect_serial_in_place(session, None, Some(baud), cx);
     }
 
     /// Uploads what a remote terminal was given, then types where it went.
@@ -7127,7 +7420,11 @@ impl ShelluneView {
                 return;
             }
             terminal::PaneRequest::SerialReconnect(device) => {
-                self.reconnect_serial_in_place(id, device, cx);
+                self.reconnect_serial_in_place(id, device, None, cx);
+                return;
+            }
+            terminal::PaneRequest::SerialSwitchBaud(baud) => {
+                self.reconnect_serial_in_place(id, None, Some(baud), cx);
                 return;
             }
             terminal::PaneRequest::Reconnect => {
@@ -7439,6 +7736,10 @@ impl ShelluneView {
     /// running. Running it twice is harmless, which is what lets a close after a
     /// disconnect take the same resources back again.
     fn end_session_resources(&mut self, id: SessionId, why: ResourceEnd, cx: &mut Context<Self>) {
+        if why == ResourceEnd::Closed {
+            self.auto_reconnects.remove(&id);
+            self.manual_disconnects.insert(id);
+        }
         // Forwards first: a listener that outlived its connection would keep a port
         // bound and a rule "running" with nothing behind it (R17).
         self.stop_session_forwards(id);
@@ -8560,7 +8861,213 @@ impl ShelluneView {
     /// The tab, its name and its target stay; the process, the terminal and the event
     /// generation are new. Nothing typed into the old process is sent again: the new
     /// terminal starts empty and only what the user types next reaches the new shell.
+    /// Effective global SSH automatic reconnect policy (R10).
+    pub(super) fn auto_reconnect_config(&self) -> shellune_core::AutoReconnectConfig {
+        self.auto_reconnect_pref
+            .or_else(|| {
+                self.saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.auto_reconnect)
+            })
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    /// Updates and persists the global SSH automatic reconnect policy (R10).
+    pub(super) fn set_auto_reconnect_config(
+        &mut self,
+        config: shellune_core::AutoReconnectConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_reconnect_pref = Some(config.normalized());
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Effective automatic reconnect policy for one session (per-host override over global, R10).
+    fn effective_auto_reconnect_for(
+        &self,
+        id: SessionId,
+    ) -> Option<shellune_core::AutoReconnectConfig> {
+        let SessionKind::Remote { host } = self.workspace.session(id)?.kind() else {
+            return None;
+        };
+        let global = self.auto_reconnect_config();
+        let effective = self
+            .book
+            .host(*host)
+            .map_or(global, |saved| saved.effective_auto_reconnect(global));
+        effective.enabled.then_some(effective.normalized())
+    }
+
+    /// Schedules the first exponential-backoff automatic reconnect after an unexpected drop (R10).
+    pub(super) fn maybe_schedule_auto_reconnect(
+        &mut self,
+        id: SessionId,
+        failure: &SessionFailure,
+        cx: &mut Context<Self>,
+    ) {
+        let manual = self.manual_disconnects.contains(&id);
+        let locked = self.vault_locked();
+        if auto_reconnect_blocked(failure, locked, manual) {
+            self.auto_reconnects.remove(&id);
+            return;
+        }
+        let Some(config) = self.effective_auto_reconnect_for(id) else {
+            self.auto_reconnects.remove(&id);
+            return;
+        };
+        self.schedule_auto_reconnect_attempt(id, 1, config, cx);
+    }
+
+    /// Advances or halts an active auto-reconnect sequence after a retry attempt fails (R10).
+    fn on_auto_reconnect_attempt_failed(
+        &mut self,
+        id: SessionId,
+        failure: &SessionFailure,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.auto_reconnects.get(&id).cloned() else {
+            return;
+        };
+        let manual = self.manual_disconnects.contains(&id);
+        let locked = self.vault_locked();
+        if auto_reconnect_blocked(failure, locked, manual)
+            || current.attempt >= current.max_attempts
+        {
+            self.auto_reconnects.remove(&id);
+            return;
+        }
+        self.schedule_auto_reconnect_attempt(id, current.attempt + 1, current.config, cx);
+    }
+
+    fn schedule_auto_reconnect_attempt(
+        &mut self,
+        id: SessionId,
+        attempt: u8,
+        config: shellune_core::AutoReconnectConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let delay = config.delay_for_attempt(attempt);
+        self.auto_reconnect_generation = self.auto_reconnect_generation.saturating_add(1);
+        let generation = self.auto_reconnect_generation;
+        self.banner_closed.remove(&id);
+        self.auto_reconnects.insert(
+            id,
+            AutoReconnectState {
+                attempt,
+                max_attempts: config.max_attempts,
+                remaining_secs: delay,
+                config,
+                waiting: true,
+                generation,
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_waiting = this
+                    .update(cx, |view, cx| {
+                        let Some(state) = view.auto_reconnects.get_mut(&id) else {
+                            return false;
+                        };
+                        if state.generation != generation || !state.waiting {
+                            return false;
+                        }
+                        if state.remaining_secs > 1 {
+                            state.remaining_secs -= 1;
+                            cx.notify();
+                            return true;
+                        }
+                        state.remaining_secs = 0;
+                        state.waiting = false;
+                        // Re-check Vault lock and manual cancel right before dialing (R10).
+                        if view.vault_locked() || view.manual_disconnects.contains(&id) {
+                            view.auto_reconnects.remove(&id);
+                            cx.notify();
+                            return false;
+                        }
+                        view.reconnect_session(id, cx);
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_waiting {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Triggers an immediate retry from the auto-reconnect countdown banner (R10).
+    pub(super) fn auto_reconnect_retry_now(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if let Some(state) = self.auto_reconnects.get_mut(&id) {
+            state.waiting = false;
+            state.remaining_secs = 0;
+            self.auto_reconnect_generation = self.auto_reconnect_generation.saturating_add(1);
+            state.generation = self.auto_reconnect_generation;
+        }
+        self.manual_disconnects.remove(&id);
+        self.reconnect_session(id, cx);
+    }
+
+    /// Cancels an active auto-reconnect countdown and prevents further automatic retries (R10).
+    pub(super) fn cancel_auto_reconnect(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.manual_disconnects.insert(id);
+        if self.auto_reconnects.remove(&id).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Inspects active auto-reconnect state `(attempt, max_attempts, remaining_secs, waiting)` in tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn auto_reconnect_state_for_test(&self, id: SessionId) -> Option<(u8, u8, u16, bool)> {
+        self.auto_reconnects
+            .get(&id)
+            .map(|s| (s.attempt, s.max_attempts, s.remaining_secs, s.waiting))
+    }
+
+    /// Simulates a session failure triggering the auto-reconnect decision engine in tests.
+    #[cfg(test)]
+    pub fn simulate_remote_drop_for_test(
+        &mut self,
+        id: SessionId,
+        failure: SessionFailure,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workspace.session_failed(id, failure.clone());
+        self.maybe_schedule_auto_reconnect(id, &failure, cx);
+    }
+
+    /// Marks a session as manually disconnected in tests (verifying hard no-retry guard).
+    #[cfg(test)]
+    pub fn mark_manual_disconnect_for_test(&mut self, id: SessionId) {
+        self.manual_disconnects.insert(id);
+    }
+
+    /// Updates global auto-reconnect preference in tests.
+    #[cfg(test)]
+    pub fn set_auto_reconnect_for_test(
+        &mut self,
+        config: shellune_core::AutoReconnectConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_auto_reconnect_config(config, cx);
+    }
+
+    /// Cancels auto-reconnect directly in tests.
+    #[cfg(test)]
+    pub fn cancel_auto_reconnect_for_test(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.cancel_auto_reconnect(id, cx);
+    }
+
+    /// Starts the ended session of `id` again in its own tab.
     pub fn reconnect_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.manual_disconnects.remove(&id);
         let Some(session) = self.workspace.session(id) else {
             return;
         };
@@ -11418,6 +11925,10 @@ impl ShelluneView {
             .pending_ephemeral
             .take()
             .is_some_and(|host| host.id() == target.id());
+        let (forward_only, pending_rules) = self
+            .take_active_forward_dial(target.id())
+            .map(|rules| (true, rules))
+            .unwrap_or((false, Vec::new()));
         self.attempts.push(Attempt {
             id,
             generation,
@@ -11429,11 +11940,24 @@ impl ShelluneView {
             asking_hop: None,
             target,
             ephemeral,
-            forward_only: false,
-            pending_rules: Vec::new(),
+            forward_only,
+            pending_rules,
         });
         self.checkpoint_layout();
         Some(id)
+    }
+
+    /// Consumes host-scoped forward-only dial metadata when it matches `host`.
+    fn take_active_forward_dial(&mut self, host: HostId) -> Option<Vec<ForwardId>> {
+        if self
+            .active_forward_dial
+            .as_ref()
+            .is_some_and(|(target, _)| *target == host)
+        {
+            self.active_forward_dial.take().map(|(_, rules)| rules)
+        } else {
+            None
+        }
     }
 
     /// Hangs the focused form on a session that does not have an attempt yet.
@@ -11459,6 +11983,10 @@ impl ShelluneView {
             .pending_ephemeral
             .take()
             .is_some_and(|host| host.id() == target.id());
+        let (forward_only, pending_rules) = self
+            .take_active_forward_dial(target.id())
+            .map(|rules| (true, rules))
+            .unwrap_or((false, Vec::new()));
         self.attempts.push(Attempt {
             id,
             generation,
@@ -11470,8 +11998,8 @@ impl ShelluneView {
             asking_hop: None,
             target,
             ephemeral,
-            forward_only: false,
-            pending_rules: Vec::new(),
+            forward_only,
+            pending_rules,
         });
     }
 
@@ -11673,8 +12201,7 @@ impl ShelluneView {
         self.remote_opened_from_workspace =
             self.workspace.destination() == Destination::LocalShells && !self.panes.is_empty();
         self.pending_open_files = None;
-        self.forward_only_dial = false;
-        self.pending_forward_rules.clear();
+        self.active_forward_dial = None;
         self.park_focused_form();
         self.ephemeral_ssh_secrets.clear();
         if let Some(secret) = ephemeral {
@@ -11711,8 +12238,7 @@ impl ShelluneView {
         self.remote_opened_from_workspace = true;
         self.session_terminal = true;
         self.pending_open_files = None;
-        self.forward_only_dial = false;
-        self.pending_forward_rules.clear();
+        self.active_forward_dial = None;
         self.park_focused_form();
         self.ephemeral_ssh_secrets.clear();
         self.reconnect = None;
@@ -11949,18 +12475,26 @@ impl ShelluneView {
         let saved_showing = self.showing_connection_form;
         let saved_reconnect = self.reconnect.take();
         let saved_pending_ephemeral = self.pending_ephemeral.take();
-        let saved_forward_only = self.forward_only_dial;
-        let saved_pending_rules = std::mem::take(&mut self.pending_forward_rules);
+        let saved_active_forward_dial = self.active_forward_dial.take();
         let saved_active = self.active;
 
         self.remote = self.attempts[index].panel.take();
         self.chain = self.attempts[index].chain.take();
         self.form_session = Some(id);
-        self.forward_only_dial = self.attempts[index].forward_only;
-        self.pending_forward_rules = std::mem::take(&mut self.attempts[index].pending_rules);
+        if self.attempts[index].forward_only {
+            let rules = std::mem::take(&mut self.attempts[index].pending_rules);
+            self.active_forward_dial = Some((host, rules));
+        }
 
         self.finish_chain_inner(take_panel, true, cx);
         self.stash_focused_panel();
+        if let Some((dial_host, rules)) = self.active_forward_dial.take()
+            && dial_host == host
+            && let Some(idx) = self.attempt_index(id)
+        {
+            self.attempts[idx].forward_only = true;
+            self.attempts[idx].pending_rules = rules;
+        }
 
         self.remote = saved_remote;
         self.chain = saved_chain;
@@ -11968,8 +12502,7 @@ impl ShelluneView {
         self.showing_connection_form = saved_showing;
         self.reconnect = saved_reconnect;
         self.pending_ephemeral = saved_pending_ephemeral;
-        self.forward_only_dial = saved_forward_only;
-        self.pending_forward_rules = saved_pending_rules;
+        self.active_forward_dial = saved_active_forward_dial;
         self.active = saved_active;
         if self.remote.is_some() {
             self.sync_remote_fields(cx);
@@ -12455,14 +12988,23 @@ impl ShelluneView {
             return;
         };
         self.workspace.reset_connection_wait(id);
-        let forward_only = self.forward_only_dial;
-        self.forward_only_dial = false;
-        let pending_rules = if forward_only {
+        let (forward_only, pending_rules) = self
+            .take_active_forward_dial(target_host.id())
+            .map(|rules| (true, rules))
+            .unwrap_or_else(|| {
+                if let Some(attempt) = self
+                    .attempts
+                    .iter_mut()
+                    .find(|attempt| attempt.id == id && attempt.forward_only)
+                {
+                    (true, std::mem::take(&mut attempt.pending_rules))
+                } else {
+                    (false, Vec::new())
+                }
+            });
+        if forward_only {
             request = request.without_shell();
-            std::mem::take(&mut self.pending_forward_rules)
-        } else {
-            Vec::new()
-        };
+        }
         // The mode belongs to this attempt; a pure forward has no shell channel to ask
         // on, so it forwards nothing.
         let x11 = if forward_only {
@@ -12982,8 +13524,7 @@ impl ShelluneView {
                 self.showing_connection_form = false;
             }
             self.active = Some(id);
-            self.pending_forward_rules = pending_rules;
-            self.start_pending_forwards(id, cx);
+            self.start_pending_forwards_for(id, pending_rules, cx);
             self.present_forwards(cx);
             return;
         }
@@ -13031,6 +13572,8 @@ impl ShelluneView {
         pane.update(cx, |pane, cx| pane.adopt_events(tag, pending, cx));
         self.workspace.session_verified_and_authenticated(id);
         self.workspace.session_connected(id);
+        self.auto_reconnects.remove(&id);
+        self.manual_disconnects.remove(&id);
         if show {
             self.form_session = Some(id);
             if let Some(panel) = self.remote.as_mut() {
@@ -13093,7 +13636,9 @@ impl ShelluneView {
                 RemoteFailure::from_server_error(host.address(), host.port().get(), error);
             panel.fail(failure);
         }
-        self.workspace.session_failed(id, error.session_failure());
+        let session_failure = error.session_failure();
+        self.workspace.session_failed(id, session_failure.clone());
+        self.on_auto_reconnect_attempt_failed(id, &session_failure, cx);
         cx.notify();
     }
 
@@ -13113,7 +13658,9 @@ impl ShelluneView {
         if let Some(panel) = self.panel_for_mut(id) {
             panel.fail(RemoteFailure::from_chain(failure));
         }
-        self.workspace.session_failed(id, failure.session_failure());
+        let session_failure = failure.session_failure();
+        self.workspace.session_failed(id, session_failure.clone());
+        self.on_auto_reconnect_attempt_failed(id, &session_failure, cx);
         cx.notify();
     }
 
@@ -13598,16 +14145,20 @@ impl ShelluneView {
         // real path in `connect`: the script stands in for the transport only. An
         // attempt that was already dialled as forward-only keeps its flag when it is
         // scripted again.
-        let forward_only = std::mem::take(&mut self.forward_only_dial)
-            || self
-                .attempts
-                .iter()
-                .any(|attempt| attempt.id == id && attempt.forward_only);
-        let pending_rules = if forward_only {
-            std::mem::take(&mut self.pending_forward_rules)
-        } else {
-            Vec::new()
-        };
+        let (forward_only, pending_rules) = self
+            .take_active_forward_dial(target.id())
+            .map(|rules| (true, rules))
+            .unwrap_or_else(|| {
+                if let Some(attempt) = self
+                    .attempts
+                    .iter_mut()
+                    .find(|attempt| attempt.id == id && attempt.forward_only)
+                {
+                    (true, std::mem::take(&mut attempt.pending_rules))
+                } else {
+                    (false, Vec::new())
+                }
+            });
         self.attempts.retain(|attempt| attempt.id != id);
         self.attempts.push(Attempt {
             id,
@@ -13970,8 +14521,7 @@ impl ShelluneView {
         self.pending_ephemeral = None;
         self.pending_open_files = None;
         self.chain = None;
-        self.forward_only_dial = false;
-        self.pending_forward_rules.clear();
+        self.active_forward_dial = None;
         cx.notify();
     }
 
@@ -14265,8 +14815,9 @@ impl ShelluneView {
                 // A program that never started and a session that was lost both end
                 // the session; what differs is the reason the record now states, and
                 // everything that belonged to the connection goes with it either way.
-                if self.workspace.session_failed(id, failure) {
+                if self.workspace.session_failed(id, failure.clone()) {
                     self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
+                    self.maybe_schedule_auto_reconnect(id, &failure, cx);
                 }
             }
         }
@@ -14850,7 +15401,10 @@ impl ShelluneView {
             .w_full()
             .gap(metrics.scale(spacing::SNUG))
             .debug_selector(|| "remote.panel".to_owned());
-        let forward_only = self.forward_only_dial
+        let forward_only = self
+            .active_forward_dial
+            .as_ref()
+            .is_some_and(|(host, _)| *host == panel.host().id())
             || self.form_session.is_some_and(|id| {
                 self.attempts
                     .iter()
@@ -16441,6 +16995,19 @@ impl ShelluneView {
                         return;
                     }
                 }
+            } else if next.connection(*id).is_some() {
+                match next.remove_connection(*id) {
+                    Ok(removed) => {
+                        if removed.remembers_secret() {
+                            remembered.push(*id);
+                        }
+                    }
+                    Err(error) => {
+                        self.hosts.set_message(error.to_string(), true);
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         }
         for id in &ids {
@@ -16490,7 +17057,7 @@ impl ShelluneView {
             .max_h(metrics.scale(BATCH_DELETE_LIST_MAX_HEIGHT))
             .overflow_y_scroll();
         for id in selected_ids.iter().take(24) {
-            if let Some(host) = self.book.host(*id) {
+            if let Some(record) = self.book.connection(*id) {
                 names_list = names_list.child(
                     div()
                         .text_size(metrics.caption_size())
@@ -16498,8 +17065,8 @@ impl ShelluneView {
                         .truncate()
                         .child(SharedString::from(format!(
                             "{} ({})",
-                            host.name(),
-                            host.target()
+                            record.name(),
+                            record.target()
                         ))),
                 );
             }
@@ -19102,9 +19669,24 @@ impl ShelluneView {
                     .child(SharedString::from(label)),
             )
         });
-        // The switch is only needed when the window is too narrow for both sides. It is
-        // the view's own toolbar, on the chrome layer above the column it switches.
-        let toolbar = switch.map(|switch| {
+        // Manual single/dual-pane toggle so users can switch layouts at any docked/focused width (R9).
+        let layout_toggle = {
+            let zh = self.workspace.locale() == Locale::Chinese;
+            let label = if wide {
+                if zh { "单栏" } else { "Single pane" }
+            } else if zh {
+                "双栏"
+            } else {
+                "Dual pane"
+            };
+            components::compact_button(label, Variant::Ghost, metrics)
+                .id("files.layout.toggle")
+                .debug_selector(|| "files.layout.toggle".to_owned())
+                .on_click(cx.listener(|view, _event, _window, cx| {
+                    view.toggle_files_dual_pane(cx);
+                }))
+        };
+        let toolbar = Some(
             components::toolbar(metrics)
                 .when(compact, |el| {
                     el.min_h(metrics.compact_control_height())
@@ -19112,9 +19694,12 @@ impl ShelluneView {
                 })
                 .bg(theme::swatch(palette::CHROME))
                 .debug_selector(|| "files.toolbar".to_owned())
-                .child(switch)
+                .children(switch)
                 .children(other_side)
-        });
+                .child(div().flex_1())
+                .child(layout_toggle),
+        );
+        let remote_edit_bar = self.files_remote_edit_bar(id, cx);
 
         // The transfer strip takes room only while there is something to show.
         // Its box is a share of this window, not a length that 200% text turns into
@@ -19199,6 +19784,7 @@ impl ShelluneView {
             .overflow_hidden()
             .bg(theme::swatch(palette::CANVAS))
             .children(toolbar)
+            .children(remote_edit_bar)
             .children(transfers)
             .child(panes)
     }
@@ -19288,6 +19874,7 @@ impl ShelluneView {
                     if event.click_count >= 2 {
                         view.files_dock_drag = None;
                         view.files_dock_width = None;
+                        view.persist_preferences();
                         cx.notify();
                     } else {
                         view.files_dock_drag = Some(FilesDockDrag {
@@ -19328,6 +19915,7 @@ impl ShelluneView {
                     }
                     let _ = view_up.update(app, |this, cx| {
                         if this.files_dock_drag.take().is_some() {
+                            this.persist_preferences();
                             cx.notify();
                         }
                     });
@@ -19352,12 +19940,14 @@ impl ShelluneView {
         let (min_files, max_files) = self.files_dock_bounds();
         // Dragging the divider left widens the right-side file rail; dragging right narrows it.
         let delta = drag.origin_x - f32::from(pointer_x);
-        let next = (drag.origin_width + delta).clamp(min_files, max_files);
+        let next_scaled = (drag.origin_width + delta).clamp(min_files, max_files);
+        let scale = f32::from(self.metrics().scale(SCALE_REFERENCE_PX)) / SCALE_REFERENCE_PX;
+        let next_logical = (next_scaled / scale.max(0.5)).max(FILES_PANEL_WIDTH);
         if self
             .files_dock_width
-            .is_none_or(|current| (current - next).abs() > 0.5)
+            .is_none_or(|current| (current - next_logical).abs() > 0.5)
         {
-            self.files_dock_width = Some(next);
+            self.files_dock_width = Some(next_logical);
             cx.notify();
         }
     }
@@ -20145,18 +20735,57 @@ impl ShelluneView {
         !self.files_focused && self.files_dock_capable()
     }
 
-    /// The width the file view itself has: half the window while docked, all of it
-    /// otherwise.
+    /// Toggles between single-pane and dual-pane SFTP mode and persists the choice (R9).
+    pub(super) fn toggle_files_dual_pane(&mut self, cx: &mut Context<Self>) {
+        let next = !self.files_side_by_side();
+        self.files_layout_override = Some(next);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets docked SFTP width directly in tests and persists it to preferences.
+    #[cfg(test)]
+    pub fn set_files_dock_width_for_test(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        self.files_dock_width = width.map(|w| w.max(FILES_PANEL_WIDTH));
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Current persisted logical SFTP docked width, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn files_dock_width_for_test(&self) -> Option<f32> {
+        self.files_dock_width
+    }
+
+    /// Whether the SFTP panel is currently in dual-pane layout, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn files_side_by_side_for_test(&self) -> bool {
+        self.files_side_by_side()
+    }
+
+    /// The width the file view itself has while docked or full-width (R9).
     ///
-    /// The two columns of the file view are chosen from this, not from the window: a
-    /// docked view that counted the terminal's width would draw two columns into half a
-    /// window.
+    /// On laptop/desktop widths (760px–1639px) defaults to a compact single-column remote
+    /// rail (~420px) so the terminal keeps generous width; on ultra-wide screens (>=1640px)
+    /// defaults to half the viewport so dual-pane opens automatically. User-dragged widths
+    /// are stored in logical pixels and clamped to current viewport bounds.
     fn files_area_width(&self) -> gpui::Pixels {
+        const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
+        const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 420.0;
         if self.files_docked() {
             let (min_files, max_files) = self.files_dock_bounds();
-            let width = self
-                .files_dock_width
-                .unwrap_or_else(|| f32::from(self.viewport_width) * 0.5 - 6.0);
+            let width = match self.files_dock_width {
+                Some(logical) => f32::from(self.metrics().scale(logical)),
+                None => {
+                    if self.viewport_width >= self.metrics().scale(ULTRA_WIDE_DUAL_MIN) {
+                        f32::from(self.viewport_width) * 0.5 - 6.0
+                    } else {
+                        f32::from(self.metrics().scale(DEFAULT_SINGLE_DOCK_WIDTH))
+                    }
+                }
+            };
             px(width.clamp(min_files, max_files))
         } else {
             self.viewport_width
@@ -20493,6 +21122,7 @@ impl ShelluneView {
         self.forget_files_filters(id);
         self.files_on_close();
         self.files.detach(id);
+        self.cleanup_remote_edits_for_session(id);
         // A transfer of this session has nowhere left to go: its connection is the one
         // that just ended, so its tasks are cancelled while the tasks of every other
         // session keep their state (R10).
@@ -20525,6 +21155,690 @@ impl ShelluneView {
             field,
             cx,
         );
+    }
+
+    /// Asks for the name of a new empty regular file, without sending anything yet (R9).
+    pub(super) fn files_new_file(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.browser_in(id, source).is_none() {
+            return;
+        }
+        let placeholder = if self.workspace.locale() == Locale::Chinese {
+            "新文件名（例如 notes.txt）"
+        } else {
+            "New file name (e.g. notes.txt)"
+        };
+        let field = cx.new(|cx| TextField::new(placeholder, cx));
+        self.open_files_dialog(
+            FilesDialog::NewFile {
+                session: id,
+                source,
+                text: String::new(),
+                problem: None,
+            },
+            field,
+            cx,
+        );
+    }
+
+    /// Reveals a local file or the currently displayed local directory in the OS file manager (R9).
+    pub(super) fn files_reveal_local(
+        &mut self,
+        id: SessionId,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self
+            .files
+            .browser_in(id, FileSource::Local)
+            .and_then(|browser| browser.current_directory())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let protocol_path = match name {
+            Some(entry) => join_path(&dir, entry),
+            None => dir,
+        };
+        let native = files_menu::native_local_path(&protocol_path);
+        cx.reveal_path(std::path::Path::new(&native));
+    }
+
+    /// Sends a safely shell-quoted `cd -- <dir>` command to the session's active interactive SSH terminal (R9).
+    pub(super) fn files_cd_in_terminal(
+        &mut self,
+        id: SessionId,
+        dir_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let zh = self.workspace.locale() == Locale::Chinese;
+        let path = dir_override.or_else(|| {
+            self.files
+                .browser_in(id, FileSource::Remote)
+                .and_then(|browser| browser.current_directory())
+                .map(str::to_owned)
+        });
+        let Some(path) = path else {
+            self.toast(
+                Tone::Warning,
+                if zh {
+                    "当前无可用的远端目录"
+                } else {
+                    "No remote directory is currently open"
+                },
+                None,
+                cx,
+            );
+            return;
+        };
+        let Some(pane) = self.pane_for(id).cloned() else {
+            self.toast(
+                Tone::Warning,
+                if zh {
+                    "无法发送 cd：未找到活跃终端"
+                } else {
+                    "Cannot cd: no active terminal pane"
+                },
+                None,
+                cx,
+            );
+            return;
+        };
+        let (accepts_input, alt_screen) = {
+            let p = pane.read(cx);
+            (p.state().accepts_input(), p.is_alternate_screen())
+        };
+        if !accepts_input {
+            self.toast(
+                Tone::Warning,
+                if zh {
+                    "终端已断开连接，无法发送 cd 命令"
+                } else {
+                    "Terminal is disconnected; cannot send cd command"
+                },
+                None,
+                cx,
+            );
+            return;
+        }
+        if alt_screen {
+            self.toast(
+                Tone::Warning,
+                if zh {
+                    "终端正处于全屏交互程序（如 vim/top），已跳过发送 cd"
+                } else {
+                    "Terminal is running a full-screen program; skipped sending cd"
+                },
+                None,
+                cx,
+            );
+            return;
+        }
+        let quoted = terminal::quote_posix_path(&path);
+        let cmd = format!("cd -- {quoted}\r");
+        pane.update(cx, |pane, cx| pane.type_text(&cmd, cx));
+        self.toast(
+            Tone::Positive,
+            if zh {
+                "已在终端中切换目录"
+            } else {
+                "Sent cd to terminal"
+            },
+            Some(path),
+            cx,
+        );
+    }
+
+    /// Sends `cd` for a specific subdirectory inside the current remote listing (R9).
+    pub(super) fn files_cd_to_entry(&mut self, id: SessionId, name: &str, cx: &mut Context<Self>) {
+        let target = self
+            .files
+            .browser_in(id, FileSource::Remote)
+            .and_then(|browser| browser.current_directory())
+            .map(|dir| join_path(dir, name));
+        self.files_cd_in_terminal(id, target, cx);
+    }
+
+    /// Returns the controlled local temp directory used for SFTP preview / external edit (R9).
+    fn remote_edit_temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("shellune-edit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        dir
+    }
+
+    fn start_remote_file_open(
+        &mut self,
+        id: SessionId,
+        name: &str,
+        mode: RemoteEditMode,
+        cx: &mut Context<Self>,
+    ) {
+        let zh = self.workspace.locale() == Locale::Chinese;
+        let Some(browser) = self.files.browser_in(id, FileSource::Remote) else {
+            return;
+        };
+        let Some(dir) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
+        if let Some(entry) = browser.entry(name)
+            && let Some(size) = entry.size()
+            && size > REMOTE_EDIT_MAX_BYTES
+        {
+            self.toast(
+                Tone::Warning,
+                if zh {
+                    "文件超过 2 MiB 安全预览/外部编辑限制，请改用下载"
+                } else {
+                    "File exceeds the 2 MiB preview/external-edit limit; download it instead"
+                },
+                Some(bytes_text(size)),
+                cx,
+            );
+            return;
+        }
+        let remote_path = join_path(&dir, name);
+        let safe_name: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let nonce = self.next_remote_edit_nonce;
+        self.next_remote_edit_nonce = self.next_remote_edit_nonce.saturating_add(1);
+        let local_temp_path = Self::remote_edit_temp_dir().join(format!("{nonce}-{safe_name}"));
+        if let Some(req_id) = self.files.download_to_temp(
+            id,
+            remote_path.clone(),
+            local_temp_path.clone(),
+            Some(REMOTE_EDIT_MAX_BYTES),
+        ) {
+            self.pending_remote_edits
+                .insert(req_id, PendingRemoteEdit { session: id, mode });
+            self.watch_files(cx);
+            cx.notify();
+        }
+    }
+
+    /// Downloads a remote file to a controlled temp path and opens lightweight read-only preview (R9, R14).
+    pub(super) fn files_open_remote_preview(
+        &mut self,
+        id: SessionId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_remote_file_open(id, name, RemoteEditMode::Preview, cx);
+    }
+
+    /// Downloads a remote file to a controlled temp path and opens it in the OS default editor (R9, R14).
+    pub(super) fn files_open_remote_external_edit(
+        &mut self,
+        id: SessionId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_remote_file_open(id, name, RemoteEditMode::External, cx);
+    }
+
+    /// Uploads an edited temp file back to the remote server (R9).
+    fn files_upload_remote_edit(
+        &mut self,
+        session: SessionId,
+        remote_path: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self
+            .active_remote_edits
+            .iter_mut()
+            .find(|e| e.session == session && e.remote_path == remote_path)
+        else {
+            return;
+        };
+        if edit.uploading {
+            return;
+        }
+        let local_temp_path = edit.local_temp_path.clone();
+        let expected = edit.meta.clone();
+        edit.uploading = true;
+        edit.conflict = None;
+        edit.last_error = None;
+        if let Some(req_id) = self.files.upload_from_temp(
+            session,
+            local_temp_path,
+            remote_path.to_owned(),
+            expected,
+            force,
+        ) {
+            self.pending_remote_uploads
+                .insert(req_id, (session, remote_path.to_owned()));
+            self.watch_files(cx);
+        }
+        cx.notify();
+    }
+
+    /// Dismisses a remote preview/edit bar and deletes its local temp file.
+    fn files_discard_remote_edit(
+        &mut self,
+        session: SessionId,
+        remote_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self
+            .active_remote_edits
+            .iter()
+            .position(|e| e.session == session && e.remote_path == remote_path)
+        {
+            let removed = self.active_remote_edits.remove(pos);
+            let _ = std::fs::remove_file(&removed.local_temp_path);
+            cx.notify();
+        }
+    }
+
+    /// Cleans up synced/clean temp files belonging to a closed session, retaining any temp
+    /// files whose upload failed so user edits are never silently lost (R9).
+    fn cleanup_remote_edits_for_session(&mut self, session: SessionId) {
+        self.pending_remote_edits
+            .retain(|_, pending| pending.session != session);
+        self.pending_remote_uploads
+            .retain(|_, (s, _)| *s != session);
+        let mut retained = Vec::new();
+        for edit in self.active_remote_edits.drain(..) {
+            if edit.session == session {
+                if edit.last_error.is_none() && edit.conflict.is_none() {
+                    let _ = std::fs::remove_file(&edit.local_temp_path);
+                }
+            } else {
+                retained.push(edit);
+            }
+        }
+        self.active_remote_edits = retained;
+    }
+
+    /// Renders the lightweight preview / external-edit upload-back banner inside the SFTP panel (R9, R14).
+    fn files_remote_edit_bar(
+        &self,
+        id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let edit = self.active_remote_edits.iter().find(|e| e.session == id)?;
+        let metrics = self.metrics();
+        let zh = self.workspace.locale() == Locale::Chinese;
+        let remote_path = edit.remote_path.clone();
+        let temp_path = edit.local_temp_path.clone();
+        let tone = if edit.conflict.is_some() || edit.last_error.is_some() || edit.binary_warning {
+            Tone::Warning
+        } else {
+            Tone::Accent
+        };
+        let mut bar = div()
+            .id("files.edit.bar")
+            .debug_selector(|| "files.edit.bar".to_owned())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::TIGHT))
+            .bg(theme::swatch(tone.tint()))
+            .border_b_1()
+            .border_color(theme::faded(tone.text(), 0.35))
+            .text_size(metrics.caption_size());
+
+        let title = match edit.mode {
+            RemoteEditMode::Preview => {
+                if zh {
+                    format!("只读预览: {}", edit.remote_path)
+                } else {
+                    format!("Preview: {}", edit.remote_path)
+                }
+            }
+            RemoteEditMode::External => {
+                if zh {
+                    format!("外部编辑中: {}", edit.remote_path)
+                } else {
+                    format!("Editing externally: {}", edit.remote_path)
+                }
+            }
+        };
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(metrics.medium_weight())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(SharedString::from(title)),
+            );
+
+        if edit.mode == RemoteEditMode::Preview {
+            let rp_ext = remote_path.clone();
+            let tp_ext = temp_path.clone();
+            header = header.child(
+                components::compact_button(
+                    if zh {
+                        "外部编辑器打开"
+                    } else {
+                        "Open Externally"
+                    },
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id("files.edit.switch_external")
+                .debug_selector(|| "files.edit.switch_external".to_owned())
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    if let Some(item) = view
+                        .active_remote_edits
+                        .iter_mut()
+                        .find(|e| e.session == id && e.remote_path == rp_ext)
+                    {
+                        item.mode = RemoteEditMode::External;
+                        item.preview_text = None;
+                    }
+                    #[cfg(not(test))]
+                    cx.open_with_system(&tp_ext);
+                    let _ = &tp_ext;
+                    cx.notify();
+                })),
+            );
+        } else {
+            let rp_up = remote_path.clone();
+            header = header.child(
+                components::compact_button(
+                    if edit.uploading {
+                        if zh { "上传中..." } else { "Uploading..." }
+                    } else if zh {
+                        "回传至远端"
+                    } else {
+                        "Upload Back"
+                    },
+                    Variant::Primary,
+                    metrics,
+                )
+                .id("files.edit.upload")
+                .debug_selector(|| "files.edit.upload".to_owned())
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    view.files_upload_remote_edit(id, &rp_up, false, cx);
+                })),
+            );
+            if edit.conflict.is_some() {
+                let rp_force = remote_path.clone();
+                header = header.child(
+                    components::compact_button(
+                        if zh {
+                            "强制覆盖远端"
+                        } else {
+                            "Force Overwrite"
+                        },
+                        Variant::Danger,
+                        metrics,
+                    )
+                    .id("files.edit.force_upload")
+                    .debug_selector(|| "files.edit.force_upload".to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.files_upload_remote_edit(id, &rp_force, true, cx);
+                    })),
+                );
+            }
+            let tp_rev = temp_path.clone();
+            header = header.child(
+                components::compact_button(
+                    if zh {
+                        "定位临时文件"
+                    } else {
+                        "Reveal Temp"
+                    },
+                    Variant::Ghost,
+                    metrics,
+                )
+                .id("files.edit.reveal")
+                .debug_selector(|| "files.edit.reveal".to_owned())
+                .on_click(cx.listener(move |_view, _event, _window, cx| {
+                    cx.reveal_path(&tp_rev);
+                })),
+            );
+        }
+        let rp_close = remote_path.clone();
+        header = header.child(
+            components::compact_button(if zh { "关闭" } else { "Close" }, Variant::Ghost, metrics)
+                .id("files.edit.discard")
+                .debug_selector(|| "files.edit.discard".to_owned())
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    view.files_discard_remote_edit(id, &rp_close, cx);
+                })),
+        );
+        bar = bar.child(header);
+
+        if edit.binary_warning {
+            bar = bar.child(
+                div()
+                    .text_color(Tone::Warning.text())
+                    .debug_selector(|| "files.edit.binary_warning".to_owned())
+                    .child(if zh {
+                        "检测到二进制内容（包含 NUL 字节），仅建议下载查看，勿直接以文本编辑回传。"
+                    } else {
+                        "Binary content detected (contains NUL bytes); avoid text editing and download instead."
+                    }),
+            );
+        }
+        if let Some(actual) = &edit.conflict {
+            let msg = if zh {
+                format!(
+                    "检测到远端文件冲突：下载时大小为 {}，当前远端大小为 {}。请确认是否强制覆盖，或保留本地临时副本 {}",
+                    bytes_text(edit.meta.size),
+                    bytes_text(actual.size),
+                    edit.local_temp_path.display()
+                )
+            } else {
+                format!(
+                    "Remote conflict detected: size changed from {} to {}. Force overwrite or keep local copy at {}",
+                    bytes_text(edit.meta.size),
+                    bytes_text(actual.size),
+                    edit.local_temp_path.display()
+                )
+            };
+            bar = bar.child(
+                div()
+                    .whitespace_normal()
+                    .text_color(Tone::Danger.text())
+                    .debug_selector(|| "files.edit.conflict".to_owned())
+                    .child(SharedString::from(msg)),
+            );
+        }
+        if let Some(err) = &edit.last_error {
+            let msg = if zh {
+                format!(
+                    "回传失败（已保留本地临时副本 {}）：{err}",
+                    edit.local_temp_path.display()
+                )
+            } else {
+                format!(
+                    "Upload failed (local copy preserved at {}): {err}",
+                    edit.local_temp_path.display()
+                )
+            };
+            bar = bar.child(
+                div()
+                    .whitespace_normal()
+                    .text_color(Tone::Danger.text())
+                    .debug_selector(|| "files.edit.error".to_owned())
+                    .child(SharedString::from(msg)),
+            );
+        }
+        if edit.mode == RemoteEditMode::Preview
+            && let Some(text) = &edit.preview_text
+        {
+            bar = bar.child(
+                div()
+                    .id("files.edit.preview_body")
+                    .debug_selector(|| "files.edit.preview_body".to_owned())
+                    .max_h(metrics.scale(REMOTE_PREVIEW_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HALF))
+                    .rounded(px(radius::SMALL))
+                    .bg(theme::swatch(palette::CANVAS))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .font_family(terminal::monospace_family())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .whitespace_normal()
+                    .child(SharedString::from(text.clone())),
+            );
+        }
+        Some(bar)
+    }
+
+    /// Handles extended SFTP operation responses (`CreateEmptyFile`, `DownloadToTemp`, `UploadFromTemp`).
+    fn process_file_op_responses(&mut self, cx: &mut Context<Self>) -> bool {
+        let responses = self.files.take_op_responses();
+        if responses.is_empty() {
+            return false;
+        }
+        let zh = self.workspace.locale() == Locale::Chinese;
+        for (session, source, response) in responses {
+            match response {
+                shellune_ssh::FileOpResponse::EmptyFileCreated { path, .. } => {
+                    self.files.refresh_in(session, source);
+                    self.toast(
+                        Tone::Positive,
+                        if zh {
+                            "已创建空文件"
+                        } else {
+                            "Created empty file"
+                        },
+                        Some(path),
+                        cx,
+                    );
+                }
+                shellune_ssh::FileOpResponse::DownloadedToTemp {
+                    request,
+                    remote_path,
+                    local_temp_path,
+                    meta,
+                } => {
+                    let mode = self
+                        .pending_remote_edits
+                        .remove(&request)
+                        .map_or(RemoteEditMode::Preview, |p| p.mode);
+                    let raw = std::fs::read(&local_temp_path).unwrap_or_default();
+                    let binary_warning = raw.iter().take(8192).any(|&b| b == 0);
+                    let preview_text = if mode == RemoteEditMode::Preview && !binary_warning {
+                        let lossy = String::from_utf8_lossy(&raw);
+                        let mut text: String =
+                            lossy.chars().take(REMOTE_PREVIEW_MAX_CHARS).collect();
+                        if lossy.chars().count() > REMOTE_PREVIEW_MAX_CHARS {
+                            text.push_str("\n… (truncated)");
+                        }
+                        Some(text)
+                    } else {
+                        None
+                    };
+                    if mode == RemoteEditMode::External && !binary_warning {
+                        #[cfg(not(test))]
+                        cx.open_with_system(&local_temp_path);
+                    }
+                    self.active_remote_edits
+                        .retain(|e| !(e.session == session && e.remote_path == remote_path));
+                    self.active_remote_edits.push(RemoteEditSession {
+                        session,
+                        remote_path,
+                        local_temp_path,
+                        meta,
+                        mode,
+                        preview_text,
+                        binary_warning,
+                        conflict: None,
+                        uploading: false,
+                        last_error: None,
+                    });
+                }
+                shellune_ssh::FileOpResponse::UploadedFromTemp {
+                    request,
+                    remote_path,
+                    meta: _,
+                } => {
+                    self.pending_remote_uploads.remove(&request);
+                    if let Some(pos) = self
+                        .active_remote_edits
+                        .iter()
+                        .position(|e| e.session == session && e.remote_path == remote_path)
+                    {
+                        let synced = self.active_remote_edits.remove(pos);
+                        let _ = std::fs::remove_file(&synced.local_temp_path);
+                    }
+                    self.files.refresh_in(session, FileSource::Remote);
+                    self.toast(
+                        Tone::Positive,
+                        if zh {
+                            "已回传至远端并清理临时文件"
+                        } else {
+                            "Uploaded changes back to remote"
+                        },
+                        Some(remote_path),
+                        cx,
+                    );
+                }
+                shellune_ssh::FileOpResponse::Conflict {
+                    request,
+                    remote_path,
+                    actual,
+                    ..
+                } => {
+                    self.pending_remote_uploads.remove(&request);
+                    if let Some(edit) = self
+                        .active_remote_edits
+                        .iter_mut()
+                        .find(|e| e.session == session && e.remote_path == remote_path)
+                    {
+                        edit.uploading = false;
+                        edit.conflict = Some(actual);
+                    }
+                }
+                shellune_ssh::FileOpResponse::Failed { request, failure } => {
+                    self.pending_remote_edits.remove(&request);
+                    if let Some((up_session, up_path)) =
+                        self.pending_remote_uploads.remove(&request)
+                        && let Some(edit) = self
+                            .active_remote_edits
+                            .iter_mut()
+                            .find(|e| e.session == up_session && e.remote_path == up_path)
+                    {
+                        edit.uploading = false;
+                        edit.last_error = Some(format!("{failure:?}"));
+                    } else {
+                        self.toast(
+                            Tone::Danger,
+                            if zh {
+                                "文件操作失败"
+                            } else {
+                                "File operation failed"
+                            },
+                            Some(format!("{failure:?}")),
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Asks for the name of a new directory, without sending anything yet.
@@ -20850,6 +22164,7 @@ impl ShelluneView {
                 return;
             }
             FilesDialog::NewDirectory { .. }
+            | FilesDialog::NewFile { .. }
             | FilesDialog::Rename { .. }
             | FilesDialog::Delete { .. }
             | FilesDialog::SetPermissions { .. } => {}
@@ -20867,6 +22182,15 @@ impl ShelluneView {
                     self.files.create_directory_in(*session, *source, text)
                 }
             }
+            FilesDialog::NewFile {
+                session,
+                source,
+                text,
+                ..
+            } => self
+                .files
+                .create_empty_file_in(*session, *source, text)
+                .map(|_| ()),
             FilesDialog::Rename {
                 session,
                 source,
@@ -21014,9 +22338,11 @@ impl ShelluneView {
         // followed now that it is the one on screen (R15).
         let caught_up = self.files.catch_up_follow(self.active);
         let listed = self.files.pump() || caught_up;
+        let ops_handled = self.process_file_op_responses(cx);
         if listed {
             self.announce_file_changes(&outcomes_before, cx);
         }
+        let listed = listed || ops_handled;
         let transferred = self.transfers.pump();
         if transferred {
             let mut finished = Vec::new();
@@ -22384,6 +23710,7 @@ impl ShelluneView {
                 cx,
                 move |view, cx| {
                     view.files.toggle_show_hidden(id, source);
+                    view.persist_preferences();
                     cx.notify();
                 },
             ))
@@ -22396,6 +23723,18 @@ impl ShelluneView {
                 move |view, cx| view.files_ask_goto(id, source, cx),
             ))
             .child(self.row_icon_button(
+                files_element_id(source, "new_file"),
+                Icon::File,
+                if self.workspace.locale() == Locale::Chinese {
+                    "新建文件"
+                } else {
+                    "New File"
+                },
+                false,
+                cx,
+                move |view, cx| view.files_new_file(id, source, cx),
+            ))
+            .child(self.row_icon_button(
                 files_element_id(source, "new"),
                 Icon::FolderPlus,
                 strings.files_new,
@@ -22403,6 +23742,29 @@ impl ShelluneView {
                 cx,
                 move |view, cx| view.files_new(id, source, cx),
             ));
+        if remote {
+            tools = tools.child(self.row_icon_button(
+                files_element_id(source, "cd"),
+                Icon::Terminal,
+                if self.workspace.locale() == Locale::Chinese {
+                    "在终端中 cd 至当前目录"
+                } else {
+                    "cd here in Terminal"
+                },
+                false,
+                cx,
+                move |view, cx| view.files_cd_in_terminal(id, None, cx),
+            ));
+        } else {
+            tools = tools.child(self.row_icon_button(
+                files_element_id(source, "reveal"),
+                Icon::FolderOpen,
+                strings.transfers_reveal,
+                false,
+                cx,
+                move |view, cx| view.files_reveal_local(id, None, cx),
+            ));
+        }
         if remote {
             tools = tools.child(
                 self.icon_text_button(
@@ -23277,7 +24639,9 @@ impl ShelluneView {
     /// be a share of. Its track and fill are the loading tokens, so the same progress
     /// reads the same way in both themes (R3, R8).
     fn transfer_progress_bar(&self, index: usize, task: &Transfer) -> Option<Div> {
-        let shellune_core::TransferState::Running { total: Some(_), .. } = task.state() else {
+        let (shellune_core::TransferState::Running { total: Some(_), .. }
+        | shellune_core::TransferState::Paused { total: Some(_), .. }) = task.state()
+        else {
             return None;
         };
         let metrics = self.metrics();
@@ -23346,6 +24710,21 @@ impl ShelluneView {
                 }
                 line
             }
+            shellune_core::TransferState::Paused {
+                transferred,
+                total: Some(total),
+                ..
+            } => {
+                let percent = task.state().permille().map_or(0, |permille| permille / 10);
+                format!(
+                    "{state_label} · {percent}% · {} / {}",
+                    human_size(*transferred),
+                    human_size(*total)
+                )
+            }
+            shellune_core::TransferState::Paused { transferred, .. } => {
+                format!("{state_label} · {}", human_size(*transferred))
+            }
             shellune_core::TransferState::Queued => {
                 // A task the connection has taken but not started is queued, and saying
                 // so is what keeps a waiting task from reading as a running one (R6).
@@ -23391,6 +24770,27 @@ impl ShelluneView {
             .unwrap_or_else(|| task.session().to_string())
     }
 
+    /// Pauses an active resumable SFTP transfer (R9).
+    pub(super) fn transfer_pause(&mut self, id: shellune_core::TransferId, cx: &mut Context<Self>) {
+        if self.transfers.pause(id) {
+            self.sync_transfer_section();
+            cx.notify();
+        }
+    }
+
+    /// Resumes a paused SFTP transfer from its verified checkpoint (R9).
+    pub(super) fn transfer_resume_paused(
+        &mut self,
+        id: shellune_core::TransferId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transfers.resume_paused(id) {
+            self.sync_transfer_section();
+            self.watch_files(cx);
+            cx.notify();
+        }
+    }
+
     /// Operations available while a task is still active.
     fn transfer_actions(
         &self,
@@ -23402,7 +24802,29 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let strings = self.strings();
+        let zh = self.workspace.locale() == Locale::Chinese;
         let id = task.id();
+        if task.protocol().resumes()
+            && matches!(task.state(), shellune_core::TransferState::Running { .. })
+        {
+            actions = actions.child(self.text_button(
+                SharedString::from(format!("{prefix}.pause.{index}")),
+                if zh { "暂停" } else { "Pause" },
+                Variant::Secondary,
+                cx,
+                move |view, cx| view.transfer_pause(id, cx),
+            ));
+        } else if matches!(task.state(), shellune_core::TransferState::Paused { .. })
+            && self.transfers.can_transfer(task.session())
+        {
+            actions = actions.child(self.text_button(
+                SharedString::from(format!("{prefix}.resume_paused.{index}")),
+                strings.transfers_resume,
+                Variant::Primary,
+                cx,
+                move |view, cx| view.transfer_resume_paused(id, cx),
+            ));
+        }
         if task.is_active() && !task.state().is_awaiting_overwrite() {
             let scope = (!include_overwrite).then_some(task.session());
             actions = actions.child(self.transfer_cancel_button(scope, prefix, index, task, cx));
@@ -23693,6 +25115,14 @@ impl ShelluneView {
         let ux = copy::ux();
         let (heading, icon) = match dialog {
             FilesDialog::NewDirectory { .. } => (strings.files_new, Icon::FolderPlus),
+            FilesDialog::NewFile { .. } => (
+                if self.workspace.locale() == Locale::Chinese {
+                    "新建文件"
+                } else {
+                    "New File"
+                },
+                Icon::File,
+            ),
             FilesDialog::Rename { .. } => (strings.files_rename, Icon::Pencil),
             FilesDialog::Delete { .. } => (strings.files_delete, Icon::Trash),
             FilesDialog::Upload { .. } => (strings.transfers_upload, Icon::Upload),
@@ -23710,6 +25140,7 @@ impl ShelluneView {
 
         match dialog {
             FilesDialog::NewDirectory { .. }
+            | FilesDialog::NewFile { .. }
             | FilesDialog::Rename { .. }
             | FilesDialog::Upload { .. }
             | FilesDialog::Download { .. }
@@ -25883,6 +27314,9 @@ impl ShelluneView {
             .tabs()
             .get(index)
             .and_then(|tab| tab.accent());
+        let dragging_this = self
+            .tab_drag
+            .is_some_and(|drag| drag.active && drag.current_index == index);
         let tab = browser_tab(
             ("session.tab", index),
             format!("session.tab.{index}"),
@@ -25897,9 +27331,32 @@ impl ShelluneView {
         .max_w(metrics.tab_max_width())
         .flex_shrink()
         .min_w(self.tab_min_width() + mark_room)
+        .when(dragging_this, |tab| {
+            tab.border_1().border_color(theme::swatch(palette::ACCENT))
+        })
         .tooltip(components::tooltip(tooltip))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                if event.click_count == 1
+                    && !this.header_compact()
+                    && this.workspace.layout().tabs().len() > 1
+                {
+                    this.tab_drag = Some(TabDrag {
+                        current_index: index,
+                        origin_x: f32::from(event.position.x),
+                        active: false,
+                    });
+                    this.tab_drag_suppress_click = false;
+                    cx.notify();
+                }
+            }),
+        )
         .on_click(
             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                if std::mem::take(&mut this.tab_drag_suppress_click) {
+                    return;
+                }
                 this.activate_in(id, window, cx);
                 if event.click_count() == 2
                     && let Some(tab) = this.workspace.tab_of_session(id)
@@ -26215,6 +27672,113 @@ impl ShelluneView {
                 strip.child(self.strip_end(StripEnd::End, metrics, cx))
             })
             .child(watch)
+            .when(self.tab_drag.is_some(), |strip| {
+                strip.child(self.tab_drag_canvas(cx))
+            })
+    }
+
+    /// Moves a tab from index `from` to index `to` and saves the updated layout (R11).
+    pub(super) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) -> bool {
+        if !self.workspace.layout_mut().move_tab(from, to) {
+            return false;
+        }
+        self.sync_layout_focus(cx);
+        self.checkpoint_layout();
+        cx.notify();
+        true
+    }
+
+    /// Reorders tabs directly in tests.
+    #[cfg(test)]
+    pub fn move_tab_for_test(&mut self, from: usize, to: usize, cx: &mut Context<Self>) -> bool {
+        self.move_tab(from, to, cx)
+    }
+
+    /// Tracks pointer motion while dragging a tab horizontally along the strip (R11).
+    fn tab_drag_canvas(&self, cx: &mut Context<Self>) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
+        let view = cx.entity().downgrade();
+        gpui::canvas(
+            |bounds, _window, _app| bounds,
+            move |_bounds, _prepaint, window, _app| {
+                let view_move = view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, app| {
+                    if phase != gpui::DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view_move.update(app, |this, cx| {
+                        this.update_tab_drag(event.position.x, event.pressed_button, cx);
+                    });
+                });
+                let view_up = view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, app| {
+                    if phase != gpui::DispatchPhase::Bubble
+                        || event.button != gpui::MouseButton::Left
+                    {
+                        return;
+                    }
+                    let _ = view_up.update(app, |this, cx| {
+                        if let Some(drag) = this.tab_drag.take() {
+                            if drag.active {
+                                this.tab_drag_suppress_click = true;
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn update_tab_drag(
+        &mut self,
+        pointer_x: gpui::Pixels,
+        pressed: Option<gpui::MouseButton>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut drag) = self.tab_drag else {
+            return;
+        };
+        if pressed != Some(gpui::MouseButton::Left) {
+            self.tab_drag = None;
+            cx.notify();
+            return;
+        }
+        let x = f32::from(pointer_x);
+        if !drag.active {
+            if (x - drag.origin_x).abs() < TAB_DRAG_THRESHOLD_PX {
+                return;
+            }
+            drag.active = true;
+            self.tab_drag = Some(drag);
+            cx.notify();
+        }
+        let count = self.workspace.layout().tabs().len();
+        if count <= 1 || drag.current_index >= count {
+            return;
+        }
+        let offset_x = f32::from(self.tab_scroll.offset().x);
+        let mut target = drag.current_index;
+        for i in 0..count {
+            let Some(bounds) = self.tab_scroll.bounds_for_item(i) else {
+                continue;
+            };
+            let left = f32::from(bounds.left()) + offset_x;
+            let right = f32::from(bounds.right()) + offset_x;
+            let mid = (left + right) * 0.5;
+            if i < drag.current_index && x < mid {
+                target = i;
+                break;
+            }
+            if i > drag.current_index && x > mid {
+                target = i;
+            }
+        }
+        if target != drag.current_index && self.move_tab(drag.current_index, target, cx) {
+            drag.current_index = target;
+            self.tab_drag = Some(drag);
+        }
     }
 
     /// One end of the tab strip while tabs are hidden past it: a fade over the tabs
@@ -26985,7 +28549,13 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let tone = Tone::for_transfer_state(transfer.state());
         let summary = self.transfer_center_text(transfer);
-        let actions = self.transfer_actions(
+        let id = transfer.id();
+        let finished = transfer.state().is_finished();
+        let completed = matches!(
+            transfer.state(),
+            shellune_core::TransferState::Completed { .. }
+        );
+        let mut actions = self.transfer_actions(
             div()
                 .flex()
                 .items_center()
@@ -26997,6 +28567,68 @@ impl ShelluneView {
             true,
             cx,
         );
+        if completed && transfer.direction() == TransferDirection::Download {
+            let path = std::path::PathBuf::from(transfer.destination());
+            actions = actions.child(self.row_icon_button(
+                SharedString::from(format!("transfers.center.reveal.{index}")),
+                Icon::FolderOpen,
+                strings.transfers_reveal,
+                false,
+                cx,
+                move |_view, cx| cx.reveal_path(&path),
+            ));
+        }
+        // Global Transfer Center single-item removal for any finished record (R9).
+        if finished {
+            actions = actions.child(self.row_icon_button(
+                SharedString::from(format!("transfers.center.remove.{index}")),
+                Icon::Close,
+                strings.transfers_remove,
+                false,
+                cx,
+                move |view, cx| {
+                    if view.transfers.remove_finished(id) {
+                        view.sync_transfer_section();
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        let copy_src = transfer.source().to_owned();
+        let copy_dst = transfer.destination().to_owned();
+        actions = actions
+            .child(self.row_icon_button(
+                SharedString::from(format!("transfers.center.copy_source.{index}")),
+                Icon::Copy,
+                strings.transfer_source,
+                false,
+                cx,
+                move |view, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_src.clone()));
+                    view.toast(
+                        Tone::Positive,
+                        copy::ux().toast_path_copied,
+                        Some(copy_src.clone()),
+                        cx,
+                    );
+                },
+            ))
+            .child(self.row_icon_button(
+                SharedString::from(format!("transfers.center.copy_dest.{index}")),
+                Icon::Copy,
+                strings.transfer_destination,
+                false,
+                cx,
+                move |view, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_dst.clone()));
+                    view.toast(
+                        Tone::Positive,
+                        copy::ux().toast_path_copied,
+                        Some(copy_dst.clone()),
+                        cx,
+                    );
+                },
+            ));
         // A row of the shared list (ADR-7): the direction on its tone's tint, what moves
         // where, and the state at the end.
         let direction_icon = match transfer.direction() {
@@ -27047,7 +28679,8 @@ impl ShelluneView {
                             .child(SharedString::from(summary)),
                     )
                     .children(match transfer.state() {
-                        shellune_core::TransferState::Running { total: Some(_), .. } => {
+                        shellune_core::TransferState::Running { total: Some(_), .. }
+                        | shellune_core::TransferState::Paused { total: Some(_), .. } => {
                             let permille =
                                 transfer.state().permille().unwrap_or(0).min(1000) as f32;
                             Some(

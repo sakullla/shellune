@@ -31,7 +31,8 @@ use std::ops::Range;
 
 use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode};
 use shellune_ssh::{
-    AgentForwardStatus, ChainEvent, ChainSession, RemoteEvent, RemoteSession, X11Status,
+    AgentForwardStatus, ChainEvent, ChainSession, RemoteEvent, RemoteSession, SharedSshTransport,
+    ShellSession, X11Status,
 };
 use shellune_terminal::blocks::CommandBlockMeta;
 use shellune_terminal::core::{HistoryPosition, LineAnchor, SearchOptions};
@@ -893,6 +894,8 @@ pub enum PaneSource {
     Remote(RemoteSession),
     /// A shell on the target of a jump chain.
     Chain(ChainSession),
+    /// An additional multiplexed PTY shell channel over a [`SharedSshTransport`] (R10).
+    SharedShell(ShellSession),
     /// An open serial device (R21).
     ///
     /// A serial port is a byte stream in both directions and nothing more, so it is the
@@ -975,6 +978,7 @@ impl PaneSource {
             Self::Local(session) => session.try_write(bytes).map_err(|error| error.to_string()),
             Self::Remote(session) => session.try_write(bytes),
             Self::Chain(session) => session.try_write(bytes),
+            Self::SharedShell(session) => session.try_write(bytes),
             Self::Serial(link) => link.write_for(bytes, locale),
         }
     }
@@ -984,6 +988,7 @@ impl PaneSource {
             Self::Local(session) => session.resize(grid),
             Self::Remote(session) => session.resize(pty_size(grid)),
             Self::Chain(session) => session.resize(pty_size(grid)),
+            Self::SharedShell(session) => session.resize(pty_size(grid)),
             // A serial line has no window: the device sends and receives bytes and knows
             // nothing about rows or columns. Saying "resized" would be a claim about a
             // device that never heard of it, so nothing is sent and nothing is reported.
@@ -1003,6 +1008,11 @@ impl PaneSource {
                 })
                 .collect(),
             Self::Remote(session) => session
+                .drain()
+                .into_iter()
+                .filter_map(SourceEvent::from_remote)
+                .collect(),
+            Self::SharedShell(session) => session
                 .drain()
                 .into_iter()
                 .filter_map(SourceEvent::from_remote)
@@ -1079,6 +1089,10 @@ impl PaneSource {
             Self::Chain(session) => {
                 session.close();
                 session.close_notes().to_vec()
+            }
+            Self::SharedShell(session) => {
+                session.close();
+                Vec::new()
             }
             // A serial port is released through `SerialLink::close_for`, which reports
             // what the close achieved: the pane states a port it could not release
@@ -1212,6 +1226,8 @@ pub enum PaneRequest {
     SerialFormatChanged(NewlineFormat),
     /// Reconnect this serial pane in-place, optionally switching to another detected port.
     SerialReconnect(Option<String>),
+    /// Switch this serial pane's baud rate (release old handle first, then reopen in-place, R11).
+    SerialSwitchBaud(u32),
     /// Enter was pressed in a terminal whose session is over: start it again when the
     /// banner above offers that, as other terminals do.
     Reconnect,
@@ -2161,6 +2177,165 @@ impl TerminalPane {
         pane
     }
 
+    /// Wraps an additional multiplexed SSH shell channel opened via
+    /// [`SharedSshTransport::open_additional_shell`] in a live terminal pane (R10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_shared_shell(
+        session: ShellSession,
+        tag: EventTag,
+        target: impl Into<String>,
+        grid: GridSize,
+        font_size: f32,
+        terminal_appearance: theme::Appearance,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let font_size = sanitize_font_size(font_size);
+        let grid = grid.clamped();
+        let target = target.into();
+        let core = new_core(
+            grid,
+            shellune_terminal::DEFAULT_SCROLLBACK,
+            terminal_appearance,
+        );
+        let mut pane = Self {
+            tag,
+            core,
+            source: Some(PaneSource::SharedShell(session)),
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
+            origin: PaneOrigin::Remote { target },
+            state: PaneState::Live,
+            #[cfg(test)]
+            sent: Vec::new(),
+            font_size,
+            base_font_size: sanitize_font_size(font_size),
+            cell: CellSize::for_font_size(font_size),
+            grid,
+            viewport: None,
+            focus: cx.focus_handle(),
+            drag: None,
+            autoscrolling: false,
+            scrollbar_drag: false,
+            cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
+            mouse_held: None,
+            last_report_cell: None,
+            menu: None,
+            menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
+            hovered_link: None,
+            link_armed: false,
+            last_hover_position: None,
+            last_hover_modifiers: gpui::Modifiers::default(),
+            #[cfg(test)]
+            opened_urls: Vec::new(),
+            marked: None,
+            last_copy: None,
+            #[cfg(feature = "ui-capture")]
+            capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
+            locale,
+            poll_task: None,
+            pending_paste: None,
+            paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
+            search_open: false,
+            session_slot: std::cell::RefCell::new(None),
+            banner_slot: std::cell::RefCell::new(None),
+            banner_focus: std::cell::RefCell::new(None),
+            bar_room: std::cell::Cell::new(BarRoom::default()),
+            more_menu: None,
+            bar_has_slot: std::cell::Cell::new(false),
+            focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
+            search_focused: false,
+            search_part: SearchPart::Query,
+            search_query: String::new(),
+            search_cursor: 0,
+            search_selection: None,
+            search_text_bounds: std::cell::Cell::new(None),
+            unseen_output: false,
+            search_error: None,
+            input_busy: false,
+            output_repaint: OutputRepaint::default(),
+            output_search_at: None,
+            output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
+            search_hits: Vec::new(),
+            search_at: 0,
+            search_mark: None,
+            search_options: SearchOptions::literal(),
+            search_scroll: None,
+            scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
+            scroll_gesture_active: false,
+            scroll_gesture_pinned: false,
+            block_filter: BlockFilter::All,
+            shortcuts: TerminalShortcuts::defaults(),
+            attention: TerminalAttention::default(),
+            system_notices: Vec::new(),
+            log: None,
+            image_cache: std::cell::RefCell::default(),
+            #[cfg(test)]
+            painted_images: std::cell::Cell::new(0),
+            x11: None,
+            agent_forward: None,
+            directory: None,
+            environment_notes: Vec::new(),
+            serial: None,
+        };
+        pane.start_polling(cx);
+        pane
+    }
+
+    /// Current formatted serial line settings summary, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn serial_settings_for_test(&self) -> String {
+        self.serial
+            .as_ref()
+            .map(|s| s.settings().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Returns the live [`SharedSshTransport`] backing this terminal pane, if any (R10).
+    #[must_use]
+    pub fn shared_ssh_transport(&self) -> Option<SharedSshTransport> {
+        if !self.state.accepts_input() {
+            return None;
+        }
+        match self.source.as_ref()? {
+            PaneSource::Remote(session) => session.shared_transport(),
+            PaneSource::Chain(session) => session.shared_transport(),
+            PaneSource::SharedShell(session) => session.shared_transport(),
+            PaneSource::Local(_) | PaneSource::Serial(_) => None,
+        }
+    }
+
     /// Wraps a live jump chain in a pane.
     ///
     /// The target shell is already running. Later output and a later failure use the
@@ -2677,9 +2852,21 @@ impl TerminalPane {
     }
 
     /// Reconnects this serial pane in-place with a newly opened link (or records the open failure).
+    #[cfg(test)]
     pub fn reconnect_serial_with(
         &mut self,
         device: &str,
+        opened: Result<SerialLink, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconnect_serial_with_settings(device, None, opened, cx);
+    }
+
+    /// Reconnects this serial pane in-place and updates the displayed line settings (R11).
+    pub fn reconnect_serial_with_settings(
+        &mut self,
+        device: &str,
+        settings: Option<&str>,
         opened: Result<SerialLink, String>,
         cx: &mut Context<Self>,
     ) {
@@ -2692,6 +2879,9 @@ impl TerminalPane {
         };
         if let Some(serial) = self.serial.as_mut() {
             serial.set_device(device);
+            if let Some(settings) = settings {
+                serial.set_settings(settings);
+            }
         }
         match opened {
             Ok(link) => {
@@ -3556,6 +3746,7 @@ impl TerminalPane {
         let ready = match self.source.as_ref() {
             Some(PaneSource::Remote(session)) => Some(Ready::Ssh(session.output_ready())),
             Some(PaneSource::Chain(session)) => Some(Ready::Ssh(session.output_ready())),
+            Some(PaneSource::SharedShell(session)) => Some(Ready::Ssh(session.output_ready())),
             // GPUI's test executor never fires timers, so the tests have always driven
             // a real shell's output by hand; a wakeup from the PTY's own thread would
             // drain whatever the platform's shell prints in the middle of a test. The
@@ -3704,7 +3895,10 @@ impl TerminalPane {
         let Some(source) = self.source.as_mut() else {
             return false;
         };
-        let ssh = matches!(source, PaneSource::Remote(_) | PaneSource::Chain(_));
+        let ssh = matches!(
+            source,
+            PaneSource::Remote(_) | PaneSource::Chain(_) | PaneSource::SharedShell(_)
+        );
         // A source that wakes its reader drains until it is empty (within the budget):
         // the wakeup that brought this drain may stand for more than one batch.
         let drains_all = ssh || matches!(source, PaneSource::Local(_));
@@ -5100,6 +5294,12 @@ impl TerminalPane {
             bytes.push(b'\r');
         }
         self.write_input(&bytes, cx);
+    }
+
+    /// Whether the terminal is currently in the alternate screen (full-screen TUI).
+    #[must_use]
+    pub fn is_alternate_screen(&self) -> bool {
+        self.alternate_screen()
     }
 
     fn alternate_screen(&self) -> bool {
@@ -7739,6 +7939,18 @@ impl TerminalPane {
             strings.serial_echo_off
         };
         let device_summary = format!("{} \u{00B7} {}", serial.device(), serial.settings());
+        let current_baud = serial.current_baud();
+        let baud_picker_open = serial.baud_picker_open();
+        let pending_baud = serial.pending_baud();
+        let baud_label = current_baud.map_or_else(
+            || serial.settings().to_owned(),
+            |baud| format!("{baud} bps \u{25BE}"),
+        );
+        let baud_tooltip = if self.locale == crate::app::copy::Locale::Chinese {
+            "切换波特率（需先释放并重新打开串口）"
+        } else {
+            "Switch baud rate (releases and reopens port)"
+        };
         let row = div()
             .flex()
             .flex_wrap()
@@ -7767,6 +7979,29 @@ impl TerminalPane {
                     )))
                     .debug_selector(|| "serial.device".to_owned())
                     .child(SharedString::from(device_summary)),
+            )
+            .child(
+                components::compact_button(
+                    baud_label,
+                    if baud_picker_open || pending_baud.is_some() {
+                        components::Variant::Secondary
+                    } else {
+                        components::Variant::Ghost
+                    },
+                    metrics,
+                )
+                .h(metrics.hit_target())
+                .px(metrics.scale(spacing::TIGHT))
+                .font_family(monospace_family())
+                .id("serial.baud")
+                .debug_selector(|| "serial.baud".to_owned())
+                .tooltip(components::tooltip(baud_tooltip))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(serial) = this.serial.as_mut() {
+                        serial.toggle_baud_picker();
+                        cx.notify();
+                    }
+                })),
             )
             .child(components::divider_vertical(metrics))
             // The two send habits and the refresh are the toolbar's own quiet buttons,
@@ -8153,6 +8388,117 @@ impl TerminalPane {
                 sub
             });
 
+        let baud_row = (baud_picker_open || pending_baud.is_some()).then(|| {
+            const QUICK_BAUDS: &[u32] = &[
+                9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600,
+            ];
+            let mut sub = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::HALF))
+                .pl(metrics.scale(spacing::BASE - 2.0))
+                .pr(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HALF))
+                .border_t_1()
+                .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.5))
+                .text_size(metrics.caption_size())
+                .debug_selector(|| "serial.baud.row".to_owned());
+            if let Some(target_baud) = pending_baud {
+                let prompt = if self.locale == crate::app::copy::Locale::Chinese {
+                    format!("将波特率切换为 {target_baud} bps 并重新打开串口？")
+                } else {
+                    format!("Switch baud rate to {target_baud} bps and reopen the port?")
+                };
+                let confirm_label = if self.locale == crate::app::copy::Locale::Chinese {
+                    "确认切换"
+                } else {
+                    "Switch & Reopen"
+                };
+                let cancel_label = if self.locale == crate::app::copy::Locale::Chinese {
+                    "取消"
+                } else {
+                    "Cancel"
+                };
+                sub = sub
+                    .child(
+                        div()
+                            .text_color(Tone::Warning.text())
+                            .child(SharedString::from(prompt)),
+                    )
+                    .child(
+                        components::compact_button(
+                            confirm_label,
+                            components::Variant::Primary,
+                            metrics,
+                        )
+                        .id("serial.baud.confirm")
+                        .debug_selector(|| "serial.baud.confirm".to_owned())
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                if let Some(serial) = this.serial.as_mut() {
+                                    serial.set_pending_baud(None);
+                                    if serial.baud_picker_open() {
+                                        serial.toggle_baud_picker();
+                                    }
+                                }
+                                cx.emit(PaneRequest::SerialSwitchBaud(target_baud));
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        components::compact_button(
+                            cancel_label,
+                            components::Variant::Ghost,
+                            metrics,
+                        )
+                        .id("serial.baud.cancel")
+                        .debug_selector(|| "serial.baud.cancel".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if let Some(serial) = this.serial.as_mut() {
+                                    serial.set_pending_baud(None);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
+            } else {
+                for &rate in QUICK_BAUDS {
+                    let selected = current_baud == Some(rate);
+                    let selector = format!("serial.baud.{rate}");
+                    sub = sub.child(
+                        components::compact_button(
+                            rate.to_string(),
+                            if selected {
+                                components::Variant::Secondary
+                            } else {
+                                components::Variant::Ghost
+                            },
+                            metrics,
+                        )
+                        .font_family(monospace_family())
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                if let Some(serial) = this.serial.as_mut() {
+                                    if serial.current_baud() == Some(rate) {
+                                        serial.toggle_baud_picker();
+                                    } else {
+                                        serial.set_pending_baud(Some(rate));
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+            }
+            sub
+        });
+
         Some(
             div()
                 .flex()
@@ -8163,6 +8509,7 @@ impl TerminalPane {
                 .border_t_1()
                 .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
                 .child(row)
+                .children(baud_row)
                 .children(ports_row),
         )
     }

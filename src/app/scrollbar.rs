@@ -53,6 +53,12 @@ pub fn track_width(metrics: theme::Metrics) -> Pixels {
     metrics.scale(TRACK_WIDTH)
 }
 
+/// The scaled hit-strip height for horizontal scrollbars under `metrics`.
+#[must_use]
+pub fn track_height(metrics: theme::Metrics) -> Pixels {
+    metrics.scale(TRACK_WIDTH)
+}
+
 /// What the bar remembers between frames.
 #[derive(Default)]
 struct BarState {
@@ -285,6 +291,227 @@ pub fn bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl IntoElement {
     .h(Pixels::ZERO)
 }
 
+/// The measured parts of one frame's horizontal bar.
+#[derive(Clone, Copy)]
+struct HorizontalGeometry {
+    track: Bounds<Pixels>,
+    edge_inset: Pixels,
+    end_inset: Pixels,
+    thumb_left: Pixels,
+    thumb_length: Pixels,
+    travel: Pixels,
+    max: Pixels,
+}
+
+impl HorizontalGeometry {
+    fn measure(
+        handle: &ScrollHandle,
+        track: Bounds<Pixels>,
+        metrics: theme::Metrics,
+    ) -> Option<Self> {
+        Self::measure_values(
+            handle.max_offset().width,
+            handle.bounds().size.width,
+            handle.offset().x,
+            track,
+            metrics,
+        )
+    }
+
+    fn measure_values(
+        max: Pixels,
+        viewport: Pixels,
+        offset_x: Pixels,
+        track: Bounds<Pixels>,
+        metrics: theme::Metrics,
+    ) -> Option<Self> {
+        let slack = metrics.scale(SCROLL_EPSILON).max(px(SCROLL_EPSILON));
+        if max <= slack || viewport <= Pixels::ZERO {
+            return None;
+        }
+        let edge_inset = metrics.scale(THUMB_INSET);
+        let end_inset = metrics.scale(THUMB_END_INSET);
+        let min_length = metrics.scale(THUMB_MIN_LENGTH);
+        let usable = track.size.width - end_inset * 2.0;
+        if usable <= min_length {
+            return None;
+        }
+        let ratio = viewport / (viewport + max);
+        let thumb_length = (usable * ratio).max(min_length).min(usable);
+        let travel = usable - thumb_length;
+        if travel < metrics.scale(MIN_TRAVEL).max(px(MIN_TRAVEL)) {
+            return None;
+        }
+        let progress = (-offset_x / max).clamp(0.0, 1.0);
+        Some(Self {
+            track,
+            edge_inset,
+            end_inset,
+            thumb_left: track.origin.x + end_inset + travel * progress,
+            thumb_length,
+            travel,
+            max,
+        })
+    }
+
+    fn thumb_contains(&self, x: Pixels) -> bool {
+        x >= self.thumb_left && x <= self.thumb_left + self.thumb_length
+    }
+
+    /// The horizontal offset that puts the thumb's left edge at `left`.
+    fn offset_for(&self, left: Pixels) -> Pixels {
+        if self.travel <= Pixels::ZERO {
+            return Pixels::ZERO;
+        }
+        let progress =
+            ((left - self.track.origin.x - self.end_inset) / self.travel).clamp(0.0, 1.0);
+        -(self.max * progress)
+    }
+}
+
+/// A horizontal scrollbar for a container scrolled with `overflow_x_scroll` or
+/// `overflow_scroll` and `track_scroll` (R11).
+pub fn horizontal_bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl IntoElement {
+    let id = id.into();
+    let paint_handle = handle.clone();
+    canvas(
+        move |_bounds, window: &mut Window, cx: &mut App| {
+            let state = window.use_keyed_state(id, cx, |_, _| BarState::default());
+            let metrics = theme::metrics();
+            let track_h = track_height(metrics);
+            let viewport = handle.bounds();
+            let track = Bounds::new(
+                point(viewport.left(), viewport.bottom() - track_h),
+                size(viewport.size.width, track_h),
+            );
+            let geometry = HorizontalGeometry::measure(&handle, track, metrics);
+            let hitbox = geometry
+                .map(|_| window.insert_hitbox(track, HitboxBehavior::BlockMouseExceptScroll));
+            (state, geometry, hitbox, metrics)
+        },
+        move |_bounds,
+              (state, geometry, hitbox, metrics): (
+            _,
+            Option<HorizontalGeometry>,
+            Option<Hitbox>,
+            _,
+        ),
+              window,
+              cx| {
+            let (Some(geometry), Some(hitbox)) = (geometry, hitbox) else {
+                return;
+            };
+            let handle = paint_handle;
+            let (dragging, hovered) = {
+                let state = state.read(cx);
+                (state.grab.is_some(), state.hovered)
+            };
+            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+
+            let active = dragging || hovered;
+            let thickness = metrics.scale(if active {
+                THUMB_ACTIVE_WIDTH
+            } else {
+                THUMB_WIDTH
+            });
+            let ink = if active {
+                theme::faded(theme::swatch(palette::TEXT_SECONDARY), 0.78)
+            } else {
+                theme::faded(theme::swatch(palette::TEXT_MUTED), 0.45)
+            };
+            let thumb = Bounds::new(
+                point(
+                    geometry.thumb_left,
+                    geometry.track.bottom() - geometry.edge_inset - thickness,
+                ),
+                size(geometry.thumb_length, thickness),
+            );
+            window.paint_quad(quad(
+                thumb,
+                thickness / 2.0,
+                ink,
+                Pixels::ZERO,
+                gpui::transparent_black(),
+                gpui::BorderStyle::default(),
+            ));
+
+            {
+                let state = state.clone();
+                let handle = handle.clone();
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || event.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let x = event.position.x;
+                    let grab = if geometry.thumb_contains(x) {
+                        x - geometry.thumb_left
+                    } else {
+                        let grab = geometry.thumb_length / 2.0;
+                        let offset = handle.offset();
+                        handle.set_offset(point(geometry.offset_for(x - grab), offset.y));
+                        grab
+                    };
+                    state.update(cx, |state, _| state.grab = Some(grab));
+                    cx.stop_propagation();
+                    window.refresh();
+                });
+            }
+            {
+                let state = state.clone();
+                let handle = handle.clone();
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let (grab, was_hovered) = {
+                        let state = state.read(cx);
+                        (state.grab, state.hovered)
+                    };
+                    if let Some(grab) = grab {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let offset = handle.offset();
+                            handle.set_offset(point(
+                                geometry.offset_for(event.position.x - grab),
+                                offset.y,
+                            ));
+                            cx.stop_propagation();
+                        } else {
+                            state.update(cx, |state, _| state.grab = None);
+                        }
+                        window.refresh();
+                        return;
+                    }
+                    let hovered = hitbox.is_hovered(window);
+                    if hovered != was_hovered {
+                        state.update(cx, |state, _| state.hovered = hovered);
+                        window.refresh();
+                    }
+                });
+            }
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                if state.read(cx).grab.is_some() {
+                    state.update(cx, |state, _| state.grab = None);
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .w(Pixels::ZERO)
+    .h(Pixels::ZERO)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,9 +575,64 @@ mod tests {
         let regular = theme::Metrics::new(theme::Zoom::Regular);
         let comfortable = theme::Metrics::new(theme::Zoom::Comfortable);
         assert_eq!(track_width(regular), px(TRACK_WIDTH));
+        assert_eq!(track_height(regular), px(TRACK_WIDTH));
         assert!(
             track_width(comfortable) > track_width(regular),
             "scrollbar hit strip widens at larger zoom levels"
         );
+    }
+
+    fn horizontal_track(width: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(50.0), px(200.0)), size(px(width), px(TRACK_WIDTH)))
+    }
+
+    #[test]
+    fn horizontal_thumb_offset_round_trips_from_left_to_right() {
+        let geometry = HorizontalGeometry {
+            track: horizontal_track(412.0),
+            edge_inset: px(THUMB_INSET),
+            end_inset: px(THUMB_END_INSET),
+            thumb_left: px(56.0),
+            thumb_length: px(100.0),
+            travel: px(300.0),
+            max: px(600.0),
+        };
+        assert_eq!(geometry.offset_for(px(56.0)), px(0.0));
+        assert_eq!(geometry.offset_for(px(356.0)), px(-600.0));
+        assert_eq!(geometry.offset_for(px(206.0)), px(-300.0));
+        assert_eq!(geometry.offset_for(px(0.0)), px(0.0));
+        assert_eq!(geometry.offset_for(px(9000.0)), px(-600.0));
+        assert!(geometry.thumb_contains(px(56.0)));
+        assert!(geometry.thumb_contains(px(156.0)));
+        assert!(!geometry.thumb_contains(px(55.0)));
+    }
+
+    #[test]
+    fn horizontal_phantom_overflow_draws_no_bar_and_real_overflow_draws_bar() {
+        let metrics = theme::Metrics::default();
+        let handle = ScrollHandle::new();
+        assert!(HorizontalGeometry::measure(&handle, horizontal_track(300.0), metrics).is_none());
+        for phantom in [0.5, 1.0, 2.5] {
+            assert!(
+                HorizontalGeometry::measure_values(
+                    px(phantom),
+                    px(240.0),
+                    px(0.0),
+                    horizontal_track(240.0),
+                    metrics,
+                )
+                .is_none()
+            );
+        }
+        let geom = HorizontalGeometry::measure_values(
+            px(240.0),
+            px(300.0),
+            px(-120.0),
+            horizontal_track(300.0),
+            metrics,
+        )
+        .expect("genuine horizontal overflow draws a scrollbar");
+        assert!(geom.thumb_left > px(50.0 + THUMB_END_INSET));
+        assert!(geom.travel >= px(MIN_TRAVEL));
     }
 }

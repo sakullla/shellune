@@ -534,9 +534,9 @@ impl ShelluneView {
             });
         }
 
-        // The saved commands, each with the two things the palette can do with it (R6).
-        // Both entries name the command, so a search for the command finds the pair and a
-        // reader can tell "type it" from "run it" before choosing.
+        // The saved commands: one compact row per snippet so the unfiltered 10-item cap
+        // holds 10 snippets instead of 5 pairs (R11). Primary action inserts into the
+        // terminal; inline Run button or Shift+Enter runs immediately.
         for snippet in self.snippets.snippets() {
             let id = snippet.id();
             let name = snippet.name().to_owned();
@@ -552,19 +552,10 @@ impl ShelluneView {
             entries.push(Entry {
                 command: Command::InsertSnippet(id),
                 group: Group::Snippets,
-                title: copy::fill(ux.snippet_insert_action, &[("name", &name)]),
-                detail: detail.clone(),
-                shortcut: None,
-                icon: Icon::Terminal,
-                current: false,
-            });
-            entries.push(Entry {
-                command: Command::RunSnippet(id),
-                group: Group::Snippets,
-                title: copy::fill(ux.snippet_run_action, &[("name", &name)]),
+                title: name,
                 detail,
                 shortcut: None,
-                icon: Icon::Play,
+                icon: Icon::Terminal,
                 current: false,
             });
         }
@@ -672,8 +663,8 @@ impl ShelluneView {
             }
         }
 
-        // Local MCP Server commands (R2, R7).
-        {
+        // R11: Local MCP Server commands exist ONLY while the MCP module is enabled.
+        if self.mcp_enabled() {
             let mcp = copy::mcp_for(locale);
             let running = self.mcp.is_running();
             let status_detail = match self.mcp.endpoint_url() {
@@ -1146,9 +1137,17 @@ impl ShelluneView {
     /// connect entry whenever the query parses as a valid SSH target.
     fn palette_results(&self) -> Vec<Entry> {
         let mut results = if !self.palette_cache.is_empty() {
-            palette::rank(&self.palette_cache, &self.palette_query)
+            palette::rank_with_frecency(
+                &self.palette_cache,
+                &self.palette_query,
+                &self.palette_frecency,
+            )
         } else {
-            palette::rank(&self.palette_entries(), &self.palette_query)
+            palette::rank_with_frecency(
+                &self.palette_entries(),
+                &self.palette_query,
+                &self.palette_frecency,
+            )
         };
         if let Some(target) = crate::app::hosts::parse_quick_target(&self.palette_query) {
             let ux = copy::ux();
@@ -1251,17 +1250,33 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Runs the highlighted entry.
+    /// Runs the highlighted entry. When `shift` is held on a snippet row, runs it
+    /// immediately instead of only inserting its body (R11).
+    #[cfg(test)]
     pub fn palette_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_confirm_with_modifiers(false, window, cx);
+    }
+
+    /// Runs the highlighted entry, honoring `Shift+Enter` for immediate snippet execution.
+    pub fn palette_confirm_with_modifiers(
+        &mut self,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let results = self.palette_results();
         if let Some(entry) = results.get(self.palette_selected) {
-            let command = entry.command;
+            let command = match (entry.command, shift) {
+                (Command::InsertSnippet(id), true) => Command::RunSnippet(id),
+                (command, _) => command,
+            };
             self.run_palette(command, window, cx);
         }
     }
 
     /// Closes the palette and does what the entry says.
     fn run_palette(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_frecency.record(command);
         if let Some(handle) = self
             .palette_focus_return
             .as_ref()
@@ -1464,7 +1479,7 @@ impl ShelluneView {
             "pagedown" => self.palette_step(8, cx),
             "home" => self.palette_edge(false, cx),
             "end" => self.palette_edge(true, cx),
-            "enter" => self.palette_confirm(window, cx),
+            "enter" => self.palette_confirm_with_modifiers(modifiers.shift, window, cx),
             "escape" => self.close_palette(window, cx),
             _ => return,
         }
@@ -1746,6 +1761,33 @@ impl ShelluneView {
                                 detail_marks,
                             )),
                     ),
+            )
+            .when_some(
+                match command {
+                    Command::InsertSnippet(id) => Some(id),
+                    _ => None,
+                },
+                |row, snippet_id| {
+                    let ux = copy::ux();
+                    let run_label = ux.snippet_run;
+                    let run_tip = format!(
+                        "{} (Shift+Enter)",
+                        copy::fill(ux.snippet_run_action, &[("name", &entry.title)])
+                    );
+                    let insert_tip =
+                        copy::fill(ux.snippet_insert_action, &[("name", &entry.title)]);
+                    row.tooltip(components::tooltip(SharedString::from(insert_tip)))
+                        .child(
+                            components::compact_button(run_label, Variant::Ghost, metrics)
+                                .id(("palette.snippet.run", index))
+                                .debug_selector(move || format!("palette.snippet.run.{index}"))
+                                .tooltip(components::tooltip(SharedString::from(run_tip)))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.run_palette(Command::RunSnippet(snippet_id), window, cx);
+                                })),
+                        )
+                },
             )
             .when(entry.current, |row| {
                 row.child(components::chip(
@@ -3723,11 +3765,12 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
-    /// Whether the row draws the control that lists every tab: a tab is out of sight -
-    /// the strip runs on, or a compact row shows the current tab alone - or the list is
-    /// open (R2).
+    /// Whether the row draws the control that lists every tab (R11).
+    ///
+    /// Always reachable whenever at least one tab is open so users can expand and
+    /// search truncated titles even before the strip overflows.
     pub(super) fn tab_list_wanted(&self) -> bool {
-        self.tab_list_open || self.header_compact() || super::strip_overflows(&self.tab_scroll)
+        self.tab_list_open || !self.workspace.layout().tabs().is_empty()
     }
 }
 

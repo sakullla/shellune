@@ -79,6 +79,12 @@ enum BannerState {
     Ended(SessionStatus),
     /// A reconnect runs over the last screen of the session.
     Reconnecting,
+    /// Exponential-backoff countdown before the next automatic reconnect attempt (R10).
+    AutoReconnectWaiting {
+        attempt: u8,
+        max_attempts: u8,
+        remaining_secs: u16,
+    },
 }
 
 type Press = Rc<dyn Fn(&mut ShelluneView, &mut Window, &mut Context<ShelluneView>)>;
@@ -89,6 +95,15 @@ impl ShelluneView {
     /// The session record answers first: it is where a refused reconnect is written.
     /// The pane is only asked while the record has not caught up with it (R17).
     fn banner_state(&self, id: SessionId, cx: &gpui::App) -> Option<BannerState> {
+        if let Some(auto) = self.auto_reconnects.get(&id)
+            && auto.waiting
+        {
+            return Some(BannerState::AutoReconnectWaiting {
+                attempt: auto.attempt,
+                max_attempts: auto.max_attempts,
+                remaining_secs: auto.remaining_secs,
+            });
+        }
         let status = self.workspace.status(id);
         match status.as_ref().map(SessionStatus::phase) {
             Some(SessionPhase::Ended) => status.map(BannerState::Ended),
@@ -124,6 +139,11 @@ impl ShelluneView {
                 status.diagnostic().unwrap_or_default()
             ),
             BannerState::Reconnecting => "reconnecting".to_owned(),
+            BannerState::AutoReconnectWaiting {
+                attempt,
+                max_attempts,
+                ..
+            } => format!("auto_reconnect|{attempt}|{max_attempts}"),
         }
     }
 
@@ -261,6 +281,7 @@ impl ShelluneView {
     /// Stops the reconnect of session `id` and goes back to its last screen and the
     /// reason it ended, as before the reconnect was pressed (ADR-6).
     pub(super) fn cancel_reconnect(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.cancel_auto_reconnect(id, cx);
         let Some((_, failure)) = self.reconnect_screens.get(&id).cloned() else {
             return;
         };
@@ -278,8 +299,7 @@ impl ShelluneView {
             self.showing_connection_form = false;
             self.reconnect = None;
             self.pending_ephemeral = None;
-            self.forward_only_dial = false;
-            self.pending_forward_rules.clear();
+            self.active_forward_dial = None;
         }
         self.workspace.session_failed(id, failure);
         // The tab shows the kept screen again, so the session is the one on screen.
@@ -314,6 +334,14 @@ impl ShelluneView {
         let (line, detail) = match &state {
             BannerState::Ended(status) => self.ended_banner(id, status, cx),
             BannerState::Reconnecting => (self.reconnecting_banner(id, cx), None),
+            BannerState::AutoReconnectWaiting {
+                attempt,
+                max_attempts,
+                remaining_secs,
+            } => (
+                self.auto_reconnect_banner(id, *attempt, *max_attempts, *remaining_secs, cx),
+                None,
+            ),
         };
         let first = self.banner_stops(id, &state).into_iter().next()?;
         let line = match state {
@@ -322,7 +350,9 @@ impl ShelluneView {
                 SharedString::from(format!("session.reconnect.enter.{id:?}")),
                 theme::Enter::Rise,
             ),
-            BannerState::Ended(_) => line.into_any_element(),
+            BannerState::Ended(_) | BannerState::AutoReconnectWaiting { .. } => {
+                line.into_any_element()
+            }
         };
         let mut parts = vec![line];
         parts.extend(detail);
@@ -345,6 +375,10 @@ impl ShelluneView {
                 }
             }
             BannerState::Reconnecting => stops.push(BannerStop::Next),
+            BannerState::AutoReconnectWaiting { .. } => {
+                stops.push(BannerStop::Next);
+                stops.push(BannerStop::Details);
+            }
         }
         stops.push(BannerStop::Dismiss);
         stops
@@ -883,6 +917,70 @@ impl ShelluneView {
                 Progress::Indeterminate,
                 metrics,
             ))
+    }
+
+    /// Banner shown during exponential-backoff automatic reconnect countdown (R10).
+    fn auto_reconnect_banner(
+        &self,
+        id: SessionId,
+        attempt: u8,
+        max_attempts: u8,
+        remaining_secs: u16,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+        let sentence = if zh {
+            format!("将在 {remaining_secs} 秒后自动重连（第 {attempt}/{max_attempts} 次）")
+        } else {
+            format!("Reconnecting in {remaining_secs}s (attempt {attempt}/{max_attempts})")
+        };
+        let retry_label = if zh { "立即重连" } else { "Retry now" };
+        let cancel_label = if zh {
+            "取消自动重连"
+        } else {
+            "Cancel auto-reconnect"
+        };
+        let retry_btn = components::compact_button(retry_label, Variant::Primary, metrics)
+            .flex_none()
+            .id(SharedString::from(format!(
+                "terminal.auto_reconnect.retry_now.{id:?}"
+            )))
+            .debug_selector(|| "terminal.auto_reconnect.retry_now".to_owned());
+        let cancel_btn = components::compact_button(cancel_label, Variant::Secondary, metrics)
+            .flex_none()
+            .id(SharedString::from(format!(
+                "terminal.auto_reconnect.cancel.{id:?}"
+            )))
+            .debug_selector(|| "terminal.auto_reconnect.cancel".to_owned());
+        let row = Self::banner_line(
+            components::inline_banner_frame(Tone::Warning, Icon::Refresh, metrics),
+            metrics,
+        )
+        .debug_selector(|| "terminal.banner".to_owned())
+        .child(self.banner_sentence(id, "terminal.auto_reconnect.headline", sentence))
+        .child(self.banner_control(
+            id,
+            BannerStop::Next,
+            retry_btn,
+            Rc::new(move |view, _window, cx| view.auto_reconnect_retry_now(id, cx)),
+            cx,
+        ))
+        .child(self.banner_control(
+            id,
+            BannerStop::Details,
+            cancel_btn,
+            Rc::new(move |view, _window, cx| view.cancel_auto_reconnect(id, cx)),
+            cx,
+        ))
+        .child(self.banner_dismiss(id, "terminal.auto_reconnect.dismiss", cx));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .debug_selector(|| "terminal.auto_reconnect".to_owned())
+            .child(row)
     }
 
     /// The banner of session `id` handed to `pane`, when it shows one.

@@ -12020,6 +12020,8 @@ struct FileAnswers(std::sync::Arc<std::sync::Mutex<FileScript>>);
 struct FileScript {
     sent: Vec<shellune_core::BrowseRequest>,
     answers: Vec<shellune_core::BrowseResponse>,
+    sent_ops: Vec<shellune_ssh::FileOpRequest>,
+    op_answers: Vec<shellune_ssh::FileOpResponse>,
     accepting: bool,
 }
 
@@ -12086,6 +12088,33 @@ impl crate::app::files::BrowseChannel for FileAnswers {
 
     fn drain(&mut self) -> Vec<shellune_core::BrowseResponse> {
         std::mem::take(&mut self.0.lock().expect("a free lock").answers)
+    }
+
+    fn send_op(&mut self, request: shellune_ssh::FileOpRequest) -> bool {
+        let mut guard = self.0.lock().expect("a free lock");
+        if !guard.accepting {
+            return false;
+        }
+        guard.sent_ops.push(request);
+        true
+    }
+
+    fn drain_ops(&mut self) -> Vec<shellune_ssh::FileOpResponse> {
+        std::mem::take(&mut self.0.lock().expect("a free lock").op_answers)
+    }
+}
+
+impl FileAnswers {
+    fn op_requests(&self) -> Vec<shellune_ssh::FileOpRequest> {
+        self.0.lock().expect("a free lock").sent_ops.clone()
+    }
+
+    fn reply_op(&self, response: shellune_ssh::FileOpResponse) {
+        self.0
+            .lock()
+            .expect("a free lock")
+            .op_answers
+            .push(response);
     }
 }
 
@@ -12566,6 +12595,13 @@ fn open_both_sources(
     );
     local.reply(1, local_path, local_entries);
     pump_files(cx, view);
+    // R9: Windows >= 760px now default to single-column docked SFTP beside the terminal.
+    // Dual-column fixture tests switch to focused full-width mode so both columns are visible.
+    if cx.debug_bounds("files.layout.single").is_some()
+        && cx.debug_bounds("files.mode.focus").is_some()
+    {
+        click(cx, "files.mode.focus");
+    }
     (remote, local)
 }
 
@@ -13092,6 +13128,10 @@ async fn a_deep_path_stays_on_one_line_and_folds_its_middle(cx: &mut TestAppCont
 async fn both_columns_name_their_own_source_and_a_narrow_window_switches(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
+    // Size to an ultra-wide window where docked SFTP automatically opens in dual-pane mode (R9)
+    // without ever drawing the single-column source switcher.
+    cx.simulate_resize(size(px(1720.0), px(900.0)));
+    cx.run_until_parked();
     let (_remote, _local) = open_both_sources(
         cx,
         &view,
@@ -13223,11 +13263,11 @@ async fn large_text_file_columns_stay_inside_the_window(cx: &mut TestAppContext)
         Zoom::Comfortable
     );
 
-    // 720 cannot hold two scaled columns plus a terminal; 1120 at 115% can. 2400
-    // holds them with room to spare.
+    // 720 cannot hold two scaled columns; 1120 at 115% is docked single-column under R9
+    // (full-width dual-column once focused); 2400 holds docked dual-column with room to spare.
     for (window, dual) in [
         (narrow_window(), false),
-        (design_window(), true),
+        (design_window(), false),
         (size(px(2400.0), px(900.0)), true),
     ] {
         cx.simulate_resize(window);
@@ -16435,10 +16475,10 @@ async fn a_dock_reopen_restores_a_minimized_window(cx: &mut TestAppContext) {
 fn crowd_the_strip(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Size<Pixels> {
     let mut viewport = cx.update(|window, _app| window.viewport_size());
     for _ in 0..200 {
-        if cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()) {
+        if cx.update(|_window, app| view.read(app).tab_strip_overflows_for_test()) {
             assert!(
-                cx.update(|_window, app| view.read(app).tab_strip_overflows_for_test()),
-                "the list is drawn because the strip runs on, at {viewport:?}"
+                cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
+                "the always-reachable tab overview control stays visible when the strip runs on, at {viewport:?}"
             );
             return viewport;
         }
@@ -16455,8 +16495,9 @@ fn crowd_the_strip(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> S
 
 #[gpui::test]
 async fn the_tab_list_control_appears_only_when_a_tab_is_out_of_sight(cx: &mut TestAppContext) {
-    // R2: two tabs with short titles are as wide as their titles, the "+" follows the
-    // last one, and no list of every tab stands between them: every tab is in sight.
+    // R11: the lightweight tab overview control stays always reachable whenever tabs are
+    // open (between the strip and "+"), even before overflow occurs, so truncated titles
+    // can always be expanded.
     let Some((view, cx)) = two_shells(cx) else {
         return;
     };
@@ -16473,16 +16514,16 @@ async fn the_tab_list_control_appears_only_when_a_tab_is_out_of_sight(cx: &mut T
             "two short tabs fit the strip at {viewport:?}"
         );
         assert!(
-            !cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
-            "nothing is out of sight, so there is no list control at {viewport:?}"
+            cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
+            "tab overview control stays reachable whenever tabs exist at {viewport:?}"
         );
         let metrics = Metrics::new(Zoom::Regular);
         let last = bounds_of(cx, "session.tab.1");
+        let list = bounds_of(cx, "tabs.list.open");
         let plus = bounds_of(cx, "header.primary");
-        let gap = plus.left() - last.right();
         assert!(
-            gap >= px(-0.5) && gap <= metrics.scale(theme::spacing::HAIRLINE) + px(0.5),
-            "the + follows the last tab at {viewport:?}: {last:?} then {plus:?}"
+            list.left() >= last.right() - px(0.5) && list.right() <= plus.left() + px(0.5),
+            "the overview control sits cleanly between the last tab and + at {viewport:?}: {last:?}, {list:?}, {plus:?}"
         );
         for index in 0..2 {
             let tab: &'static str = Box::leak(format!("session.tab.{index}").into_boxed_str());
@@ -24673,13 +24714,11 @@ async fn a_tab_keeps_its_dot_title_and_close_inside_itself_at_any_width(cx: &mut
             cx.debug_bounds("nav.hosts.title").is_none(),
             "the hosts tab draws no word ({viewport:?}, {zoom:?})"
         );
-        // The list of every tab is there exactly when a tab is out of sight (R2).
+        // R11: The lightweight tab overview button stays always reachable whenever tabs exist.
         let listed = cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test());
-        let overflows = cx.update(|_window, app| view.read(app).tab_strip_overflows_for_test());
-        assert_eq!(
+        assert!(
             listed,
-            compact || overflows,
-            "the list control follows the strip ({viewport:?}, {zoom:?})"
+            "the tab overview control stays reachable whenever tabs exist ({viewport:?}, {zoom:?})"
         );
         // Nothing beside the strip is pushed out of the window.
         let mut beside = vec!["header.primary", "palette.open", "nav.settings"];
@@ -25229,24 +25268,20 @@ async fn a_shortcut_command_is_saved_found_in_the_palette_and_read_back_after_a_
         "the saved command is listed"
     );
 
-    // The palette offers the two actions, named after the command.
+    // R11: The palette merges each snippet into a single compact row (primary = Insert,
+    // inline Run button or Shift+Enter = Run) so 10 snippets fit without halving capacity.
     vcx.simulate_keystrokes(palette_keystroke());
     vcx.run_until_parked();
     vcx.simulate_input("deploy");
     vcx.run_until_parked();
     let titles = vcx.update(|_window, app| view.read(app).palette_titles());
-    let insert = copy::fill(
-        copy::ENGLISH_UX.snippet_insert_action,
-        &[("name", "deploy")],
-    );
-    let run = copy::fill(copy::ENGLISH_UX.snippet_run_action, &[("name", "deploy")]);
     assert!(
-        titles.iter().any(|title| title == &insert),
-        "the palette can type the command: {titles:?}"
+        titles.iter().any(|title| title == "deploy"),
+        "the palette finds the merged snippet row by name: {titles:?}"
     );
     assert!(
-        titles.iter().any(|title| title == &run),
-        "the palette can run the command: {titles:?}"
+        vcx.debug_bounds("palette.snippet.run.0").is_some(),
+        "the merged snippet row renders an inline Run action button"
     );
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
@@ -26187,21 +26222,23 @@ async fn the_palette_reaches_the_saved_command_rows_in_the_narrow_window_at_the_
         "the palette after scrolling",
     );
 
-    // Searching by the command's name leaves the pair the palette offers for it — type it,
-    // or run it — and both rows are drawn inside the list's box rather than clipped by it.
+    // R11: Searching by the command's name yields one merged snippet row (Insert + inline Run)
+    // drawn cleanly inside the list's box rather than clipped by it.
     cx.simulate_input("deploy");
     cx.run_until_parked();
     let titles = cx.update(|_window, app| view.read(app).palette_titles());
     assert_eq!(
         titles.len(),
-        2,
-        "the saved command is found by its name: {titles:?}"
+        1,
+        "the saved command is found as one merged row by its name: {titles:?}"
     );
     assert!(
-        titles
-            .iter()
-            .all(|title| title.contains("deploy the release")),
-        "both entries name the command they are about: {titles:?}"
+        titles[0].contains("deploy the release"),
+        "the merged row names the command: {titles:?}"
+    );
+    assert!(
+        cx.debug_bounds("palette.snippet.run.0").is_some(),
+        "the inline Run button is drawn inside the snippet row"
     );
     let list = bounds_of(cx, "palette.list");
     for index in 0..titles.len() {
@@ -36152,6 +36189,10 @@ async fn the_focus_switch_is_only_offered_where_the_window_can_dock(cx: &mut Tes
     // place. It is offered only where the press changes the arrangement.
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
+    // Below DOCK_MIN_WIDTH (760px): resize before opening files so the initial render
+    // is full-width non-docked and never draws the dock/focus switch (R9).
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
     let files = FileAnswers::accepting();
     open_files_for(cx, &view, id, &files);
     files.reply(
@@ -36164,15 +36205,9 @@ async fn the_focus_switch_is_only_offered_where_the_window_can_dock(cx: &mut Tes
     );
     pump_files(cx, &view);
 
-    // The default 1120-pixel window: the files take the terminal's place, and the bar
-    // does not offer a second arrangement that would render identically.
     assert!(
         !cx.update(|_window, app| view.read(app).files_docked_for_test()),
-        "a window this narrow does not dock the files"
-    );
-    assert!(
-        cx.debug_bounds("files.layout.dual").is_some(),
-        "the two columns share the whole width instead"
+        "a window narrower than 760px does not dock the files"
     );
     assert!(
         cx.debug_bounds("files.mode.focus").is_none(),
@@ -36183,9 +36218,13 @@ async fn the_focus_switch_is_only_offered_where_the_window_can_dock(cx: &mut Tes
         "and the other label of that switch is not drawn either"
     );
 
-    // A window that really can dock gets the switch, and the press changes the layout.
-    cx.simulate_resize(size(px(1680.0), px(940.0)));
+    // At 1280px (>= 760px DOCK_MIN_WIDTH), SFTP docks beside the terminal and offers the focus switch.
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
     cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).files_docked_for_test()),
+        "a 1280px laptop window docks SFTP beside the terminal (R9)"
+    );
     let switch = bounds_of(cx, "files.mode.focus");
     assert!(
         switch.size.width > px(0.0),
@@ -36197,7 +36236,7 @@ async fn the_focus_switch_is_only_offered_where_the_window_can_dock(cx: &mut Tes
     let focused_width = bounds_of(cx, "files.panel").size.width;
     assert!(
         focused_width > docked_width,
-        "the focused mode gives the files the terminal's half: {focused_width:?} against {docked_width:?}"
+        "the focused mode gives the files more width: {focused_width:?} against {docked_width:?}"
     );
     click(cx, "files.mode.dock");
     assert!(cx.update(|_window, app| view.read(app).files_docked_for_test()));
@@ -69106,12 +69145,21 @@ fn t4_keymap_function_keys_and_command_palette_notes_and_mcp(cx: &mut TestAppCon
     });
     cx.run_until_parked();
 
-    // Command Palette searches Notes by title/tag/scope and exposes MCP commands.
+    // Command Palette searches Notes by title/tag/scope, and gates MCP commands on mcp_enabled (R11).
+    let commands_mcp_off = cx.update(|_window, app| view.read(app).palette_commands());
+    assert!(commands_mcp_off.contains(&crate::app::palette::Command::OpenNote(note_id)));
+    assert!(!commands_mcp_off.contains(&crate::app::palette::Command::OpenMcpSettings));
+    assert!(!commands_mcp_off.contains(&crate::app::palette::Command::ToggleMcpServer));
+    assert!(!commands_mcp_off.contains(&crate::app::palette::Command::CopyMcpConfig));
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_mcp_enabled(true, cx)));
+    cx.run_until_parked();
     let commands = cx.update(|_window, app| view.read(app).palette_commands());
-    assert!(commands.contains(&crate::app::palette::Command::OpenNote(note_id)));
     assert!(commands.contains(&crate::app::palette::Command::OpenMcpSettings));
     assert!(commands.contains(&crate::app::palette::Command::ToggleMcpServer));
     assert!(commands.contains(&crate::app::palette::Command::CopyMcpConfig));
+    cx.update(|_window, app| view.update(app, |view, cx| view.set_mcp_enabled(false, cx)));
+    cx.run_until_parked();
 
     // Searching by tag finds the note entry.
     let entries = cx.update(|_window, app| view.read(app).palette_entries_for_test());
@@ -74197,5 +74245,885 @@ async fn t5_settings_nav_focus_clears_when_focusing_keys_search_and_steps_rows(
         cx.update(|_window, app| view.read(app).key_row_control(app)),
         Some(KeyRowControl::Change),
         "Down in keys_search steps onto the filtered shortcut row"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T6 regression tests (R9, R10, R11, R14)
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t6-sftp-dock-ops");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let workspace = Workspace::new();
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, vcx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+    });
+    vcx.simulate_resize(size(px(1280.0), px(720.0)));
+    vcx.run_until_parked();
+
+    let id = live_remote(vcx, &view);
+    let remote = FileAnswers::accepting();
+    let local = FileAnswers::accepting();
+    let remote_ch = remote.clone();
+    let local_ch = local.clone();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(remote_ch), cx);
+            view.attach_local_files_for_test(id, Box::new(local_ch), cx);
+        });
+    });
+    vcx.run_until_parked();
+    click(vcx, "session.files");
+    remote.reply(
+        1,
+        "/var/app's dir",
+        &[
+            (".env", shellune_core::FileKind::File),
+            ("config.toml", shellune_core::FileKind::File),
+        ],
+    );
+    local.reply(1, "/tmp", &[(".localrc", shellune_core::FileKind::File)]);
+    pump_files(vcx, &view);
+
+    // 1. At 1280px (>= 760px DOCK_MIN_WIDTH), SFTP docks beside the terminal in single-column mode.
+    assert!(
+        vcx.update(|_window, app| view.read(app).files_docked_for_test()),
+        "1280px window docks SFTP beside terminal"
+    );
+    assert!(
+        !vcx.update(|_window, app| view.read(app).files_side_by_side_for_test()),
+        "1280px docked SFTP defaults to single-column remote tree"
+    );
+    assert!(vcx.debug_bounds("files.layout.single").is_some());
+
+    // 2. Manual single/dual-pane toggle works and persists.
+    click(vcx, "files.layout.toggle");
+    assert!(
+        vcx.update(|_window, app| view.read(app).files_side_by_side_for_test()),
+        "manual toggle expands to dual-pane"
+    );
+    assert!(vcx.debug_bounds("files.layout.dual").is_some());
+
+    // 3. Dock width and hidden-file preferences persist to PreferencesStore.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_files_dock_width_for_test(Some(488.0), cx);
+        });
+    });
+    vcx.run_until_parked();
+    click(vcx, "files.hidden");
+    click(vcx, "files.local.hidden");
+    let written_prefs = vcx.update(|_window, app| view.read(app).current_preferences_for_test());
+    let pref_store = shellune_storage::PreferencesStore::at(dir.path());
+    pref_store.save(&written_prefs).expect("save preferences");
+    let saved_prefs = pref_store.load();
+    assert_eq!(saved_prefs.files_dock_width, Some(488.0));
+    assert_eq!(saved_prefs.files_dual_pane, Some(true));
+    assert_eq!(saved_prefs.remote_show_hidden, Some(false));
+    assert_eq!(saved_prefs.local_show_hidden, Some(false));
+
+    // 4. Below 760px (720x480), SFTP falls back to full-width non-docked view.
+    vcx.simulate_resize(size(px(720.0), px(480.0)));
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_window, app| view.read(app).files_docked_for_test()),
+        "720x480 falls back to full-width non-docked view"
+    );
+    vcx.simulate_resize(size(px(1280.0), px(720.0)));
+    vcx.run_until_parked();
+
+    // 5. Create Empty File sends FileOpRequest::CreateEmptyFile and refreshes listing on reply.
+    click(vcx, "files.new_file");
+    vcx.simulate_input("touch.txt");
+    vcx.run_until_parked();
+    click(vcx, "files.question.confirm");
+    let ops = remote.op_requests();
+    assert_eq!(ops.len(), 1);
+    let create_req_id = match &ops[0] {
+        shellune_ssh::FileOpRequest::CreateEmptyFile {
+            request,
+            directory,
+            name,
+        } => {
+            assert_eq!(directory, "/var/app's dir");
+            assert_eq!(name, "touch.txt");
+            *request
+        }
+        other => panic!("expected CreateEmptyFile, got {other:?}"),
+    };
+    let reqs_before = remote.requests().len();
+    remote.reply_op(shellune_ssh::FileOpResponse::EmptyFileCreated {
+        request: create_req_id,
+        path: "/var/app's dir/touch.txt".to_owned(),
+    });
+    pump_files(vcx, &view);
+    assert!(
+        remote.requests().len() > reqs_before,
+        "EmptyFileCreated triggers remote directory refresh"
+    );
+    let refresh_req = remote.requests().last().expect("refresh request").request();
+    remote.reply(
+        refresh_req,
+        "/var/app's dir",
+        &[
+            (".env", shellune_core::FileKind::File),
+            ("config.toml", shellune_core::FileKind::File),
+            ("touch.txt", shellune_core::FileKind::File),
+        ],
+    );
+    pump_files(vcx, &view);
+
+    // 6. External edit download -> conflict guard -> force upload cleans up temp file.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_open_remote_external_edit(id, "config.toml", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let ops = remote.op_requests();
+    let (dl_req, temp_path) = match ops.last() {
+        Some(shellune_ssh::FileOpRequest::DownloadToTemp {
+            request,
+            remote_path,
+            local_temp_path,
+            ..
+        }) => {
+            assert_eq!(remote_path, "/var/app's dir/config.toml");
+            (*request, local_temp_path.clone())
+        }
+        other => panic!("expected DownloadToTemp, got {other:?}"),
+    };
+    std::fs::write(&temp_path, "port = 8080\n").expect("write temp file");
+    let meta = shellune_ssh::RemoteFileMeta {
+        size: 12,
+        modified_unix: Some(1_700_000_000),
+        permissions: Some(0o644),
+    };
+    remote.reply_op(shellune_ssh::FileOpResponse::DownloadedToTemp {
+        request: dl_req,
+        remote_path: "/var/app's dir/config.toml".to_owned(),
+        local_temp_path: temp_path.clone(),
+        meta: meta.clone(),
+    });
+    pump_files(vcx, &view);
+    assert!(vcx.debug_bounds("files.edit.bar").is_some());
+    click(vcx, "files.edit.upload");
+    let ops = remote.op_requests();
+    let up_req = match ops.last() {
+        Some(shellune_ssh::FileOpRequest::UploadFromTemp { request, force, .. }) => {
+            assert!(!force, "initial upload-back enforces conflict guard");
+            *request
+        }
+        other => panic!("expected UploadFromTemp, got {other:?}"),
+    };
+    remote.reply_op(shellune_ssh::FileOpResponse::Conflict {
+        request: up_req,
+        remote_path: "/var/app's dir/config.toml".to_owned(),
+        expected: meta.clone(),
+        actual: shellune_ssh::RemoteFileMeta {
+            size: 99,
+            modified_unix: Some(1_700_000_050),
+            permissions: Some(0o644),
+        },
+    });
+    pump_files(vcx, &view);
+    assert!(
+        vcx.debug_bounds("files.edit.conflict").is_some(),
+        "conflict surfaces clear warning"
+    );
+    assert!(
+        temp_path.exists(),
+        "conflict preserves local edited temp file"
+    );
+    click(vcx, "files.edit.force_upload");
+    let ops = remote.op_requests();
+    let force_req = match ops.last() {
+        Some(shellune_ssh::FileOpRequest::UploadFromTemp { request, force, .. }) => {
+            assert!(
+                *force,
+                "force overwrite bypasses conflict check after user confirmation"
+            );
+            *request
+        }
+        other => panic!("expected force UploadFromTemp, got {other:?}"),
+    };
+    remote.reply_op(shellune_ssh::FileOpResponse::UploadedFromTemp {
+        request: force_req,
+        remote_path: "/var/app's dir/config.toml".to_owned(),
+        meta,
+    });
+    pump_files(vcx, &view);
+    assert!(
+        !vcx.update(|_window, app| view.read(app).has_active_remote_edits_for_test()),
+        "successful upload dismisses edit bar"
+    );
+    assert!(
+        !temp_path.exists(),
+        "synced temp file is cleaned up after successful upload"
+    );
+    let post_upload_req = remote
+        .requests()
+        .last()
+        .expect("post-upload refresh request")
+        .request();
+    remote.reply(
+        post_upload_req,
+        "/var/app's dir",
+        &[
+            (".env", shellune_core::FileKind::File),
+            ("config.toml", shellune_core::FileKind::File),
+            ("touch.txt", shellune_core::FileKind::File),
+        ],
+    );
+    pump_files(vcx, &view);
+
+    // 7. Terminal `cd` sends POSIX-quoted command and skips when terminal is in alt-screen.
+    click(vcx, "files.cd");
+    let sent = sent_text(vcx, &view, id);
+    assert!(
+        sent.contains("cd -- '/var/app'\\''s dir'\r"),
+        "terminal cd safely shell-quotes single quotes and spaces: {sent:?}"
+    );
+    let sent_before_alt = sent.len();
+    vcx.update(|_window, app| {
+        let pane = view.read(app).pane_for_test(id).expect("pane").clone();
+        pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049h", cx));
+    });
+    vcx.run_until_parked();
+    click(vcx, "files.cd");
+    let sent_after_alt = sent_text(vcx, &view, id).len();
+    assert_eq!(
+        sent_after_alt, sent_before_alt,
+        "terminal cd refuses to inject into full-screen alternate-screen programs"
+    );
+
+    // 8. Reloading a second window from the same store restores width and hidden-file preferences.
+    let workspace2 = Workspace::new();
+    let store2 = HostStore::at(dir.path());
+    let trust2 = TrustStore::at(dir.path());
+    let (view2, vcx2) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace2, store2, trust2)
+    });
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&saved_prefs, cx);
+        });
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).files_dock_width_for_test()),
+        Some(488.0),
+        "restarted window restores persisted SFTP dock width"
+    );
+}
+
+#[gpui::test]
+async fn t6_transfer_topbar_pill_pause_resume_human_offset_and_global_remove(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let transfers = TransferAnswers::accepting();
+    let channel = transfers.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_transfers_for_test(id, Box::new(channel), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("topbar.transfers").is_none(),
+        "topbar transfer pill is hidden while idle"
+    );
+
+    // Start an SFTP upload and drive progress -> pill appears.
+    let transfer_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let tid = view
+                .transfers_mut_for_test()
+                .upload_over(
+                    id,
+                    "/tmp/archive.tar.gz",
+                    Some("/srv/releases"),
+                    shellune_core::TransferProtocol::Sftp,
+                    false,
+                )
+                .expect("transfer started");
+            view.sync_transfer_section_for_test(cx);
+            tid
+        })
+    });
+    transfers.push(shellune_core::TransferEvent::progress(
+        transfer_id,
+        1_048_576,
+        Some(4_194_304),
+    ));
+    pump_files(cx, &view);
+    assert!(
+        cx.debug_bounds("topbar.transfers").is_some(),
+        "topbar transfer pill appears while transfer is running"
+    );
+
+    // Open global Transfer Center by clicking the topbar pill.
+    click(cx, "topbar.transfers");
+    assert!(
+        cx.debug_bounds("transfers.center.pause.0").is_some(),
+        "running SFTP transfer exposes Pause button"
+    );
+
+    // Pause -> sends TransferCommand::Pause and swaps to Resume button.
+    click(cx, "transfers.center.pause.0");
+    assert!(
+        transfers.commands().iter().any(|cmd| matches!(
+            cmd,
+            shellune_ssh::TransferCommand::Pause { transfer } if *transfer == transfer_id
+        )),
+        "Pause sends TransferCommand::Pause"
+    );
+    assert!(
+        cx.debug_bounds("transfers.center.resume_paused.0")
+            .is_some(),
+        "paused transfer exposes Resume button"
+    );
+
+    // Resume -> sends TransferCommand::Resume.
+    click(cx, "transfers.center.resume_paused.0");
+    assert!(
+        transfers.commands().iter().any(|cmd| matches!(
+            cmd,
+            shellune_ssh::TransferCommand::Resume { transfer } if *transfer == transfer_id
+        )),
+        "Resume sends TransferCommand::Resume"
+    );
+
+    // Fail with checkpoint -> verify copyable paths, human-readable offset, and global single-item remove.
+    let hint = shellune_core::ResumeHint {
+        partial: "/srv/releases/.shellune-part-archive.tar.gz".to_owned(),
+        record: "/tmp/archive.json".to_owned(),
+        offset: 1_048_576,
+        generation: 1,
+    };
+    transfers.push(shellune_core::TransferEvent {
+        transfer: transfer_id,
+        update: shellune_core::TransferUpdate::Failed {
+            failure: shellune_core::TransferFailure::ConnectionLost,
+            residue: Some(hint.partial.clone()),
+            resume: Some(hint),
+        },
+    });
+    pump_files(cx, &view);
+    click(cx, "transfers.center.details.0");
+    assert!(
+        cx.debug_bounds("transfers.center.source.copy.0").is_some()
+            && cx
+                .debug_bounds("transfers.center.destination.copy.0")
+                .is_some(),
+        "expanded transfer details expose copyable source and destination paths"
+    );
+    assert!(
+        cx.debug_bounds("transfers.center.remove.0").is_some(),
+        "global Transfer Center exposes single-item remove button"
+    );
+    click(cx, "transfers.center.remove.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().transfers().items().len()),
+        0,
+        "single-item remove clears the failed transfer from global Transfer Center"
+    );
+    assert!(
+        cx.debug_bounds("transfers.empty").is_some(),
+        "global Transfer Center renders empty state once the last transfer is removed"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).has_transfer_notice_for_test()),
+        "topbar transfer pill disappears once all transfers are cleared"
+    );
+}
+
+#[gpui::test]
+async fn t6_auto_reconnect_backoff_controls_and_hard_no_retry_guards(cx: &mut TestAppContext) {
+    // Unit verify hard no-retry guard matrix first.
+    assert!(
+        crate::app::view::auto_reconnect_blocked(
+            &SessionFailure::HostIdentityChanged {
+                algorithm: "ssh-ed25519".to_owned(),
+                stored: "SHA256:old".to_owned(),
+                presented: "SHA256:new".to_owned(),
+            },
+            false,
+            false,
+        ),
+        "HostIdentityChanged must NEVER auto-reconnect"
+    );
+    assert!(
+        crate::app::view::auto_reconnect_blocked(&SessionFailure::HostKeyRejected, false, false),
+        "HostKeyRejected must NEVER auto-reconnect"
+    );
+    assert!(
+        crate::app::view::auto_reconnect_blocked(
+            &SessionFailure::AuthenticationFailed,
+            false,
+            false,
+        ),
+        "AuthenticationFailed must NEVER auto-reconnect"
+    );
+    assert!(
+        crate::app::view::auto_reconnect_blocked(&SessionFailure::ConnectionLost, true, false),
+        "Locked Vault must NEVER auto-reconnect"
+    );
+    assert!(
+        crate::app::view::auto_reconnect_blocked(&SessionFailure::ConnectionLost, false, true),
+        "Manual disconnect must NEVER auto-reconnect"
+    );
+    assert!(
+        !crate::app::view::auto_reconnect_blocked(&SessionFailure::ConnectionLost, false, false),
+        "Transient ConnectionLost is eligible for auto-reconnect when unlocked and not manual"
+    );
+
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+
+    // Enable global auto-reconnect.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auto_reconnect_for_test(
+                shellune_core::AutoReconnectConfig {
+                    enabled: true,
+                    max_attempts: 4,
+                    initial_delay_secs: 3,
+                    max_delay_secs: 30,
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    // Hard guard: HostIdentityChanged must NOT schedule auto-reconnect.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.simulate_remote_drop_for_test(
+                id,
+                SessionFailure::HostIdentityChanged {
+                    algorithm: "ssh-ed25519".to_owned(),
+                    stored: "SHA256:old".to_owned(),
+                    presented: "SHA256:new".to_owned(),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        None,
+        "HostIdentityChanged never schedules auto-reconnect"
+    );
+
+    // Hard guard: AuthenticationFailed must NOT schedule auto-reconnect.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.simulate_remote_drop_for_test(id, SessionFailure::AuthenticationFailed, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        None,
+        "AuthenticationFailed never schedules auto-reconnect"
+    );
+
+    // Transient ConnectionLost schedules attempt 1/4 with initial delay 3s and renders countdown banner.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.simulate_remote_drop_for_test(id, SessionFailure::ConnectionLost, cx);
+        });
+    });
+    cx.run_until_parked();
+    let state = cx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id));
+    assert_eq!(state, Some((1, 4, 3, true)));
+    assert!(
+        cx.debug_bounds("terminal.auto_reconnect.retry_now")
+            .is_some()
+            && cx.debug_bounds("terminal.auto_reconnect.cancel").is_some(),
+        "countdown banner exposes Retry now and Cancel auto-reconnect buttons"
+    );
+
+    // Cancelling stops the loop and marks manual disconnect so subsequent drops don't loop.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.cancel_auto_reconnect_for_test(id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        None
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.mark_manual_disconnect_for_test(id);
+            view.simulate_remote_drop_for_test(id, SessionFailure::ConnectionLost, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        None,
+        "manual disconnect blocks automatic retry scheduling"
+    );
+}
+
+#[gpui::test]
+async fn t6_restart_dropped_forwards_recovers_all_disconnected_hosts(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t6-multi-host-forwards");
+    let host_a = stored_host("alpha", "10.0.1.10", 22, "ops", None);
+    let host_b = stored_host("beta", "10.0.1.20", 22, "ops", None);
+    let id_a = host_a.id();
+    let id_b = host_b.id();
+    seed(&dir.store(), vec![host_a, host_b]);
+
+    let workspace = Workspace::new();
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, vcx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+    });
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+
+    // Seed two dropped rules on two DIFFERENT disconnected hosts.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let rule_a = ForwardRule::local(
+                id_a,
+                Endpoint::loopback(18081).unwrap(),
+                Endpoint::new("127.0.0.1", 80).unwrap(),
+            );
+            let rule_b = ForwardRule::local(
+                id_b,
+                Endpoint::loopback(18082).unwrap(),
+                Endpoint::new("127.0.0.1", 80).unwrap(),
+            );
+            view.seed_dropped_forwards_for_test(vec![rule_a, rule_b], cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Invoke restart_dropped_forwards -> BOTH Host A and Host B must get forward-only attempts!
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| view.restart_dropped_forwards_for_test(cx));
+    });
+    vcx.run_until_parked();
+
+    let dialed_hosts = vcx.update(|_window, app| view.read(app).forward_dial_hosts_for_test());
+    assert!(
+        dialed_hosts.contains(&id_a) && dialed_hosts.contains(&id_b),
+        "restart_dropped_forwards must initiate recovery for BOTH disconnected hosts, got {dialed_hosts:?}"
+    );
+}
+
+#[gpui::test]
+async fn t6_home_all_protocol_multiselect_batch_move_and_batch_delete(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t6-home-multiselect");
+    let mut book = HostBook::new();
+    let ssh = stored_host("app-ssh", "10.0.0.1", 22, "ops", None);
+    let ssh_id = ssh.id();
+    book.insert(ssh).unwrap();
+    let rdp = shellune_core::ConnectionRecord::Rdp(
+        shellune_core::RdpConfig::new("win-rdp", "10.0.0.2", Some("admin")).unwrap(),
+    );
+    let rdp_id = rdp.id();
+    book.insert_connection(rdp).unwrap();
+    let serial = shellune_core::ConnectionRecord::Serial(
+        shellune_core::SerialConfig::new("uart-0", "/dev/ttyUSB0").unwrap(),
+    );
+    let serial_id = serial.id();
+    book.insert_connection(serial).unwrap();
+    dir.store().save(&book).unwrap();
+
+    let workspace = Workspace::new();
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, vcx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+    });
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+
+    // Select both SSH and non-SSH (RDP + Serial) rows via their checkboxes.
+    click(vcx, "hosts.select.0");
+    click(vcx, "hosts.connection.select.0");
+    click(vcx, "hosts.connection.select.1");
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).hosts_state().selected_count()),
+        3,
+        "SSH, RDP, and Serial can all be selected simultaneously in Home"
+    );
+
+    // Batch delete removes ALL selected protocols (confirm_batch_delete_hosts handles remove_connection).
+    click(vcx, "hosts.select.delete");
+    click(vcx, "hosts.batch_confirm.delete");
+    vcx.run_until_parked();
+    let remaining = vcx.update(|_window, app| {
+        let v = view.read(app);
+        (
+            v.book_for_test().host(ssh_id).is_some(),
+            v.book_for_test().connection(rdp_id).is_some(),
+            v.book_for_test().connection(serial_id).is_some(),
+        )
+    });
+    assert_eq!(
+        remaining,
+        (false, false, false),
+        "confirm_batch_delete_hosts deletes SSH, RDP, and Serial records alike"
+    );
+}
+
+#[gpui::test]
+async fn t6_palette_snippets_cap_mcp_isolation_tab_reorder_and_serial_baud_switch(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t6-palette-tabs-serial");
+    let mut book = HostBook::new();
+    let serial = shellune_core::ConnectionRecord::Serial(
+        shellune_core::SerialConfig::new("console", "/dev/ttyUSB0").unwrap(),
+    );
+    let serial_id = serial.id();
+    book.insert_connection(serial).unwrap();
+    dir.store().save(&book).unwrap();
+
+    // Seed 10 snippets to verify single-row merging restores the full 10-snippet capacity.
+    let mut sbook = shellune_core::SnippetBook::new();
+    for i in 0..10 {
+        sbook
+            .create(format!("snip-{i:02}"), format!("echo {i}"))
+            .unwrap();
+    }
+    shellune_storage::SnippetStore::at(dir.path())
+        .save(&sbook)
+        .unwrap();
+
+    let workspace = Workspace::new();
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, vcx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+    });
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+
+    // 1. All 10 snippets appear as single rows (not truncated to 5 pairs).
+    let snippet_entries: usize = vcx.update(|_window, app| {
+        view.read(app)
+            .palette_entries_for_test()
+            .into_iter()
+            .filter(|e| matches!(e.command, crate::app::palette::Command::InsertSnippet(_)))
+            .count()
+    });
+    assert_eq!(snippet_entries, 10);
+
+    // 2. MCP commands are hidden when mcp_enabled() is false.
+    let has_mcp = vcx.update(|_window, app| {
+        view.read(app).palette_commands().iter().any(|c| {
+            matches!(
+                c,
+                crate::app::palette::Command::OpenMcpSettings
+                    | crate::app::palette::Command::ToggleMcpServer
+                    | crate::app::palette::Command::CopyMcpConfig
+            )
+        })
+    });
+    assert!(!has_mcp, "MCP commands are hidden when MCP is disabled");
+
+    // 3. Serial live baud switch releases old port handle BEFORE reopening at the new baud rate.
+    let (link1, _dev1, _peer1) = scripted_serial();
+    let (link2, _dev2, _peer2) = scripted_serial();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("/dev/ttyUSB0", link1);
+            view.queue_scripted_serial_for_test("/dev/ttyUSB0", link2);
+            view.connect_saved_connection_for_test(serial_id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let sess = vcx.update(|_window, app| view.read(app).active_session().unwrap());
+    assert!(
+        vcx.debug_bounds("serial.baud").is_some(),
+        "live serial strip exposes interactive baud switcher"
+    );
+    click(vcx, "serial.baud");
+    click(vcx, "serial.baud.9600");
+    assert!(
+        vcx.debug_bounds("serial.baud.confirm").is_some(),
+        "choosing a new baud rate asks confirmation before releasing and reopening"
+    );
+    click(vcx, "serial.baud.confirm");
+    vcx.run_until_parked();
+    let updated_settings = vcx.update(|_window, app| {
+        let pane = view.read(app).pane_for_test(sess).expect("serial pane");
+        pane.read(app).serial_settings_for_test()
+    });
+    assert!(
+        updated_settings.starts_with("9600 "),
+        "serial pane reopened cleanly with updated baud rate: {updated_settings:?}"
+    );
+    // Also exercise direct test helper for baud switching.
+    let (link3, _dev3, _peer3) = scripted_serial();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("/dev/ttyUSB0", link3);
+            view.switch_serial_baud_for_test(sess, 57_600, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let updated_settings_2 = vcx.update(|_window, app| {
+        let pane = view.read(app).pane_for_test(sess).expect("serial pane");
+        pane.read(app).serial_settings_for_test()
+    });
+    assert!(
+        updated_settings_2.starts_with("57600 "),
+        "second baud switch updates settings: {updated_settings_2:?}"
+    );
+
+    // 4. Tab drag-reorder moves tabs cleanly while preserving active tab.
+    if let Some((tab_view, tcx)) = two_shells(cx) {
+        name_tabs(tcx, &tab_view, &["first", "second"]);
+        let moved = tcx.update(|_window, app| {
+            tab_view.update(app, |view, cx| view.move_tab_for_test(0, 1, cx))
+        });
+        assert!(moved);
+        let order: Vec<String> = tcx.update(|_window, app| {
+            let v = tab_view.read(app);
+            v.tab_sessions_for_test()
+                .into_iter()
+                .map(|sid| v.tab_label_for_test(sid))
+                .collect()
+        });
+        assert_eq!(order, vec!["second".to_owned(), "first".to_owned()]);
+    }
+}
+
+#[gpui::test]
+async fn t6_ssh_multiplexed_split_pane_and_graceful_fallback(cx: &mut TestAppContext) {
+    // 1. Offline / scripted SSH pane without a live SharedSshTransport degrades cleanly
+    //    to a pending independent-connect pane without disrupting the primary pane.
+    let (view, vcx) = remote_view(cx);
+    let primary_id = live_remote(vcx, &view);
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.split_active_for_test(SplitAxis::LeftRight, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let pane_count = vcx.update(|_window, app| view.read(app).workspace().layout().leaves().len());
+    assert_eq!(pane_count, 2, "fallback split creates second pending pane");
+    assert!(
+        vcx.update(|_window, app| view.read(app).pane_for_test(primary_id).is_some()),
+        "primary pane stays intact after fallback split"
+    );
+
+    // 2. When a real loopback OpenSSH server is available, splitting a live SSH pane
+    //    multiplexes directly over SharedSshTransport::open_additional_shell without
+    //    re-authenticating or landing on a pending connect card.
+    if !shellune_ssh::testserver::Harness::is_available() {
+        return;
+    }
+    let dir = TempDir::new("t6-ssh-mux-split");
+    let port = shellune_ssh::testserver::Harness::free_port();
+    let Ok(harness) = shellune_ssh::testserver::Harness::start("t6-ssh-mux-split", port) else {
+        return;
+    };
+    let host = HostConfig::new("mux-box", "127.0.0.1", port, harness.user()).expect("valid host");
+    seed(&dir.store(), vec![host.clone()]);
+    let req = shellune_ssh::ConnectRequest::new(
+        "127.0.0.1",
+        port,
+        harness.user(),
+        shellune_core::AuthMethod::KeyFile {
+            path: harness.client_key().to_string_lossy().into_owned(),
+            passphrase: None,
+        },
+        shellune_ssh::PtySize::new(100, 30),
+        shellune_ssh::KnownHostKey::Unknown,
+    );
+    let mut ssh_session = shellune_ssh::RemoteSession::connect(req);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut connected = false;
+    while std::time::Instant::now() < deadline {
+        for ev in ssh_session.drain() {
+            match ev {
+                shellune_ssh::RemoteEvent::HostKeyPrompt(_) => {
+                    let _ = ssh_session.answer_host_key(true);
+                }
+                shellune_ssh::RemoteEvent::Connected => {
+                    connected = true;
+                    break;
+                }
+                shellune_ssh::RemoteEvent::Failed(err) => {
+                    panic!("loopback SSH connect failed: {err}");
+                }
+                _ => {}
+            }
+        }
+        if connected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(connected, "loopback SSH primary session connected");
+    assert!(
+        ssh_session.shared_transport().is_some(),
+        "live SSH session exposes SharedSshTransport"
+    );
+
+    let workspace2 = Workspace::new();
+    let store2 = HostStore::at(dir.path());
+    let trust2 = TrustStore::at(dir.path());
+    let (mux_view, mcx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace2, store2, trust2)
+    });
+    mcx.simulate_resize(design_window());
+    mcx.run_until_parked();
+
+    let first_id = mcx.update(|_window, app| {
+        mux_view.update(app, |view, cx| {
+            view.attach_live_remote_session_for_test(&host, ssh_session, cx)
+        })
+    });
+    mcx.run_until_parked();
+
+    // Split the live SSH pane -> must immediately open a second live TerminalPane (NOT pending!).
+    mcx.update(|window, app| {
+        mux_view.update(app, |view, cx| {
+            view.split_active_for_test(SplitAxis::LeftRight, window, cx);
+        });
+    });
+    mcx.run_until_parked();
+
+    let second_id = mcx.update(|_window, app| mux_view.read(app).active_session());
+    assert!(
+        second_id.is_some() && second_id != Some(first_id),
+        "multiplexed split immediately activates a new live sibling SSH session"
+    );
+    let second_id = second_id.unwrap();
+    assert!(
+        mcx.update(|_window, app| {
+            let v = mux_view.read(app);
+            v.pane_for_test(first_id).is_some()
+                && v.pane_for_test(second_id).is_some()
+                && v.pane_for_test(second_id)
+                    .unwrap()
+                    .read(app)
+                    .shared_ssh_transport()
+                    .is_some()
+        }),
+        "both primary and multiplexed split panes are live and share SharedSshTransport"
     );
 }

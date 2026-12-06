@@ -118,6 +118,48 @@ const PACE_SAMPLE: Duration = Duration::from_millis(400);
 /// bytes by it would promise hours, which is a number no one can act on.
 const PACE_FLOOR: f64 = 1024.0;
 
+/// Aggregate transfer status across all sessions for the topbar status pill (R9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferSummary {
+    /// Currently running or queued transfers.
+    pub running: usize,
+    /// Paused resumable transfers.
+    pub paused: usize,
+    /// Transfers awaiting an overwrite decision.
+    pub awaiting_overwrite: usize,
+    /// Failed transfers currently in the queue.
+    pub failed: usize,
+    /// Sum of transferred bytes across running/paused tasks with known totals.
+    pub transferred_bytes: u64,
+    /// Sum of total bytes across running/paused tasks with known totals.
+    pub total_bytes: u64,
+    /// Whether at least one active task has a known total byte size.
+    pub has_total: bool,
+}
+
+impl TransferSummary {
+    /// Whether the topbar transfer pill should be shown.
+    #[must_use]
+    pub const fn visible(self) -> bool {
+        self.running > 0 || self.paused > 0 || self.awaiting_overwrite > 0 || self.failed > 0
+    }
+
+    /// Aggregate completion percentage (`0..=100`) when totals are known.
+    #[must_use]
+    pub fn percent(self) -> Option<u64> {
+        if !self.has_total || self.total_bytes == 0 {
+            return None;
+        }
+        Some(
+            self.transferred_bytes
+                .saturating_mul(100)
+                .checked_div(self.total_bytes)
+                .unwrap_or(0)
+                .min(100),
+        )
+    }
+}
+
 /// The transfers of every session this window can move files on.
 #[derive(Default)]
 pub struct TransferViews {
@@ -505,6 +547,79 @@ impl TransferViews {
             .for_session(session)
             .filter(|task| matches!(task.state(), shellune_core::TransferState::Failed { .. }))
             .count()
+    }
+
+    /// Aggregate status summary across all sessions for the topbar pill (R9).
+    #[must_use]
+    pub fn summary(&self) -> TransferSummary {
+        let mut out = TransferSummary::default();
+        for task in self.queue.transfers() {
+            match task.state() {
+                shellune_core::TransferState::Queued => out.running += 1,
+                shellune_core::TransferState::Running { transferred, total } => {
+                    out.running += 1;
+                    if let Some(total) = total {
+                        out.has_total = true;
+                        out.transferred_bytes = out.transferred_bytes.saturating_add(*transferred);
+                        out.total_bytes = out.total_bytes.saturating_add(*total);
+                    }
+                }
+                shellune_core::TransferState::Paused {
+                    transferred, total, ..
+                } => {
+                    out.paused += 1;
+                    if let Some(total) = total {
+                        out.has_total = true;
+                        out.transferred_bytes = out.transferred_bytes.saturating_add(*transferred);
+                        out.total_bytes = out.total_bytes.saturating_add(*total);
+                    }
+                }
+                shellune_core::TransferState::AwaitingOverwrite { .. } => {
+                    out.awaiting_overwrite += 1;
+                }
+                shellune_core::TransferState::Failed { .. } => {
+                    out.failed += 1;
+                }
+                shellune_core::TransferState::Completed { .. }
+                | shellune_core::TransferState::Cancelled { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// Pauses an active resumable SFTP transfer, sending [`TransferCommand::Pause`] (R9).
+    pub fn pause(&mut self, id: TransferId) -> bool {
+        let Some((session, resumable)) = self
+            .queue
+            .get(id)
+            .map(|task| (task.session(), task.protocol().resumes()))
+        else {
+            return false;
+        };
+        if !resumable {
+            return false;
+        }
+        if !self.queue.pause(id) {
+            return false;
+        }
+        self.paces.remove(&id);
+        self.dispatch(session, TransferCommand::Pause { transfer: id });
+        true
+    }
+
+    /// Resumes a paused SFTP transfer, sending [`TransferCommand::Resume`] (R9).
+    pub fn resume_paused(&mut self, id: TransferId) -> bool {
+        let Some(session) = self.queue.get(id).map(Transfer::session) else {
+            return false;
+        };
+        if !self.can_transfer(session) {
+            return false;
+        }
+        if !self.queue.resume(id) {
+            return false;
+        }
+        self.dispatch(session, TransferCommand::Resume { transfer: id });
+        true
     }
 
     /// Starts a new attempt for every failed task of one session.

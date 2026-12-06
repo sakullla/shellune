@@ -24,9 +24,9 @@ use std::path::{Path, PathBuf};
 use shellune_core::{
     BrowseFailure, BrowseRequest, BrowseResponse, BrowseState, DirEntry, FileBrowser, FileKind,
     MutationAction, MutationOutcome, MutationStep, NameProblem, SessionId, TransferProtocol,
-    join_path, normalize_path, parent_path,
+    is_single_name, join_path, normalize_path, parent_path,
 };
-use shellune_ssh::FileLink;
+use shellune_ssh::{FileLink, FileOpRequest, FileOpResponse, RemoteFileMeta};
 
 use crate::app::copy::Strings;
 use crate::app::transfers::{PathProblem, TransferProblem};
@@ -40,6 +40,14 @@ pub trait BrowseChannel {
     fn send(&mut self, request: BrowseRequest) -> bool;
     /// Every answer that arrived since the last call.
     fn drain(&mut self) -> Vec<BrowseResponse>;
+    /// Sends an extended file operation (`CreateEmptyFile`, `DownloadToTemp`, `UploadFromTemp`).
+    fn send_op(&mut self, _request: FileOpRequest) -> bool {
+        false
+    }
+    /// Every extended file operation response that arrived since the last call.
+    fn drain_ops(&mut self) -> Vec<FileOpResponse> {
+        Vec::new()
+    }
 }
 
 impl BrowseChannel for FileLink {
@@ -49,6 +57,14 @@ impl BrowseChannel for FileLink {
 
     fn drain(&mut self) -> Vec<BrowseResponse> {
         FileLink::drain(self)
+    }
+
+    fn send_op(&mut self, request: FileOpRequest) -> bool {
+        FileLink::send_op(self, request)
+    }
+
+    fn drain_ops(&mut self) -> Vec<FileOpResponse> {
+        FileLink::drain_ops(self)
     }
 }
 
@@ -272,9 +288,24 @@ struct SessionFiles {
 }
 
 /// Every browsable session and which of them show a file view.
-#[derive(Default)]
 pub struct FileViews {
     sessions: HashMap<SessionId, SessionFiles>,
+    default_local_show_hidden: bool,
+    default_remote_show_hidden: bool,
+    next_op_request: u64,
+    pending_ops: Vec<(SessionId, FileSource, FileOpResponse)>,
+}
+
+impl Default for FileViews {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            default_local_show_hidden: true,
+            default_remote_show_hidden: true,
+            next_op_request: 1,
+            pending_ops: Vec::new(),
+        }
+    }
 }
 
 impl FileViews {
@@ -320,8 +351,8 @@ impl FileViews {
                 remote_sort: FileSort::name(),
                 local_filter: String::new(),
                 remote_filter: String::new(),
-                local_show_hidden: true,
-                remote_show_hidden: true,
+                local_show_hidden: self.default_local_show_hidden,
+                remote_show_hidden: self.default_remote_show_hidden,
                 local_marked: Vec::new(),
                 remote_marked: Vec::new(),
                 local_pending: VecDeque::new(),
@@ -519,17 +550,41 @@ impl FileViews {
         }
     }
 
-    /// Toggles whether one column shows dotfiles. Returns the new visibility state.
+    /// Default dotfile visibility applied to newly opened sessions and persisted to preferences (R9).
+    #[must_use]
+    pub fn default_show_hidden(&self, source: FileSource) -> bool {
+        match source {
+            FileSource::Local => self.default_local_show_hidden,
+            FileSource::Remote => self.default_remote_show_hidden,
+        }
+    }
+
+    /// Updates default dotfile visibility (loaded from `Preferences`) and syncs existing sessions.
+    pub fn set_default_show_hidden(&mut self, local: bool, remote: bool) {
+        self.default_local_show_hidden = local;
+        self.default_remote_show_hidden = remote;
+        for files in self.sessions.values_mut() {
+            files.local_show_hidden = local;
+            files.remote_show_hidden = remote;
+        }
+    }
+
+    /// Toggles whether one column shows dotfiles and remembers the preference for new sessions (R9).
     pub fn toggle_show_hidden(&mut self, session: SessionId, source: FileSource) -> bool {
         let Some(files) = self.sessions.get_mut(&session) else {
-            return true;
+            return self.default_show_hidden(source);
         };
         let slot = match source {
             FileSource::Local => &mut files.local_show_hidden,
             FileSource::Remote => &mut files.remote_show_hidden,
         };
         *slot = !*slot;
-        *slot
+        let next = *slot;
+        match source {
+            FileSource::Local => self.default_local_show_hidden = next,
+            FileSource::Remote => self.default_remote_show_hidden = next,
+        }
+        next
     }
 
     /// The rows one column shows: its listing, filtered by the column's own text and
@@ -1104,6 +1159,139 @@ impl FileViews {
         Ok(())
     }
 
+    /// Creates a new empty regular file in the currently open directory of `source` (R9).
+    pub fn create_empty_file_in(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        name: &str,
+    ) -> Result<u64, NameProblem> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(NameProblem::Empty);
+        }
+        if matches!(trimmed, "." | "..") {
+            return Err(NameProblem::Navigation);
+        }
+        if !is_single_name(trimmed) {
+            return Err(NameProblem::Separator);
+        }
+        let directory = {
+            let Some(files) = self.sessions.get(&session) else {
+                return Err(NameProblem::NoDirectory);
+            };
+            let browser = match source {
+                FileSource::Local => files.local_browser.as_ref(),
+                FileSource::Remote => files.remote_browser.as_ref(),
+            };
+            let Some(browser) = browser else {
+                return Err(NameProblem::NoDirectory);
+            };
+            let Some(dir) = browser.current_directory() else {
+                return Err(NameProblem::NoDirectory);
+            };
+            dir.to_owned()
+        };
+        let request = self.next_op_request;
+        self.next_op_request = self.next_op_request.saturating_add(1);
+        let Some(files) = self.sessions.get_mut(&session) else {
+            return Err(NameProblem::NoDirectory);
+        };
+        let channel = match source {
+            FileSource::Local => &mut files.local,
+            FileSource::Remote => &mut files.remote,
+        };
+        let ok = channel.send_op(FileOpRequest::CreateEmptyFile {
+            request,
+            directory,
+            name: trimmed.to_owned(),
+        });
+        if !ok {
+            self.pending_ops.push((
+                session,
+                source,
+                FileOpResponse::Failed {
+                    request,
+                    failure: BrowseFailure::ConnectionLost {
+                        reason: "the connection is no longer open".to_owned(),
+                    },
+                },
+            ));
+        }
+        Ok(request)
+    }
+
+    /// Downloads a remote file to a controlled local temporary path for preview or external edit (R9).
+    pub fn download_to_temp(
+        &mut self,
+        session: SessionId,
+        remote_path: String,
+        local_temp_path: PathBuf,
+        max_bytes: Option<u64>,
+    ) -> Option<u64> {
+        let request = self.next_op_request;
+        self.next_op_request = self.next_op_request.saturating_add(1);
+        let files = self.sessions.get_mut(&session)?;
+        let ok = files.remote.send_op(FileOpRequest::DownloadToTemp {
+            request,
+            remote_path,
+            local_temp_path,
+            max_bytes,
+        });
+        if !ok {
+            self.pending_ops.push((
+                session,
+                FileSource::Remote,
+                FileOpResponse::Failed {
+                    request,
+                    failure: BrowseFailure::ConnectionLost {
+                        reason: "the connection is no longer open".to_owned(),
+                    },
+                },
+            ));
+        }
+        Some(request)
+    }
+
+    /// Uploads an edited local temp file back to `remote_path` with mtime/size conflict protection (R9).
+    pub fn upload_from_temp(
+        &mut self,
+        session: SessionId,
+        local_temp_path: PathBuf,
+        remote_path: String,
+        expected: RemoteFileMeta,
+        force: bool,
+    ) -> Option<u64> {
+        let request = self.next_op_request;
+        self.next_op_request = self.next_op_request.saturating_add(1);
+        let files = self.sessions.get_mut(&session)?;
+        let ok = files.remote.send_op(FileOpRequest::UploadFromTemp {
+            request,
+            local_temp_path,
+            remote_path,
+            expected,
+            force,
+        });
+        if !ok {
+            self.pending_ops.push((
+                session,
+                FileSource::Remote,
+                FileOpResponse::Failed {
+                    request,
+                    failure: BrowseFailure::ConnectionLost {
+                        reason: "the connection is no longer open".to_owned(),
+                    },
+                },
+            ));
+        }
+        Some(request)
+    }
+
+    /// Takes any arrived extended file operation responses since the last call.
+    pub fn take_op_responses(&mut self) -> Vec<(SessionId, FileSource, FileOpResponse)> {
+        std::mem::take(&mut self.pending_ops)
+    }
+
     /// Applies every answer that arrived, returning whether anything changed.
     ///
     /// Each source is applied on its own. A change is followed by a fresh listing of
@@ -1111,11 +1299,21 @@ impl FileViews {
     /// local change is not treated as something the server confirmed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        for files in self.sessions.values_mut() {
+        for (&session_id, files) in &mut self.sessions {
             if pump_side(files, FileSource::Remote) {
                 changed = true;
             }
             if pump_side(files, FileSource::Local) {
+                changed = true;
+            }
+            for response in files.remote.drain_ops() {
+                self.pending_ops
+                    .push((session_id, FileSource::Remote, response));
+                changed = true;
+            }
+            for response in files.local.drain_ops() {
+                self.pending_ops
+                    .push((session_id, FileSource::Local, response));
                 changed = true;
             }
             // A batch of deletions sends its next request only once the one before it
@@ -1538,6 +1736,7 @@ pub fn path_crumbs(path: &str) -> Vec<PathCrumb> {
 #[derive(Default)]
 struct LocalFs {
     pending: Vec<BrowseResponse>,
+    pending_ops: Vec<FileOpResponse>,
 }
 
 impl LocalFs {
@@ -1554,6 +1753,63 @@ impl BrowseChannel for LocalFs {
 
     fn drain(&mut self) -> Vec<BrowseResponse> {
         std::mem::take(&mut self.pending)
+    }
+
+    fn send_op(&mut self, request: FileOpRequest) -> bool {
+        let response = match request {
+            FileOpRequest::CreateEmptyFile {
+                request,
+                directory,
+                name,
+            } => {
+                if !is_single_name(&name) {
+                    FileOpResponse::Failed {
+                        request,
+                        failure: BrowseFailure::Refused {
+                            reason: "invalid file name".to_owned(),
+                        },
+                    }
+                } else {
+                    let target = join_path(&directory, &name);
+                    match local_protocol_to_os(&target) {
+                        Some(os_path) => match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&os_path)
+                        {
+                            Ok(_) => FileOpResponse::EmptyFileCreated {
+                                request,
+                                path: target,
+                            },
+                            Err(err) => FileOpResponse::Failed {
+                                request,
+                                failure: BrowseFailure::Refused {
+                                    reason: err.to_string(),
+                                },
+                            },
+                        },
+                        None => FileOpResponse::Failed {
+                            request,
+                            failure: BrowseFailure::Refused {
+                                reason: "invalid local directory path".to_owned(),
+                            },
+                        },
+                    }
+                }
+            }
+            other => FileOpResponse::Failed {
+                request: other.request(),
+                failure: BrowseFailure::Refused {
+                    reason: "unsupported local file operation".to_owned(),
+                },
+            },
+        };
+        self.pending_ops.push(response);
+        true
+    }
+
+    fn drain_ops(&mut self) -> Vec<FileOpResponse> {
+        std::mem::take(&mut self.pending_ops)
     }
 }
 
@@ -1953,6 +2209,17 @@ pub enum FilesDialog {
         /// Why the last attempt to send it was refused, when it was.
         problem: Option<NameProblem>,
     },
+    /// A new empty regular file is named but not created yet (R9).
+    NewFile {
+        /// The session whose directory it would go into.
+        session: SessionId,
+        /// Which source the directory belongs to.
+        source: FileSource,
+        /// What the user typed.
+        text: String,
+        /// Why the last attempt to send it was refused, when it was.
+        problem: Option<NameProblem>,
+    },
     /// One entry is being renamed.
     Rename {
         /// The session whose directory holds the entry.
@@ -2056,6 +2323,7 @@ impl FilesDialog {
     pub fn session(&self) -> SessionId {
         match self {
             Self::NewDirectory { session, .. }
+            | Self::NewFile { session, .. }
             | Self::Rename { session, .. }
             | Self::Delete { session, .. }
             | Self::Upload { session, .. }
@@ -2070,6 +2338,7 @@ impl FilesDialog {
     pub fn source(&self) -> FileSource {
         match self {
             Self::NewDirectory { source, .. }
+            | Self::NewFile { source, .. }
             | Self::Rename { source, .. }
             | Self::Delete { source, .. }
             | Self::Upload { source, .. }
@@ -2085,6 +2354,7 @@ impl FilesDialog {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::NewDirectory { text, .. }
+            | Self::NewFile { text, .. }
             | Self::Rename { text, .. }
             | Self::Upload { text, .. }
             | Self::Download { text, .. }
@@ -2098,6 +2368,7 @@ impl FilesDialog {
     pub fn set_text(&mut self, typed: String) {
         match self {
             Self::NewDirectory { text, problem, .. }
+            | Self::NewFile { text, problem, .. }
             | Self::Rename { text, problem, .. }
             | Self::SetPermissions { text, problem, .. } => {
                 *text = typed;
@@ -2133,6 +2404,7 @@ impl FilesDialog {
                 *problem = None;
             }
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::GoTo { .. }
@@ -2147,6 +2419,7 @@ impl FilesDialog {
             Self::Upload { directory, .. } => Some(directory),
             Self::Download { remote, .. } => Some(remote),
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::GoTo { .. }
@@ -2160,6 +2433,7 @@ impl FilesDialog {
         match self {
             Self::Upload { protocol, .. } | Self::Download { protocol, .. } => Some(*protocol),
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::GoTo { .. }
@@ -2193,6 +2467,7 @@ impl FilesDialog {
                 *problem = None;
             }
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::GoTo { .. }
@@ -2206,6 +2481,7 @@ impl FilesDialog {
         match self {
             Self::Upload { recursive, .. } | Self::Download { recursive, .. } => *recursive,
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::GoTo { .. }
@@ -2232,6 +2508,7 @@ impl FilesDialog {
                 *problem = None;
             }
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::GoTo { .. }
@@ -2243,6 +2520,7 @@ impl FilesDialog {
     pub fn fail(&mut self, failure: NameProblem) {
         match self {
             Self::NewDirectory { problem, .. }
+            | Self::NewFile { problem, .. }
             | Self::Rename { problem, .. }
             | Self::Delete { problem, .. }
             | Self::SetPermissions { problem, .. } => {
@@ -2261,6 +2539,7 @@ impl FilesDialog {
                 *problem = Some(failure);
             }
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::SetPermissions { .. } => {}
@@ -2272,6 +2551,7 @@ impl FilesDialog {
     pub fn problem(&self) -> Option<&NameProblem> {
         match self {
             Self::NewDirectory { problem, .. }
+            | Self::NewFile { problem, .. }
             | Self::Rename { problem, .. }
             | Self::Delete { problem, .. }
             | Self::SetPermissions { problem, .. } => problem.as_ref(),
@@ -2287,6 +2567,7 @@ impl FilesDialog {
             | Self::Download { problem, .. }
             | Self::GoTo { problem, .. } => problem.as_ref(),
             Self::NewDirectory { .. }
+            | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
             | Self::SetPermissions { .. } => None,

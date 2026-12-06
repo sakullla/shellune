@@ -69,6 +69,35 @@ impl SerialTarget {
         }
     }
 
+    /// Returns a copy with an updated baud rate while keeping device and framing (R11).
+    #[must_use]
+    pub fn with_baud(&self, baud: u32) -> Self {
+        Self {
+            device: self.device.clone(),
+            config: SerialConfig::new(
+                baud,
+                self.config.data_bits(),
+                self.config.parity(),
+                self.config.stop_bits(),
+                self.config.flow(),
+            ),
+            local_echo: self.local_echo,
+            newline: self.newline,
+        }
+    }
+
+    /// Compact summary of the active line settings (e.g. `115200 8N1`).
+    #[must_use]
+    pub fn settings_summary(&self) -> String {
+        format!(
+            "{} {}{}{}",
+            self.config.baud(),
+            self.config.data_bits().label(),
+            self.config.parity().label(),
+            self.config.stop_bits().label(),
+        )
+    }
+
     /// The device exactly as the platform spells it, which is what is opened.
     #[must_use]
     pub fn device(&self) -> &str {
@@ -674,6 +703,8 @@ pub struct SerialPane {
     ports: PortScan,
     note: Option<String>,
     note_tone: Tone,
+    baud_picker_open: bool,
+    pending_baud: Option<u32>,
 }
 
 impl SerialPane {
@@ -699,12 +730,55 @@ impl SerialPane {
             ports: PortScan::NotAsked,
             note: None,
             note_tone: Tone::Warning,
+            baud_picker_open: false,
+            pending_baud: None,
         }
     }
 
     /// Updates the device path shown in the status bar after switching ports.
     pub fn set_device(&mut self, device: impl Into<String>) {
         self.device = device.into();
+    }
+
+    /// Updates the formatted line settings shown in the status bar after switching baud (R11).
+    pub fn set_settings(&mut self, settings: impl Into<String>) {
+        self.settings = settings.into();
+        self.baud_picker_open = false;
+        self.pending_baud = None;
+    }
+
+    /// Parses the leading baud rate from the current settings summary, if present.
+    #[must_use]
+    pub fn current_baud(&self) -> Option<u32> {
+        self.settings
+            .split_whitespace()
+            .next()
+            .and_then(|token| token.parse::<u32>().ok())
+    }
+
+    /// Whether the inline baud rate picker is open.
+    #[must_use]
+    pub fn baud_picker_open(&self) -> bool {
+        self.baud_picker_open
+    }
+
+    /// Toggles the inline baud rate picker.
+    pub fn toggle_baud_picker(&mut self) {
+        self.baud_picker_open = !self.baud_picker_open;
+        if !self.baud_picker_open {
+            self.pending_baud = None;
+        }
+    }
+
+    /// The baud rate awaiting user confirmation before releasing and reopening the port.
+    #[must_use]
+    pub fn pending_baud(&self) -> Option<u32> {
+        self.pending_baud
+    }
+
+    /// Sets or clears the baud rate awaiting confirmation.
+    pub fn set_pending_baud(&mut self, baud: Option<u32>) {
+        self.pending_baud = baud;
     }
 
     /// The device the pane is about.

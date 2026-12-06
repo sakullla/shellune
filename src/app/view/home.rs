@@ -283,10 +283,10 @@ struct DirectRowView {
     enter: bool,
 }
 
-/// One connection of another protocol, with what its row shows (R2, R18).
+/// One connection of another protocol, with what its row shows (R2, R11, R18).
 ///
-/// It has no checkbox: a selection is a batch or group-move target, and both are SSH
-/// operations, so a desktop or serial record is never silently pulled into one.
+/// Participates in Home multi-select alongside SSH hosts so mixed-protocol selections
+/// can move groups and batch-delete cleanly.
 struct ConnectionRowView {
     id: HostId,
     /// The row's number among the connection rows, for its selector.
@@ -316,7 +316,9 @@ struct ConnectionRowView {
     show_duplicate: bool,
     /// Which of the tag and time columns the list draws (see [`MetaColumns`]).
     show_meta: MetaColumns,
-    /// Whether any SSH host is currently selected, showing the SSH-only multi-select boundary.
+    /// Whether this record is currently selected for batch operations (R11).
+    selected: bool,
+    /// Whether any record is currently selected (keeps checkboxes visible while picking).
     selecting: bool,
     /// Warning chip and tooltip when a bound vault credential is missing.
     vault_missing: Option<(SharedString, SharedString)>,
@@ -2796,6 +2798,12 @@ impl ShelluneView {
         // decide that - which is what a person who pressed it was looking at. The scope
         // switch and its two captions that used to sit here asked a question nobody had.
         let in_scope = list.ids_in_scope(self.hosts.scope()).to_vec();
+        let has_ssh_selected = self
+            .hosts
+            .selected()
+            .ids()
+            .iter()
+            .any(|id| self.book.host(*id).is_some());
 
         div()
             .flex()
@@ -2844,19 +2852,31 @@ impl ShelluneView {
                         this.open_group_dialog(GroupAction::Move, window, cx);
                     })),
             )
-            .child(
-                components::compact_button(ux.hosts_batch_open, Variant::Secondary, metrics)
-                    .id("hosts.batch.open")
-                    .debug_selector(|| "hosts.batch.open".to_owned())
-                    // A batch runs commands over SSH; the rule is said where it applies.
-                    .tooltip(components::tooltip(ux.hosts_selection_ssh_only))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
+            .child({
+                let btn = components::compact_button(
+                    ux.hosts_batch_open,
+                    if has_ssh_selected {
+                        Variant::Secondary
+                    } else {
+                        Variant::Ghost
+                    },
+                    metrics,
+                )
+                .id("hosts.batch.open")
+                .debug_selector(|| "hosts.batch.open".to_owned())
+                // A batch runs commands over SSH; enabled only when the selection includes SSH hosts (R11).
+                .tooltip(components::tooltip(ux.hosts_selection_ssh_only));
+                if has_ssh_selected {
+                    btn.on_click(cx.listener(|this, _event, _window, cx| {
                         if !this.batch.view().is_open() {
                             this.remember_tool_focus_pending = true;
                         }
                         this.open_batch_preview(cx);
-                    })),
-            )
+                    }))
+                } else {
+                    btn.opacity(0.45).cursor_default()
+                }
+            })
             .child(
                 components::compact_button(ux.hosts_delete_selected, Variant::Danger, metrics)
                     .id("hosts.select.delete")
@@ -3717,6 +3737,7 @@ impl ShelluneView {
                         favorite: self.book.is_favorite(row.id),
                         show_duplicate,
                         show_meta: MetaColumns::default(),
+                        selected: self.hosts.selected().contains(row.id),
                         selecting: !self.hosts.selected().is_empty(),
                         vault_missing: saved
                             .credential_id()
@@ -5101,13 +5122,16 @@ fn connection_row_element(
     let number = connection.number;
     let id = connection.id;
     let cursor = connection.cursor;
+    let selected = connection.selected;
+    let picking = selected || connection.selecting;
+    let pick = weak.clone();
     let edit = weak.clone();
     let connect = weak.clone();
     let open_row = weak.clone();
     let menu_row = weak.clone();
     let copy = weak.clone();
     let delete = weak.clone();
-    let state = if cursor || connection.enter {
+    let state = if selected || cursor || connection.enter {
         ControlState::Selected
     } else {
         ControlState::Resting
@@ -5208,7 +5232,7 @@ fn connection_row_element(
                 let _ = connect.update(cx, |view, cx| view.connect_saved_connection(id, cx));
             });
     let frame = if card {
-        card_frame(state, false, connection.open, metrics)
+        card_frame(state, selected, connection.open, metrics)
     } else {
         components::list_row_frame(state, metrics)
     };
@@ -5239,22 +5263,50 @@ fn connection_row_element(
                 let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
             },
         );
+    let avatar = super::host_avatar(
+        connection.name.as_ref(),
+        connection.monogram.as_ref(),
+        None,
+        false,
+        metrics,
+    );
     let leading = div()
         .id(SharedString::from(format!(
             "hosts.connection.leading.{number}"
         )))
+        .relative()
         .flex_none()
-        .when(connection.selecting, |slot| {
-            slot.opacity(0.45)
-                .tooltip(components::tooltip(ux.hosts_selection_ssh_only))
+        .group(AVATAR_SELECT_GROUP)
+        .child(if picking {
+            avatar.opacity(0.0)
+        } else {
+            avatar.group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(0.0))
         })
-        .child(super::host_avatar(
-            connection.name.as_ref(),
-            connection.monogram.as_ref(),
-            None,
-            false,
-            metrics,
-        ));
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    components::checkbox_target(selected, metrics)
+                        .when(!picking, |boxed| {
+                            boxed
+                                .opacity(0.0)
+                                .group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(1.0))
+                        })
+                        .id(SharedString::from(format!(
+                            "hosts.connection.select.{number}"
+                        )))
+                        .debug_selector(move || format!("hosts.connection.select.{number}"))
+                        .tooltip(components::tooltip(ux.hosts_select_start))
+                        .on_click(move |_event, _window, cx| {
+                            cx.stop_propagation();
+                            let _ = pick.update(cx, |view, cx| view.toggle_host_selection(id, cx));
+                        }),
+                ),
+        );
     let text = row_text(
         connection.name.clone(),
         connection.target.clone(),

@@ -19,8 +19,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyTooltip, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId,
     FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
-    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, point, px,
+    size,
 };
 use indexmap::{Equivalent, IndexMap};
 use shellune_core::{
@@ -110,11 +111,28 @@ impl Equivalent<SyntaxCacheKey> for SyntaxLookup<'_> {
     }
 }
 
+/// Maximum cached horizontal scroll handles per UI thread.
+const SCROLL_HANDLE_CACHE_CAP: usize = 256;
+
 thread_local! {
     static MARKDOWN_AST_CACHE: RefCell<BoundedCache<String, Rc<Vec<MdBlock>>>> =
         RefCell::new(BoundedCache::new(MARKDOWN_AST_CACHE_CAP));
     static SYNTAX_SPAN_CACHE: RefCell<SyntaxSpanCache> =
         RefCell::new(BoundedCache::new(SYNTAX_SPAN_CACHE_CAP));
+    static MARKDOWN_SCROLL_HANDLES: RefCell<BoundedCache<SharedString, ScrollHandle>> =
+        RefCell::new(BoundedCache::new(SCROLL_HANDLE_CACHE_CAP));
+}
+
+fn scroll_handle_for(key: &SharedString) -> ScrollHandle {
+    MARKDOWN_SCROLL_HANDLES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((handle, _)) = cache.entries.get(key) {
+            return handle.clone();
+        }
+        let handle = ScrollHandle::new();
+        cache.insert(key.clone(), handle.clone(), key.len() + 64);
+        handle
+    })
 }
 
 /// Parses Markdown once for repeated draws of the same source.
@@ -667,14 +685,21 @@ fn table_block(
 
     if wide {
         let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
-        frame.child(
-            div()
-                .id(scroll_id)
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .child(table_inner),
-        )
+        let hbar_id = SharedString::from(format!("{block_id}.table_scroll.hbar"));
+        let handle = scroll_handle_for(&scroll_id);
+        frame
+            .relative()
+            .child(
+                div()
+                    .id(scroll_id)
+                    .track_scroll(&handle)
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .pb(crate::app::scrollbar::track_height(metrics) * 0.5)
+                    .child(table_inner),
+            )
+            .child(crate::app::scrollbar::horizontal_bar(hbar_id, handle))
     } else {
         frame.child(table_inner)
     }
@@ -1397,6 +1422,9 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
     }
     let body_prefix = prefix.clone();
     let code_id = SharedString::from(format!("{body_prefix}.code.body.{index}"));
+    let scroll_handle = scroll_handle_for(&code_id);
+    let hbar_id = SharedString::from(format!("{body_prefix}.code.body.{index}.hbar"));
+    let vbar_id = SharedString::from(format!("{body_prefix}.code.body.{index}.vbar"));
     div()
         .flex()
         .flex_col()
@@ -1411,19 +1439,31 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         .child(header)
         .child(
             div()
-                .id(code_id.clone())
-                .debug_selector(move || format!("{body_prefix}.code.body.{index}"))
+                .relative()
                 .w_full()
                 .min_w_0()
-                .max_h(metrics.scale(CODE_MAX_HEIGHT))
-                .overflow_scroll()
-                .whitespace_nowrap()
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::NARROW))
-                .font_family(monospace_family())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(selectable_code(code_id, block, options)),
+                .child(
+                    div()
+                        .id(code_id.clone())
+                        .track_scroll(&scroll_handle)
+                        .debug_selector(move || format!("{body_prefix}.code.body.{index}"))
+                        .w_full()
+                        .min_w_0()
+                        .max_h(metrics.scale(CODE_MAX_HEIGHT))
+                        .overflow_scroll()
+                        .whitespace_nowrap()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::NARROW))
+                        .font_family(monospace_family())
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(selectable_code(code_id, block, options)),
+                )
+                .child(crate::app::scrollbar::bar(vbar_id, scroll_handle.clone()))
+                .child(crate::app::scrollbar::horizontal_bar(
+                    hbar_id,
+                    scroll_handle,
+                )),
         )
 }
 

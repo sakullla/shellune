@@ -441,6 +441,8 @@ impl ShelluneView {
                         metrics.scale(theme::HIT_TARGET)
                     }),
             )
+            // Active SFTP/SCP transfer progress, overwrite prompt, paused or failure pill (R9).
+            .children(self.transfer_topbar_pill(cx))
             // The task library belongs to the home page; an active run has its own indicator.
             .children(self.batch_topbar_control(cx))
             // A failed sync or a conflict waiting for an answer is said here, on every
@@ -945,12 +947,123 @@ impl ShelluneView {
                 + super::titlebar::window_controls_width(Platform::current())
     }
 
-    /// How many notices the top row has to show: a newer release, a failed or
-    /// conflicting sync, a run this window drives (R2).
+    /// How many notices the top row has to show: active/pending transfers, a newer release,
+    /// a failed or conflicting sync, a run this window drives (R2, R9).
     fn topbar_notice_count(&self) -> usize {
-        usize::from(self.update_notice().is_some())
+        usize::from(self.transfer_notice().is_some())
+            + usize::from(self.update_notice().is_some())
             + usize::from(self.sync_notice().is_some())
             + usize::from(self.batch_notice().is_some())
+    }
+
+    /// Ambient SFTP transfer summary for the topbar pill (R9).
+    pub(super) fn transfer_notice(&self) -> Option<(String, Tone)> {
+        let summary = self.transfers.summary();
+        if !summary.visible() {
+            return None;
+        }
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+        if summary.awaiting_overwrite > 0 {
+            let label = if zh {
+                format!("待确认覆盖 ({})", summary.awaiting_overwrite)
+            } else {
+                format!("Overwrite ({})", summary.awaiting_overwrite)
+            };
+            return Some((label, Tone::Warning));
+        }
+        if summary.running > 0 {
+            let label = match summary.percent() {
+                Some(pct) => {
+                    if zh {
+                        format!("传输 {} · {pct}%", summary.running)
+                    } else {
+                        format!("Transfers {} · {pct}%", summary.running)
+                    }
+                }
+                None => {
+                    if zh {
+                        format!("传输 {}", summary.running)
+                    } else {
+                        format!("Transfers {}", summary.running)
+                    }
+                }
+            };
+            return Some((label, Tone::Accent));
+        }
+        if summary.paused > 0 {
+            let label = if zh {
+                format!("已暂停 ({})", summary.paused)
+            } else {
+                format!("Paused ({})", summary.paused)
+            };
+            return Some((label, Tone::Warning));
+        }
+        let label = if zh {
+            format!("传输失败 ({})", summary.failed)
+        } else {
+            format!("Transfer failed ({})", summary.failed)
+        };
+        Some((label, Tone::Danger))
+    }
+
+    /// Responsive topbar pill surfacing active/paused/prompted/failed transfers (R9).
+    pub(super) fn transfer_topbar_pill(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (label, tone) = self.transfer_notice()?;
+        let form = self.topbar_notice_form();
+        if form == NoticeForm::Folded {
+            return None;
+        }
+        let metrics = self.metrics();
+        let pill = match form {
+            NoticeForm::Words => div()
+                .id("topbar.transfers")
+                .debug_selector(|| "topbar.transfers".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .h(metrics.compact_control_height())
+                .px(metrics.scale(spacing::TIGHT))
+                .mr(metrics.scale(spacing::HAIRLINE))
+                .rounded_full()
+                .bg(theme::swatch(tone.tint()))
+                .border_1()
+                .border_color(theme::faded(tone.text(), 0.3))
+                .text_size(metrics.caption_size())
+                .text_color(tone.text())
+                .cursor_pointer()
+                .tooltip(components::tooltip(SharedString::from(label.clone())))
+                .child(icons::icon(
+                    Icon::Upload,
+                    metrics.small_icon_size(),
+                    tone.text(),
+                ))
+                .child(SharedString::from(label)),
+            NoticeForm::Icon => div()
+                .id("topbar.transfers")
+                .debug_selector(|| "topbar.transfers".to_owned())
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(metrics.hit_target())
+                .mr(metrics.scale(spacing::HAIRLINE))
+                .rounded(px(radius::MEDIUM))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                .tooltip(components::tooltip(SharedString::from(label)))
+                .child(icons::icon(
+                    Icon::Upload,
+                    metrics.small_icon_size(),
+                    tone.text(),
+                ))
+                .child(notice_badge(tone, "topbar.transfers.dot", metrics)),
+            NoticeForm::Folded => return None,
+        };
+        Some(pill.on_click(cx.listener(|this, _event, _window, cx| {
+            this.open_tool(Tool::Transfers, cx);
+        })))
     }
 
     /// How the top row draws its notices (R2, R9).

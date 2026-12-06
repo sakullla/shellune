@@ -230,11 +230,13 @@ impl ShelluneView {
                     self.start_shell(shell, cx);
                 }
                 SessionKind::Remote { host } => {
-                    self.workspace
-                        .layout_mut()
-                        .split_pending(axis, PaneTarget::remote(host));
-                    self.present_active_pane(window, cx);
-                    self.checkpoint_layout();
+                    if !self.try_split_remote_multiplexed(id, host, axis, Some(window), cx) {
+                        self.workspace
+                            .layout_mut()
+                            .split_pending(axis, PaneTarget::remote(host));
+                        self.present_active_pane(window, cx);
+                        self.checkpoint_layout();
+                    }
                 }
                 // A desktop or serial tab splits into a waiting pane of its own
                 // protocol: a split records a target, it does not connect or open one.
@@ -295,14 +297,16 @@ impl ShelluneView {
                     self.form_session = None;
                 }
                 self.showing_connection_form = false;
-                self.workspace
-                    .layout_mut()
-                    .split_pending(axis, PaneTarget::remote(host));
-                self.sync_layout_focus(cx);
-                self.focus_return = None;
-                self.restore_focus_pending = true;
-                self.checkpoint_layout();
-                cx.notify();
+                if !self.try_split_remote_multiplexed(id, host, axis, None, cx) {
+                    self.workspace
+                        .layout_mut()
+                        .split_pending(axis, PaneTarget::remote(host));
+                    self.sync_layout_focus(cx);
+                    self.focus_return = None;
+                    self.restore_focus_pending = true;
+                    self.checkpoint_layout();
+                    cx.notify();
+                }
             }
             SessionKind::Rdp { host } => {
                 if self.form_session.is_some() {
@@ -350,6 +354,116 @@ impl ShelluneView {
                 cx.notify();
             }
         }
+    }
+
+    /// Attempts to open a sibling PTY shell directly over the active SSH pane's
+    /// [`shellune_ssh::SharedSshTransport`] without re-authenticating (R10).
+    ///
+    /// Returns `true` when a live multiplexed sibling pane was opened, or `false` when
+    /// callers should fall back to a pending split pane (with diagnostics when a live
+    /// transport explicitly refused channel opening).
+    fn try_split_remote_multiplexed(
+        &mut self,
+        source_session: SessionId,
+        host_id: shellune_core::HostId,
+        axis: SplitAxis,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(transport) = self
+            .pane_for(source_session)
+            .and_then(|pane| pane.read(cx).shared_ssh_transport())
+        else {
+            return false;
+        };
+        let host_record = self.book.host(host_id).cloned().or_else(|| {
+            self.unsaved
+                .iter()
+                .find(|(s, _)| *s == source_session)
+                .map(|(_, h)| h.clone())
+        });
+        let Some(host_cfg) = host_record else {
+            return false;
+        };
+        let is_unsaved = self.book.host(host_id).is_none();
+        let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
+        if !transport.is_alive() {
+            self.toast(
+                crate::app::theme::Tone::Warning,
+                if zh {
+                    "原 SSH 连接正在断开或已关闭，已降级为独立连接窗格"
+                } else {
+                    "SSH transport is no longer open; opened an independent connect pane"
+                },
+                None,
+                cx,
+            );
+            return false;
+        }
+        let grid = shellune_terminal::GridSize::initial();
+        let pty = shellune_ssh::PtySize::new(
+            u32::try_from(grid.cols).unwrap_or(100),
+            u32::try_from(grid.rows).unwrap_or(30),
+        );
+        let shell_session = match transport.open_additional_shell(pty, None) {
+            Ok(session) => session,
+            Err(reason) => {
+                self.toast(
+                    crate::app::theme::Tone::Warning,
+                    if zh {
+                        "无法复用现有 SSH 连接分屏，已降级为独立连接"
+                    } else {
+                        "Could not multiplex split pane on SSH transport; use independent connect"
+                    },
+                    Some(reason),
+                    cx,
+                );
+                return false;
+            }
+        };
+        if !self.workspace.arm_split(axis) {
+            return false;
+        }
+        let negotiated = shell_session.negotiated_security();
+        let registered = self.workspace.register_remote_session(&host_cfg);
+        let new_id = registered.id();
+        let tag = registered.tag();
+        if is_unsaved {
+            self.unsaved.push((new_id, host_cfg.clone()));
+        }
+        if !negotiated.is_empty() {
+            self.session_security.insert(new_id, negotiated);
+        }
+        let target = host_cfg.target();
+        let font_size = self.workspace.local_font_size();
+        let locale = self.workspace.locale();
+        let mode = self.workspace.layout().session_mode(new_id);
+        let terminal_appearance = self.terminal_appearance_now(cx);
+        let pane = cx.new(move |pane_cx| {
+            let mut pane = crate::app::terminal::TerminalPane::start_shared_shell(
+                shell_session,
+                tag,
+                target,
+                grid,
+                font_size,
+                terminal_appearance,
+                locale,
+                pane_cx,
+            );
+            pane.apply_presentation(mode);
+            pane
+        });
+        self.workspace.session_verified_and_authenticated(new_id);
+        self.workspace.session_connected(new_id);
+        self.attach_pane(tag, pane, true, cx);
+        if let Some(window) = window {
+            self.activate_in(new_id, window, cx);
+        } else {
+            self.activate(new_id, cx);
+        }
+        self.checkpoint_layout();
+        cx.notify();
+        true
     }
 
     fn shell_for_split(&self, program: Option<String>) -> Option<LocalShell> {

@@ -9,10 +9,221 @@
 //! This module is render-independent: it holds the entries and the ranking, so the
 //! matching rules can be tested without a window.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use shellune_core::{HostId, NoteId, SessionId, SnippetId};
 
 use crate::app::icons::Icon;
 use crate::app::nav::Destination;
+
+/// Device-local file name for palette usage frequency/recency ranking (R11, R12).
+/// Never included in portable backups or WebDAV sync.
+pub const FRECENCY_FILE_NAME: &str = "palette-frecency.tsv";
+const FRECENCY_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FrecencyRecord {
+    uses: u32,
+    last_used_secs: u64,
+}
+
+/// Device-local frequency + recency tracker for command palette ranking (R11, R12).
+#[derive(Clone, Debug, Default)]
+pub struct FrecencyStore {
+    path: Option<PathBuf>,
+    entries: HashMap<String, FrecencyRecord>,
+}
+
+impl FrecencyStore {
+    /// Loads or initializes the device-local frecency store inside `root`.
+    #[must_use]
+    pub fn load_from_dir(root: &Path) -> Self {
+        let path = root.join(FRECENCY_FILE_NAME);
+        let mut entries = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                let mut parts = line.split('\t');
+                let (Some(key), Some(uses_str), Some(last_str)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if key.is_empty() {
+                    continue;
+                }
+                let Ok(uses) = uses_str.parse::<u32>() else {
+                    continue;
+                };
+                let Ok(last_used_secs) = last_str.parse::<u64>() else {
+                    continue;
+                };
+                if uses > 0 {
+                    entries.insert(
+                        key.to_owned(),
+                        FrecencyRecord {
+                            uses,
+                            last_used_secs,
+                        },
+                    );
+                }
+            }
+        }
+        Self {
+            path: Some(path),
+            entries,
+        }
+    }
+
+    /// Records one execution of `command` at the current system timestamp and persists
+    /// best-effort to the device-local file.
+    pub fn record(&mut self, command: Command) {
+        self.record_at(command, now_unix_secs());
+    }
+
+    /// Records one execution of `command` at an explicit timestamp (deterministic for tests).
+    pub fn record_at(&mut self, command: Command, now_secs: u64) {
+        let Some(key) = frecency_key(command) else {
+            return;
+        };
+        let entry = self.entries.entry(key).or_default();
+        entry.uses = entry.uses.saturating_add(1);
+        entry.last_used_secs = entry.last_used_secs.max(now_secs);
+        self.trim();
+        self.save();
+    }
+
+    /// Returns a bounded frecency boost (`0..=15`) for `command` at `now_secs`.
+    #[must_use]
+    pub fn boost_at(&self, command: Command, now_secs: u64) -> u32 {
+        let Some(key) = frecency_key(command) else {
+            return 0;
+        };
+        let Some(record) = self.entries.get(&key) else {
+            return 0;
+        };
+        if record.uses == 0 {
+            return 0;
+        }
+        let age_secs = now_secs.saturating_sub(record.last_used_secs);
+        let recency = if age_secs <= 3_600 {
+            6
+        } else if age_secs <= 86_400 {
+            4
+        } else if age_secs <= 7 * 86_400 {
+            2
+        } else {
+            1
+        };
+        let freq = record.uses.min(9);
+        (recency + freq).min(15)
+    }
+
+    fn trim(&mut self) {
+        if self.entries.len() <= FRECENCY_MAX_ENTRIES {
+            return;
+        }
+        let mut keys: Vec<(String, u64, u32)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_used_secs, v.uses))
+            .collect();
+        keys.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+        let drop_count = self.entries.len().saturating_sub(FRECENCY_MAX_ENTRIES);
+        for (key, _, _) in keys.into_iter().take(drop_count) {
+            self.entries.remove(&key);
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let mut out = String::new();
+        for (k, v) in &self.entries {
+            if k.contains('\t') || k.contains('\n') || k.contains('\r') {
+                continue;
+            }
+            out.push_str(k);
+            out.push('\t');
+            out.push_str(&v.uses.to_string());
+            out.push('\t');
+            out.push_str(&v.last_used_secs.to_string());
+            out.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Stable device-local key representing a palette command for frecency tracking.
+#[must_use]
+pub fn frecency_key(command: Command) -> Option<String> {
+    Some(match command {
+        Command::Connect(id) => format!("host:{id}"),
+        Command::InsertSnippet(id) | Command::RunSnippet(id) => format!("snippet:{id}"),
+        Command::OpenNote(id) => format!("note:{id}"),
+        Command::Shell(idx) => format!("shell:{idx}"),
+        Command::GoTo(dest) => format!("goto:{dest:?}"),
+        Command::ToggleFavorite(id) => format!("fav:{id}"),
+        Command::NewHost => "action:new_host".to_owned(),
+        Command::ImportSshConfig => "action:import_ssh_config".to_owned(),
+        Command::OpenVault => "action:open_vault".to_owned(),
+        Command::NewVaultCredential => "action:new_vault_credential".to_owned(),
+        Command::GenerateSshKey => "action:generate_ssh_key".to_owned(),
+        Command::ImportSshKey => "action:import_ssh_key".to_owned(),
+        Command::OpenHostTrust => "action:open_host_trust".to_owned(),
+        Command::LockVault => "action:lock_vault".to_owned(),
+        Command::UnlockVault => "action:unlock_vault".to_owned(),
+        Command::QuickConnect => "action:quick_connect".to_owned(),
+        Command::ManageSnippets => "action:manage_snippets".to_owned(),
+        Command::NewSnippet => "action:new_snippet".to_owned(),
+        Command::OpenNotes => "action:open_notes".to_owned(),
+        Command::NewNote => "action:new_note".to_owned(),
+        Command::ToggleNotesPanel => "action:toggle_notes_panel".to_owned(),
+        Command::OpenAiAssistant => "action:open_ai".to_owned(),
+        Command::AskAiWithSelection => "action:ask_ai_selection".to_owned(),
+        Command::OpenMcpSettings => "action:open_mcp_settings".to_owned(),
+        Command::ToggleMcpServer => "action:toggle_mcp_server".to_owned(),
+        Command::CopyMcpConfig => "action:copy_mcp_config".to_owned(),
+        Command::OpenTransfers => "action:open_transfers".to_owned(),
+        Command::OpenBatchTasks => "action:open_batch_tasks".to_owned(),
+        Command::SplitRight => "action:split_right".to_owned(),
+        Command::SplitDown => "action:split_down".to_owned(),
+        Command::TogglePaneZoom => "action:toggle_pane_zoom".to_owned(),
+        Command::ToggleFocusMode => "action:toggle_focus_mode".to_owned(),
+        Command::ToggleSidebar => "action:toggle_sidebar".to_owned(),
+        Command::ToggleLanguage => "action:toggle_language".to_owned(),
+        Command::CycleTextSize => "action:cycle_text_size".to_owned(),
+        Command::CycleTheme => "action:cycle_theme".to_owned(),
+        Command::CycleMotion => "action:cycle_motion".to_owned(),
+        Command::Switch(_)
+        | Command::QuickConnectDirect
+        | Command::CloseTab(_)
+        | Command::Reconnect(_)
+        | Command::RenameTab(_)
+        | Command::RestoreTabTitle(_)
+        | Command::CycleTabAccent(_)
+        | Command::ClearTabAccent(_)
+        | Command::SearchTerminal(_)
+        | Command::StartSessionLog(_, _)
+        | Command::StopSessionLog(_)
+        | Command::StepTerminalFont(_, _)
+        | Command::ResetTerminalFont(_) => return None,
+    })
+}
 
 /// What choosing an entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,29 +379,74 @@ pub const MAX_RESULTS: usize = 60;
 ///
 /// With nothing typed every entry is listed in its group order, so the palette reads
 /// as a menu. Otherwise each word of the query has to be found in the title (letters
-/// in order, not necessarily adjacent, once the word has three letters) or in the
-/// detail (as typed), and the entries
-/// are ordered by how well the title matched; ties keep the group order.
+/// in order, not necessarily adjacent, once the word has two letters) or in the
+/// detail (as typed), and the entries are ordered by how well the title matched; ties
+/// keep the group order.
+#[cfg(test)]
 #[must_use]
 pub fn rank(entries: &[Entry], query: &str) -> Vec<Entry> {
+    rank_with_frecency_at(entries, query, None, 0)
+}
+
+/// Ranks palette entries with device-local frecency boosts (R11).
+#[must_use]
+pub fn rank_with_frecency(entries: &[Entry], query: &str, frecency: &FrecencyStore) -> Vec<Entry> {
+    rank_with_frecency_at(entries, query, Some(frecency), now_unix_secs())
+}
+
+/// Deterministic frecency ranking helper for tests.
+#[must_use]
+pub fn rank_with_frecency_at(
+    entries: &[Entry],
+    query: &str,
+    frecency: Option<&FrecencyStore>,
+    now_secs: u64,
+) -> Vec<Entry> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         let mut all = entries.to_vec();
-        all.sort_by_key(|entry| entry.group);
+        all.sort_by(|a, b| {
+            let group_ord = a.group.cmp(&b.group);
+            if group_ord != std::cmp::Ordering::Equal {
+                return group_ord;
+            }
+            if let Some(store) = frecency
+                && matches!(a.group, Group::Hosts | Group::Snippets | Group::Notes)
+            {
+                let fa = store.boost_at(a.command, now_secs);
+                let fb = store.boost_at(b.command, now_secs);
+                return fb.cmp(&fa);
+            }
+            std::cmp::Ordering::Equal
+        });
         if all.len() <= MAX_RESULTS {
             return all;
         }
         return balanced_unfiltered(&all);
     }
-    let mut scored: Vec<(u32, &Entry)> = entries
+    let mut scored: Vec<(u32, u32, &Entry)> = entries
         .iter()
-        .filter_map(|entry| score(entry, &words).map(|score| (score, entry)))
+        .filter_map(|entry| {
+            let base = score(entry, &words)?;
+            let bonus = frecency.map_or(0, |store| store.boost_at(entry.command, now_secs));
+            Some((base, bonus, entry))
+        })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.group.cmp(&b.1.group)));
+    // Scale match score so a strong direct match (prefix/word-start/contains) is never
+    // overturned by a weak subsequence match, while equal-tier or close matches naturally
+    // promote frequently & recently used commands/hosts.
+    scored.sort_by(|a, b| {
+        let total_a = a.0.saturating_mul(10).saturating_add(a.1);
+        let total_b = b.0.saturating_mul(10).saturating_add(b.1);
+        total_b
+            .cmp(&total_a)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.group.cmp(&b.2.group))
+    });
     scored
         .into_iter()
         .take(MAX_RESULTS)
-        .map(|(_, entry)| entry.clone())
+        .map(|(_, _, entry)| entry.clone())
         .collect()
 }
 
@@ -285,9 +541,9 @@ fn score(entry: &Entry, words: &[String]) -> Option<u32> {
             6
         } else if detail.contains(word.as_str()) {
             4
-        } else if word_len >= 3 && is_subsequence(word, &title) {
+        } else if word_len >= 2 && is_subsequence(word, &title) {
             2
-        } else if word_len >= 3 && is_subsequence(word, &detail) {
+        } else if word_len >= 2 && is_subsequence(word, &detail) {
             1
         } else {
             return None;
@@ -325,7 +581,7 @@ pub fn highlights(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
             at_part.or_else(|| (0..chars.len()).find(|&start| found_at(start, &word)))
         {
             ranges.push(chars[start].0..byte_end(start + word.len()));
-        } else if word.len() >= 3 {
+        } else if word.len() >= 2 {
             let mut matched = Vec::with_capacity(word.len());
             let mut cursor = 0;
             let mut all_found = true;
@@ -500,5 +756,69 @@ mod tests {
         assert_eq!(step(1, 1, 3), 2);
         assert_eq!(step(5, 1, 3), 0, "a stale selection is clamped first");
         assert_eq!(step(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn two_char_subsequence_abbreviations_match_and_highlight() {
+        let entries = [
+            entry("prod-database", "root@10.0.0.1", Group::Hosts),
+            entry("kube-node-8", "ops@k8s.internal", Group::Hosts),
+            entry("github-runner", "ci@runner.local", Group::Hosts),
+        ];
+        let db = rank(&entries, "pd");
+        assert_eq!(db.len(), 1);
+        assert_eq!(db[0].title, "prod-database");
+        assert_eq!(highlights("prod-database", "pd"), vec![0..1, 3..4]);
+
+        let k8 = rank(&entries, "k8");
+        assert_eq!(k8.len(), 1);
+        assert_eq!(k8[0].title, "kube-node-8");
+        assert_eq!(highlights("kube-node-8", "k8"), vec![0..1, 10..11]);
+
+        let gh = rank(&entries, "gh");
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].title, "github-runner");
+    }
+
+    #[test]
+    fn frecency_promotes_frequently_used_hosts_and_persists_locally() {
+        let dir =
+            std::env::temp_dir().join(format!("shellune-frecency-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let h1 = HostId::new();
+        let h2 = HostId::new();
+        let mut store = FrecencyStore::load_from_dir(&dir);
+        store.record_at(Command::Connect(h2), 1_000_000);
+        store.record_at(Command::Connect(h2), 1_000_010);
+        store.record_at(Command::Connect(h2), 1_000_020);
+        assert!(dir.join(FRECENCY_FILE_NAME).exists());
+
+        let reloaded = FrecencyStore::load_from_dir(&dir);
+        let entries = [
+            Entry {
+                command: Command::Connect(h1),
+                group: Group::Hosts,
+                title: "db-alpha".to_owned(),
+                detail: "root@10.0.0.1".to_owned(),
+                shortcut: None,
+                icon: Icon::Server,
+                current: false,
+            },
+            Entry {
+                command: Command::Connect(h2),
+                group: Group::Hosts,
+                title: "db-prod".to_owned(),
+                detail: "root@10.0.0.2".to_owned(),
+                shortcut: None,
+                icon: Icon::Server,
+                current: false,
+            },
+        ];
+        let ranked = rank_with_frecency_at(&entries, "db", Some(&reloaded), 1_000_100);
+        assert_eq!(ranked[0].command, Command::Connect(h2));
+        let empty_ranked = rank_with_frecency_at(&entries, "", Some(&reloaded), 1_000_100);
+        assert_eq!(empty_ranked[0].command, Command::Connect(h2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

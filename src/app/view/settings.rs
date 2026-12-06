@@ -1123,7 +1123,15 @@ impl ShelluneView {
                     })),
             );
         }
-        let items = items.child(reveal_chosen);
+        let items = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(items.child(reveal_chosen))
+            .child(crate::app::scrollbar::horizontal_bar(
+                "settings.picker.item.hbar",
+                self.settings_nav.item_scroll.clone(),
+            ));
         div()
             .flex()
             .flex_col()
@@ -2217,8 +2225,100 @@ impl ShelluneView {
             profile_detail,
             profile_control,
         );
+        let zh = self.workspace.locale() == Locale::Chinese;
+        let auto_cfg = self.auto_reconnect_config();
+        let auto_toggle = self.switch_control(
+            "settings.policy.auto_reconnect",
+            auto_cfg.enabled,
+            cx,
+            |view, enabled, cx| {
+                let mut next = view.auto_reconnect_config();
+                next.enabled = enabled;
+                view.set_auto_reconnect_config(next, cx);
+            },
+        );
+        let auto_reconnect_row = self.settings_row(
+            "auto_reconnect",
+            if zh {
+                "断线自动重连"
+            } else {
+                "Automatic reconnect"
+            },
+            if zh {
+                "已建立的 SSH 会话因网络瞬断中断时按指数退避自动重连；主机密钥变更、认证失败、Vault 锁定或主动断开时永不自动重试。"
+            } else {
+                "Reconnects dropped SSH sessions with exponential backoff; never loops on host key change, auth rejection, locked vault, or manual disconnect."
+            },
+            auto_toggle,
+        );
+        let attempts_options = [3_u8, 5, 10, 20];
+        let attempts_control = self.segments(
+            "settings.policy.auto_reconnect.attempts",
+            attempts_options
+                .iter()
+                .map(|&n| (n.to_string(), auto_cfg.max_attempts == n))
+                .collect(),
+            cx,
+            move |view, index, cx| {
+                if let Some(&max_attempts) = attempts_options.get(index) {
+                    let mut next = view.auto_reconnect_config();
+                    next.max_attempts = max_attempts;
+                    view.set_auto_reconnect_config(next, cx);
+                }
+            },
+        );
+        let auto_attempts_row = self.settings_row(
+            "auto_reconnect_attempts",
+            if zh {
+                "自动重连最大次数"
+            } else {
+                "Max reconnect attempts"
+            },
+            if zh {
+                "连续失败达到上限后停止自动重试并保留手动重连入口。"
+            } else {
+                "Stops retrying after this many consecutive failed attempts."
+            },
+            attempts_control,
+        );
+        let delay_options = [1_u16, 2, 5, 10];
+        let delay_control = self.segments(
+            "settings.policy.auto_reconnect.delay",
+            delay_options
+                .iter()
+                .map(|&s| (format!("{s}s"), auto_cfg.initial_delay_secs == s))
+                .collect(),
+            cx,
+            move |view, index, cx| {
+                if let Some(&initial_delay_secs) = delay_options.get(index) {
+                    let mut next = view.auto_reconnect_config();
+                    next.initial_delay_secs = initial_delay_secs;
+                    if next.max_delay_secs < initial_delay_secs {
+                        next.max_delay_secs = initial_delay_secs;
+                    }
+                    view.set_auto_reconnect_config(next, cx);
+                }
+            },
+        );
+        let auto_delay_row = self.settings_row(
+            "auto_reconnect_delay",
+            if zh {
+                "初始退避间隔"
+            } else {
+                "Initial backoff delay"
+            },
+            if zh {
+                "每次重试间隔翻倍，直至达到最大退避上限。"
+            } else {
+                "Doubles on each consecutive retry up to the maximum backoff cap."
+            },
+            delay_control,
+        );
         let mut rows = vec![
             ssh_profile_row,
+            auto_reconnect_row,
+            auto_attempts_row,
+            auto_delay_row,
             keepalive_row,
             interval_row,
             misses_row,

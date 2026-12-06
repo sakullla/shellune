@@ -530,6 +530,16 @@ impl SessionLayout {
         true
     }
 
+    /// Moves the tab at `from` to index `to`, preserving the active tab selection (R11).
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        true
+    }
+
     /// Makes `session` the pane that receives input.
     pub fn focus_session(&mut self, session: SessionId) -> bool {
         for tab in &mut self.tabs {

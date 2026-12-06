@@ -787,6 +787,7 @@ pub struct HostDraft {
     /// Optional per-host SSH transport security profile override (R2).
     /// `None` inherits the global security profile preference.
     security_profile: Option<SshSecurityProfile>,
+    auto_reconnect: Option<shellune_core::AutoReconnectConfig>,
     /// What this host says about its own keepalive and timeout (R20).
     ///
     /// The record the form opened with is kept beside the three-state choice, so the
@@ -822,6 +823,7 @@ impl HostDraft {
             x11: X11Forwarding::Off,
             forward_agent: false,
             security_profile: None,
+            auto_reconnect: None,
             connection: HostConnectionDraft::of(None, ConnectionDefaults::default()),
             connection_record: None,
         }
@@ -866,6 +868,7 @@ impl HostDraft {
             x11: host.x11(),
             forward_agent: host.forward_agent(),
             security_profile: host.security_profile(),
+            auto_reconnect: host.auto_reconnect(),
             connection: HostConnectionDraft::of(host.connection(), ConnectionDefaults::default()),
             connection_record: host.connection(),
         }
@@ -907,6 +910,23 @@ impl HostDraft {
     pub fn set_forward_agent(&mut self, forward: bool) -> bool {
         let changed = self.forward_agent != forward;
         self.forward_agent = forward;
+        changed
+    }
+
+    /// Optional per-host automatic reconnect override (`None` inherits global) (R10).
+    #[must_use]
+    pub fn auto_reconnect(&self) -> Option<shellune_core::AutoReconnectConfig> {
+        self.auto_reconnect
+    }
+
+    /// Sets the per-host automatic reconnect override, returning whether it changed.
+    pub fn set_auto_reconnect(
+        &mut self,
+        config: Option<shellune_core::AutoReconnectConfig>,
+    ) -> bool {
+        let normalized = config.map(shellune_core::AutoReconnectConfig::normalized);
+        let changed = self.auto_reconnect != normalized;
+        self.auto_reconnect = normalized;
         changed
     }
 
@@ -1045,6 +1065,7 @@ impl HostDraft {
             || self.x11 != X11Forwarding::Off
             || self.forward_agent
             || self.security_profile.is_some()
+            || self.auto_reconnect.is_some()
             || self.connection.choice() != ConnectionChoice::Inherit
     }
 
@@ -1366,6 +1387,7 @@ impl HostDraft {
         host.set_x11(self.x11);
         host.set_forward_agent(self.forward_agent);
         host.set_security_profile(self.security_profile);
+        host.set_auto_reconnect(self.auto_reconnect);
     }
 
     /// Writes this host's own keepalive numbers, or clears them when it inherits.
@@ -1924,12 +1946,13 @@ impl HostsPanel {
         self.selected.len()
     }
 
-    /// Drops selected hosts the book no longer holds.
-    ///
-    /// A deleted host leaves the selection with it: a count of hosts that are no
-    /// longer saved would promise a move that can never happen.
+    /// Drops selected records the book no longer holds (across SSH, RDP, VNC, and Serial).
     pub fn retain_selected(&mut self, book: &HostBook) {
-        let saved: Vec<HostId> = book.hosts().iter().map(HostConfig::id).collect();
+        let saved: Vec<HostId> = book
+            .records()
+            .into_iter()
+            .map(|record| record.id())
+            .collect();
         self.selected.retain(&saved);
     }
 
@@ -2091,12 +2114,22 @@ impl HostsPanel {
             }
         }
         let saved_connections = book.connections().len();
+        let all_records: Vec<HostId> = book
+            .records()
+            .into_iter()
+            .map(|record| record.id())
+            .collect();
+        let mut matched_records = Vec::with_capacity(matched.len() + connections.len());
+        matched_records.extend_from_slice(&matched);
+        matched_records.extend_from_slice(&connections);
         HostList {
             rows,
             matched,
             all,
             connections,
             saved_connections,
+            matched_records,
+            all_records,
         }
     }
 
@@ -3226,6 +3259,10 @@ pub struct HostList {
     connections: Vec<HostId>,
     /// How many connections of another protocol are saved at all.
     saved_connections: usize,
+    /// All matched records across SSH, RDP, VNC, and Serial (R11).
+    matched_records: Vec<HostId>,
+    /// All saved records across SSH, RDP, VNC, and Serial (R11).
+    all_records: Vec<HostId>,
 }
 
 impl HostList {
@@ -3262,9 +3299,18 @@ impl HostList {
         self.all.len() + self.saved_connections
     }
 
-    /// The hosts one scope covers.
+    /// Every record one scope covers across SSH, RDP, VNC, and Serial (R11).
     #[must_use]
     pub fn ids_in_scope(&self, scope: SelectionScope) -> &[HostId] {
+        match scope {
+            SelectionScope::CurrentResults => &self.matched_records,
+            SelectionScope::AllHosts => &self.all_records,
+        }
+    }
+
+    /// Only SSH hosts one scope covers (used by SSH-only batch runs).
+    #[must_use]
+    pub fn ssh_ids_in_scope(&self, scope: SelectionScope) -> &[HostId] {
         match scope {
             SelectionScope::CurrentResults => &self.matched,
             SelectionScope::AllHosts => &self.all,
@@ -6315,8 +6361,13 @@ mod tests {
         assert!(panel.filter().is_narrowing(), "the filter says it narrows");
         let list = panel.list(&book, &groups, &|_| false);
         assert_eq!(
-            list.ids_in_scope(SelectionScope::CurrentResults),
+            list.ssh_ids_in_scope(SelectionScope::CurrentResults),
             &[db.id()]
+        );
+        assert_eq!(
+            list.ids_in_scope(SelectionScope::CurrentResults),
+            &[db.id(), desk_id],
+            "all-protocol multi-select scope includes both SSH and non-SSH favourites (R11)"
         );
         assert_eq!(
             list.matched_len(),
@@ -6555,9 +6606,16 @@ mod tests {
         );
         assert_eq!(recent_list.matched_len(), 4);
         assert_eq!(
-            recent_list.ids_in_scope(SelectionScope::CurrentResults),
+            recent_list.ssh_ids_in_scope(SelectionScope::CurrentResults),
             [web.id()],
-            "SSH multi-select scope stays restricted to SSH hosts"
+            "SSH-only batch scope stays restricted to SSH hosts"
+        );
+        assert_eq!(
+            recent_list
+                .ids_in_scope(SelectionScope::CurrentResults)
+                .len(),
+            4,
+            "all-protocol multi-select scope covers SSH, RDP, VNC, and Serial (R11)"
         );
 
         panel.select_view(HostView::All);

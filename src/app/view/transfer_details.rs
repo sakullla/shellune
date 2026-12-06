@@ -473,21 +473,21 @@ impl ShelluneView {
                 actions = actions.child(button);
             }
         }
-        if scope.is_some() {
-            actions = actions.child(self.row_icon_button(
-                SharedString::from(format!("transfers.remove.{index}")),
-                Icon::Close,
-                strings.transfers_remove,
-                false,
-                cx,
-                move |view, cx| {
-                    if view.transfers.remove_finished(id) {
-                        view.sync_transfer_section();
-                        cx.notify();
-                    }
-                },
-            ));
-        }
+        // Single-item removal is available in both the per-session transfer strip and the
+        // global Transfer Center so failed/finished entries can always be cleared individually (R9).
+        actions = actions.child(self.row_icon_button(
+            SharedString::from(format!("{prefix}.remove.{index}")),
+            Icon::Close,
+            strings.transfers_remove,
+            false,
+            cx,
+            move |view, cx| {
+                if view.transfers.remove_finished(id) {
+                    view.sync_transfer_section();
+                    cx.notify();
+                }
+            },
+        ));
         let mut row = div()
             .id(SharedString::from(format!("{prefix}.failed.{id}")))
             .debug_selector(move || format!("{prefix}.row.{index}"))
@@ -560,6 +560,46 @@ impl ShelluneView {
                     .whitespace_normal()
                     .child(SharedString::from(format!("{label}  {value}")))
             };
+            let copy_tip = copy::ux().files_copy_path;
+            let copyable_detail = |tag: &'static str,
+                                   label: &str,
+                                   value: &str,
+                                   cx: &mut Context<Self>| {
+                let value_owned = value.to_owned();
+                div()
+                    .id(SharedString::from(format!("{prefix}.{tag}.copy.{id}")))
+                    .debug_selector(move || format!("{prefix}.{tag}.copy.{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .min_w_0()
+                    .cursor_pointer()
+                    .rounded(px(radius::SMALL))
+                    .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                    .tooltip(components::tooltip(copy_tip))
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value_owned.clone()));
+                        view.toast(
+                            Tone::Positive,
+                            copy::ux().toast_path_copied,
+                            Some(value_owned.clone()),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(SharedString::from(format!("{label}  {value}"))),
+                    )
+                    .child(icons::icon(
+                        Icon::Copy,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    ))
+            };
             let mut paths = div()
                 .id(SharedString::from(format!("{prefix}.paths.{id}")))
                 .debug_selector(move || format!("{prefix}.paths.{index}"))
@@ -571,20 +611,35 @@ impl ShelluneView {
                 .min_w_0()
                 .py(metrics.scale(spacing::HAIRLINE))
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .child(detail(strings.transfer_source, task.source()))
-                .child(detail(strings.transfer_destination, task.destination()))
+                .child(copyable_detail(
+                    "source",
+                    strings.transfer_source,
+                    task.source(),
+                    cx,
+                ))
+                .child(copyable_detail(
+                    "destination",
+                    strings.transfer_destination,
+                    task.destination(),
+                    cx,
+                ))
                 .child(detail(strings.transfers_host, &host));
             if let Some(path) = task
                 .state()
                 .residue()
                 .or_else(|| task.resume_hint().map(|h| h.partial.as_str()))
             {
-                paths = paths.child(detail(strings.transfers_residue, path));
+                paths = paths.child(copyable_detail(
+                    "residue",
+                    strings.transfers_residue,
+                    path,
+                    cx,
+                ));
             }
             if let Some(hint) = task.resume_hint() {
                 paths = paths.child(detail(
                     strings.transfer_checkpoint,
-                    &format!("{} B", hint.offset),
+                    &super::bytes_text(hint.offset),
                 ));
             }
             row = row.child(paths);

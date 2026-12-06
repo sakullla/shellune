@@ -172,26 +172,79 @@ impl ShelluneView {
                                     view.files_ask_download_folder(id, &download, cx)
                                 }),
                             )));
+                            let cd_name = name.clone();
+                            let cd_label =
+                                if self.workspace.locale() == crate::app::copy::Locale::Chinese {
+                                    "在终端中 cd 至此目录"
+                                } else {
+                                    "cd here in Terminal"
+                                };
+                            lines.push(Some((
+                                cd_label,
+                                Icon::Terminal,
+                                false,
+                                "files.menu.cd_terminal",
+                                Box::new(move |view, cx| {
+                                    view.files_cd_to_entry(id, &cd_name, cx);
+                                }),
+                            )));
                         }
-                        FileSource::Local => lines.push(Some((
-                            strings.files_to_remote,
-                            Icon::Upload,
-                            false,
-                            "files.menu.to_remote",
-                            Box::new(move |view, cx| {
-                                let _ = view.files_transfer_folder_named(
-                                    id,
-                                    FileSource::Local,
-                                    &across,
-                                    cx,
-                                );
-                            }),
-                        ))),
+                        FileSource::Local => {
+                            let reveal_name = name.clone();
+                            lines.push(Some((
+                                strings.files_to_remote,
+                                Icon::Upload,
+                                false,
+                                "files.menu.to_remote",
+                                Box::new(move |view, cx| {
+                                    let _ = view.files_transfer_folder_named(
+                                        id,
+                                        FileSource::Local,
+                                        &across,
+                                        cx,
+                                    );
+                                }),
+                            )));
+                            lines.push(Some((
+                                strings.transfers_reveal,
+                                Icon::FolderOpen,
+                                false,
+                                "files.menu.reveal",
+                                Box::new(move |view, cx| {
+                                    view.files_reveal_local(id, Some(&reveal_name), cx);
+                                }),
+                            )));
+                        }
                     }
                 } else {
                     let across = name.clone();
                     match source {
                         FileSource::Remote => {
+                            let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
+                            let view_name = name.clone();
+                            lines.push(Some((
+                                if zh { "查看预览" } else { "View / Preview" },
+                                Icon::Eye,
+                                false,
+                                "files.menu.view",
+                                Box::new(move |view, cx| {
+                                    view.files_open_remote_preview(id, &view_name, cx);
+                                }),
+                            )));
+                            let edit_name = name.clone();
+                            lines.push(Some((
+                                if zh {
+                                    "外部编辑器打开"
+                                } else {
+                                    "Edit Externally"
+                                },
+                                Icon::Pencil,
+                                false,
+                                "files.menu.edit_external",
+                                Box::new(move |view, cx| {
+                                    view.files_open_remote_external_edit(id, &edit_name, cx);
+                                }),
+                            )));
                             let download = name.clone();
                             lines.push(Some((
                                 strings.files_to_local,
@@ -217,16 +270,32 @@ impl ShelluneView {
                                 }),
                             )));
                         }
-                        FileSource::Local => lines.push(Some((
-                            strings.files_to_remote,
-                            Icon::Upload,
-                            false,
-                            "files.menu.to_remote",
-                            Box::new(move |view, cx| {
-                                let _ =
-                                    view.files_transfer_named(id, FileSource::Local, &across, cx);
-                            }),
-                        ))),
+                        FileSource::Local => {
+                            let reveal_name = name.clone();
+                            lines.push(Some((
+                                strings.files_to_remote,
+                                Icon::Upload,
+                                false,
+                                "files.menu.to_remote",
+                                Box::new(move |view, cx| {
+                                    let _ = view.files_transfer_named(
+                                        id,
+                                        FileSource::Local,
+                                        &across,
+                                        cx,
+                                    );
+                                }),
+                            )));
+                            lines.push(Some((
+                                strings.transfers_reveal,
+                                Icon::FolderOpen,
+                                false,
+                                "files.menu.reveal",
+                                Box::new(move |view, cx| {
+                                    view.files_reveal_local(id, Some(&reveal_name), cx);
+                                }),
+                            )));
+                        }
                     }
                 }
                 lines.push(None);
@@ -282,6 +351,14 @@ impl ShelluneView {
                 }
             }
             None => {
+                let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
+                lines.push(Some((
+                    if zh { "新建文件" } else { "New File" },
+                    Icon::File,
+                    false,
+                    "files.menu.new_file",
+                    Box::new(move |view, cx| view.files_new_file(id, source, cx)),
+                )));
                 lines.push(Some((
                     strings.files_new,
                     Icon::FolderPlus,
@@ -291,11 +368,30 @@ impl ShelluneView {
                 )));
                 if source == FileSource::Remote {
                     lines.push(Some((
+                        if zh {
+                            "在终端中 cd 至当前目录"
+                        } else {
+                            "cd here in Terminal"
+                        },
+                        Icon::Terminal,
+                        false,
+                        "files.menu.cd_terminal",
+                        Box::new(move |view, cx| view.files_cd_in_terminal(id, None, cx)),
+                    )));
+                    lines.push(Some((
                         strings.transfers_upload,
                         Icon::Upload,
                         false,
                         "files.menu.upload",
                         Box::new(move |view, cx| view.files_ask_upload(id, cx)),
+                    )));
+                } else {
+                    lines.push(Some((
+                        strings.transfers_reveal,
+                        Icon::FolderOpen,
+                        false,
+                        "files.menu.reveal",
+                        Box::new(move |view, cx| view.files_reveal_local(id, None, cx)),
                     )));
                 }
                 lines.push(Some((

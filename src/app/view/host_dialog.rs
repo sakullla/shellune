@@ -1643,6 +1643,97 @@ impl ShelluneView {
             })
     }
 
+    /// Per-host optional automatic reconnect override (R10).
+    fn ssh_auto_reconnect_section(
+        &self,
+        draft: &HostDraft,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let zh = self.workspace.locale() == copy::Locale::Chinese;
+        let global = self.auto_reconnect_config();
+        let current = draft.auto_reconnect();
+        let current_mode = match current {
+            None => 0usize,
+            Some(cfg) if cfg.enabled => 1,
+            Some(_) => 2,
+        };
+        let inherit_label = if zh {
+            if global.enabled {
+                format!("跟随全局（开启，最多 {} 次）", global.max_attempts)
+            } else {
+                "跟随全局（关闭）".to_owned()
+            }
+        } else if global.enabled {
+            format!("Global (On, {} tries)", global.max_attempts)
+        } else {
+            "Global (Off)".to_owned()
+        };
+        let choices = [
+            (0usize, "inherit", inherit_label),
+            (1, "enabled", if zh { "开启" } else { "Enabled" }.to_owned()),
+            (
+                2,
+                "disabled",
+                if zh { "关闭" } else { "Disabled" }.to_owned(),
+            ),
+        ];
+        let mut row = components::segmented(metrics)
+            .debug_selector(|| "hosts.editor.auto_reconnect".to_owned());
+        for (idx, id, label) in choices {
+            let selector = format!("hosts.editor.auto_reconnect.{id}");
+            row = row.child(
+                components::segment(SharedString::from(label), current_mode == idx, metrics)
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        let next = match idx {
+                            1 => Some(shellune_core::AutoReconnectConfig {
+                                enabled: true,
+                                ..global
+                            }),
+                            2 => Some(shellune_core::AutoReconnectConfig {
+                                enabled: false,
+                                ..global
+                            }),
+                            _ => None,
+                        };
+                        if let Some(draft) = view.hosts.draft_mut()
+                            && draft.set_auto_reconnect(next)
+                        {
+                            view.mark_host_draft_dirty();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let hint = if zh {
+            "网络闪断时按指数退避自动重连；主机密钥变更、认证拒绝或 Vault 锁定时绝不重试。"
+        } else {
+            "Automatically reconnects with exponential backoff on network drops; never retries on host key change, auth rejection, or locked vault."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(components::form_label(
+                if zh {
+                    "断线自动重连"
+                } else {
+                    "Auto-reconnect on drop"
+                },
+                metrics,
+            ))
+            .child(row)
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .whitespace_normal()
+                    .child(hint),
+            )
+    }
+
     /// Per-host SSH transport security profile override (R2).
     fn ssh_security_profile_section(
         &self,
@@ -2394,7 +2485,8 @@ impl ShelluneView {
                     .child(
                         group(Icon::Lock, self.security_strings().ssh_profile_title)
                             .debug_selector(|| "hosts.group.security_profile".to_owned())
-                            .child(self.ssh_security_profile_section(&draft, metrics, cx)),
+                            .child(self.ssh_security_profile_section(&draft, metrics, cx))
+                            .child(self.ssh_auto_reconnect_section(&draft, metrics, cx)),
                     )
                     .child(
                         group(Icon::Clock, ux.host_connection_title)

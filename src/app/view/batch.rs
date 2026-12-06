@@ -203,7 +203,7 @@ impl ShelluneView {
         let list = self
             .hosts
             .list(&self.book, &self.groups, &|id| self.host_is_open(id));
-        let in_scope = list.ids_in_scope(scope);
+        let in_scope = list.ssh_ids_in_scope(scope);
         let wanted: Vec<HostId> = if self.hosts.selected().is_empty() {
             in_scope.to_vec()
         } else {
@@ -211,7 +211,7 @@ impl ShelluneView {
                 .selected()
                 .ids()
                 .into_iter()
-                .filter(|id| in_scope.contains(id))
+                .filter(|id| in_scope.contains(id) && self.book.host(*id).is_some())
                 .collect()
         };
         let mut targets = Vec::new();

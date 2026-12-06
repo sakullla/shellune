@@ -733,7 +733,11 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Restarts all rules in the current scope that failed due to SSH carrier disconnect.
+    /// Restarts all rules in the current scope that failed due to SSH carrier disconnect (R10).
+    ///
+    /// Recovers EVERY disconnected host instead of stopping after the first: hosts with a
+    /// live carrier restart their rules immediately, and all hosts needing a new carrier
+    /// receive independent forward-only dial attempts carrying their own `pending_rules`.
     pub(super) fn restart_dropped_forwards(&mut self, cx: &mut Context<Self>) {
         let dropped = self.forwards.dropped_rules();
         if dropped.is_empty() {
@@ -748,25 +752,55 @@ impl ShelluneView {
                 by_host.push((rule.host(), vec![rule.id()]));
             }
         }
-        let mut dial_pending: Option<(HostConfig, Vec<ForwardId>)> = None;
+        let mut to_dial: Vec<(HostConfig, Vec<ForwardId>)> = Vec::new();
+        let mut restarted_now = 0usize;
+        let mut missing_hosts = 0usize;
         for (host, ids) in by_host {
             if self.carrier_for_host(host).is_some() {
                 for id in ids {
                     self.start_forward(id, cx);
+                    restarted_now += 1;
                 }
             } else if let Some(saved) = self.book.host(host).cloned() {
-                if dial_pending.is_none() {
-                    dial_pending = Some((saved, ids));
-                }
+                to_dial.push((saved, ids));
             } else {
+                missing_hosts += 1;
                 self.report_forward_action_error(
                     format!("host {host} is not saved. Nothing was connected."),
                     cx,
                 );
             }
         }
-        if let Some((saved, ids)) = dial_pending {
+        let dial_host_count = to_dial.len();
+        for (saved, ids) in to_dial {
             self.open_forward_connection_many(&saved, ids, cx);
+        }
+        if dial_host_count > 1 {
+            let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
+            let summary = if zh {
+                format!(
+                    "已为 {dial_host_count} 台断线主机发起转发恢复{}",
+                    if restarted_now > 0 {
+                        format!("（另有 {restarted_now} 条规则立即重启）")
+                    } else if missing_hosts > 0 {
+                        format!("（{missing_hosts} 台主机未保存）")
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                format!(
+                    "Restarting dropped forwards across {dial_host_count} disconnected hosts{}",
+                    if restarted_now > 0 {
+                        format!(" ({restarted_now} rules restarted immediately)")
+                    } else if missing_hosts > 0 {
+                        format!(" ({missing_hosts} unsaved hosts skipped)")
+                    } else {
+                        String::new()
+                    }
+                )
+            };
+            self.toast(Tone::Accent, summary, None, cx);
         }
         self.sync_forward_section();
         cx.notify();
@@ -806,16 +840,19 @@ impl ShelluneView {
         self.open_forward_connection_many(host, vec![id], cx);
     }
 
-    /// Dials a shell-less connection for one or more saved rules on the same host.
+    /// Dials a shell-less connection for one or more saved rules on the same host (R10).
+    ///
+    /// Parks any previously focused form first (preserving its own per-attempt forward
+    /// metadata) and scopes the pending rules to `host.id()` so concurrent multi-host
+    /// recovery never overwrites another host's pending rules.
     fn open_forward_connection_many(
         &mut self,
         host: &HostConfig,
         ids: Vec<ForwardId>,
         cx: &mut Context<Self>,
     ) {
-        self.forward_only_dial = true;
-        self.pending_forward_rules = ids;
         self.park_focused_form();
+        self.active_forward_dial = Some((host.id(), ids));
         self.open_remote_after_park(host, cx);
     }
 
@@ -922,9 +959,13 @@ impl ShelluneView {
         changed
     }
 
-    /// Starts rules that were waiting for this pure-forward connection.
-    pub(super) fn start_pending_forwards(&mut self, session: SessionId, cx: &mut Context<Self>) {
-        let pending = std::mem::take(&mut self.pending_forward_rules);
+    /// Starts rules that were waiting for this pure-forward connection (R10).
+    pub(super) fn start_pending_forwards_for(
+        &mut self,
+        session: SessionId,
+        pending: Vec<ForwardId>,
+        cx: &mut Context<Self>,
+    ) {
         for id in pending {
             let Some(rule) = self.forwards.book().rule(id).cloned() else {
                 continue;
