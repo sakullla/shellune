@@ -1469,7 +1469,8 @@ impl Tone {
         match state {
             TransferState::Queued
             | TransferState::AwaitingOverwrite { .. }
-            | TransferState::Running { .. } => Self::Warning,
+            | TransferState::Running { .. }
+            | TransferState::Paused { .. } => Self::Warning,
             TransferState::Completed { .. } => Self::Positive,
             TransferState::Failed { .. } | TransferState::Cancelled { .. } => Self::Danger,
         }

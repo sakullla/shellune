@@ -17,12 +17,12 @@ use std::collections::HashMap;
 
 use shellune_core::{
     AgentKind, AuthMethod, AuthMethodKind, ConnectionDefaults, ConnectionPolicy, HostConfig,
-    HostId, SecretString, X11Forwarding, connection_jump_fault,
+    HostId, SecretString, SshSecurityProfile, X11Forwarding, connection_jump_fault,
 };
 use shellune_ssh::{
     AgentForwardStatus, AuthChallenge, ChainEvent, ChainFailure, ChainRequest, ChainSession,
-    ConnectError, FileLink, HopAuth, HostKeyPrompt, KnownHostKey, PtySize, RemoteEvent,
-    RemoteSession, TransferLink, X11Status,
+    ConnectError, FileLink, HopAuth, HostKeyPrompt, KnownHostEntry, KnownHostKey, KnownHostKeys,
+    NegotiatedSecurity, PtySize, RemoteEvent, RemoteSession, TransferLink, X11Status,
 };
 use shellune_storage::{HostKey, HostTrust, TrustEntry, TrustError};
 
@@ -183,6 +183,8 @@ pub struct IdentityChange {
     pub algorithm: String,
     /// The fingerprint presented now.
     pub presented: String,
+    /// The full OpenSSH public key body presented now.
+    pub public_key: String,
 }
 
 impl IdentityChange {
@@ -194,6 +196,7 @@ impl IdentityChange {
                 stored: stored.clone(),
                 algorithm: presented.algorithm.clone(),
                 presented: presented.fingerprint.clone(),
+                public_key: presented.public_key.clone(),
             }),
             _ => None,
         }
@@ -681,10 +684,17 @@ impl RemotePanel {
         let auth = match self.method {
             // The password is optional here: it is the last thing tried, after what the
             // computer already has.
-            MethodChoice::Auto => automatic_auth(
-                (!self.password.is_empty())
-                    .then(|| SecretString::new(std::mem::take(&mut self.password))),
-            ),
+            MethodChoice::Auto => {
+                let preferred_keys = if self.key_path.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![self.key_path.trim().to_owned()]
+                };
+                let managed_keys = self.managed_key.take().into_iter().collect();
+                let password = (!self.password.is_empty())
+                    .then(|| SecretString::new(std::mem::take(&mut self.password)));
+                automatic_auth_with(preferred_keys, managed_keys, password)
+            }
             MethodChoice::Password => {
                 if self.password.is_empty() {
                     return Err(strings.auth_missing_password.to_owned());
@@ -741,12 +751,18 @@ pub fn default_key_files() -> Vec<String> {
         .collect()
 }
 
-/// The automatic method: this platform's agent, the usual key files, then `password`.
+/// The automatic method with explicit host-configured keys tried ahead of the agent (R4).
 #[must_use]
-pub fn automatic_auth(password: Option<SecretString>) -> AuthMethod {
+pub fn automatic_auth_with(
+    preferred_keys: Vec<String>,
+    managed_keys: Vec<SecretString>,
+    password: Option<SecretString>,
+) -> AuthMethod {
     AuthMethod::Auto {
         agent: Some(default_agent()),
         keys: default_key_files(),
+        preferred_keys,
+        managed_keys,
         password,
     }
 }
@@ -772,6 +788,23 @@ pub fn known_host_key(trust: &HostTrust, host: &HostConfig) -> KnownHostKey {
     }
 }
 
+/// Multi-algorithm trusted identities for `host` before dialling (R3).
+#[must_use]
+pub fn known_host_keys(trust: &HostTrust, host: &HostConfig) -> KnownHostKeys {
+    let entries: Vec<KnownHostEntry> = trust
+        .entries_for(host.address(), host.port().get())
+        .into_iter()
+        .map(|entry| {
+            KnownHostEntry::new(entry.algorithm().to_owned(), entry.fingerprint().to_owned())
+        })
+        .collect();
+    if entries.is_empty() {
+        KnownHostKeys::unknown()
+    } else {
+        KnownHostKeys::from_entries(entries)
+    }
+}
+
 /// Stores an identity the user accepted at the prompt.
 ///
 /// # Errors
@@ -791,7 +824,7 @@ pub fn accept_prompted_identity(
     )?;
     trust.accept(&prompt.host, prompt.port, &key, at_unix)?;
     trust
-        .entry(&prompt.host, prompt.port)
+        .entry_for(&prompt.host, prompt.port, &prompt.presented.algorithm)
         .cloned()
         .ok_or(TrustError::Invalid {
             reason: "the accepted identity is not in the trust library".to_owned(),
@@ -821,13 +854,40 @@ pub fn stored_auth(
     vault: Option<&shellune_storage::VaultContent>,
 ) -> Option<AuthMethod> {
     match host.auth()? {
-        // Nothing is ever missing: the automatic method asks the computer, and a
-        // remembered password is only the last thing it tries.
-        AuthMethodKind::Auto => Some(automatic_auth(
-            secret
-                .filter(|secret| !secret.expose().is_empty())
-                .map(|secret| SecretString::new(secret.expose().to_owned())),
-        )),
+        // Nothing is ever missing: the automatic method tries configured keys
+        // first, then the agent and default keys, and finally any remembered password (R4).
+        AuthMethodKind::Auto => {
+            let preferred_keys = host
+                .identity_file()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|path| vec![path.to_owned()])
+                .unwrap_or_default();
+            let managed_keys = host
+                .managed_key_id()
+                .and_then(|key_id| {
+                    vault
+                        .and_then(|vault| vault.key(key_id))
+                        .and_then(|record| record.private_key())
+                        .map(|body| SecretString::new(body.expose()))
+                })
+                .into_iter()
+                .collect();
+            let password = host
+                .credential_id()
+                .and_then(|cred_id| {
+                    vault
+                        .and_then(|vault| vault.credential(cred_id))
+                        .and_then(|record| record.secret())
+                        .map(|body| SecretString::new(body.expose()))
+                })
+                .or_else(|| {
+                    secret
+                        .filter(|secret| !secret.expose().is_empty())
+                        .map(|secret| SecretString::new(secret.expose().to_owned()))
+                });
+            Some(automatic_auth_with(preferred_keys, managed_keys, password))
+        }
         AuthMethodKind::Agent => Some(AuthMethod::agent(default_agent())),
         AuthMethodKind::KeyFile => {
             let path = host.identity_file()?.trim();
@@ -889,6 +949,8 @@ pub struct ChainDraft {
     /// the request is the one the settings page and the host form show - not the
     /// documented default the SSH layer would otherwise fall back to.
     defaults: ConnectionDefaults,
+    /// Global default SSH transport security profile resolved for hops that do not override it (R2).
+    security_profile: SshSecurityProfile,
 }
 
 impl ChainDraft {
@@ -917,7 +979,15 @@ impl ChainDraft {
             auths: Vec::new(),
             fault,
             defaults: ConnectionDefaults::default(),
+            security_profile: SshSecurityProfile::default(),
         }
+    }
+
+    /// Sets the global SSH transport security profile default for this chain (R2).
+    #[must_use]
+    pub fn with_security_profile(mut self, profile: SshSecurityProfile) -> Self {
+        self.security_profile = profile;
+        self
     }
 
     /// The same chain, resolved against the global connection defaults (R20).
@@ -1004,8 +1074,15 @@ impl ChainDraft {
             return None;
         }
         let policy = self.connection_policy();
+        let profile = self.target_host().map_or(self.security_profile, |host| {
+            host.effective_security_profile(self.security_profile)
+        });
         let (hosts, target, auth) = self.into_parts();
-        Some(ChainRequest::new(hosts, target, auth, size).with_connection_policy(policy))
+        Some(
+            ChainRequest::new(hosts, target, auth, size)
+                .with_connection_policy(policy)
+                .with_security_profile(profile),
+        )
     }
 }
 
@@ -1262,6 +1339,15 @@ impl AttemptLink {
             Self::Chain(session) => {
                 host_id.is_some_and(|host_id| session.answer_auth_challenge(host_id, responses))
             }
+        }
+    }
+
+    /// Per-hop negotiated security telemetry from `Handler::kex_done` (R2).
+    #[must_use]
+    pub fn negotiated_security(&self) -> Vec<NegotiatedSecurity> {
+        match self {
+            Self::Remote(session) => session.negotiated_security().into_iter().collect(),
+            Self::Chain(session) => session.negotiated_security(),
         }
     }
 
@@ -1712,16 +1798,16 @@ mod tests {
             shellune_core::HostConnection::new(Some(15), Some(2), Some(9)).expect("valid"),
         ));
         let mut draft = ChainDraft::prepare(&[bastion.clone(), web.clone()], &web);
-        draft.push_auth(HopAuth {
-            host_id: bastion.id(),
-            auth: AuthMethod::password("secret".to_owned()),
-            known: KnownHostKey::Unknown,
-        });
-        draft.push_auth(HopAuth {
-            host_id: web.id(),
-            auth: AuthMethod::password("secret".to_owned()),
-            known: KnownHostKey::Unknown,
-        });
+        draft.push_auth(HopAuth::new(
+            bastion.id(),
+            AuthMethod::password("secret".to_owned()),
+            KnownHostKey::Unknown,
+        ));
+        draft.push_auth(HopAuth::new(
+            web.id(),
+            AuthMethod::password("secret".to_owned()),
+            KnownHostKey::Unknown,
+        ));
         let policy = draft.connection_policy();
         // The target's own numbers decide the policy, and the same one covers the hop:
         // a chain that probed one way through the bastion and another to the target
@@ -1735,5 +1821,71 @@ mod tests {
             draft.into_request(PtySize::new(80, 24)).is_some(),
             "every hop has credentials, so the request is built from that policy"
         );
+    }
+
+    #[test]
+    fn auto_auth_carries_remembered_password_identity_file_and_managed_key() {
+        let key_id = shellune_core::KeyId::new();
+        let mut host = HostConfig::new("auto-host", "10.0.0.9", 22, "ops").expect("host");
+        host.set_auth(Some(AuthMethodKind::Auto));
+        host.set_identity_file(Some("/home/ops/.ssh/id_mldsa44_ed25519".to_owned()));
+        host.set_managed_key_id(Some(key_id));
+
+        let mut panel = RemotePanel::new(&host);
+        panel.set_password("remembered-pw");
+        panel.supply_managed_key(SecretString::new("MANAGED-PEM-BODY".to_owned()));
+        let auth = panel.take_auth(&ENGLISH).expect("auto auth ready");
+        match auth {
+            AuthMethod::Auto {
+                preferred_keys,
+                managed_keys,
+                password,
+                ..
+            } => {
+                assert_eq!(preferred_keys, vec!["/home/ops/.ssh/id_mldsa44_ed25519"]);
+                assert_eq!(managed_keys.len(), 1);
+                assert_eq!(managed_keys[0].expose(), "MANAGED-PEM-BODY");
+                assert_eq!(
+                    password.as_ref().map(SecretString::expose),
+                    Some("remembered-pw")
+                );
+            }
+            other => panic!("expected AuthMethod::Auto, got {other:?}"),
+        }
+
+        let mut vault = shellune_storage::VaultContent::new();
+        vault
+            .insert_key(shellune_storage::VaultKeyRecord::new(
+                shellune_core::ManagedKeyMeta::new(
+                    key_id,
+                    "auto-key".to_owned(),
+                    "ssh-ed25519".to_owned(),
+                    "SHA256:fp".to_owned(),
+                    "ssh-ed25519 AAAA".to_owned(),
+                    None,
+                    shellune_core::VaultRecordVersion::new(1, "dev"),
+                ),
+                SecretString::new("STORED-PEM".to_owned()),
+            ))
+            .expect("insert key");
+        let pw = SecretString::new("stored-pw".to_owned());
+        let stored = stored_auth(&host, Some(&pw), Some(&vault)).expect("stored auto auth");
+        match stored {
+            AuthMethod::Auto {
+                preferred_keys,
+                managed_keys,
+                password,
+                ..
+            } => {
+                assert_eq!(preferred_keys, vec!["/home/ops/.ssh/id_mldsa44_ed25519"]);
+                assert_eq!(managed_keys.len(), 1);
+                assert_eq!(managed_keys[0].expose(), "STORED-PEM");
+                assert_eq!(
+                    password.as_ref().map(SecretString::expose),
+                    Some("stored-pw")
+                );
+            }
+            other => panic!("expected AuthMethod::Auto from stored_auth, got {other:?}"),
+        }
     }
 }

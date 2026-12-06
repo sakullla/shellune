@@ -6538,6 +6538,7 @@ version = "0.4.60"
 dependencies = [
  "embed-resource",
  "futures-channel",
+ "getrandom 0.4.3",
  "gpui",
  "image",
  "indexmap",

@@ -47,6 +47,7 @@ shellune-ssh = { path = "crates/ssh" }
 shellune-storage = { path = "crates/storage" }
 notify-rust = { workspace = true }
 futures-channel = { workspace = true }
+getrandom = "0.4.3"
 uuid = { workspace = true }
 # WebDAV sync of the portable data file (settings, state, conflicts).
 shellune-sync = { path = "crates/sync" }
@@ -77,8 +78,11 @@ serde_json = { workspace = true, optional = true }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_Xps",
     "Win32_System_Console",
+    "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

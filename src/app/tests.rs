@@ -21009,8 +21009,11 @@ async fn a_named_tinted_tab_is_written_and_comes_back_waiting(cx: &mut TestAppCo
     let written = std::fs::read_to_string(dir.path().join(WORKSPACE_FILE_NAME))
         .expect("the layout was written");
     let document: serde_json::Value = serde_json::from_str(&written).expect("json");
-    assert_eq!(document["tabs"][0]["custom_title"], "build box");
-    assert_eq!(document["tabs"][0]["accent"], "violet");
+    assert_eq!(
+        document["windows"][0]["tabs"][0]["custom_title"],
+        "build box"
+    );
+    assert_eq!(document["windows"][0]["tabs"][0]["accent"], "violet");
     assert!(!written.to_lowercase().contains("password"), "{written}");
     assert!(!written.contains(&session.to_string()));
 
@@ -49172,8 +49175,8 @@ async fn vault_workbench_filters_highlights_master_detail_keyboard_and_copy_toas
         cx.read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default()
-            .starts_with("ssh-ed25519 "),
-        "detail public key button copies OpenSSH public key"
+            .starts_with("ssh-mldsa44-ed25519 "),
+        "detail public key button copies OpenSSH public key (default PQ hybrid)"
     );
 
     // Narrow window switches from split to single-column collapsible detail cleanly.
@@ -49413,14 +49416,14 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
         "saving the healed binding resolves the missing-key warning"
     );
 
-    // 3. An RDP connection signs in with its own typed password or a saved one; it does
-    //    not offer to create a vault record from inside the form.
+    // 3. An RDP connection offers an inline new-password button bound to the desktop draft
+    //    (alongside its own typed password or a saved vault credential).
     click(cx, "hosts.connection.edit.0");
     cx.run_until_parked();
     redraw(cx);
     assert!(
-        cx.debug_bounds("connection.auth.credential.new").is_none(),
-        "the RDP form has no inline new-password button"
+        cx.debug_bounds("connection.auth.credential.new").is_some(),
+        "the RDP form offers an inline new-password button"
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -72500,4 +72503,701 @@ fn settings_mcp_keys_and_ai_user_bubble_never_collapse_into_vertical_single_char
         f32::from(cell1.size.width) >= 100.0 && f32::from(cell0.size.height) >= 24.0,
         "table cells should wrap cleanly with readable width: cell0={cell0:?} cell1={cell1:?}"
     );
+}
+
+#[gpui::test]
+async fn t4_pq_key_generation_defaults_to_mldsa44_ed25519_comment_sync_and_two_stage_rotation(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t4-pq-key-gen-rotate");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+
+    click(cx, "nav.hosts");
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+    click(cx, "hosts.view.vault");
+    cx.run_until_parked();
+
+    // 1. GenerateKey defaults to MlDsa44Ed25519 with OpenSSH 10.6+ notice & one-click Ed25519 switch.
+    click(cx, "security.action.generate");
+    assert!(
+        cx.debug_bounds("security.dialog.generate.pq-notice")
+            .is_some(),
+        "default PQ key shows OpenSSH 10.6+ compatibility notice"
+    );
+    assert!(
+        cx.debug_bounds("security.dialog.kind.switch-ed25519")
+            .is_some(),
+        "PQ notice offers one-click Ed25519 switch"
+    );
+    for sel in [
+        "security.dialog.kind.ML-DSA-44 + Ed25519",
+        "security.dialog.kind.ML-DSA-87 + ECDSA P-384",
+        "security.dialog.kind.Ed25519",
+        "security.dialog.kind.ECDSA P-256",
+        "security.dialog.kind.ECDSA P-384",
+        "security.dialog.kind.RSA 3072",
+        "security.dialog.kind.RSA 4096",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "all 7 key kinds are selectable, missing {sel}"
+        );
+    }
+
+    // One-click switch to Ed25519 updates dialog kind and removes the PQ notice banner
+    // (verified by both state and the Name field shifting upward when the banner disappears).
+    let name_y_with_pq = bounds_of(cx, "security.dialog.name").origin.y;
+    click(cx, "security.dialog.kind.switch-ed25519");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_generate_kind_for_test()),
+        Some(shellune_ssh::keys::ManagedKeyKind::Ed25519),
+        "one-click button switches GenerateKey kind to Ed25519"
+    );
+    let name_y_ed25519 = bounds_of(cx, "security.dialog.name").origin.y;
+    assert!(
+        name_y_ed25519 < name_y_with_pq - px(40.0),
+        "removing PQ notice banner collapses vertical space above Name field ({name_y_ed25519:?} vs {name_y_with_pq:?})"
+    );
+    click(cx, "security.dialog.kind.ML-DSA-44 + Ed25519");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_generate_kind_for_test()),
+        Some(shellune_ssh::keys::ManagedKeyKind::MlDsa44Ed25519),
+        "switching back restores MlDsa44Ed25519"
+    );
+    let name_y_restored = bounds_of(cx, "security.dialog.name").origin.y;
+    assert!(
+        name_y_restored > name_y_ed25519 + px(40.0),
+        "switching back to MlDsa44Ed25519 re-renders the PQ notice banner ({name_y_restored:?} vs {name_y_ed25519:?})"
+    );
+
+    // Generate PQ key with name & comment.
+    click(cx, "security.dialog.name");
+    cx.simulate_input("PQ Deploy Key");
+    click(cx, "security.dialog.comment");
+    cx.simulate_input("deploy@prod");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    let (key_id, original_pub) = cx.update(|_window, app| {
+        let keys = view.read(app).security_keys_for_test();
+        assert_eq!(keys.len(), 1);
+        let vault = shellune_storage::VaultStore::at(dir.path())
+            .open(
+                &shellune_storage::UnsealSource::LocalMachine,
+                secrets.as_ref(),
+            )
+            .expect("open vault");
+        let rec = vault.key(keys[0].0).expect("key record");
+        assert_eq!(rec.meta().algorithm(), "ssh-mldsa44-ed25519");
+        assert!(
+            rec.meta().public_key().ends_with(" deploy@prod"),
+            "generated public key carries comment: {}",
+            rec.meta().public_key()
+        );
+        (keys[0].0, rec.meta().public_key().to_owned())
+    });
+
+    // 2. EditKey syncs updated comment into BOTH authorized_keys public key and private PEM.
+    click(cx, "security.key.0");
+    click(cx, "security.detail.action.0");
+    click(cx, "security.dialog.comment");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("ops@staging");
+    click(cx, "security.dialog.submit");
+    cx.run_until_parked();
+
+    let updated_vault = shellune_storage::VaultStore::at(dir.path())
+        .open(
+            &shellune_storage::UnsealSource::LocalMachine,
+            secrets.as_ref(),
+        )
+        .expect("reopen vault after edit");
+    let edited = updated_vault.key(key_id).expect("edited key");
+    assert_ne!(edited.meta().public_key(), original_pub);
+    assert!(
+        edited.meta().public_key().ends_with(" ops@staging"),
+        "edited public key carries new comment: {}",
+        edited.meta().public_key()
+    );
+    let parsed_pem =
+        shellune_ssh::keys::parse_private_key(edited.private_key().expect("pem").expose(), None)
+            .expect("parse updated PEM");
+    assert_eq!(parsed_pem.comment().as_str(), Ok("ops@staging"));
+
+    // 3. Safe two-stage RotateKey: bind a host to this key, run Stage 1 (keeps old key live
+    //    and persists rotation banner across dialog close), then run Stage 2 to retire old key.
+    click(cx, "hosts.view.all");
+    click(cx, "hosts.new");
+    click(cx, "hosts.field.name");
+    cx.simulate_input("rotate-box");
+    click(cx, "hosts.field.address");
+    cx.simulate_input("10.0.50.1");
+    click(cx, "hosts.field.user");
+    cx.simulate_input("ops");
+    click(cx, "hosts.auth.remote.method.managed-key");
+    click(cx, "hosts.save");
+    cx.run_until_parked();
+
+    click(cx, "hosts.view.vault");
+    click(cx, "security.key.0");
+    click(cx, "security.detail.action.1");
+    click(cx, "security.dialog.submit");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("security.rotation.result").is_some(),
+        "rotation result banner stays visible"
+    );
+    assert!(
+        cx.debug_bounds("security.rotation.retire-old").is_some(),
+        "Stage 2 retire button is offered"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_keys_for_test().len()),
+        2,
+        "Stage 1 keeps both old and new keys live until authorized_keys is verified"
+    );
+
+    // Stage 2: clicking retire safely retires the previous key.
+    click(cx, "security.rotation.retire-old");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_keys_for_test().len()),
+        1,
+        "Stage 2 retires the old key leaving only the rotated successor"
+    );
+}
+
+#[gpui::test]
+async fn t4_ssh_security_profile_settings_host_override_and_negotiated_security_popover(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t4-ssh-profile-and-telemetry");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Settings -> Connection exposes SshSecurityProfile and persists it.
+    click(cx, "settings.category.connection");
+    assert!(
+        cx.debug_bounds("settings.policy.ssh_profile.0").is_some()
+            && cx.debug_bounds("settings.policy.ssh_profile.1").is_some()
+            && cx.debug_bounds("settings.policy.ssh_profile.2").is_some(),
+        "SSH transport security profile segments render on Connection settings"
+    );
+    click(cx, "settings.policy.ssh_profile.1");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ssh_security_profile()),
+        shellune_core::SshSecurityProfile::StrictPostQuantum
+    );
+    let saved_prefs = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(
+        saved_prefs.ssh_security_profile,
+        Some(shellune_core::SshSecurityProfile::StrictPostQuantum)
+    );
+
+    // 2. Host dialog Advanced exposes per-host SshSecurityProfile override and persists it.
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    click(cx, "nav.hosts");
+    click(cx, "hosts.new");
+    click(cx, "hosts.field.name");
+    cx.simulate_input("legacy-switch");
+    click(cx, "hosts.field.address");
+    cx.simulate_input("10.0.10.1");
+    click(cx, "hosts.field.user");
+    cx.simulate_input("admin");
+    click(cx, "hosts.advanced");
+    assert!(
+        cx.debug_bounds("hosts.editor.security_profile.inherit")
+            .is_some()
+            && cx
+                .debug_bounds("hosts.editor.security_profile.legacy")
+                .is_some(),
+        "host dialog exposes per-host SSH security profile override"
+    );
+    click(cx, "hosts.editor.security_profile.legacy");
+    click(cx, "hosts.save");
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+
+    let book = dir.store().load().expect("load saved hosts");
+    let saved_host = book.hosts().first().expect("saved host");
+    assert_eq!(
+        saved_host.security_profile(),
+        Some(shellune_core::SshSecurityProfile::LegacyCompat)
+    );
+    assert_eq!(
+        saved_host.effective_security_profile(shellune_core::SshSecurityProfile::StrictPostQuantum),
+        shellune_core::SshSecurityProfile::LegacyCompat
+    );
+
+    // 3. Active session negotiated-security chip & per-hop details popover (PQ + weak crypto).
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(cx);
+    let session_id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("active session");
+    let pq_hop = shellune_ssh::NegotiatedSecurity::from_algorithms(
+        "ops@prod:22",
+        "mlkem768x25519-sha256",
+        "ssh-ed25519",
+        "chacha20-poly1305@openssh.com",
+        "none",
+    )
+    .with_auth_method("publickey");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_session_security_for_test(session_id, vec![pq_hop], cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("session.security.pq").is_some(),
+        "PQ KEX session renders positive PQ badge"
+    );
+    click(cx, "session.security.pq");
+    assert!(
+        cx.update(|_window, app| view.read(app).session_security_popover_open_for_test()),
+        "clicking badge opens negotiated security popover"
+    );
+    assert!(
+        cx.debug_bounds("session.security.popover").is_some()
+            && cx.debug_bounds("session.security.hop.0").is_some(),
+        "popover displays per-hop cryptographic details"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).session_security_popover_open_for_test()),
+        "Escape dismisses negotiated security popover"
+    );
+
+    // Weak crypto telemetry renders warning/danger badge + redacted warning inside popover.
+    let weak_hop = shellune_ssh::NegotiatedSecurity::from_algorithms(
+        "admin@legacy:22",
+        "diffie-hellman-group14-sha1",
+        "ssh-rsa",
+        "aes128-cbc",
+        "hmac-sha1",
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_session_security_for_test(session_id, vec![weak_hop], cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("session.security.weak").is_some(),
+        "weak crypto session renders danger badge"
+    );
+    click(cx, "session.security.weak");
+    assert!(
+        cx.debug_bounds("session.security.hop.0.warning.0")
+            .is_some(),
+        "popover renders redacted weak-crypto warning lines"
+    );
+}
+
+#[gpui::test]
+async fn t4_trust_additional_algorithm_randomart_reconciliation_known_hosts_and_batch_delete(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t4-trust-v2-workflow");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let book = seed(
+        &dir.store(),
+        vec![stored_host("multi", "10.0.0.8", 22, "deploy", None)],
+    );
+    let host = book.hosts()[0].clone();
+
+    // Seed an existing ssh-ed25519 trust entry on 10.0.0.8:22.
+    let ed_key = shellune_storage::HostKey::new(
+        "ssh-ed25519".to_owned(),
+        presented_key(4).fingerprint,
+        presented_key(4).public_key,
+    )
+    .expect("valid ed25519 key");
+    {
+        let mut trust = shellune_storage::HostTrust::new();
+        trust
+            .accept("10.0.0.8", 22, &ed_key, 1_700_000_000)
+            .expect("seed ed25519");
+        TrustStore::at(dir.path()).save(&trust).expect("save trust");
+    }
+    {
+        let empty = shellune_storage::VaultContent::new();
+        shellune_storage::VaultStore::at(dir.path())
+            .save(
+                &empty,
+                &[],
+                &[shellune_storage::UnsealSource::LocalMachine],
+                shellune_storage::KdfParams::new(8 * 1024, 1, 1).expect("kdf"),
+                secrets.as_ref(),
+            )
+            .expect("seed vault");
+    }
+
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+    click(cx, "nav.hosts");
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+    click(cx, "hosts.connect.0");
+
+    // 1. AdditionalAlgorithm prompt when server presents a second algorithm (ecdsa-sha2-nistp256).
+    let extra_prompt = shellune_ssh::HostKeyPrompt {
+        host: "10.0.0.8".to_owned(),
+        port: 22,
+        presented: shellune_ssh::PresentedKey {
+            algorithm: "ecdsa-sha2-nistp256".to_owned(),
+            fingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+            public_key: "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=".to_owned(),
+        },
+    };
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.show_trust_prompt(extra_prompt, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("remote.trust.additional").is_some(),
+        "second algorithm renders AdditionalAlgorithm prompt"
+    );
+    assert!(
+        cx.debug_bounds("remote.trust.public_key").is_some()
+            && cx.debug_bounds("remote.trust.randomart").is_some(),
+        "trust prompt renders copyable public key and visual randomart"
+    );
+    click(cx, "remote.trust.accept");
+    cx.run_until_parked();
+
+    cx.update(|_window, app| {
+        let trust = view.read(app).trust();
+        assert_eq!(
+            trust.entries_for("10.0.0.8", 22).len(),
+            2,
+            "both ssh-ed25519 and ecdsa-sha2-nistp256 coexist"
+        );
+    });
+
+    // 2. HostKeyChanged renders side-by-side randomart and replace drops ONLY the changed algorithm.
+    let changed = shellune_ssh::ConnectError::HostKeyChanged {
+        stored: presented_key(4).fingerprint,
+        presented: presented_key(9),
+    };
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.show_remote_failure_for_test(&host, &changed, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("remote.identity.stored.randomart")
+            .is_some()
+            && cx
+                .debug_bounds("remote.identity.presented.randomart")
+                .is_some(),
+        "HostKeyChanged displays side-by-side stored and presented randomart"
+    );
+    click(cx, "remote.identity.replace");
+    cx.run_until_parked();
+
+    cx.update(|_window, app| {
+        let trust = view.read(app).trust();
+        assert!(
+            trust.entry_for("10.0.0.8", 22, "ssh-ed25519").is_none(),
+            "changed ssh-ed25519 algorithm was dropped"
+        );
+        assert!(
+            trust
+                .entry_for("10.0.0.8", 22, "ecdsa-sha2-nistp256")
+                .is_some(),
+            "sibling ecdsa-sha2-nistp256 algorithm was preserved"
+        );
+    });
+
+    // 3. OpenSSH known_hosts import & export with revoked/hashed/malformed reporting.
+    //    Use distinct valid Ed25519 public keys so the @revoked entry doesn't quarantine the valid line.
+    let valid_pub = shellune_ssh::keys::generate(shellune_ssh::keys::ManagedKeyKind::Ed25519)
+        .expect("gen ed25519")
+        .public_key()
+        .to_openssh()
+        .expect("openssh pub");
+    let revoked_pub = shellune_ssh::keys::generate(shellune_ssh::keys::ManagedKeyKind::Ed25519)
+        .expect("gen revoked ed25519")
+        .public_key()
+        .to_openssh()
+        .expect("openssh revoked pub");
+    let sample_kh = format!(
+        "# comment\n\
+         app.example.com {valid_pub}\n\
+         @revoked bad.example.com {revoked_pub}\n\
+         |1|F1E1KeoE/eEWhi10WpGv4OdiO6Y=|3988NpP5LF7+93424/84392= {revoked_pub}\n\
+         malformed-line-only\n"
+    );
+    let report = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_import_known_hosts_from_text(&sample_kh, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.parsed.revoked_count, 1);
+    assert_eq!(report.parsed.hashed_count, 1);
+    assert_eq!(report.parsed.malformed_count, 1);
+
+    let export_path = dir.path().join("exported_known_hosts");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_export_known_hosts_to(export_path.clone(), cx)
+                .expect("export known_hosts");
+        });
+    });
+    let exported = std::fs::read_to_string(&export_path).expect("exported known_hosts");
+    assert!(
+        exported.contains("app.example.com ssh-ed25519"),
+        "exported known_hosts includes imported entry: {exported}"
+    );
+
+    // 4. Vault trust reconciliation: entries imported/accepted reach the Vault without silent drops.
+    let vault_trust = cx
+        .update(|_window, app| view.read(app).security_vault_trust_snapshot_for_test())
+        .expect("vault open");
+    assert!(
+        vault_trust
+            .entry_for("app.example.com", 22, "ssh-ed25519")
+            .is_some(),
+        "trust reconciliation mirrored imported known_hosts into Vault"
+    );
+}
+
+#[gpui::test]
+async fn t4_managed_key_hides_ssh_agent_hint_and_host_dialog_inline_flows(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-managed-key-and-inline-flows");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let key_id = shellune_core::KeyId::new();
+    let mut ssh_host = stored_host("prod-ssh", "10.0.0.20", 22, "ops", None);
+    ssh_host.set_auth(Some(shellune_core::AuthMethodKind::ManagedKey));
+    ssh_host.set_managed_key_id(Some(key_id));
+    let mut book = HostBook::new();
+    book.insert(ssh_host).expect("insert ssh host");
+    let rdp =
+        shellune_core::RdpConfig::new("win-box", "10.0.0.21:3389", Some("admin")).expect("rdp");
+    book.insert_connection(shellune_core::ConnectionRecord::Rdp(rdp))
+        .expect("insert rdp");
+    dir.store().save(&book).expect("save hosts");
+
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+    click(cx, "nav.hosts");
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+
+    // 1. ManagedKey remote form MUST NOT display the bogus SSH Agent hint; Agent/Auto MUST.
+    click(cx, "hosts.connect.0");
+    assert!(
+        cx.debug_bounds("remote.agent.hint").is_none(),
+        "ManagedKey must not render SSH Agent hint"
+    );
+    click(cx, "remote.method.agent");
+    assert!(
+        cx.debug_bounds("remote.agent.hint").is_some(),
+        "Agent method renders SSH Agent hint"
+    );
+    click(cx, "remote.method.auto");
+    assert!(
+        cx.debug_bounds("remote.agent.hint").is_some(),
+        "Auto method renders SSH Agent hint"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // 2. Host dialog KeyFile exposes inline Generate key button (`hosts.key.generate`).
+    click(cx, "hosts.edit.0");
+    click(cx, "hosts.auth.remote.method.key");
+    assert!(
+        cx.debug_bounds("hosts.key.generate").is_some(),
+        "KeyFile method offers inline Generate key shortcut"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.close_host_editor(cx));
+    });
+    cx.run_until_parked();
+
+    // 3. RDP inline New password creates a Vault credential and binds it to the RDP draft.
+    click(cx, "hosts.connection.edit.0");
+    assert!(
+        cx.debug_bounds("connection.auth.credential.new").is_some(),
+        "RDP dialog offers inline New password button"
+    );
+    click(cx, "connection.auth.credential.new");
+    click(cx, "security.dialog.name");
+    cx.simulate_input("RDP Shared Admin");
+    click(cx, "security.dialog.secret");
+    cx.simulate_input("Rdp!Strong#2026");
+    click(cx, "security.dialog.submit");
+    cx.run_until_parked();
+
+    let bound_cred =
+        cx.update(|_window, app| view.read(app).protocol_draft_credential_id_for_test());
+    assert!(
+        bound_cred.is_some(),
+        "inline-created shared password auto-binds to the RDP draft"
+    );
+}
+
+#[gpui::test]
+async fn t4_local_master_passphrase_cross_platform_lock_unlock_wrong_passphrase_change_and_disable(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t4-local-master-passphrase");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+
+    // Simulate a non-biometric Linux machine (`BiometricCapability::Unavailable`).
+    let no_bio = Arc::new(shellune_storage::ScriptedAuthenticator::new(
+        shellune_storage::BiometricCapability::Unavailable,
+    ));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(no_bio);
+            view.security_lock_settings_for_test(shellune_storage::LockPolicy::UnlockVault, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Seed one key so vault.enc exists on disk.
+    click(cx, "nav.hosts");
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+    click(cx, "hosts.view.vault");
+    click(cx, "security.action.generate");
+    cx.simulate_input("Master Guarded Key");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_keys_for_test().len()),
+        1
+    );
+
+    // 1. Setup local master passphrase -> enables true Vault locking even with Unavailable biometrics!
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_setup_local_master(
+                "Correct-Horse-Battery-2026!".to_owned(),
+                "Correct-Horse-Battery-2026!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).security_local_master_configured_for_test()),
+        "local master passphrase configured"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).security_lock_engaged_for_test()),
+        "VaultLock engages even on non-biometric host when local master passphrase is set"
+    );
+    assert!(
+        shellune_storage::LocalMasterStore::at(dir.path()).is_configured(),
+        "vault-local-master.json written on disk"
+    );
+
+    // 2. Lock the Vault and verify wrong passphrase is rejected without touching vault.enc.
+    let vault_bytes_before = std::fs::read(shellune_storage::VaultStore::at(dir.path()).path())
+        .expect("vault.enc exists");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.security_lock_now_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    // Trigger unlock via the real UI unlock button (which raises UnlockLocalMaster dialog).
+    click(cx, "security.locked.unlock");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_unlock_local_master("wrong-passphrase".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).security_locked_for_test()),
+        "wrong master passphrase keeps vault locked"
+    );
+    assert_eq!(
+        std::fs::read(shellune_storage::VaultStore::at(dir.path()).path()).expect("vault.enc"),
+        vault_bytes_before,
+        "wrong master passphrase leaves vault.enc untouched"
+    );
+
+    // 3. Unlock with correct passphrase restores access to Vault records.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_unlock_local_master("Correct-Horse-Battery-2026!".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).security_locked_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_keys_for_test().len()),
+        1,
+        "unlocked vault restores key records"
+    );
+
+    // 4. Change passphrase -> lock -> old fails, new unlocks.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_change_local_master(
+                "Correct-Horse-Battery-2026!".to_owned(),
+                "Updated-Master-Passphrase-2027!".to_owned(),
+                "Updated-Master-Passphrase-2027!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.security_lock_now_for_test(cx));
+    });
+    cx.run_until_parked();
+    click(cx, "security.locked.unlock");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_unlock_local_master("Correct-Horse-Battery-2026!".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).security_locked_for_test()),
+        "old passphrase rejected after change"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_unlock_local_master(
+                "Updated-Master-Passphrase-2027!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    // 5. Disable local master passphrase cleanly removes vault-local-master.json and keeps Vault open.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_disable_local_master(
+                "Updated-Master-Passphrase-2027!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).security_local_master_configured_for_test()));
+    assert!(!shellune_storage::LocalMasterStore::at(dir.path()).is_configured());
 }

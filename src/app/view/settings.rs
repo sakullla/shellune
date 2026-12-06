@@ -1772,7 +1772,50 @@ impl ShelluneView {
             ConnectionField::ConnectTimeout,
             ux.settings_connect_timeout_hint,
         );
+        let sec_strings = self.security_strings();
+        let active_profile = self.ssh_security_profile();
+        let profile_options = vec![
+            (
+                sec_strings.ssh_profile_modern.to_owned(),
+                active_profile == shellune_core::SshSecurityProfile::Modern,
+            ),
+            (
+                sec_strings.ssh_profile_strict_pq.to_owned(),
+                active_profile == shellune_core::SshSecurityProfile::StrictPostQuantum,
+            ),
+            (
+                sec_strings.ssh_profile_legacy.to_owned(),
+                active_profile == shellune_core::SshSecurityProfile::LegacyCompat,
+            ),
+        ];
+        let profile_control = self.segments(
+            "settings.policy.ssh_profile",
+            profile_options,
+            cx,
+            |view, index, cx| {
+                let next = match index {
+                    1 => shellune_core::SshSecurityProfile::StrictPostQuantum,
+                    2 => shellune_core::SshSecurityProfile::LegacyCompat,
+                    _ => shellune_core::SshSecurityProfile::Modern,
+                };
+                view.set_ssh_security_profile(next, cx);
+            },
+        );
+        let profile_detail = match active_profile {
+            shellune_core::SshSecurityProfile::Modern => sec_strings.ssh_profile_modern_hint,
+            shellune_core::SshSecurityProfile::StrictPostQuantum => {
+                sec_strings.ssh_profile_strict_pq_hint
+            }
+            shellune_core::SshSecurityProfile::LegacyCompat => sec_strings.ssh_profile_legacy_hint,
+        };
+        let ssh_profile_row = self.settings_row(
+            "ssh_profile",
+            sec_strings.ssh_profile_title,
+            profile_detail,
+            profile_control,
+        );
         let mut rows = vec![
+            ssh_profile_row,
             keepalive_row,
             interval_row,
             misses_row,

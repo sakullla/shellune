@@ -149,6 +149,14 @@ impl LineModel {
         self.keeps_line_breaks = keeps_line_breaks;
     }
 
+    /// Wipes the underlying text buffer via [`shellune_core::SecretString`] and
+    /// resets the selection, leaving no sensitive plaintext behind in memory (R4).
+    pub fn zeroize_and_clear(&mut self) {
+        let _wipe = shellune_core::SecretString::new(std::mem::take(&mut self.text));
+        self.selection = 0..0;
+        self.reversed = false;
+    }
+
     /// Whether this field stores line breaks instead of flattening them.
     #[must_use]
     pub fn keeps_line_breaks(&self) -> bool {
@@ -490,6 +498,14 @@ pub struct TextField {
     last_bounds: Option<Bounds<Pixels>>,
 }
 
+impl Drop for TextField {
+    fn drop(&mut self) {
+        if self.masked {
+            self.model.zeroize_and_clear();
+        }
+    }
+}
+
 impl TextField {
     /// Replaces the placeholder, for a field whose language changed.
     pub fn set_placeholder(
@@ -552,9 +568,21 @@ impl TextField {
     /// A field that is reused for another attempt has to start from what that
     /// attempt needs, not from what was left in it.
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        if self.masked {
+            self.model.zeroize_and_clear();
+        }
         self.model.set_text(text);
         self.marked = None;
         self.veil_when_empty();
+        cx.notify();
+    }
+
+    /// Clears and zeroizes the field's text buffer, hiding any revealed secret (R4).
+    pub fn zeroize_and_clear(&mut self, cx: &mut Context<Self>) {
+        self.model.zeroize_and_clear();
+        self.marked = None;
+        self.revealed = false;
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
         cx.notify();
     }
 

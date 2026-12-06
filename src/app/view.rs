@@ -1294,6 +1294,12 @@ pub struct ShelluneView {
     /// does not freeze today's defaults into the user's data; the effective values are
     /// `connection_defaults`.
     connection_choice: Option<shellune_core::ConnectionDefaults>,
+    /// Global default SSH transport security profile (`None` = Modern default) (R2).
+    ssh_security_profile_choice: Option<shellune_core::SshSecurityProfile>,
+    /// Per-session negotiated SSH security telemetry collected from `kex_done` (R2).
+    session_security: HashMap<SessionId, Vec<shellune_ssh::NegotiatedSecurity>>,
+    /// Whether the negotiated-security details popover is currently open for the active session (R2).
+    security_popover_open: bool,
     /// The three numbers the connection page is editing, with the reason it refused one.
     connection_draft: crate::app::hosts::ConnectionDraft,
     /// The form controls of the connection page, in field order.
@@ -3539,6 +3545,9 @@ impl ShelluneView {
             os_icons: true,
             platforms: std::collections::BTreeMap::new(),
             connection_choice: None,
+            ssh_security_profile_choice: None,
+            session_security: HashMap::new(),
+            security_popover_open: false,
             connection_draft,
             connection_fields: ConnectionFields {
                 interval: connection_interval,
@@ -3691,6 +3700,7 @@ impl ShelluneView {
         // The connection numbers every host without its own is dialled with (R20). A file
         // written before the block existed leaves them at the documented default.
         self.connection_choice = saved.connection;
+        self.ssh_security_profile_choice = saved.ssh_security_profile;
         self.sync_connection_draft(cx);
         if let Some(on) = saved.highlight_output {
             self.highlight_output = on;
@@ -3763,6 +3773,7 @@ impl ShelluneView {
             let ai_enabled = self.ai_enabled;
             pane.update(cx, |pane, cx| pane.set_ai_enabled(ai_enabled, cx));
         }
+        self.saved_preferences = Some(saved.clone());
         self.saved_preferences = Some(self.current_preferences());
     }
 
@@ -3844,6 +3855,12 @@ impl ShelluneView {
             side_panel_width: self.side_panel_width,
             ai_send_on_enter: Some(self.ai_send_on_enter),
             notes_sort: Some(self.notes_panel.sort.as_str().to_owned()),
+            ssh_security_profile: self.ssh_security_profile_choice.or_else(|| {
+                self.saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.ssh_security_profile)
+            }),
+            ..self.saved_preferences.clone().unwrap_or_default()
         }
     }
 
@@ -7132,6 +7149,7 @@ impl ShelluneView {
         self.showing_connection_form = false;
         self.active = Some(id);
         self.session_terminal = true;
+        self.security_popover_open = false;
         self.security_reset_reveal();
         // Hosts and transfers are context panels. Coming back from one of them lands
         // on the workspace, which shows whichever session was selected.
@@ -7280,6 +7298,10 @@ impl ShelluneView {
         // over (R17, R18).
         self.x11.remove(&id);
         self.agent_forward.remove(&id);
+        self.session_security.remove(&id);
+        if self.active == Some(id) {
+            self.security_popover_open = false;
+        }
         if let Some(host) = self.workspace.session(id).and_then(|s| match s.kind() {
             SessionKind::Remote { host } => Some(*host),
             _ => None,
@@ -9042,6 +9064,26 @@ impl ShelluneView {
         self.connection_choice.unwrap_or_default()
     }
 
+    /// The global SSH transport security profile in force (R2).
+    #[must_use]
+    pub fn ssh_security_profile(&self) -> shellune_core::SshSecurityProfile {
+        self.ssh_security_profile_choice.unwrap_or_default()
+    }
+
+    /// Updates the global SSH transport security profile preference (R2).
+    pub fn set_ssh_security_profile(
+        &mut self,
+        profile: shellune_core::SshSecurityProfile,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ssh_security_profile() == profile && self.ssh_security_profile_choice.is_some() {
+            return;
+        }
+        self.ssh_security_profile_choice = Some(profile);
+        let _ = self.persist_preferences();
+        cx.notify();
+    }
+
     /// Keeps the page's three fields and the numbers in force in step with the saved
     /// preferences.
     fn sync_connection_draft(&mut self, cx: &mut Context<Self>) {
@@ -9456,6 +9498,11 @@ impl ShelluneView {
 
     /// Closes the form without touching the saved records.
     pub(super) fn close_host_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(fields) = self.host_fields.as_ref() {
+            fields
+                .secret
+                .update(cx, |field, cx| field.zeroize_and_clear(cx));
+        }
         self.hosts.close_editor();
         self.jump_picker = None;
         self.host_fields = None;
@@ -9954,6 +10001,11 @@ impl ShelluneView {
 
     /// Closes the protocol form without touching the saved records.
     pub(super) fn close_connection_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(fields) = self.protocol_fields.as_ref() {
+            fields
+                .secret
+                .update(cx, |field, cx| field.zeroize_and_clear(cx));
+        }
         self.hosts.close_connection_editor();
         self.protocol_fields = None;
         self.host_draft_dirty = false;
@@ -11617,7 +11669,7 @@ impl ShelluneView {
             return trust;
         };
         for entry in vault.trust().entries() {
-            trust.forget(entry.host(), entry.port());
+            trust.forget_algorithm(entry.host(), entry.port(), entry.algorithm());
             if let Ok(key) = HostKey::new(
                 entry.algorithm().to_owned(),
                 entry.fingerprint().to_owned(),
@@ -11879,16 +11931,22 @@ impl ShelluneView {
         // A vault sign-in needs no typed field: the unlocked vault hands the
         // panel the one-time body the attempt will sign with, and the panel
         // consumes it with the attempt (R1, ADR-1).
-        if self
-            .remote
-            .as_ref()
-            .is_some_and(|panel| panel.method() == remote::MethodChoice::ManagedKey)
-            && !self.supply_managed_body(&host)
+        if self.remote.as_ref().is_some_and(|panel| {
+            panel.method() == remote::MethodChoice::ManagedKey
+                || (panel.method() == remote::MethodChoice::Auto && host.managed_key_id().is_some())
+        }) && !self.supply_managed_body(&host)
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|panel| panel.method() == remote::MethodChoice::ManagedKey)
         {
             cx.notify();
             return false;
         }
-        let known = remote::known_host_key(&self.effective_trust(), &host);
+        let trust = self.effective_trust();
+        let known = remote::known_host_key(&trust, &host);
+        let known_keys = remote::known_host_keys(&trust, &host);
+        let profile = host.effective_security_profile(self.ssh_security_profile());
         let strings = self.workspace.strings();
         let auth = match self.remote.as_mut().map(|panel| panel.take_auth(strings)) {
             Some(Ok(auth)) => auth,
@@ -11902,7 +11960,11 @@ impl ShelluneView {
             None => return false,
         };
         if let Some(draft) = self.chain.as_mut() {
-            draft.push_auth(shellune_ssh::HopAuth::new(host.id(), auth, known));
+            draft.push_auth(
+                shellune_ssh::HopAuth::new(host.id(), auth, known)
+                    .with_known_keys(known_keys)
+                    .with_security_profile(profile),
+            );
         }
         true
     }
@@ -12053,7 +12115,10 @@ impl ShelluneView {
                 self.sync_remote_fields(cx);
             }
         }
-        let known = remote::known_host_key(&self.effective_trust(), host);
+        let trust = self.effective_trust();
+        let known = remote::known_host_key(&trust, host);
+        let known_keys = remote::known_host_keys(&trust, host);
+        let profile = host.effective_security_profile(self.ssh_security_profile());
         let auth = if shown {
             // The vault's sign-in needs its one-time body handed to the panel
             // before the form can build the attempt's credentials.
@@ -12061,6 +12126,11 @@ impl ShelluneView {
                 && !self.supply_managed_body(host)
             {
                 return false;
+            }
+            if host.auth() == Some(shellune_core::AuthMethodKind::Auto)
+                && host.managed_key_id().is_some()
+            {
+                let _ = self.supply_managed_body(host);
             }
             let strings = self.workspace.strings();
             match self.remote.as_mut().map(|panel| panel.take_auth(strings)) {
@@ -12074,7 +12144,11 @@ impl ShelluneView {
             }
         };
         if let Some(draft) = self.chain.as_mut() {
-            draft.push_auth(shellune_ssh::HopAuth::new(host.id(), auth, known));
+            draft.push_auth(
+                shellune_ssh::HopAuth::new(host.id(), auth, known)
+                    .with_known_keys(known_keys)
+                    .with_security_profile(profile),
+            );
         }
         true
     }
@@ -12174,7 +12248,9 @@ impl ShelluneView {
         // The numbers the settings page shows are the ones the attempt is dialled with:
         // the target's own values where it states them, these defaults everywhere else
         // (R20).
-        let draft = draft.with_connection_defaults(self.connection_defaults());
+        let draft = draft
+            .with_connection_defaults(self.connection_defaults())
+            .with_security_profile(self.ssh_security_profile());
         let Some(target_host) = draft.target_host().cloned() else {
             self.chain = Some(draft);
             return;
@@ -12596,6 +12672,10 @@ impl ShelluneView {
         let Some(link) = self.take_transport(id) else {
             return false;
         };
+        let negotiated = link.negotiated_security();
+        if !negotiated.is_empty() {
+            self.session_security.insert(id, negotiated);
+        }
         let Some(host) = host else {
             self.workspace.session_closed(id);
             return false;
@@ -12828,6 +12908,10 @@ impl ShelluneView {
         // An attempt that never connected has no bridge, so the bar must not claim one.
         self.x11.remove(&id);
         self.agent_forward.remove(&id);
+        self.session_security.remove(&id);
+        if self.active == Some(id) {
+            self.security_popover_open = false;
+        }
         if let Some(panel) = self.panel_for_mut(id) {
             let host = panel.host();
             let failure =
@@ -12847,6 +12931,10 @@ impl ShelluneView {
     ) {
         self.x11.remove(&id);
         self.agent_forward.remove(&id);
+        self.session_security.remove(&id);
+        if self.active == Some(id) {
+            self.security_popover_open = false;
+        }
         if let Some(panel) = self.panel_for_mut(id) {
             panel.fail(RemoteFailure::from_chain(failure));
         }
@@ -13012,7 +13100,7 @@ impl ShelluneView {
         self.auth_challenge_session = None;
         for field in self.auth_challenge_fields.drain(..) {
             field.update(cx, |text_field, cx| {
-                text_field.set_text("", cx);
+                text_field.zeroize_and_clear(cx);
             });
         }
     }
@@ -13593,9 +13681,10 @@ impl ShelluneView {
         &mut self,
         address: &str,
         port: u16,
+        algorithm: &str,
         cx: &mut Context<Self>,
     ) {
-        self.security_forget_trust(address, port, cx);
+        self.security_forget_trust_algorithm(address, port, algorithm, cx);
         if self.security_busy() {
             self.trust_replace_retry = true;
         } else {
@@ -13682,6 +13771,12 @@ impl ShelluneView {
     /// session as it was: disconnected, with the reason it ended.
     fn close_remote(&mut self, cx: &mut Context<Self>) {
         self.clear_auth_challenge_fields(cx);
+        self.remote_fields
+            .password
+            .update(cx, |field, cx| field.zeroize_and_clear(cx));
+        self.remote_fields
+            .passphrase
+            .update(cx, |field, cx| field.zeroize_and_clear(cx));
         self.ephemeral_ssh_secrets.clear();
         if let Some(id) = self.form_session {
             self.close_session(id, cx);
@@ -14597,57 +14692,143 @@ impl ShelluneView {
         }
 
         if let Some(prompt) = status.prompt() {
+            let sec_strings = self.security_strings();
             let algorithm = prompt.algorithm().to_owned();
             let fingerprint = prompt.fingerprint().to_owned();
+            let public_key_line = format!("{} {}", prompt.algorithm(), prompt.presented.public_key);
+            let randomart = prompt.presented.randomart();
+            let existing_algorithms: Vec<String> = self
+                .effective_trust()
+                .entries_for(&prompt.host, prompt.port)
+                .into_iter()
+                .map(|entry| entry.algorithm().to_owned())
+                .collect();
+            let is_additional = !existing_algorithms.is_empty();
+            let heading = if is_additional {
+                SharedString::from(sec_strings.trust_additional_title)
+            } else {
+                SharedString::from(strings.trust_title)
+            };
+            let body = if is_additional {
+                SharedString::from(copy::fill(
+                    sec_strings.trust_additional_body,
+                    &[("existing", &existing_algorithms.join(", "))],
+                ))
+            } else {
+                SharedString::from(strings.trust_body)
+            };
             column = column.child(
                 components::banner(Tone::Warning, metrics)
                     .gap(metrics.scale(spacing::TIGHT))
                     .py(metrics.scale(spacing::SNUG))
-                    .debug_selector(|| "remote.trust".to_owned())
+                    .debug_selector(move || {
+                        if is_additional {
+                            "remote.trust.additional".to_owned()
+                        } else {
+                            "remote.trust".to_owned()
+                        }
+                    })
                     .child(
                         div()
                             .text_size(metrics.body_size())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.trust_title),
+                            .debug_selector(|| "remote.trust.title".to_owned())
+                            .child(heading),
                     )
                     .child(
                         div()
                             .text_size(metrics.label_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(strings.trust_body),
+                            .whitespace_normal()
+                            .debug_selector(|| "remote.trust.body".to_owned())
+                            .child(body),
                     )
-                    .child(self.trust_line(
-                        strings.trust_algorithm,
-                        "remote.trust.algorithm",
-                        algorithm,
-                    ))
-                    .child(self.trust_line(
-                        strings.trust_fingerprint,
-                        "remote.trust.fingerprint",
-                        fingerprint,
-                    ))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
+                            .justify_between()
                             .w_full()
-                            .justify_end()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(self.text_button(
-                                SharedString::from("remote.trust.reject"),
-                                strings.trust_reject,
-                                Variant::Danger,
-                                cx,
-                                |view, cx| view.answer_trust(false, cx),
-                            ))
-                            .child(self.text_button(
-                                SharedString::from("remote.trust.accept"),
-                                strings.trust_accept,
-                                Variant::Primary,
-                                cx,
-                                |view, cx| view.answer_trust(true, cx),
-                            )),
+                            .gap(metrics.scale(spacing::SNUG))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .child(self.trust_line(
+                                        strings.trust_algorithm,
+                                        "remote.trust.algorithm",
+                                        algorithm,
+                                    ))
+                                    .child(self.trust_line(
+                                        strings.trust_fingerprint,
+                                        "remote.trust.fingerprint",
+                                        fingerprint,
+                                    ))
+                                    .child(self.trust_line(
+                                        sec_strings.trust_public_key_label,
+                                        "remote.trust.public_key",
+                                        public_key_line,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .w_full()
+                                            .justify_end()
+                                            .pt(metrics.scale(spacing::HAIRLINE))
+                                            .gap(metrics.scale(spacing::TIGHT))
+                                            .child(self.text_button(
+                                                SharedString::from("remote.trust.reject"),
+                                                strings.trust_reject,
+                                                Variant::Danger,
+                                                cx,
+                                                |view, cx| view.answer_trust(false, cx),
+                                            ))
+                                            .child(self.text_button(
+                                                SharedString::from("remote.trust.accept"),
+                                                strings.trust_accept,
+                                                Variant::Primary,
+                                                cx,
+                                                |view, cx| view.answer_trust(true, cx),
+                                            )),
+                                    ),
+                            )
+                            .when_some(randomart, |row, art| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_none()
+                                        .gap(metrics.scale(spacing::HAIRLINE))
+                                        .child(
+                                            div()
+                                                .text_size(metrics.caption_size())
+                                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                                .child(sec_strings.trust_randomart_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(metrics.scale(spacing::HAIRLINE))
+                                                .rounded(px(radius::SMALL))
+                                                .bg(theme::swatch(palette::CANVAS))
+                                                .border_1()
+                                                .border_color(theme::swatch(palette::BORDER))
+                                                .font_family(terminal::monospace_family())
+                                                .text_size(metrics.caption_size())
+                                                .line_height(gpui::relative(1.05))
+                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                                .whitespace_nowrap()
+                                                .debug_selector(|| {
+                                                    "remote.trust.randomart".to_owned()
+                                                })
+                                                .child(SharedString::from(art)),
+                                        ),
+                                )
+                            }),
                     ),
             );
         }
@@ -14889,10 +15070,28 @@ impl ShelluneView {
                             .child(SharedString::from(next_step)),
                     )
                     .when_some(failure.identity_change().cloned(), |banner, change| {
-                        // Both fingerprints, side by side and copyable, so they can be
-                        // compared with what the administrator says; then the one way
-                        // forward, which still ends in the normal trust question.
+                        // Both fingerprints, public keys, and randomart side by side so they
+                        // can be compared with what the administrator says; then the one way
+                        // forward, which drops only the changed algorithm and still ends in
+                        // the normal trust question (R3).
                         let ux = copy::ux();
+                        let sec_strings = self.security_strings();
+                        let stored_public = self
+                            .effective_trust()
+                            .entry_for(&change.address, change.port, &change.algorithm)
+                            .map(|entry| entry.public_key())
+                            .filter(|body| !body.is_empty())
+                            .map(|body| format!("{} {body}", change.algorithm));
+                        let presented_public = (!change.public_key.is_empty())
+                            .then(|| format!("{} {}", change.algorithm, change.public_key));
+                        let stored_art = shellune_ssh::ssh_randomart_from_fingerprint(
+                            &change.algorithm,
+                            &change.stored,
+                        );
+                        let presented_art = shellune_ssh::ssh_randomart_from_fingerprint(
+                            &change.algorithm,
+                            &change.presented,
+                        );
                         banner
                             .child(self.trust_line(
                                 ux.identity_stored,
@@ -14904,6 +15103,20 @@ impl ShelluneView {
                                 "remote.identity.presented",
                                 format!("{} {}", change.algorithm, change.presented),
                             ))
+                            .when_some(stored_public, |banner, key| {
+                                banner.child(self.trust_line(
+                                    sec_strings.trust_stored_randomart,
+                                    "remote.identity.stored.public_key",
+                                    key,
+                                ))
+                            })
+                            .when_some(presented_public, |banner, key| {
+                                banner.child(self.trust_line(
+                                    sec_strings.trust_presented_randomart,
+                                    "remote.identity.presented.public_key",
+                                    key,
+                                ))
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -14926,11 +15139,96 @@ impl ShelluneView {
                                             view.replace_changed_identity(
                                                 &change.address,
                                                 change.port,
+                                                &change.algorithm,
                                                 cx,
                                             );
                                         },
                                     )),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(metrics.scale(spacing::SNUG))
+                                    .when_some(stored_art, |row, art| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(metrics.scale(spacing::HAIRLINE))
+                                                .child(
+                                                    div()
+                                                        .text_size(metrics.caption_size())
+                                                        .text_color(theme::swatch(
+                                                            palette::TEXT_MUTED,
+                                                        ))
+                                                        .child(sec_strings.trust_stored_randomart),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .p(metrics.scale(spacing::HAIRLINE))
+                                                        .rounded(px(radius::SMALL))
+                                                        .bg(theme::swatch(palette::CANVAS))
+                                                        .border_1()
+                                                        .border_color(theme::swatch(
+                                                            palette::BORDER,
+                                                        ))
+                                                        .font_family(terminal::monospace_family())
+                                                        .text_size(metrics.caption_size())
+                                                        .line_height(gpui::relative(1.05))
+                                                        .text_color(theme::swatch(
+                                                            palette::TEXT_SECONDARY,
+                                                        ))
+                                                        .whitespace_nowrap()
+                                                        .debug_selector(|| {
+                                                            "remote.identity.stored.randomart"
+                                                                .to_owned()
+                                                        })
+                                                        .child(SharedString::from(art)),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(presented_art, |row, art| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(metrics.scale(spacing::HAIRLINE))
+                                                .child(
+                                                    div()
+                                                        .text_size(metrics.caption_size())
+                                                        .text_color(theme::swatch(
+                                                            palette::TEXT_MUTED,
+                                                        ))
+                                                        .child(
+                                                            sec_strings.trust_presented_randomart,
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .p(metrics.scale(spacing::HAIRLINE))
+                                                        .rounded(px(radius::SMALL))
+                                                        .bg(theme::swatch(palette::CANVAS))
+                                                        .border_1()
+                                                        .border_color(theme::swatch(
+                                                            palette::BORDER,
+                                                        ))
+                                                        .font_family(terminal::monospace_family())
+                                                        .text_size(metrics.caption_size())
+                                                        .line_height(gpui::relative(1.05))
+                                                        .text_color(theme::swatch(
+                                                            palette::TEXT_PRIMARY,
+                                                        ))
+                                                        .whitespace_nowrap()
+                                                        .debug_selector(|| {
+                                                            "remote.identity.presented.randomart"
+                                                                .to_owned()
+                                                        })
+                                                        .child(SharedString::from(art)),
+                                                ),
+                                        )
+                                    }),
                             )
                     })
                     .child(
@@ -15157,15 +15455,21 @@ impl ShelluneView {
                 self.remote_fields.passphrase.clone(),
             ));
         }
-        if !method.needs_key_path() && !method.takes_password() {
-            form = form.child(caption_line(
-                format!(
-                    "{}: {}",
-                    strings.auth_agent,
-                    remote::default_agent().label()
-                ),
-                metrics,
-            ));
+        if matches!(
+            method,
+            remote::MethodChoice::Agent | remote::MethodChoice::Auto
+        ) {
+            form = form.child(
+                caption_line(
+                    format!(
+                        "{}: {}",
+                        strings.auth_agent,
+                        remote::default_agent().label()
+                    ),
+                    metrics,
+                )
+                .debug_selector(|| "remote.agent.hint".to_owned()),
+            );
         }
 
         if let Some(reason) = panel.form_error() {
@@ -17095,6 +17399,11 @@ impl ShelluneView {
         }
         if self.host_menu.is_some() {
             self.close_host_menu(window, cx);
+            return true;
+        }
+        if self.security_popover_open {
+            self.security_popover_open = false;
+            cx.notify();
             return true;
         }
         if self.close_mcp_status_popover(cx) {
@@ -25817,6 +26126,302 @@ impl ShelluneView {
             .tooltip(components::tooltip(detail))
     }
 
+    /// Negotiated SSH transport security badge on the active session bar (R2).
+    ///
+    /// Clickable to toggle the per-hop cryptographic details popover.
+    pub(super) fn negotiated_security_chip(
+        &self,
+        id: SessionId,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let hops = self.session_security.get(&id)?;
+        if hops.is_empty() {
+            return None;
+        }
+        let strings = self.security_strings();
+        let any_weak = hops
+            .iter()
+            .any(shellune_ssh::NegotiatedSecurity::has_weak_crypto);
+        let all_pq = hops.iter().all(|hop| hop.post_quantum_kex);
+        let (label, tone, selector) = if any_weak {
+            (
+                strings.session_security_weak_badge,
+                Tone::Danger,
+                "session.security.weak",
+            )
+        } else if all_pq {
+            (
+                strings.session_security_pq_badge,
+                Tone::Positive,
+                "session.security.pq",
+            )
+        } else {
+            (
+                strings.session_security_classic_badge,
+                Tone::Warning,
+                "session.security.classic",
+            )
+        };
+        let summary = hops
+            .iter()
+            .map(|hop| format!("{}: {} / {}", hop.hop_label, hop.kex, hop.cipher))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(
+            components::chip(label, tone, metrics)
+                .id("session.security.chip")
+                .cursor_pointer()
+                .debug_selector(move || selector.to_owned())
+                .tooltip(components::tooltip(summary))
+                .on_click(cx.listener(|view, _event, _window, cx| {
+                    view.security_popover_open = !view.security_popover_open;
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// Per-hop negotiated SSH cryptographic details popover (R2).
+    fn session_security_popover_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.security_popover_open {
+            return None;
+        }
+        let active = self.active?;
+        let hops = self.session_security.get(&active)?;
+        if hops.is_empty() {
+            return None;
+        }
+        let strings = self.security_strings();
+        let metrics = self.metrics();
+        let viewport = window.viewport_size();
+        const SECURITY_POPOVER_WIDTH: f32 = 420.0;
+        const SECURITY_POPOVER_MIN_WIDTH: f32 = 260.0;
+        let edge = metrics.scale(spacing::BASE);
+        let card_width = metrics
+            .scale(SECURITY_POPOVER_WIDTH)
+            .min((viewport.width - edge - edge).max(metrics.scale(SECURITY_POPOVER_MIN_WIDTH)));
+
+        let mut card = div()
+            .id("session.security.popover")
+            .debug_selector(|| "session.security.popover".to_owned())
+            .w(card_width)
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::TIGHT))
+            .p(metrics.scale(spacing::SNUG))
+            .rounded(metrics.scale(radius::MEDIUM))
+            .bg(theme::swatch(palette::OVERLAY))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .shadow(theme::Elevation::Overlay.shadows())
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(strings.session_security_title),
+                    )
+                    .child(
+                        components::icon_only_button(Icon::Close, metrics)
+                            .id("session.security.popover.close")
+                            .debug_selector(|| "session.security.popover.close".to_owned())
+                            .on_click(cx.listener(|view, _event, _window, cx| {
+                                view.security_popover_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        for (index, hop) in hops.iter().enumerate() {
+            let hop_tone = if hop.has_weak_crypto() {
+                Tone::Danger
+            } else if hop.post_quantum_kex {
+                Tone::Positive
+            } else {
+                Tone::Warning
+            };
+            let pq_label = if hop.post_quantum_kex {
+                strings.session_security_pq_active
+            } else {
+                strings.session_security_pq_inactive
+            };
+            let mut hop_box = div()
+                .flex()
+                .flex_col()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .p(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::SMALL))
+                .bg(theme::swatch(palette::CANVAS))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(move || format!("session.security.hop.{index}"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(hop.hop_label.clone())),
+                        )
+                        .child(components::chip(pq_label, hop_tone, metrics)),
+                )
+                .child(self.session_security_kv(strings.session_security_kex, &hop.kex, metrics))
+                .child(self.session_security_kv(
+                    strings.session_security_host_key,
+                    &hop.host_key_algorithm,
+                    metrics,
+                ))
+                .child(self.session_security_kv(
+                    strings.session_security_cipher,
+                    &hop.cipher,
+                    metrics,
+                ))
+                .child(self.session_security_kv(strings.session_security_mac, &hop.mac, metrics));
+            if let Some(auth) = hop.auth_method.as_deref() {
+                hop_box = hop_box.child(self.session_security_kv(
+                    strings.session_security_auth,
+                    auth,
+                    metrics,
+                ));
+            }
+            if !hop.warnings.is_empty() {
+                let mut warn_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .mt(metrics.scale(spacing::HAIRLINE))
+                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .border_t_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::WARNING))
+                            .child(strings.session_security_warnings),
+                    );
+                for (w_idx, warning) in hop.warnings.iter().enumerate() {
+                    warn_box = warn_box.child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .debug_selector(move || {
+                                format!("session.security.hop.{index}.warning.{w_idx}")
+                            })
+                            .child(SharedString::from(warning.clone())),
+                    );
+                }
+                hop_box = hop_box.child(warn_box);
+            }
+            card = card.child(hop_box);
+        }
+
+        let top = metrics.header_height() + metrics.scale(spacing::BASE);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .id("session.security.popover.backdrop")
+                        .debug_selector(|| "session.security.popover.backdrop".to_owned())
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_any_mouse_down(cx.listener(|view, _event, _window, cx| {
+                            view.security_popover_open = false;
+                            cx.notify();
+                        })),
+                )
+                .child(div().absolute().top(top).left(edge).child(card)),
+        )
+    }
+
+    fn session_security_kv(&self, label: &'static str, value: &str, metrics: Metrics) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(terminal::monospace_family())
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(SharedString::from(value.to_owned())),
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_session_security_for_test(
+        &mut self,
+        id: SessionId,
+        hops: Vec<shellune_ssh::NegotiatedSecurity>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_security.insert(id, hops);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_security_popover_open_for_test(&self) -> bool {
+        self.security_popover_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_remote_failure_for_test(
+        &mut self,
+        host: &HostConfig,
+        error: &shellune_ssh::ConnectError,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.remote.as_mut() {
+            panel.fail(RemoteFailure::from_server_error(
+                host.address(),
+                host.port().get(),
+                error,
+            ));
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protocol_draft_credential_id_for_test(
+        &self,
+    ) -> Option<shellune_core::CredentialId> {
+        self.hosts
+            .protocol_draft()
+            .and_then(|draft| draft.credential_id())
+    }
+
     /// The save result, on the session bar that holds the save button.
     fn quick_save_banner(&self, notice: &QuickSaveNotice) -> Div {
         let metrics = self.metrics();
@@ -26888,6 +27493,7 @@ impl Render for ShelluneView {
             self.tab_list_overlay(window, cx),
             self.session_menu_overlay(window, cx),
             self.session_more_overlay(window, cx),
+            self.session_security_popover_overlay(window, cx),
             self.mcp_status_popover_overlay(window, cx),
             self.palette_overlay(window, cx),
             self.key_capture_overlay(window, cx),

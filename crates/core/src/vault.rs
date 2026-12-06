@@ -205,6 +205,32 @@ impl ManagedKeyMeta {
     pub fn is_live(&self) -> bool {
         self.deleted.is_none()
     }
+
+    /// Returns a revised live copy of this key's metadata, preserving its
+    /// identity, algorithm, fingerprint and original `created_at` timestamp
+    /// while updating its name, `authorized_keys` line, comment, `modified_at`
+    /// and advancing the version under `device_id`.
+    #[must_use]
+    pub fn revised(
+        &self,
+        name: impl Into<String>,
+        public_key: impl Into<String>,
+        comment: Option<String>,
+        device_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: self.id,
+            name: name.into(),
+            algorithm: self.algorithm.clone(),
+            public_key: public_key.into(),
+            fingerprint: self.fingerprint.clone(),
+            comment,
+            created_at: self.created_at,
+            modified_at: SystemTime::now(),
+            version: VaultRecordVersion::new(self.version.counter() + 1, device_id),
+            deleted: None,
+        }
+    }
 }
 
 /// The public metadata of one shared credential.
@@ -293,6 +319,27 @@ impl CredentialMeta {
     #[must_use]
     pub fn is_live(&self) -> bool {
         self.deleted.is_none()
+    }
+
+    /// Returns a revised live copy of this credential's metadata, preserving its
+    /// identity and original `created_at` timestamp while updating its name,
+    /// login user, `modified_at` and advancing the version under `device_id`.
+    #[must_use]
+    pub fn revised(
+        &self,
+        name: impl Into<String>,
+        user: Option<String>,
+        device_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: self.id,
+            name: name.into(),
+            user,
+            created_at: self.created_at,
+            modified_at: SystemTime::now(),
+            version: VaultRecordVersion::new(self.version.counter() + 1, device_id),
+            deleted: None,
+        }
     }
 
     /// An independent copy with a fresh identity, written by `device_id`.
@@ -1373,5 +1420,56 @@ mod tests {
         let json = serde_json::to_string(&deleted).expect("encodes");
         let back: AiSecretMeta = serde_json::from_str(&json).expect("decodes");
         assert_eq!(back, deleted);
+    }
+
+    #[test]
+    fn managed_key_and_credential_revised_preserve_created_at_and_update_device() {
+        let original_key = ManagedKeyMeta::new(
+            KeyId::new(),
+            "Deploy key",
+            "ssh-ed25519",
+            "ssh-ed25519 AAAA old@host",
+            "SHA256:test-fingerprint",
+            Some("old@host".to_owned()),
+            VaultRecordVersion::new(1, "device-a"),
+        );
+        let original_cred = CredentialMeta::new(
+            CredentialId::new(),
+            "Prod login",
+            Some("root".to_owned()),
+            VaultRecordVersion::new(2, "device-a"),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let revised_key = original_key.revised(
+            "Renamed key",
+            "ssh-ed25519 AAAA new@host",
+            Some("new@host".to_owned()),
+            "device-b",
+        );
+        assert_eq!(revised_key.id(), original_key.id());
+        assert_eq!(revised_key.algorithm(), original_key.algorithm());
+        assert_eq!(revised_key.fingerprint(), original_key.fingerprint());
+        assert_eq!(revised_key.name(), "Renamed key");
+        assert_eq!(revised_key.public_key(), "ssh-ed25519 AAAA new@host");
+        assert_eq!(revised_key.comment(), Some("new@host"));
+        assert_eq!(revised_key.created_at(), original_key.created_at());
+        assert!(revised_key.modified_at() >= original_key.created_at());
+        assert_eq!(
+            revised_key.version(),
+            &VaultRecordVersion::new(2, "device-b")
+        );
+
+        let revised_cred =
+            original_cred.revised("Staging login", Some("deploy".to_owned()), "device-c");
+        assert_eq!(revised_cred.id(), original_cred.id());
+        assert_eq!(revised_cred.name(), "Staging login");
+        assert_eq!(revised_cred.user(), Some("deploy"));
+        assert_eq!(revised_cred.created_at(), original_cred.created_at());
+        assert!(revised_cred.modified_at() >= original_cred.created_at());
+        assert_eq!(
+            revised_cred.version(),
+            &VaultRecordVersion::new(3, "device-c")
+        );
     }
 }

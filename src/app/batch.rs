@@ -2449,18 +2449,24 @@ impl RouteSource for StoredRoutes {
         let mut auth = Vec::new();
         for id in jumps {
             let hop = self.host(*id)?;
-            auth.push(shellune_ssh::HopAuth::new(
-                hop.id(),
-                self.auth(&hop)?,
-                remote::known_host_key(&self.trust, &hop),
-            ));
+            auth.push(
+                shellune_ssh::HopAuth::new(
+                    hop.id(),
+                    self.auth(&hop)?,
+                    remote::known_host_key(&self.trust, &hop),
+                )
+                .with_known_keys(remote::known_host_keys(&self.trust, &hop)),
+            );
             hosts.push(hop);
         }
-        auth.push(shellune_ssh::HopAuth::new(
-            host.id(),
-            self.auth(&host)?,
-            remote::known_host_key(&self.trust, &host),
-        ));
+        auth.push(
+            shellune_ssh::HopAuth::new(
+                host.id(),
+                self.auth(&host)?,
+                remote::known_host_key(&self.trust, &host),
+            )
+            .with_known_keys(remote::known_host_keys(&self.trust, &host)),
+        );
         hosts.push(host);
         Ok(HostRoute::Chain {
             hosts,

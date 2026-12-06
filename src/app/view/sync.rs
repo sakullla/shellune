@@ -559,12 +559,16 @@ fn choice_key_of(conflict: &shellune_sync::VaultConflict) -> shellune_sync::Vaul
                 id: id.clone(),
             }
         }
-        shellune_sync::VaultConflict::Trust { host, port, .. } => {
-            shellune_sync::VaultChoiceKey::Trust {
-                host: host.clone(),
-                port: *port,
-            }
-        }
+        shellune_sync::VaultConflict::Trust {
+            host,
+            port,
+            algorithm,
+            ..
+        } => shellune_sync::VaultChoiceKey::Trust {
+            host: host.clone(),
+            port: *port,
+            algorithm: algorithm.clone(),
+        },
     }
 }
 
@@ -849,7 +853,11 @@ impl ShelluneView {
         if job.writes_local() {
             self.hold_data_writes();
         }
-        let service = self.sync.service.clone();
+        let service = self
+            .sync
+            .service
+            .clone()
+            .with_local_unseal(self.security.local_unseal_secret().cloned());
         let ran = job.clone();
         let work = cx.background_executor().spawn(async move {
             match ran {
@@ -1589,7 +1597,11 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        let service = self.sync.service.clone();
+        let service = self
+            .sync
+            .service
+            .clone()
+            .with_local_unseal(self.security.local_unseal_secret().cloned());
         let mut url_invalid = false;
         let saved = (|| {
             service.save_config(&draft).map_err(|error| {
@@ -1711,7 +1723,11 @@ impl ShelluneView {
         }
         self.sync.url.update(cx, |f, cx| f.set_invalid(false, cx));
         let typed = self.sync.password.read(cx).text().to_owned();
-        let service = self.sync.service.clone();
+        let service = self
+            .sync
+            .service
+            .clone()
+            .with_local_unseal(self.security.local_unseal_secret().cloned());
         self.sync.test = TestStatus::Running;
         let work = cx.background_executor().spawn(async move {
             let password = if typed.is_empty() {
@@ -2729,6 +2745,7 @@ impl ShelluneView {
                 VaultConflict::Trust {
                     host,
                     port,
+                    algorithm,
                     local,
                     remote,
                     ..
@@ -2748,9 +2765,12 @@ impl ShelluneView {
                             .unwrap_or_else(|| strings.vault_side_deleted.to_owned())
                     };
                     (
-                        copy::fill(
-                            strings.vault_trust_label,
-                            &[("host", host), ("port", &port.to_string())],
+                        format!(
+                            "{} ({algorithm})",
+                            copy::fill(
+                                strings.vault_trust_label,
+                                &[("host", host), ("port", &port.to_string())],
+                            )
                         ),
                         identity(local),
                         identity(remote),
@@ -3175,6 +3195,7 @@ impl ShelluneView {
                 VaultConflict::Trust {
                     host: "web.example.com".to_owned(),
                     port: 22,
+                    algorithm: "ssh-ed25519".to_owned(),
                     local: Some(TrustIdentity {
                         algorithm: "ssh-ed25519".to_owned(),
                         fingerprint: "SHA256:locallocallocallocallocallocallocal".to_owned(),

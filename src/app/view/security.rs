@@ -30,13 +30,15 @@ use shellune_core::{
     AiProviderId, ConnectionRecord, CredentialId, CredentialMeta, HostConfig, HostId, KeyId,
     ManagedKeyMeta, SecretString, VaultRecordVersion,
 };
-use shellune_ssh::keys as keys_api;
+use shellune_ssh::{keys as keys_api, ssh_randomart_from_fingerprint};
+#[cfg(target_os = "macos")]
+use shellune_storage::BiometryProtectedEntry;
 use shellune_storage::{
-    AiSecretState, AppSecret, BiometricAuthenticator, BiometricCapability, BiometricError, HostKey,
-    HostReference, HostSecretState, KdfParams, LocalOnlyFallback, LockPolicy, PassphrasePurpose,
-    SecretStore, SecuritySettings, SecurityStore, SystemAuthenticator, TrustEntry, UnsealSource,
-    VaultContent, VaultCredentialRecord, VaultKeyRecord, VaultStore, VaultStoreError,
-    VerificationPrompt,
+    AiSecretState, AppSecret, BiometricAuthenticator, BiometricCapability, BiometricError,
+    HostReference, HostSecretState, KdfParams, LocalMasterStore, LocalOnlyFallback, LockPolicy,
+    PassphrasePurpose, SecretStore, SecuritySettings, SecurityStore, SystemAuthenticator,
+    TrustEntry, UnsealSource, VaultContent, VaultCredentialRecord, VaultKeyRecord, VaultStore,
+    VaultStoreError, VerificationPrompt, default_local_master_kdf, format_openssh_known_hosts,
 };
 
 use super::ShelluneView;
@@ -58,6 +60,9 @@ const VAULT_DETAIL_WIDTH: f32 = 360.0;
 
 /// Maximum height of the multi-line PEM key editor before scrolling, before zoom.
 const PEM_AREA_MAX_HEIGHT: f32 = 160.0;
+
+/// Minimum width of the trusted-hosts search input before wrapping, before zoom.
+const TRUST_SEARCH_MIN_WIDTH: f32 = 180.0;
 
 /// Filter applied to the vault workbench lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +118,19 @@ pub(crate) enum PendingVaultBind {
     SshManagedKey,
     /// Bind the created `CredentialId` to the open SSH host draft.
     SshSharedCredential,
+    /// Bind the created `CredentialId` to the open RDP/VNC desktop connection draft (R11).
+    DesktopSharedCredential,
+}
+
+/// Persistent two-stage key rotation state surviving dialog closes until the user
+/// explicitly confirms deployment and retires (or chooses to keep) the old key (R1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingKeyRotation {
+    pub(crate) previous_key: KeyId,
+    pub(crate) previous_name: String,
+    pub(crate) new_key: KeyId,
+    pub(crate) public_key: String,
+    pub(crate) moved_count: usize,
 }
 
 /// The widest the public key line of a detail card is drawn.
@@ -214,6 +232,15 @@ pub(crate) struct SecurityPage {
     /// The new public key a finished rotation asks the user to deploy, drawn
     /// until it is dismissed.
     rotation_public_key: Option<String>,
+    /// Two-stage key rotation state holding the old key for explicit Stage 2 retirement (R1).
+    pending_rotation: Option<PendingKeyRotation>,
+    /// In-memory local unseal secret unlocked via local master passphrase or macOS
+    /// `BiometryProtectedEntry`; dropped and zeroized immediately on lock (R4).
+    local_unseal_secret: Option<SecretString>,
+    /// Selected trust entries `(host, port, algorithm, fingerprint)` for batch deletion (R3).
+    trust_selected: BTreeSet<(String, u16, String, String)>,
+    /// Whether local `known_hosts.json` has entries pending reconciliation into Vault (R3).
+    trust_sync_dirty: bool,
     /// The connection book as it was when the running job started - SSH hosts
     /// and desktop connections alike - kept so the job's reference changes can
     /// be replayed onto the book as it stands when the job ends, instead of
@@ -389,6 +416,9 @@ pub(crate) struct VaultLock {
     /// platform in production; the tests hand in a `ScriptedAuthenticator` so
     /// no test ever raises a real prompt.
     authenticator: Arc<dyn BiometricAuthenticator>,
+    /// Whether a device-local master passphrase file (`vault-local-master.json`)
+    /// is configured on this machine (R4).
+    local_master_configured: bool,
     /// Whether the vault is locked on this device. Locking cleared the opened
     /// content; a new secret read needs one verification first.
     locked: bool,
@@ -446,6 +476,8 @@ pub(crate) enum SecurityPending {
     AiSecrets,
     /// Start the confirmed batch run whose hosts remember their passwords (R2).
     Batch,
+    /// Remove one or more trusted server identities after verification (R3).
+    DeleteTrustEntries(Vec<(String, u16, String)>),
 }
 
 impl VaultLock {
@@ -456,10 +488,12 @@ impl VaultLock {
         SystemAuthenticator::warm_capability();
         let store = SecurityStore::at(root);
         let (settings, problem) = store.load_reported();
+        let local_master_configured = LocalMasterStore::at(root).is_configured();
         Self {
             settings,
             problem,
             authenticator: Arc::new(SystemAuthenticator),
+            local_master_configured,
             locked: false,
             verifying: false,
             pending: Vec::new(),
@@ -485,9 +519,11 @@ impl VaultLock {
 
     /// Same check as [`Self::engaged`] using a capability already queried in this frame.
     fn engaged_with(&self, capability: BiometricCapability) -> bool {
-        self.settings.biometric_unlock == Some(true)
-            && !self.settings.policy.is_disabled()
-            && capability.can_verify_user()
+        if self.settings.policy.is_disabled() {
+            return false;
+        }
+        self.local_master_configured
+            || (self.settings.biometric_unlock == Some(true) && capability.can_verify_user())
     }
 
     /// Whether the biometric switch is on in the shape that has no system
@@ -495,7 +531,8 @@ impl VaultLock {
     /// explicit risk confirmation, and never auto-locked by start-up or idle
     /// (`LocalOnlyFallback::UnlockedSessionWithConfirmation`, R4).
     fn session_only(&self) -> bool {
-        self.settings.biometric_unlock == Some(true)
+        !self.local_master_configured
+            && self.settings.biometric_unlock == Some(true)
             && !self.authenticator.capability().can_verify_user()
     }
 
@@ -503,8 +540,13 @@ impl VaultLock {
     /// vault has been unlocked. One success is never the next operation's
     /// pass, so the gate asks the system again each time (R3).
     fn verifies_every_operation(&self) -> bool {
-        self.settings.biometric_unlock == Some(true)
+        (self.local_master_configured || self.settings.biometric_unlock == Some(true))
             && self.settings.policy == LockPolicy::EverySensitiveOperation
+    }
+
+    /// Whether either biometric unlock or a local master passphrase is enabled on this device.
+    fn has_protection(&self) -> bool {
+        self.local_master_configured || self.settings.biometric_unlock == Some(true)
     }
 
     /// The wall-clock idle time the settings ask for.
@@ -566,6 +608,10 @@ pub(crate) enum SecurityDialog {
         passphrase: Entity<TextField>,
         /// Its confirmation.
         confirm: Entity<TextField>,
+        /// bcrypt-pbkdf rounds preset (default 100, R1).
+        bcrypt_rounds: u32,
+        /// Whether to also write a companion `.pub` file (default true, R1).
+        include_public_key: bool,
         /// Whether a plain, unencrypted export was chosen.
         plain: bool,
         /// The second, explicit acceptance of a plain export's risk.
@@ -646,14 +692,58 @@ pub(crate) enum SecurityDialog {
         /// The connections that sign in with it today.
         affected: Vec<HostId>,
     },
-    /// Remove one accepted server identity (R7). No password is asked for: the
-    /// record is public fact, and the vault this device can already unseal is
-    /// the only thing the change touches.
+    /// Remove one accepted server identity (R3, R7).
     DeleteTrust {
         /// The server name or address.
         host: String,
         /// The server port.
         port: u16,
+        /// The specific key algorithm to remove (leaving sibling algorithms intact).
+        algorithm: String,
+        /// The fingerprint shown in the confirmation.
+        fingerprint: String,
+    },
+    /// Batch-remove multiple selected server identities (R3).
+    BatchDeleteTrust {
+        /// `(host, port, algorithm)` entries to remove.
+        entries: Vec<(String, u16, String)>,
+    },
+    /// Inspect one trusted server identity's full public key and SSH randomart (R3).
+    TrustDetails {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+        public_key: String,
+        accepted: u64,
+    },
+    /// Set up a device-local Argon2id master passphrase (R4).
+    SetupLocalMaster {
+        passphrase: Entity<TextField>,
+        confirm: Entity<TextField>,
+        refusal: Option<String>,
+    },
+    /// Unlock the vault (or verify a sensitive operation) with the local master passphrase (R4).
+    UnlockLocalMaster {
+        passphrase: Entity<TextField>,
+        refusal: Option<String>,
+    },
+    /// Change the device-local master passphrase (R4).
+    ChangeLocalMaster {
+        current: Entity<TextField>,
+        next: Entity<TextField>,
+        confirm: Entity<TextField>,
+        refusal: Option<String>,
+    },
+    /// Disable the device-local master passphrase after verifying the current one (R4).
+    DisableLocalMaster {
+        current: Entity<TextField>,
+        refusal: Option<String>,
+    },
+    /// Explicit two-step reset when the local master passphrase was forgotten (R4).
+    ResetLocalMaster {
+        confirmed: bool,
+        refusal: Option<String>,
     },
     /// The explicit risk confirmation behind enabling the biometric switch on
     /// a machine whose system offers no verification this app can call: the
@@ -686,9 +776,26 @@ impl SecurityDialog {
                 passphrase,
                 confirm,
                 ..
+            }
+            | Self::SetupLocalMaster {
+                passphrase,
+                confirm,
+                ..
             } => [passphrase, confirm]
                 .into_iter()
                 .any(|field| field.read(cx).focus_handle() == handle),
+            Self::UnlockLocalMaster { passphrase, .. } => {
+                passphrase.read(cx).focus_handle() == handle
+            }
+            Self::ChangeLocalMaster {
+                current,
+                next,
+                confirm,
+                ..
+            } => [current, next, confirm]
+                .into_iter()
+                .any(|field| field.read(cx).focus_handle() == handle),
+            Self::DisableLocalMaster { current, .. } => current.read(cx).focus_handle() == handle,
             Self::RotateKey { name, .. } => name.read(cx).focus_handle() == handle,
             Self::NewCredential {
                 name,
@@ -709,7 +816,64 @@ impl SecurityDialog {
             Self::DeleteKey { .. }
             | Self::DeleteCredential { .. }
             | Self::DeleteTrust { .. }
+            | Self::BatchDeleteTrust { .. }
+            | Self::TrustDetails { .. }
+            | Self::ResetLocalMaster { .. }
             | Self::BiometricRisk => false,
+        }
+    }
+
+    /// Clears and zeroizes all sensitive inputs owned by this dialog before closing (R4).
+    pub(crate) fn zeroize_sensitive_inputs(&self, cx: &mut App) {
+        match self {
+            Self::ImportKey {
+                pem, passphrase, ..
+            } => {
+                pem.update(cx, |area, cx| area.zeroize_and_clear(cx));
+                passphrase.update(cx, |field, cx| field.zeroize_and_clear(cx));
+            }
+            Self::ExportKey {
+                passphrase,
+                confirm,
+                ..
+            }
+            | Self::SetupLocalMaster {
+                passphrase,
+                confirm,
+                ..
+            } => {
+                passphrase.update(cx, |field, cx| field.zeroize_and_clear(cx));
+                confirm.update(cx, |field, cx| field.zeroize_and_clear(cx));
+            }
+            Self::UnlockLocalMaster { passphrase, .. } => {
+                passphrase.update(cx, |field, cx| field.zeroize_and_clear(cx));
+            }
+            Self::ChangeLocalMaster {
+                current,
+                next,
+                confirm,
+                ..
+            } => {
+                current.update(cx, |field, cx| field.zeroize_and_clear(cx));
+                next.update(cx, |field, cx| field.zeroize_and_clear(cx));
+                confirm.update(cx, |field, cx| field.zeroize_and_clear(cx));
+            }
+            Self::DisableLocalMaster { current, .. } => {
+                current.update(cx, |field, cx| field.zeroize_and_clear(cx));
+            }
+            Self::NewCredential { secret, .. } | Self::EditCredential { secret, .. } => {
+                secret.update(cx, |field, cx| field.zeroize_and_clear(cx));
+            }
+            Self::GenerateKey { .. }
+            | Self::EditKey { .. }
+            | Self::RotateKey { .. }
+            | Self::DeleteKey { .. }
+            | Self::DeleteCredential { .. }
+            | Self::DeleteTrust { .. }
+            | Self::BatchDeleteTrust { .. }
+            | Self::TrustDetails { .. }
+            | Self::ResetLocalMaster { .. }
+            | Self::BiometricRisk => {}
         }
     }
 }
@@ -805,6 +969,10 @@ impl SecurityPage {
             clipboard_generation: 0,
             dialog: None,
             rotation_public_key: None,
+            pending_rotation: None,
+            local_unseal_secret: None,
+            trust_selected: BTreeSet::new(),
+            trust_sync_dirty: false,
             job_book: None,
             dialog_scroll: ScrollHandle::new(),
             device: device_name(root),
@@ -845,6 +1013,11 @@ impl SecurityPage {
     /// The name this window writes vault records under.
     pub(crate) fn device(&self) -> &str {
         &self.device
+    }
+
+    /// In-memory local unseal secret unlocked via local master passphrase or macOS biometry (R4).
+    pub(crate) fn local_unseal_secret(&self) -> Option<&SecretString> {
+        self.local_unseal_secret.as_ref()
     }
 
     /// Whether a vault job, the start-up open, or a backup import or a sync
@@ -924,11 +1097,21 @@ pub(crate) enum SecurityReport {
     },
     /// Connections moved onto a newly generated key.
     Rotated {
+        /// Previous key kept until Stage 2 retirement (when `!retired`).
+        previous_key: KeyId,
+        /// Previous key display name.
+        previous_name: String,
+        /// Newly generated key id.
+        new_key: KeyId,
         /// How many connections moved.
         count: usize,
         /// The new public key, for the user to deploy.
         public_key: String,
+        /// Whether the previous key was already retired.
+        retired: bool,
     },
+    /// Old key retired in Stage 2 of rotation (R1).
+    RotationRetired,
     /// A private key was exported to a file.
     Exported {
         /// Where the export went.
@@ -955,6 +1138,11 @@ pub(crate) enum SecurityReport {
     TrustForgotten {
         /// The server it was for, as the page names it.
         server: String,
+    },
+    /// Multiple accepted server identities were batch-removed (R3).
+    TrustBatchForgotten {
+        /// How many entries were removed.
+        count: usize,
     },
     /// An identity accepted at a connection prompt was mirrored into the
     /// vault, so it travels with it (ADR-6). Quiet by design: the connection
@@ -1043,6 +1231,7 @@ struct TrustRow {
     port: u16,
     algorithm: String,
     fingerprint: String,
+    public_key: String,
     accepted: u64,
     /// Whether the vault holds the record (the authority a sync merges) or
     /// only this device's legacy trust file does.
@@ -1079,7 +1268,7 @@ pub(crate) enum SecurityAction {
 // ---------------------------------------------------------------------------
 
 impl ShelluneView {
-    fn security_strings(&self) -> &'static SecurityStrings {
+    pub(super) fn security_strings(&self) -> &'static SecurityStrings {
         copy::security_for(self.workspace.locale())
     }
 
@@ -1661,6 +1850,14 @@ impl ShelluneView {
     fn security_rotation_result(&self, public_key: &str, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
+        let pending_old = self.security.pending_rotation.as_ref().map(|pending| {
+            (
+                pending.previous_key,
+                pending.previous_name.clone(),
+                pending.moved_count,
+            )
+        });
+        let busy = self.security.busy();
         div()
             .flex()
             .flex_col()
@@ -1687,13 +1884,48 @@ impl ShelluneView {
                             .child(strings.rotate_public),
                     )
                     .child(
-                        components::compact_button(strings.close, Variant::Ghost, metrics)
-                            .id("security.rotation.dismiss")
-                            .debug_selector(|| "security.rotation.dismiss".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.security.rotation_public_key = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .when_some(pending_old, |row, (prev_id, _prev_name, _moved)| {
+                                row.child(
+                                    components::compact_button(
+                                        strings.rotate_retire_old_action,
+                                        Variant::Danger,
+                                        metrics,
+                                    )
+                                    .id("security.rotation.retire-old")
+                                    .debug_selector(|| "security.rotation.retire-old".to_owned())
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(
+                                            move |this, _event, _window, cx| {
+                                                this.security_retire_rotated_key(prev_id, cx);
+                                            },
+                                        ))
+                                    }),
+                                )
+                            })
+                            .child(
+                                components::compact_button(
+                                    if self.security.pending_rotation.is_some() {
+                                        strings.rotate_keep_old_action
+                                    } else {
+                                        strings.close
+                                    },
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("security.rotation.dismiss")
+                                .debug_selector(|| "security.rotation.dismiss".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.security.rotation_public_key = None;
+                                        this.security.pending_rotation = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
             .child(
@@ -1718,6 +1950,9 @@ impl ShelluneView {
     pub(super) fn trust_page(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
+        let busy = self.security.busy() || self.security.dialog.is_some();
+        let rows_count = self.trust_rows(cx).len();
+        let selected_count = self.security.trust_selected.len();
         let mut page = div()
             .flex()
             .flex_col()
@@ -1728,11 +1963,100 @@ impl ShelluneView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
-                    .debug_selector(|| "security.trust.search".to_owned())
-                    .child(self.security.trust_search.clone()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(metrics.scale(TRUST_SEARCH_MIN_WIDTH))
+                            .debug_selector(|| "security.trust.search".to_owned())
+                            .child(self.security.trust_search.clone()),
+                    )
+                    .child(
+                        components::compact_button(
+                            strings.trust_import_known_hosts,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("security.trust.import")
+                        .debug_selector(|| "security.trust.import".to_owned())
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.security_choose_import_known_hosts(cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        components::compact_button(
+                            strings.trust_export_known_hosts,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("security.trust.export")
+                        .debug_selector(|| "security.trust.export".to_owned())
+                        .when(!busy && rows_count > 0, |btn| {
+                            btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.security_choose_export_known_hosts(cx);
+                            }))
+                        }),
+                    ),
             );
+        if rows_count > 0 {
+            let mut batch_bar = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .w_full()
+                .debug_selector(|| "security.trust.batch".to_owned())
+                .child(
+                    components::compact_button(strings.trust_select_all, Variant::Ghost, metrics)
+                        .id("security.trust.select-all")
+                        .debug_selector(|| "security.trust.select-all".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.security_trust_select_all(cx);
+                        })),
+                );
+            if selected_count > 0 {
+                batch_bar = batch_bar
+                    .child(
+                        components::compact_button(
+                            strings.trust_clear_selection,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("security.trust.clear-selection")
+                        .debug_selector(|| "security.trust.clear-selection".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.security.trust_selected.clear();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        components::compact_button(
+                            SharedString::from(copy::fill(
+                                strings.trust_batch_delete,
+                                &[("count", &selected_count.to_string())],
+                            )),
+                            Variant::Danger,
+                            metrics,
+                        )
+                        .id("security.trust.batch-delete")
+                        .debug_selector(|| "security.trust.batch-delete".to_owned())
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.security_open_batch_delete_trust(cx);
+                            }))
+                        }),
+                    );
+            }
+            page = page.child(batch_bar);
+        }
         if let Some((tone, text)) = &self.security.notice {
             page = page.child(
                 components::banner(*tone, metrics)
@@ -1843,6 +2167,7 @@ impl ShelluneView {
                 port,
                 algorithm,
                 fingerprint,
+                public_key,
                 accepted,
                 from_vault,
             } = row;
@@ -1856,9 +2181,40 @@ impl ShelluneView {
             } else {
                 strings.trust_from_this_mac
             };
+            let sel_key = (host.clone(), port, algorithm.clone(), fingerprint.clone());
+            let is_selected = self.security.trust_selected.contains(&sel_key);
+            let toggle_key = sel_key.clone();
             let row_host = host.clone();
             let row_port = port;
+            let row_alg = algorithm.clone();
+            let row_fp = fingerprint.clone();
+            let details_host = host.clone();
+            let details_alg = algorithm.clone();
+            let details_fp = fingerprint.clone();
+            let details_pub = public_key.clone();
             let copied_fingerprint = fingerprint.clone();
+            let details_btn =
+                components::compact_button(strings.trust_details_action, Variant::Ghost, metrics)
+                    .id(SharedString::from(format!(
+                        "security.trust.details.{index}"
+                    )))
+                    .debug_selector(move || format!("security.trust.details.{index}"))
+                    .when(!busy, |button| {
+                        button.on_click(cx.listener(move |this, _event, _window, cx| {
+                            if this.security.busy() || this.security.dialog.is_some() {
+                                return;
+                            }
+                            this.security.dialog = Some(SecurityDialog::TrustDetails {
+                                host: details_host.clone(),
+                                port: row_port,
+                                algorithm: details_alg.clone(),
+                                fingerprint: details_fp.clone(),
+                                public_key: details_pub.clone(),
+                                accepted,
+                            });
+                            cx.notify();
+                        }))
+                    });
             let delete = components::compact_button(
                 strings.trust_delete_action,
                 Variant::Secondary,
@@ -1874,6 +2230,8 @@ impl ShelluneView {
                     this.security.dialog = Some(SecurityDialog::DeleteTrust {
                         host: row_host.clone(),
                         port: row_port,
+                        algorithm: row_alg.clone(),
+                        fingerprint: row_fp.clone(),
                     });
                     cx.notify();
                 }))
@@ -1891,6 +2249,20 @@ impl ShelluneView {
                         row.border_b_1()
                             .border_color(theme::swatch(palette::BORDER))
                     })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("security.trust.select.{index}")))
+                            .debug_selector(move || format!("security.trust.select.{index}"))
+                            .flex_none()
+                            .cursor_pointer()
+                            .child(components::checkbox_box(is_selected, metrics))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if !this.security.trust_selected.remove(&toggle_key) {
+                                    this.security.trust_selected.insert(toggle_key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1916,6 +2288,11 @@ impl ShelluneView {
                                             })
                                             .child(SharedString::from(server)),
                                     )
+                                    .child(components::chip_within(
+                                        SharedString::from(algorithm.clone()),
+                                        Tone::Neutral,
+                                        metrics,
+                                    ))
                                     .child(components::chip_within(
                                         SharedString::from(source_line),
                                         if from_vault {
@@ -1956,6 +2333,7 @@ impl ShelluneView {
                                     ))),
                             ),
                     )
+                    .child(details_btn)
                     .child(
                         components::icon_only_button(Icon::Copy, metrics)
                             .id(SharedString::from(format!("security.trust.copy.{index}")))
@@ -2006,6 +2384,7 @@ impl ShelluneView {
                 port: entry.port(),
                 algorithm: entry.algorithm().to_owned(),
                 fingerprint: entry.fingerprint().to_owned(),
+                public_key: entry.public_key().to_owned(),
                 accepted: entry.accepted_unix(),
                 from_vault,
             });
@@ -2016,7 +2395,12 @@ impl ShelluneView {
             }
         }
         let in_vault = |entry: &TrustEntry| {
-            vault.is_some_and(|vault| vault.trust().entry(entry.host(), entry.port()).is_some())
+            vault.is_some_and(|vault| {
+                vault
+                    .trust()
+                    .entry_for(entry.host(), entry.port(), entry.algorithm())
+                    .is_some()
+            })
         };
         for entry in self.trust_book.entries() {
             if !in_vault(entry) {
@@ -2103,8 +2487,80 @@ impl ShelluneView {
                       pick: fn(&mut Self, bool, &mut Context<Self>)| {
             view.switch_control(id, on, cx, pick)
         };
+        let master_configured = lock.local_master_configured;
+        let master_busy = self.security.busy() || self.security.dialog.is_some();
+        let master_controls = if master_configured {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .child(
+                    components::compact_button(
+                        strings.master_change_action,
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("security.master.change")
+                    .debug_selector(|| "security.master.change".to_owned())
+                    .when(!master_busy, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.security_open_change_local_master(cx);
+                        }))
+                    }),
+                )
+                .child(
+                    components::compact_button(
+                        strings.master_disable_action,
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("security.master.disable")
+                    .debug_selector(|| "security.master.disable".to_owned())
+                    .when(!master_busy, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.security_open_disable_local_master(cx);
+                        }))
+                    }),
+                )
+                .child(
+                    components::compact_button(
+                        strings.master_reset_action,
+                        Variant::Danger,
+                        metrics,
+                    )
+                    .id("security.master.reset")
+                    .debug_selector(|| "security.master.reset".to_owned())
+                    .when(!master_busy, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.security_open_reset_local_master(cx);
+                        }))
+                    }),
+                )
+        } else {
+            div().flex().items_center().child(
+                components::compact_button(strings.master_setup_action, Variant::Primary, metrics)
+                    .id("security.master.setup")
+                    .debug_selector(|| "security.master.setup".to_owned())
+                    .when(!master_busy, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.security_open_setup_local_master(cx);
+                        }))
+                    }),
+            )
+        };
         let mut rows = vec![
             status_row,
+            self.settings_row(
+                "lock-master",
+                strings.master_title,
+                if master_configured {
+                    strings.master_status_active
+                } else {
+                    strings.master_hint
+                },
+                master_controls,
+            ),
             self.settings_row(
                 "lock-biometric",
                 strings.lock_biometric,
@@ -2118,7 +2574,7 @@ impl ShelluneView {
                 ),
             ),
         ];
-        if biometric {
+        if lock.has_protection() {
             let every = lock.settings.policy == LockPolicy::EverySensitiveOperation;
             rows.push(self.settings_row(
                 "lock-policy",
@@ -2485,6 +2941,9 @@ impl ShelluneView {
                 let legacy = profile
                     .as_ref()
                     .is_some_and(keys_api::KeyProfile::is_legacy);
+                let post_quantum = profile
+                    .as_ref()
+                    .is_some_and(keys_api::KeyProfile::is_post_quantum);
                 if attention_only && !legacy {
                     continue;
                 }
@@ -2508,7 +2967,16 @@ impl ShelluneView {
                     record: SecurityRecord::Key(meta.id()),
                     name: meta.name().to_owned(),
                     caption: meta.fingerprint().to_owned(),
-                    chip: Some((label, if legacy { Tone::Warning } else { Tone::Neutral })),
+                    chip: Some((
+                        label,
+                        if legacy {
+                            Tone::Warning
+                        } else if post_quantum {
+                            Tone::Positive
+                        } else {
+                            Tone::Neutral
+                        },
+                    )),
                     hosts: referencing.len(),
                     host_names: referencing
                         .iter()
@@ -3184,7 +3652,7 @@ impl ShelluneView {
                 TextField::wire_tab_ring(&[name.clone(), comment.clone()], cx);
                 self.field_focus_pending = Some(name.read(cx).focus_handle().clone());
                 self.security.dialog = Some(SecurityDialog::GenerateKey {
-                    kind: keys_api::ManagedKeyKind::Ed25519,
+                    kind: keys_api::ManagedKeyKind::MlDsa44Ed25519,
                     name,
                     comment,
                     refusal: None,
@@ -3258,6 +3726,8 @@ impl ShelluneView {
                     key: id,
                     passphrase,
                     confirm,
+                    bcrypt_rounds: keys_api::DEFAULT_BCRYPT_ROUNDS,
+                    include_public_key: true,
                     plain: false,
                     plain_confirmed: false,
                     choosing: false,
@@ -3291,7 +3761,7 @@ impl ShelluneView {
                 self.field_focus_pending = Some(name.read(cx).focus_handle().clone());
                 self.security.dialog = Some(SecurityDialog::RotateKey {
                     previous: id,
-                    kind: keys_api::ManagedKeyKind::Ed25519,
+                    kind: keys_api::ManagedKeyKind::MlDsa44Ed25519,
                     name,
                     hosts,
                     retire: false,
@@ -3791,13 +4261,26 @@ impl ShelluneView {
         if self.security.busy {
             return;
         }
+        let closing_unlock = matches!(
+            self.security.dialog,
+            Some(SecurityDialog::UnlockLocalMaster { .. })
+        );
+        if let Some(dialog) = self.security.dialog.take() {
+            dialog.zeroize_sensitive_inputs(cx);
+        }
+        if closing_unlock && self.security.lock.verifying {
+            let epoch = self.security.verify_epoch;
+            self.security_verify_finished(epoch, Err(BiometricError::Cancelled), cx);
+        }
         let had_bind = self.security.pending_bind.take();
-        self.security.dialog = None;
-        self.security.rotation_public_key = None;
+        // NOTE: Do NOT clear `rotation_public_key` / `pending_rotation` here —
+        // Stage 1 rotation keeps its deployment reminder until the user explicitly
+        // retires or dismisses the old key (R1).
         let return_to_connection_dialog = match had_bind {
             Some(PendingVaultBind::SshManagedKey | PendingVaultBind::SshSharedCredential) => {
                 self.host_fields.is_some()
             }
+            Some(PendingVaultBind::DesktopSharedCredential) => self.protocol_fields.is_some(),
             None => false,
         };
         if return_to_connection_dialog {
@@ -3871,6 +4354,49 @@ impl ShelluneView {
                 } = dialog
                 {
                     *plain_confirmed = !*plain_confirmed;
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Chooses bcrypt-pbkdf rounds preset for encrypted key export (R1).
+    fn security_set_export_rounds(&mut self, rounds: u32, cx: &mut Context<Self>) {
+        self.security_dialog_with(
+            |dialog| {
+                if let SecurityDialog::ExportKey { bcrypt_rounds, .. } = dialog {
+                    *bcrypt_rounds = rounds;
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Toggles writing a companion `.pub` file on private key export (R1).
+    fn security_toggle_export_pub(&mut self, cx: &mut Context<Self>) {
+        self.security_dialog_with(
+            |dialog| {
+                if let SecurityDialog::ExportKey {
+                    include_public_key, ..
+                } = dialog
+                {
+                    *include_public_key = !*include_public_key;
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Toggles the secondary risk confirmation checkbox on forgotten local master reset (R4).
+    fn security_toggle_reset_master_confirm(&mut self, cx: &mut Context<Self>) {
+        self.security_dialog_with(
+            |dialog| {
+                if let SecurityDialog::ResetLocalMaster {
+                    confirmed, refusal, ..
+                } = dialog
+                {
+                    *confirmed = !*confirmed;
+                    *refusal = None;
                 }
             },
             cx,
@@ -4130,7 +4656,8 @@ impl ShelluneView {
                 let device = self.security.device.clone();
                 self.security_run(
                     Box::new(move |content, _, _| {
-                        let key = keys_api::generate(kind).map_err(|e| e.to_string())?;
+                        let key = keys_api::generate_with_comment(kind, &comment)
+                            .map_err(|e| e.to_string())?;
                         let public =
                             keys_api::public_data(&key).map_err(|error| error.to_string())?;
                         // The vault stores the key as OpenSSH text it can hand
@@ -4170,6 +4697,7 @@ impl ShelluneView {
                     cx.notify();
                     return;
                 }
+                let device = self.security.device.clone();
                 self.security_run(
                     Box::new(move |content, _, _| {
                         let record = content
@@ -4178,16 +4706,27 @@ impl ShelluneView {
                         if record.meta().deleted().is_some() {
                             return Err("the vault holds no such key".to_owned());
                         }
-                        let edited = renamed_key_meta(
+                        let (updated_body, updated_public) = if let Some(body) =
+                            record.private_key()
+                            && let Ok((new_body, public)) =
+                                keys_api::update_pem_comment(body, None, &comment)
+                        {
+                            (Some(new_body), public.authorized_key)
+                        } else {
+                            (None, record.meta().public_key().to_owned())
+                        };
+                        let edited = renamed_key_meta_with_public(
                             record.meta(),
                             name,
+                            updated_public,
                             if comment.is_empty() {
                                 None
                             } else {
                                 Some(comment)
                             },
+                            &device,
                         );
-                        replace_key_meta(content, key, edited)?;
+                        replace_key_record(content, key, edited, updated_body)?;
                         Ok(SecurityChange::Save {
                             report: SecurityReport::KeySaved(key),
                             records: Vec::new(),
@@ -4293,6 +4832,7 @@ impl ShelluneView {
                     cx.notify();
                     return;
                 }
+                let device = self.security.device.clone();
                 self.security_run(
                     Box::new(move |content, _, _| {
                         let record = content
@@ -4305,6 +4845,7 @@ impl ShelluneView {
                             record.meta(),
                             name,
                             if user.is_empty() { None } else { Some(user) },
+                            &device,
                         );
                         // An empty password field keeps the current one, and
                         // the record keeps its identity: that is what makes the
@@ -4339,8 +4880,40 @@ impl ShelluneView {
                     cx,
                 );
             }
-            DialogSnapshot::DeleteTrust { host, port } => {
-                self.security_forget_trust(&host, port, cx);
+            DialogSnapshot::DeleteTrust {
+                host,
+                port,
+                algorithm,
+            } => {
+                self.security_forget_trust_entries_gated(vec![(host, port, algorithm)], cx);
+            }
+            DialogSnapshot::BatchDeleteTrust { entries } => {
+                self.security_forget_trust_entries_gated(entries, cx);
+            }
+            DialogSnapshot::TrustDetails => {
+                self.security_close_dialog(cx);
+            }
+            DialogSnapshot::SetupLocalMaster {
+                passphrase,
+                confirm,
+            } => {
+                self.security_submit_setup_local_master(passphrase, confirm, cx);
+            }
+            DialogSnapshot::UnlockLocalMaster { passphrase } => {
+                self.security_submit_unlock_local_master(passphrase, cx);
+            }
+            DialogSnapshot::ChangeLocalMaster {
+                current,
+                next,
+                confirm,
+            } => {
+                self.security_submit_change_local_master(current, next, confirm, cx);
+            }
+            DialogSnapshot::DisableLocalMaster { current } => {
+                self.security_submit_disable_local_master(current, cx);
+            }
+            DialogSnapshot::ResetLocalMaster { confirmed } => {
+                self.security_submit_reset_local_master(confirmed, cx);
             }
             DialogSnapshot::BiometricRisk => {
                 self.security_enable_session_only(cx);
@@ -4348,27 +4921,139 @@ impl ShelluneView {
         }
     }
 
-    /// Removes one accepted server identity (R7, ADR-6): from the vault, which
-    /// is the authority a sync merges, and from this device's legacy trust
-    /// file, so a restart finds nothing left to restore. No password, no
-    /// biometric prompt - the local unseal this machine already holds is the
-    /// only thing the change ever needs.
-    pub(super) fn security_forget_trust(&mut self, host: &str, port: u16, cx: &mut Context<Self>) {
-        let server = format!("{host}:{port}");
+    /// Removes only the accepted identity for `(host, port, algorithm)`, preserving sibling algorithms (R3).
+    pub(super) fn security_forget_trust_algorithm(
+        &mut self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.security_forget_trust_target(host, port, Some(algorithm), cx);
+    }
+
+    /// Gate trust removal behind lock verification when `EverySensitiveOperation` or locked (R3).
+    fn security_forget_trust_entries_gated(
+        &mut self,
+        entries: Vec<(String, u16, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() {
+            self.security_close_dialog(cx);
+            return;
+        }
+        let gated = self.security.lock.locked
+            || (self.security.lock.engaged() && self.security.lock.verifies_every_operation());
+        if gated && !self.security.operation_granted {
+            if let Some(dialog) = self.security.dialog.take() {
+                dialog.zeroize_sensitive_inputs(cx);
+            }
+            if self.security_begin(
+                vec![SecurityPending::DeleteTrustEntries(entries.clone())],
+                cx,
+            ) {
+                return;
+            }
+        }
+        self.security.operation_granted = false;
+        self.security_forget_trust_entries_now(entries, cx);
+    }
+
+    /// Removes multiple `(host, port, algorithm)` entries from local `known_hosts.json` and Vault (R3).
+    fn security_forget_trust_entries_now(
+        &mut self,
+        entries: Vec<(String, u16, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.len() == 1 {
+            let (host, port, algorithm) = &entries[0];
+            self.security
+                .trust_selected
+                .retain(|(h, p, a, _)| !(h == host && *p == *port && a == algorithm));
+            self.security_forget_trust_algorithm(host, *port, algorithm, cx);
+            return;
+        }
+        let count = entries.len();
+        let mut local_changed = false;
+        for (host, port, algorithm) in &entries {
+            if self.trust_book.forget_algorithm(host, *port, algorithm) {
+                local_changed = true;
+            }
+            self.security
+                .trust_selected
+                .retain(|(h, p, a, _)| !(h == host && *p == *port && a == algorithm));
+        }
+        if local_changed && let Err(error) = self.write_trust_file() {
+            let reason = error.to_string();
+            self.security_set_notice(
+                Tone::Danger,
+                format!("{}: {reason}", self.security_strings().vault_failed),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.note_data_changed(cx);
+        let in_vault =
+            self.security.content.is_some() || VaultStore::at(self.store.root()).exists();
+        if in_vault {
+            let to_remove = entries.clone();
+            self.security_run(
+                Box::new(move |content, _, _| {
+                    let mut trust = content.trust().clone();
+                    for (host, port, algorithm) in &to_remove {
+                        trust.forget_algorithm(host, *port, algorithm);
+                    }
+                    content.set_trust(trust);
+                    Ok(SecurityChange::Save {
+                        report: SecurityReport::TrustBatchForgotten { count },
+                        records: Vec::new(),
+                    })
+                }),
+                cx,
+            );
+        } else {
+            self.security.dialog = None;
+            self.security_set_notice(
+                Tone::Positive,
+                copy::fill(
+                    self.security_strings().trust_batch_deleted,
+                    &[("count", &count.to_string())],
+                ),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    fn security_forget_trust_target(
+        &mut self,
+        host: &str,
+        port: u16,
+        algorithm: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let server = match algorithm {
+            Some(alg) if !alg.is_empty() => format!("{host}:{port} ({alg})"),
+            _ => format!("{host}:{port}"),
+        };
         let file_host = host.to_owned();
         let file_port = port;
-        let in_vault = self
-            .security
-            .content
-            .as_ref()
-            .is_some_and(|vault| vault.trust().entry(host, port).is_some())
-            || VaultStore::at(self.store.root()).exists();
-        // The local record goes first and synchronously: whatever happens to
-        // the vault save behind it, this device's own file no longer restores
-        // the identity on the next start.
-        if self.trust_book.forget(&file_host, file_port)
-            && let Err(error) = self.write_trust_file()
-        {
+        let file_algorithm = algorithm.map(str::to_owned);
+        let in_vault =
+            self.security
+                .content
+                .as_ref()
+                .is_some_and(|vault| match file_algorithm.as_deref() {
+                    Some(alg) => vault.trust().entry_for(host, port, alg).is_some(),
+                    None => vault.trust().entry(host, port).is_some(),
+                })
+                || VaultStore::at(self.store.root()).exists();
+        let removed_local = match file_algorithm.as_deref() {
+            Some(alg) => self.trust_book.forget_algorithm(&file_host, file_port, alg),
+            None => self.trust_book.forget(&file_host, file_port),
+        };
+        if removed_local && let Err(error) = self.write_trust_file() {
             let reason = error.to_string();
             self.security_set_notice(
                 Tone::Danger,
@@ -4384,7 +5069,14 @@ impl ShelluneView {
             self.security_run(
                 Box::new(move |content, _, _| {
                     let mut trust = content.trust().clone();
-                    trust.forget(&file_host, file_port);
+                    match file_algorithm.as_deref() {
+                        Some(alg) => {
+                            trust.forget_algorithm(&file_host, file_port, alg);
+                        }
+                        None => {
+                            trust.forget(&file_host, file_port);
+                        }
+                    }
                     content.set_trust(trust);
                     Ok(SecurityChange::Save {
                         report: SecurityReport::TrustForgotten {
@@ -4409,38 +5101,237 @@ impl ShelluneView {
         }
     }
 
-    /// Mirrors one identity a connection just accepted into the vault, so the
-    /// acceptance travels with it and every other device stops asking (ADR-6:
-    /// from version 2 the vault is the authority; the plain file is this
-    /// device's legacy, kept in step but never the second word).
+    /// Mirrors one identity a connection just accepted into the vault and marks
+    /// trust reconciliation dirty so entries are NEVER silently dropped when the
+    /// vault is busy, locked, or not yet created (R3).
+    pub(super) fn security_mirror_trust(&mut self, _entry: &TrustEntry, cx: &mut Context<Self>) {
+        self.security.trust_sync_dirty = true;
+        self.security_reconcile_trust(cx);
+    }
+
+    /// Reconciles any local `TrustBook` entries missing from the unlocked Vault (R3).
     ///
-    /// The mirror never blocks the connection that asked for it: if a vault
-    /// job is already running the acceptance stays in this device's file and
-    /// the next one mirrors both, and a vault this machine does not have yet
-    /// is created by the first record that needs one, not by a trust entry.
-    pub(super) fn security_mirror_trust(&mut self, entry: &TrustEntry, cx: &mut Context<Self>) {
-        if self.security.busy() || !VaultStore::at(self.store.root()).exists() {
+    /// Called immediately on trust acceptance, whenever the Vault finishes opening/unlocking,
+    /// and whenever any Vault job becomes idle, ensuring eventual consistency with zero drops.
+    pub(super) fn security_reconcile_trust(&mut self, cx: &mut Context<Self>) {
+        if !self.security.trust_sync_dirty
+            || self.security.busy()
+            || self.security.lock.locked
+            || !VaultStore::at(self.store.root()).exists()
+        {
             return;
         }
-        let host = entry.host().to_owned();
-        let port = entry.port();
-        let key = HostKey::new(
-            entry.algorithm().to_owned(),
-            entry.fingerprint().to_owned(),
-            entry.public_key().to_owned(),
-        );
-        let at = entry.accepted_unix();
-        self.security_run(
+        let Some(vault) = self.security.content.as_ref() else {
+            return;
+        };
+        let missing = self.trust_book.entries().iter().any(|entry| {
+            vault
+                .trust()
+                .entry_for(entry.host(), entry.port(), entry.algorithm())
+                .is_none()
+        });
+        if !missing {
+            self.security.trust_sync_dirty = false;
+            return;
+        }
+        self.security.trust_sync_dirty = false;
+        let local_trust = self.trust_book.clone();
+        self.security_run_quietly(
             Box::new(move |content, _, _| {
-                let key = key.map_err(|error| error.to_string())?;
                 let mut trust = content.trust().clone();
-                trust
-                    .accept(&host, port, &key, at)
-                    .map_err(|error| error.to_string())?;
+                let added = trust.merge_missing_from(&local_trust);
+                if added == 0 {
+                    return Ok(SecurityChange::ReadOnly(SecurityReport::TrustMirrored));
+                }
                 content.set_trust(trust);
                 Ok(SecurityChange::Save {
                     report: SecurityReport::TrustMirrored,
                     records: Vec::new(),
+                })
+            }),
+            cx,
+        );
+    }
+
+    /// Selects every currently visible trust row for batch management (R3).
+    fn security_trust_select_all(&mut self, cx: &mut Context<Self>) {
+        let rows = self.trust_rows(cx);
+        for row in rows {
+            self.security.trust_selected.insert((
+                row.host,
+                row.port,
+                row.algorithm,
+                row.fingerprint,
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Opens the batch-delete confirmation dialog for selected trust rows (R3).
+    fn security_open_batch_delete_trust(&mut self, cx: &mut Context<Self>) {
+        if self.security.trust_selected.is_empty()
+            || self.security.busy()
+            || self.security.dialog.is_some()
+        {
+            return;
+        }
+        let entries: Vec<(String, u16, String)> = self
+            .security
+            .trust_selected
+            .iter()
+            .map(|(h, p, a, _)| (h.clone(), *p, a.clone()))
+            .collect();
+        self.security.dialog = Some(SecurityDialog::BatchDeleteTrust { entries });
+        cx.notify();
+    }
+
+    /// Opens a file chooser defaulting to `~/.ssh/known_hosts` to import OpenSSH host keys (R3).
+    fn security_choose_import_known_hosts(&mut self, cx: &mut Context<Self>) {
+        let directory = default_ssh_directory();
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(
+                self.security_strings().trust_import_known_hosts,
+            )),
+        });
+        let _ = directory;
+        cx.spawn(async move |this, cx| {
+            let chosen = match answer.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                _ => None,
+            };
+            let Some(path) = chosen else {
+                return;
+            };
+            let text = std::fs::read_to_string(&path);
+            let _ = this.update(cx, |view, cx| match text {
+                Ok(contents) => {
+                    let _ = view.security_import_known_hosts_from_text(&contents, cx);
+                }
+                Err(error) => {
+                    view.security_set_notice(
+                        Tone::Danger,
+                        format!("{}: {error}", view.security_strings().import_file_failed),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Imports OpenSSH `known_hosts` text into local trust & queues Vault reconciliation (R3).
+    pub(crate) fn security_import_known_hosts_from_text(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> shellune_storage::KnownHostsImportReport {
+        let report = self
+            .trust_book
+            .import_openssh_known_hosts(text, remote_now());
+        if report.imported > 0 {
+            if let Err(error) = self.write_trust_file() {
+                self.security_set_notice(
+                    Tone::Danger,
+                    format!("{}: {error}", self.security_strings().vault_failed),
+                    cx,
+                );
+                return report;
+            }
+            self.note_data_changed(cx);
+            self.security.trust_sync_dirty = true;
+            self.security_reconcile_trust(cx);
+        }
+        let strings = self.security_strings();
+        let revoked = report.parsed.revoked_count;
+        let hashed = report.parsed.hashed_count;
+        let malformed = report.parsed.malformed_count;
+        let skipped = report.parsed.skipped.len();
+        let tone = if !report.conflicts.is_empty() || revoked > 0 || malformed > 0 {
+            Tone::Warning
+        } else {
+            Tone::Positive
+        };
+        let summary = copy::fill(
+            strings.trust_import_done,
+            &[
+                ("imported", &report.imported.to_string()),
+                ("already", &report.already_trusted.to_string()),
+                ("conflicts", &report.conflicts.len().to_string()),
+                ("skipped", &skipped.to_string()),
+                ("revoked", &revoked.to_string()),
+                ("hashed", &hashed.to_string()),
+                ("malformed", &malformed.to_string()),
+            ],
+        );
+        self.security_set_notice(tone, summary, cx);
+        report
+    }
+
+    /// Opens a save chooser defaulting to `~/.ssh/known_hosts` to export trusted keys (R3).
+    fn security_choose_export_known_hosts(&mut self, cx: &mut Context<Self>) {
+        let directory = default_ssh_directory();
+        let answer = cx.prompt_for_new_path(&directory, Some("known_hosts"));
+        cx.spawn(async move |this, cx| {
+            let chosen = match answer.await {
+                Ok(Ok(Some(path))) => Some(path),
+                _ => None,
+            };
+            let Some(path) = chosen else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let _ = view.security_export_known_hosts_to(path, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Exports effective multi-algorithm trust to an OpenSSH `known_hosts` file (R3).
+    pub(crate) fn security_export_known_hosts_to(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let trust = self.effective_trust();
+        let count = trust.entries().len();
+        let text = format_openssh_known_hosts(&trust);
+        write_public_export(&path, text.as_bytes())?;
+        let summary = copy::fill(
+            self.security_strings().trust_export_done,
+            &[
+                ("count", &count.to_string()),
+                ("path", &path.display().to_string()),
+            ],
+        );
+        self.security_set_notice(Tone::Positive, summary, cx);
+        Ok(count)
+    }
+
+    /// Stage 2 key rotation: retires the previous key after user confirms deployment (R1).
+    pub(crate) fn security_retire_rotated_key(&mut self, previous: KeyId, cx: &mut Context<Self>) {
+        if self.security.busy() {
+            return;
+        }
+        self.security_run(
+            Box::new(move |content, hosts, _connections| {
+                // Only retire if no host still references it; otherwise unbind & remove cleanly.
+                let mut changed = Vec::new();
+                if !content.remove_key(previous).map_err(|e| e.to_string())? {
+                    return Err("the vault holds no such key".to_owned());
+                }
+                for host in hosts {
+                    if host.managed_key_id() == Some(previous) {
+                        let mut unbound = host.clone();
+                        unbound.set_auth(None);
+                        changed.push(ConnectionRecord::Ssh(unbound));
+                    }
+                }
+                Ok(SecurityChange::Save {
+                    report: SecurityReport::RotationRetired,
+                    records: changed,
                 })
             }),
             cx,
@@ -4456,7 +5347,12 @@ impl ShelluneView {
             | Some(SecurityDialog::ExportKey { refusal, .. })
             | Some(SecurityDialog::RotateKey { refusal, .. })
             | Some(SecurityDialog::NewCredential { refusal, .. })
-            | Some(SecurityDialog::EditCredential { refusal, .. }) => Some(refusal),
+            | Some(SecurityDialog::EditCredential { refusal, .. })
+            | Some(SecurityDialog::SetupLocalMaster { refusal, .. })
+            | Some(SecurityDialog::UnlockLocalMaster { refusal, .. })
+            | Some(SecurityDialog::ChangeLocalMaster { refusal, .. })
+            | Some(SecurityDialog::DisableLocalMaster { refusal, .. })
+            | Some(SecurityDialog::ResetLocalMaster { refusal, .. }) => Some(refusal),
             _ => None,
         }
     }
@@ -4532,26 +5428,38 @@ impl ShelluneView {
     /// the file it returns. A refused or cancelled choice writes nothing.
     fn security_choose_export(&mut self, cx: &mut Context<Self>) {
         let strings = self.security_strings();
-        let (key, plain, plain_confirmed, pass, second, choosing) =
-            match self.security.dialog.as_ref() {
-                Some(SecurityDialog::ExportKey {
-                    key,
-                    plain,
-                    plain_confirmed,
-                    passphrase,
-                    confirm,
-                    choosing,
-                    ..
-                }) => (
-                    *key,
-                    *plain,
-                    *plain_confirmed,
-                    passphrase.read(cx).text().to_owned(),
-                    confirm.read(cx).text().to_owned(),
-                    *choosing,
-                ),
-                _ => return,
-            };
+        let (
+            key,
+            plain,
+            plain_confirmed,
+            bcrypt_rounds,
+            include_public_key,
+            pass,
+            second,
+            choosing,
+        ) = match self.security.dialog.as_ref() {
+            Some(SecurityDialog::ExportKey {
+                key,
+                plain,
+                plain_confirmed,
+                bcrypt_rounds,
+                include_public_key,
+                passphrase,
+                confirm,
+                choosing,
+                ..
+            }) => (
+                *key,
+                *plain,
+                *plain_confirmed,
+                *bcrypt_rounds,
+                *include_public_key,
+                passphrase.read(cx).text().to_owned(),
+                confirm.read(cx).text().to_owned(),
+                *choosing,
+            ),
+            _ => return,
+        };
         if choosing || self.security.busy() {
             return;
         }
@@ -4592,10 +5500,13 @@ impl ShelluneView {
         if let Some(SecurityDialog::ExportKey { choosing, .. }) = self.security.dialog.as_mut() {
             *choosing = true;
         }
-        let directory =
-            shellune_storage::home_directory().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let directory = default_ssh_directory();
         let name = format!("id_shellune_{}", remote_now());
         let answer = cx.prompt_for_new_path(&directory, Some(&name));
+        let export_options = keys_api::KeyExportOptions {
+            bcrypt_rounds,
+            include_public_key,
+        };
         cx.spawn(async move |this, cx| {
             let chosen = match answer.await {
                 Ok(Ok(Some(path))) => Some(path),
@@ -4608,7 +5519,9 @@ impl ShelluneView {
                     *choosing = false;
                 }
                 match chosen {
-                    Some(path) => view.security_export_to(key, path, secret, cx),
+                    Some(path) => {
+                        view.security_export_to_with_options(key, path, secret, export_options, cx)
+                    }
                     None => cx.notify(),
                 }
             });
@@ -4617,15 +5530,31 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Writes one private key export to `path`, on the background executor.
-    ///
-    /// The export passphrase is used for this export only and never saved; the
-    /// file the key lands in is the one the system's dialog returned.
+    /// Writes one private key export to `path` with default options (100 KDF rounds + `.pub`).
+    #[cfg(test)]
     pub(crate) fn security_export_to(
         &mut self,
         key: KeyId,
         path: PathBuf,
         passphrase: Option<SecretString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.security_export_to_with_options(
+            key,
+            path,
+            passphrase,
+            keys_api::KeyExportOptions::default(),
+            cx,
+        );
+    }
+
+    /// Writes one private key export to `path` with explicit KDF rounds and optional `.pub` file (R1).
+    pub(crate) fn security_export_to_with_options(
+        &mut self,
+        key: KeyId,
+        path: PathBuf,
+        passphrase: Option<SecretString>,
+        options: keys_api::KeyExportOptions,
         cx: &mut Context<Self>,
     ) {
         if self.security.busy() {
@@ -4639,9 +5568,17 @@ impl ShelluneView {
                     .ok_or_else(|| "the vault holds no such key".to_owned())?;
                 let parsed =
                     keys_api::import_private_key(&body, None).map_err(|e| e.to_string())?;
-                let exported = keys_api::export_private_key(&parsed, passphrase.as_ref())
-                    .map_err(|error| error.to_string())?;
-                write_private_export(&path, exported.expose().as_bytes())?;
+                let bundle = keys_api::export_private_key_with_options(
+                    &parsed,
+                    passphrase.as_ref(),
+                    options,
+                )
+                .map_err(|error| error.to_string())?;
+                write_private_export(&path, bundle.private_pem.expose().as_bytes())?;
+                if let Some(public_key) = bundle.public_key {
+                    let pub_path = companion_pub_path(&path);
+                    write_public_export(&pub_path, public_key.as_bytes())?;
+                }
                 Ok(SecurityChange::ReadOnly(SecurityReport::Exported { path }))
             }),
             cx,
@@ -4673,15 +5610,16 @@ impl ShelluneView {
     fn security_run_quietly(&mut self, edit: SecurityEdit, cx: &mut Context<Self>) {
         let store = VaultStore::at(self.store.root());
         let secrets = self.secrets.clone();
+        let local_secret = self.security.local_unseal_secret.clone();
         let hosts = self.book.hosts().to_vec();
         let connections = self.book.connections().to_vec();
         self.security.busy = true;
         // The book as the job starts from it, so the finish can tell an edit
         // the user made meanwhile from the change the job itself made.
         self.security.job_book = Some(self.book.records());
-        let work = cx
-            .background_executor()
-            .spawn(async move { security_apply(store, secrets, hosts, connections, edit) });
+        let work = cx.background_executor().spawn(async move {
+            security_apply(store, secrets, local_secret, hosts, connections, edit)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |view, cx| view.security_finished(result, cx));
@@ -4735,7 +5673,9 @@ impl ShelluneView {
                 } else {
                     self.security.content = Some(content);
                 }
-                self.security.dialog = None;
+                if let Some(dialog) = self.security.dialog.take() {
+                    dialog.zeroize_sensitive_inputs(cx);
+                }
                 let mut drifted: Vec<String> = Vec::new();
                 if !changed.is_empty() {
                     // The job changed some references, and the vault was
@@ -4887,6 +5827,22 @@ impl ShelluneView {
                             self.restore_focus_pending = true;
                         }
                     }
+                    (
+                        Some(PendingVaultBind::DesktopSharedCredential),
+                        SecurityReport::CredentialSaved(id),
+                    ) => {
+                        if let Some(draft) = self.hosts.protocol_draft_mut() {
+                            draft.set_credential(Some(*id));
+                            self.host_draft_dirty = true;
+                            self.host_confirm_discard = false;
+                        }
+                        if self.protocol_fields.is_some() {
+                            self.focus_host_dialog = true;
+                            self.focus_host_dialog_keep_return = true;
+                        } else {
+                            self.restore_focus_pending = true;
+                        }
+                    }
                     (Some(_), _) | (None, _) => {
                         if self.host_fields.is_none()
                             && self.protocol_fields.is_none()
@@ -4905,8 +5861,33 @@ impl ShelluneView {
                         copy::fill(strings.drift_kept, &[("names", &drifted.join(", "))]),
                     )
                 };
-                if let SecurityReport::Rotated { public_key, .. } = report {
-                    self.security.rotation_public_key = Some(public_key);
+                match &report {
+                    SecurityReport::Rotated {
+                        previous_key,
+                        previous_name,
+                        new_key,
+                        count,
+                        public_key,
+                        retired,
+                    } => {
+                        self.security.rotation_public_key = Some(public_key.clone());
+                        if *retired {
+                            self.security.pending_rotation = None;
+                        } else {
+                            self.security.pending_rotation = Some(PendingKeyRotation {
+                                previous_key: *previous_key,
+                                previous_name: previous_name.clone(),
+                                new_key: *new_key,
+                                public_key: public_key.clone(),
+                                moved_count: *count,
+                            });
+                        }
+                    }
+                    SecurityReport::RotationRetired => {
+                        self.security.pending_rotation = None;
+                        self.security.rotation_public_key = None;
+                    }
+                    _ => {}
                 }
                 self.security_set_notice(tone, text, cx);
             }
@@ -4958,6 +5939,7 @@ impl ShelluneView {
         };
         let store = VaultStore::at(self.store.root());
         let secrets = self.secrets.clone();
+        let local_secret = self.security.local_unseal_secret.clone();
         let records = records_for_vault_mirror(&content, &content, &self.book.records());
         content.set_references(&HostReference::snapshot_records(&records));
         content.prune_host_secrets(&records);
@@ -4967,7 +5949,11 @@ impl ShelluneView {
                 .save_records(
                     &content,
                     &records,
-                    &vault_unseal_sources(&store, secrets.as_ref()),
+                    &vault_unseal_sources_with_local(
+                        &store,
+                        secrets.as_ref(),
+                        local_secret.as_ref(),
+                    ),
                     KdfParams::default(),
                     secrets.as_ref(),
                 )
@@ -5001,6 +5987,7 @@ impl ShelluneView {
     fn security_rollback(&mut self, previous: VaultContent, cx: &mut Context<Self>) {
         let store = VaultStore::at(self.store.root());
         let secrets = self.secrets.clone();
+        let local_secret = self.security.local_unseal_secret.clone();
         let records = records_for_vault_mirror(&previous, &previous, &self.book.records());
         self.security.busy = true;
         let work = cx.background_executor().spawn(async move {
@@ -5008,7 +5995,11 @@ impl ShelluneView {
                 .save_records(
                     &previous,
                     &records,
-                    &vault_unseal_sources(&store, secrets.as_ref()),
+                    &vault_unseal_sources_with_local(
+                        &store,
+                        secrets.as_ref(),
+                        local_secret.as_ref(),
+                    ),
                     KdfParams::default(),
                     secrets.as_ref(),
                 )
@@ -5068,8 +6059,9 @@ impl ShelluneView {
         self.security.warming = true;
         let store = VaultStore::at(self.store.root());
         let secrets = self.secrets.clone();
+        let unseal = self.vault_local_unseal_source();
         let work = cx.background_executor().spawn(async move {
-            match store.open(&UnsealSource::LocalMachine, secrets.as_ref()) {
+            match store.open(&unseal, secrets.as_ref()) {
                 Ok(content) => Ok(Some(content)),
                 Err(VaultStoreError::Missing { .. }) => Ok(None),
                 Err(error) => Err(error.to_string()),
@@ -5156,10 +6148,11 @@ impl ShelluneView {
                 self.security.open_problem = Some(reason);
             }
         }
-        // Host passwords and AI keys queued while the vault was being opened
-        // are written now that it is.
+        // Host passwords, AI keys, and local host-trust entries queued while
+        // the vault was closed/locked are flushed now that it is open (R3).
         self.host_secrets_flush(cx);
         self.ai_secrets_flush(cx);
+        self.security_reconcile_trust(cx);
         cx.notify();
     }
 
@@ -5204,7 +6197,8 @@ impl ShelluneView {
             self.security_abort_pending(&cancel_reason, cx);
         }
         // What the credential store handed over this session is dropped with
-        // the content: the next unlock reads it again (ADR-3, R6).
+        // the content: the next unlock reads it again (ADR-3, R4, R6).
+        self.security.local_unseal_secret = None;
         self.secrets.clear_cache();
         if !self.security.lock.locked {
             self.security.lock.locked = true;
@@ -5467,12 +6461,98 @@ impl ShelluneView {
         false
     }
 
-    /// Asks the system to verify the user once, on the background executor:
-    /// some platform prompts wait for the person to answer.
+    /// Returns the local unseal source currently active on this device: the
+    /// in-memory secret unsealed via local master passphrase or macOS biometry,
+    /// falling back to the OS keyring's `LocalMachine` entry (R4).
+    pub(super) fn vault_local_unseal_source(&self) -> UnsealSource {
+        match &self.security.local_unseal_secret {
+            Some(secret) => UnsealSource::LocalSecret(secret.clone()),
+            None => UnsealSource::LocalMachine,
+        }
+    }
+
+    /// Whether macOS `BiometryProtectedEntry` (`kSecAccessControlBiometryCurrentSet`)
+    /// is active for this device's vault unseal key (R4).
+    #[cfg(target_os = "macos")]
+    fn macos_biometry_entry_active(&self) -> bool {
+        !cfg!(test)
+            && !self.security.lock.local_master_configured
+            && self.security.lock.settings.biometric_unlock == Some(true)
+            && self
+                .security
+                .lock
+                .authenticator
+                .capability()
+                .can_verify_user()
+    }
+
+    /// Asks the system to verify the user once (or opens the local master passphrase
+    /// prompt when a device-local master passphrase is configured) (R4).
     fn security_verify(&mut self, cx: &mut Context<Self>) {
         self.security.verify_epoch = self.security.verify_epoch.wrapping_add(1);
         let epoch = self.security.verify_epoch;
         self.security.lock.verifying = true;
+        if self.security.lock.local_master_configured {
+            let passphrase = self.security_secret_field(cx);
+            self.field_focus_pending = Some(passphrase.read(cx).focus_handle().clone());
+            if let Some(prev) = self.security.dialog.take() {
+                prev.zeroize_sensitive_inputs(cx);
+            }
+            self.security.dialog = Some(SecurityDialog::UnlockLocalMaster {
+                passphrase,
+                refusal: None,
+            });
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if self.macos_biometry_entry_active() {
+            let authenticator = self.security.lock.authenticator.clone();
+            let reason = self.security_strings().lock_unlock.to_owned();
+            let secrets = self.secrets.clone();
+            let background = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let outcome = background
+                    .spawn(async move {
+                        let entry = BiometryProtectedEntry::vault_local_unseal();
+                        match entry.load() {
+                            Ok(Some(secret)) => Ok(Some(secret)),
+                            Ok(None) => {
+                                // Entry not yet migrated: verify with LocalAuthentication first,
+                                // then migrate any existing plain keychain unseal key into the
+                                // biometry-protected keychain item.
+                                authenticator.verify(&VerificationPrompt::new(reason))?;
+                                if let Ok(Some(secret)) =
+                                    secrets.load_app(AppSecret::VaultLocalUnseal)
+                                {
+                                    if entry.save(&secret).is_ok() {
+                                        let _ = secrets.forget_app(AppSecret::VaultLocalUnseal);
+                                    }
+                                    Ok(Some(secret))
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| match outcome {
+                    Ok(secret) => {
+                        if let Some(secret) = secret {
+                            view.security.local_unseal_secret = Some(secret);
+                        }
+                        view.security_verify_finished(epoch, Ok(()), cx);
+                    }
+                    Err(error) => {
+                        view.security_verify_finished(epoch, Err(error), cx);
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         let authenticator = self.security.lock.authenticator.clone();
         let reason = self.security_strings().lock_unlock.to_owned();
         let window_handle = self
@@ -5565,6 +6645,29 @@ impl ShelluneView {
             return;
         }
         self.security.lock.problem = None;
+        #[cfg(target_os = "macos")]
+        if !cfg!(test) && !self.security.lock.local_master_configured {
+            let entry = BiometryProtectedEntry::vault_local_unseal();
+            if on {
+                if let Some(secret) = self.security.local_unseal_secret.clone().or_else(|| {
+                    self.secrets
+                        .load_app(AppSecret::VaultLocalUnseal)
+                        .ok()
+                        .flatten()
+                }) {
+                    if entry.save(&secret).is_ok() {
+                        let _ = self.secrets.forget_app(AppSecret::VaultLocalUnseal);
+                        self.security.local_unseal_secret = Some(secret);
+                    }
+                }
+            } else {
+                if let Some(secret) = self.security.local_unseal_secret.clone() {
+                    let _ = self.secrets.save_app(AppSecret::VaultLocalUnseal, &secret);
+                }
+                let _ = entry.delete();
+                self.security.local_unseal_secret = None;
+            }
+        }
         if !on && !self.security.lock.locked {
             // Turning the protection off while the vault is open leaves it
             // open the plain way - the machine's own unseal secret is the
@@ -5577,6 +6680,397 @@ impl ShelluneView {
                 self.vault_open_quietly(cx);
             }
         }
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-platform local master passphrase lock (R4)
+    // -----------------------------------------------------------------------
+
+    /// Opens the dialog to set up a device-local Argon2id master passphrase.
+    pub(crate) fn security_open_setup_local_master(&mut self, cx: &mut Context<Self>) {
+        if self.security.busy() || self.security.dialog.is_some() {
+            return;
+        }
+        let passphrase = self.security_secret_field(cx);
+        let confirm = self.security_secret_field(cx);
+        TextField::wire_tab_ring(&[passphrase.clone(), confirm.clone()], cx);
+        self.field_focus_pending = Some(passphrase.read(cx).focus_handle().clone());
+        self.security.dialog = Some(SecurityDialog::SetupLocalMaster {
+            passphrase,
+            confirm,
+            refusal: None,
+        });
+        cx.notify();
+    }
+
+    /// Opens the dialog to change the device-local master passphrase.
+    pub(crate) fn security_open_change_local_master(&mut self, cx: &mut Context<Self>) {
+        if self.security.busy() || self.security.dialog.is_some() {
+            return;
+        }
+        let current = self.security_secret_field(cx);
+        let next = self.security_secret_field(cx);
+        let confirm = self.security_secret_field(cx);
+        TextField::wire_tab_ring(&[current.clone(), next.clone(), confirm.clone()], cx);
+        self.field_focus_pending = Some(current.read(cx).focus_handle().clone());
+        self.security.dialog = Some(SecurityDialog::ChangeLocalMaster {
+            current,
+            next,
+            confirm,
+            refusal: None,
+        });
+        cx.notify();
+    }
+
+    /// Opens the dialog to disable the device-local master passphrase (migrating back to OS keyring).
+    pub(crate) fn security_open_disable_local_master(&mut self, cx: &mut Context<Self>) {
+        if self.security.busy() || self.security.dialog.is_some() {
+            return;
+        }
+        let current = self.security_secret_field(cx);
+        self.field_focus_pending = Some(current.read(cx).focus_handle().clone());
+        self.security.dialog = Some(SecurityDialog::DisableLocalMaster {
+            current,
+            refusal: None,
+        });
+        cx.notify();
+    }
+
+    /// Opens the explicit two-step reset dialog for a forgotten local master passphrase.
+    pub(crate) fn security_open_reset_local_master(&mut self, cx: &mut Context<Self>) {
+        if self.security.busy() || self.security.dialog.is_some() {
+            return;
+        }
+        self.security.dialog = Some(SecurityDialog::ResetLocalMaster {
+            confirmed: false,
+            refusal: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn security_submit_setup_local_master(
+        &mut self,
+        passphrase: String,
+        confirm: String,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.security_strings();
+        if passphrase.trim().is_empty() {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.master_passphrase_required.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        if passphrase != confirm {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.master_mismatch.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let secrets = self.secrets.clone();
+        let existing_local = self.security.local_unseal_secret.clone();
+        let secret_pass = SecretString::new(passphrase);
+        let kdf = if cfg!(test) {
+            KdfParams::new(8 * 1024, 1, 1).unwrap_or_else(default_local_master_kdf)
+        } else {
+            default_local_master_kdf()
+        };
+        self.security.busy = true;
+        let work = cx.background_executor().spawn(async move {
+            let store = LocalMasterStore::at(&root);
+            if let Some(local) = existing_local {
+                store.seal_local_secret(&local, &secret_pass, kdf)?;
+                let _ = secrets.forget_app(AppSecret::VaultLocalUnseal);
+                Ok(local)
+            } else {
+                store.enable(&secret_pass, kdf, secrets.as_ref())
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.security.busy = false;
+                match result {
+                    Ok(local_secret) => {
+                        view.security.local_unseal_secret = Some(local_secret);
+                        view.security.lock.local_master_configured = true;
+                        if view.security.lock.settings.policy.is_disabled() {
+                            view.security.lock.settings.policy = LockPolicy::UnlockVault;
+                            view.security_save_lock_settings(cx);
+                        }
+                        if let Some(dialog) = view.security.dialog.take() {
+                            dialog.zeroize_sensitive_inputs(cx);
+                        }
+                        view.security_touch(cx);
+                        view.security_set_notice(
+                            Tone::Positive,
+                            view.security_strings().master_enabled_done.to_owned(),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn security_submit_unlock_local_master(
+        &mut self,
+        passphrase: String,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.security_strings();
+        if passphrase.trim().is_empty() {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.master_passphrase_required.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let epoch = self.security.verify_epoch;
+        let secret_pass = SecretString::new(passphrase);
+        self.security.busy = true;
+        let work = cx
+            .background_executor()
+            .spawn(async move { LocalMasterStore::at(&root).unseal_local_secret(&secret_pass) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.security.busy = false;
+                match result {
+                    Ok(local_secret) => {
+                        view.security.local_unseal_secret = Some(local_secret);
+                        if let Some(dialog) = view.security.dialog.take() {
+                            dialog.zeroize_sensitive_inputs(cx);
+                        }
+                        view.security_verify_finished(epoch, Ok(()), cx);
+                    }
+                    Err(VaultStoreError::Sealed) => {
+                        let msg = view.security_strings().master_wrong.to_owned();
+                        if let Some(SecurityDialog::UnlockLocalMaster {
+                            passphrase,
+                            refusal,
+                        }) = view.security.dialog.as_mut()
+                        {
+                            let field = passphrase.clone();
+                            *refusal = Some(msg);
+                            field.update(cx, |f, cx| f.zeroize_and_clear(cx));
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn security_submit_change_local_master(
+        &mut self,
+        current: String,
+        next: String,
+        confirm: String,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.security_strings();
+        if current.trim().is_empty() || next.trim().is_empty() {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.master_passphrase_required.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        if next != confirm {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.master_mismatch.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let current_pass = SecretString::new(current);
+        let next_pass = SecretString::new(next);
+        let kdf = if cfg!(test) {
+            KdfParams::new(8 * 1024, 1, 1).unwrap_or_else(default_local_master_kdf)
+        } else {
+            default_local_master_kdf()
+        };
+        self.security.busy = true;
+        let work = cx.background_executor().spawn(async move {
+            LocalMasterStore::at(&root).change_passphrase(&current_pass, &next_pass, kdf)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.security.busy = false;
+                match result {
+                    Ok(local_secret) => {
+                        view.security.local_unseal_secret = Some(local_secret);
+                        if let Some(dialog) = view.security.dialog.take() {
+                            dialog.zeroize_sensitive_inputs(cx);
+                        }
+                        view.security_set_notice(
+                            Tone::Positive,
+                            view.security_strings().master_changed_done.to_owned(),
+                            cx,
+                        );
+                    }
+                    Err(VaultStoreError::Sealed) => {
+                        let msg = view.security_strings().master_wrong.to_owned();
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(msg);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn security_submit_disable_local_master(
+        &mut self,
+        current: String,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.security_strings();
+        if current.trim().is_empty() {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.master_passphrase_required.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let secrets = self.secrets.clone();
+        let current_pass = SecretString::new(current);
+        self.security.busy = true;
+        let work = cx.background_executor().spawn(async move {
+            LocalMasterStore::at(&root).disable(&current_pass, secrets.as_ref())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.security.busy = false;
+                match result {
+                    Ok(()) => {
+                        view.security.lock.local_master_configured = false;
+                        view.security.local_unseal_secret = None;
+                        if let Some(dialog) = view.security.dialog.take() {
+                            dialog.zeroize_sensitive_inputs(cx);
+                        }
+                        if view.security.lock.locked && !view.security.lock.engaged() {
+                            view.security.lock.locked = false;
+                            view.vault_open_quietly(cx);
+                        }
+                        view.security_set_notice(
+                            Tone::Positive,
+                            view.security_strings().master_disabled_done.to_owned(),
+                            cx,
+                        );
+                    }
+                    Err(VaultStoreError::Sealed) => {
+                        let msg = view.security_strings().master_wrong.to_owned();
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(msg);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn security_submit_reset_local_master(
+        &mut self,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !confirmed {
+            let msg = self.security_strings().master_reset_confirm.to_owned();
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(msg);
+            }
+            cx.notify();
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        let secrets = self.secrets.clone();
+        self.security.busy = true;
+        let work = cx.background_executor().spawn(async move {
+            let master = LocalMasterStore::at(&root);
+            master.remove_file().map_err(|e| e.to_string())?;
+            let vault_path = VaultStore::at(&root).path();
+            if vault_path.exists() {
+                let _ = std::fs::remove_file(&vault_path);
+            }
+            let _ = secrets.forget_app(AppSecret::VaultLocalUnseal);
+            Ok::<(), String>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.security.busy = false;
+                match result {
+                    Ok(()) => {
+                        view.security.lock.local_master_configured = false;
+                        view.security.lock.locked = false;
+                        view.security.lock.verifying = false;
+                        view.security.local_unseal_secret = None;
+                        view.security.content = None;
+                        view.security.open_problem = None;
+                        if let Some(dialog) = view.security.dialog.take() {
+                            dialog.zeroize_sensitive_inputs(cx);
+                        }
+                        view.security_set_notice(
+                            Tone::Positive,
+                            view.security_strings().master_reset_done.to_owned(),
+                            cx,
+                        );
+                    }
+                    Err(reason) => {
+                        if let Some(slot) = view.security_refusal_slot() {
+                            *slot = Some(reason);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -5826,6 +7320,12 @@ impl ShelluneView {
                 }
                 SecurityPending::Batch => {
                     self.confirm_batch(cx);
+                }
+                SecurityPending::DeleteTrustEntries(entries) => {
+                    self.security.operation_granted = true;
+                    self.security_touch(cx);
+                    self.security_forget_trust_entries_now(entries, cx);
+                    self.security.operation_granted = false;
                 }
             }
         }
@@ -6195,12 +7695,49 @@ impl ShelluneView {
             SecurityDialog::GenerateKey { kind, refusal, .. } => {
                 let mut body = self
                     .security_dialog_body("security.dialog.generate", cx)
-                    .child(self.security_kind_segments(*kind, cx))
-                    .child(self.security_dialog_field(
-                        "security.dialog.name",
-                        strings.generate_name,
-                        dialog_name(dialog),
-                    ));
+                    .child(self.security_kind_segments(*kind, cx));
+                if kind.is_post_quantum() {
+                    body = body.child(
+                        components::banner(Tone::Info, metrics)
+                            .debug_selector(|| "security.dialog.generate.pq-notice".to_owned())
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(strings.generate_pq_notice),
+                            )
+                            .child(
+                                div().flex().w_full().justify_end().child(
+                                    components::compact_button(
+                                        strings.generate_switch_ed25519,
+                                        Variant::Secondary,
+                                        metrics,
+                                    )
+                                    .id("security.dialog.kind.switch-ed25519")
+                                    .debug_selector(|| {
+                                        "security.dialog.kind.switch-ed25519".to_owned()
+                                    })
+                                    .on_click(cx.listener(
+                                        |this, _event, _window, cx| {
+                                            this.security_set_generate_kind(
+                                                keys_api::ManagedKeyKind::Ed25519,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                            ),
+                    );
+                }
+                body = body.child(self.security_dialog_field(
+                    "security.dialog.name",
+                    strings.generate_name,
+                    dialog_name(dialog),
+                ));
                 if let Some(comment) = dialog_comment(dialog) {
                     body = body.child(self.security_dialog_field(
                         "security.dialog.comment",
@@ -6251,6 +7788,8 @@ impl ShelluneView {
                 )
             }
             SecurityDialog::ExportKey {
+                bcrypt_rounds,
+                include_public_key,
                 plain,
                 plain_confirmed,
                 refusal,
@@ -6295,19 +7834,69 @@ impl ShelluneView {
                             )),
                         );
                 } else {
+                    let mut kdf_row = components::segmented(metrics)
+                        .debug_selector(|| "security.dialog.export.kdf".to_owned());
+                    for (rounds, label, selector) in [
+                        (
+                            keys_api::STANDARD_BCRYPT_ROUNDS,
+                            strings.export_kdf_standard,
+                            "security.dialog.export.kdf.32",
+                        ),
+                        (
+                            keys_api::DEFAULT_BCRYPT_ROUNDS,
+                            strings.export_kdf_recommended,
+                            "security.dialog.export.kdf.100",
+                        ),
+                        (
+                            keys_api::HIGH_BCRYPT_ROUNDS,
+                            strings.export_kdf_high,
+                            "security.dialog.export.kdf.200",
+                        ),
+                    ] {
+                        kdf_row = kdf_row.child(
+                            components::segment(label, *bcrypt_rounds == rounds, metrics)
+                                .id(selector)
+                                .debug_selector(move || selector.to_owned())
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.security_set_export_rounds(rounds, cx);
+                                })),
+                        );
+                    }
                     body = body
                         .child(self.security_dialog_field(
                             "security.dialog.passphrase",
                             strings.export_passphrase,
                             dialog_passphrase(dialog),
                         ))
+                        .children(self.security_strength_meter(dialog_passphrase(dialog), cx))
                         .child(self.security_dialog_field(
                             "security.dialog.confirm",
                             strings.export_confirm,
                             dialog_confirm(dialog),
-                        ));
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .child(components::form_label(strings.export_kdf_label, metrics))
+                                .child(kdf_row),
+                        );
                 }
                 body = body
+                    .child(
+                        checkbox(
+                            "security.dialog.export.pub",
+                            strings.export_include_pub,
+                            *include_public_key,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.security_toggle_export_pub(cx);
+                            },
+                        )),
+                    )
                     .children(
                         refusal
                             .clone()
@@ -6384,7 +7973,8 @@ impl ShelluneView {
                         div()
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(strings.rotate_keep_hint),
+                            .whitespace_normal()
+                            .child(strings.rotate_stage1_hint),
                     );
                 }
                 body = body.children(
@@ -6585,10 +8175,14 @@ impl ShelluneView {
                     footer,
                 )
             }
-            SecurityDialog::DeleteTrust { host, port } => {
+            SecurityDialog::DeleteTrust {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+            } => {
                 let server = format!("{host}:{port}");
                 let metrics = self.metrics();
-                let entry = self.effective_trust().entry(host, *port).cloned();
                 let mut body = self
                     .security_dialog_body("security.dialog.delete-trust", cx)
                     .child(
@@ -6604,31 +8198,325 @@ impl ShelluneView {
                                 &[("server", &server)],
                             ))),
                     );
-                if let Some(entry) = entry {
-                    // The old identity stays fully in sight to the end: what
-                    // the confirmation removes is exactly this fingerprint
-                    // (R7), not "whatever the server presents next".
-                    body = body.child(
-                        div()
-                            .min_w_0()
-                            .max_w(metrics.scale(PUBLIC_KEY_MAX_WIDTH))
-                            .truncate()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "security.dialog.trust.fingerprint".to_owned())
-                            .child(SharedString::from(format!(
-                                "{} \u{b7} {}",
-                                entry.algorithm(),
-                                entry.fingerprint()
-                            ))),
-                    );
-                }
+                body = body.child(
+                    div()
+                        .min_w_0()
+                        .max_w(metrics.scale(PUBLIC_KEY_MAX_WIDTH))
+                        .truncate()
+                        .font_family(crate::app::terminal::monospace_family())
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .debug_selector(|| "security.dialog.trust.fingerprint".to_owned())
+                        .child(SharedString::from(format!(
+                            "{algorithm} \u{b7} {fingerprint}"
+                        ))),
+                );
                 let footer =
                     self.security_dialog_footer(strings.trust_delete_action, Variant::Danger, cx);
                 (
                     strings.trust_delete_title.to_owned(),
                     Some(server),
+                    Icon::Trash,
+                    body,
+                    footer,
+                )
+            }
+            SecurityDialog::BatchDeleteTrust { entries } => {
+                let metrics = self.metrics();
+                let count = entries.len();
+                let mut body = self
+                    .security_dialog_body("security.dialog.batch-delete-trust", cx)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(strings.trust_batch_delete_body),
+                    );
+                for (host, port, algorithm) in entries.iter().take(8) {
+                    body = body.child(
+                        div()
+                            .font_family(crate::app::terminal::monospace_family())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(format!("{host}:{port} · {algorithm}"))),
+                    );
+                }
+                let title = copy::fill(
+                    strings.trust_batch_delete_title,
+                    &[("count", &count.to_string())],
+                );
+                let footer =
+                    self.security_dialog_footer(strings.trust_delete_action, Variant::Danger, cx);
+                (title, None, Icon::Trash, body, footer)
+            }
+            SecurityDialog::TrustDetails {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+                public_key,
+                accepted,
+            } => {
+                let metrics = self.metrics();
+                let locale = self.workspace.locale();
+                let server = format!("{host}:{port}");
+                let full_public = format!("{algorithm} {public_key}");
+                let randomart = ssh_randomart_from_fingerprint(algorithm, fingerprint);
+                let accepted_line = copy::fill(
+                    strings.trust_accepted,
+                    &[(
+                        "date",
+                        &copy::relative_time(*accepted, remote_now(), locale),
+                    )],
+                );
+                let mut body = self
+                    .security_dialog_body("security.dialog.trust-details", cx)
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(format!("{algorithm} · {accepted_line}"))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(components::form_label(strings.label_fingerprint, metrics))
+                            .child(
+                                components::copy_on_click(
+                                    div()
+                                        .w_full()
+                                        .font_family(crate::app::terminal::monospace_family())
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .debug_selector(|| {
+                                            "security.dialog.trust-details.fingerprint".to_owned()
+                                        }),
+                                    fingerprint.clone(),
+                                )
+                                .child(SharedString::from(fingerprint.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(components::form_label(
+                                strings.trust_public_key_label,
+                                metrics,
+                            ))
+                            .child(
+                                components::copy_on_click(
+                                    div()
+                                        .w_full()
+                                        .p(metrics.scale(spacing::TIGHT))
+                                        .rounded(px(radius::SMALL))
+                                        .border_1()
+                                        .border_color(theme::swatch(palette::BORDER))
+                                        .whitespace_normal()
+                                        .font_family(crate::app::terminal::monospace_family())
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .debug_selector(|| {
+                                            "security.dialog.trust-details.public-key".to_owned()
+                                        }),
+                                    full_public.clone(),
+                                )
+                                .child(SharedString::from(full_public)),
+                            ),
+                    );
+                if let Some(art) = randomart {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .child(components::form_label(
+                                strings.trust_randomart_label,
+                                metrics,
+                            ))
+                            .child(
+                                div()
+                                    .p(metrics.scale(spacing::TIGHT))
+                                    .rounded(px(radius::SMALL))
+                                    .border_1()
+                                    .border_color(theme::swatch(palette::BORDER))
+                                    .font_family(crate::app::terminal::monospace_family())
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .debug_selector(|| {
+                                        "security.dialog.trust-details.randomart".to_owned()
+                                    })
+                                    .child(SharedString::from(art)),
+                            ),
+                    );
+                }
+                let footer = self.security_dialog_footer(strings.close, Variant::Primary, cx);
+                (
+                    strings.trust_details_title.to_owned(),
+                    Some(server),
+                    Icon::Lock,
+                    body,
+                    footer,
+                )
+            }
+            SecurityDialog::SetupLocalMaster {
+                passphrase,
+                confirm,
+                refusal,
+            } => {
+                let body = self
+                    .security_dialog_body("security.dialog.setup-master", cx)
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.passphrase",
+                        strings.master_new_label,
+                        Some(passphrase),
+                    ))
+                    .children(self.security_strength_meter(Some(passphrase), cx))
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.confirm",
+                        strings.master_confirm_label,
+                        Some(confirm),
+                    ))
+                    .children(
+                        refusal
+                            .clone()
+                            .map(|reason| security_refusal_banner(reason, metrics)),
+                    );
+                let footer = self.security_dialog_footer(strings.save, Variant::Primary, cx);
+                (
+                    strings.master_setup_title.to_owned(),
+                    Some(strings.master_setup_intro.to_owned()),
+                    Icon::Lock,
+                    body,
+                    footer,
+                )
+            }
+            SecurityDialog::UnlockLocalMaster {
+                passphrase,
+                refusal,
+            } => {
+                let body = self
+                    .security_dialog_body("security.dialog.unlock-master", cx)
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.unlock",
+                        strings.master_current_label,
+                        Some(passphrase),
+                    ))
+                    .children(
+                        refusal
+                            .clone()
+                            .map(|reason| security_refusal_banner(reason, metrics)),
+                    );
+                let footer = self.security_dialog_footer(strings.lock_unlock, Variant::Primary, cx);
+                (
+                    strings.master_unlock_title.to_owned(),
+                    Some(strings.master_unlock_intro.to_owned()),
+                    Icon::Lock,
+                    body,
+                    footer,
+                )
+            }
+            SecurityDialog::ChangeLocalMaster {
+                current,
+                next,
+                confirm,
+                refusal,
+            } => {
+                let body = self
+                    .security_dialog_body("security.dialog.change-master", cx)
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.current",
+                        strings.master_current_label,
+                        Some(current),
+                    ))
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.next",
+                        strings.master_new_label,
+                        Some(next),
+                    ))
+                    .children(self.security_strength_meter(Some(next), cx))
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.confirm",
+                        strings.master_confirm_label,
+                        Some(confirm),
+                    ))
+                    .children(
+                        refusal
+                            .clone()
+                            .map(|reason| security_refusal_banner(reason, metrics)),
+                    );
+                let footer = self.security_dialog_footer(strings.save, Variant::Primary, cx);
+                (
+                    strings.master_change_title.to_owned(),
+                    None,
+                    Icon::Lock,
+                    body,
+                    footer,
+                )
+            }
+            SecurityDialog::DisableLocalMaster { current, refusal } => {
+                let body = self
+                    .security_dialog_body("security.dialog.disable-master", cx)
+                    .child(self.security_dialog_field(
+                        "security.dialog.master.current",
+                        strings.master_current_label,
+                        Some(current),
+                    ))
+                    .children(
+                        refusal
+                            .clone()
+                            .map(|reason| security_refusal_banner(reason, metrics)),
+                    );
+                let footer =
+                    self.security_dialog_footer(strings.master_disable_action, Variant::Danger, cx);
+                (
+                    strings.master_disable_title.to_owned(),
+                    Some(strings.master_disable_intro.to_owned()),
+                    Icon::Lock,
+                    body,
+                    footer,
+                )
+            }
+            SecurityDialog::ResetLocalMaster { confirmed, refusal } => {
+                let body = self
+                    .security_dialog_body("security.dialog.reset-master", cx)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(Tone::Warning.text())
+                            .child(strings.master_reset_warning),
+                    )
+                    .child(
+                        checkbox(
+                            "security.dialog.reset-master.confirm",
+                            strings.master_reset_confirm,
+                            *confirmed,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.security_toggle_reset_master_confirm(cx);
+                            },
+                        )),
+                    )
+                    .children(
+                        refusal
+                            .clone()
+                            .map(|reason| security_refusal_banner(reason, metrics)),
+                    );
+                let footer = self.security_dialog_footer(strings.delete, Variant::Danger, cx);
+                (
+                    strings.master_reset_title.to_owned(),
+                    None,
                     Icon::Trash,
                     body,
                     footer,
@@ -6773,34 +8661,51 @@ impl ShelluneView {
         cell
     }
 
-    /// The chooser of the three kinds this build generates.
+    /// The chooser of all 7 supported key kinds (post-quantum hybrids + classical, R1).
     fn security_kind_segments(
         &self,
         chosen: keys_api::ManagedKeyKind,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let mut row =
-            components::segmented(metrics).debug_selector(|| "security.dialog.kind".to_owned());
-        for (kind, label) in [
-            (keys_api::ManagedKeyKind::Ed25519, "Ed25519"),
-            (keys_api::ManagedKeyKind::Rsa3072, "RSA 3072"),
-            (keys_api::ManagedKeyKind::Rsa4096, "RSA 4096"),
-        ] {
+        let strings = self.security_strings();
+        let mut container = div()
+            .flex()
+            .flex_wrap()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .w_full()
+            .debug_selector(|| "security.dialog.kind".to_owned());
+        for kind in keys_api::ManagedKeyKind::ALL {
+            let label = kind.label();
+            let selected = kind == chosen;
             let selector = format!("security.dialog.kind.{label}");
-            row = row.child(
-                components::segment(label, kind == chosen, metrics)
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.security_set_generate_kind(kind, cx);
-                    })),
-            );
+            let mut btn = components::compact_button(
+                if kind.is_post_quantum() {
+                    SharedString::from(format!("{label} ({})", strings.pq_chip))
+                } else {
+                    SharedString::from(label)
+                },
+                if selected {
+                    Variant::Primary
+                } else {
+                    Variant::Secondary
+                },
+                metrics,
+            )
+            .id(SharedString::from(selector.clone()))
+            .debug_selector({
+                let selector = selector.clone();
+                move || selector.clone()
+            })
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.security_set_generate_kind(kind, cx);
+            }));
+            if kind == keys_api::ManagedKeyKind::MlDsa44Ed25519 {
+                btn = btn.tooltip(components::tooltip(kind.algorithm_name()));
+            }
+            container = container.child(btn);
         }
-        row
+        container
     }
 
     /// The body of a delete question: the connections that would lose their
@@ -7557,6 +9462,7 @@ impl ShelluneView {
         }
         self.host_secrets_flush(cx);
         self.ai_secrets_flush(cx);
+        self.security_reconcile_trust(cx);
         if !self.security.busy {
             self.resume_sync_after_vault_job(cx);
         }
@@ -7974,6 +9880,34 @@ impl ShelluneView {
         self.security.lock.locked
     }
 
+    /// Whether a local master passphrase is configured on this device.
+    pub fn security_local_master_configured_for_test(&self) -> bool {
+        self.security.lock.local_master_configured
+    }
+
+    /// Whether the vault lock policy is currently engaged.
+    pub fn security_lock_engaged_for_test(&self) -> bool {
+        self.security.lock.engaged()
+    }
+
+    /// Snapshot of the trust book mirrored inside the open vault, when open.
+    pub fn security_vault_trust_snapshot_for_test(&self) -> Option<shellune_storage::HostTrust> {
+        self.security
+            .content
+            .as_ref()
+            .map(|vault| vault.trust().clone())
+    }
+
+    /// The currently selected key kind in an open GenerateKey/RotateKey dialog.
+    pub fn security_generate_kind_for_test(&self) -> Option<keys_api::ManagedKeyKind> {
+        match self.security.dialog.as_ref()? {
+            SecurityDialog::GenerateKey { kind, .. } | SecurityDialog::RotateKey { kind, .. } => {
+                Some(*kind)
+            }
+            _ => None,
+        }
+    }
+
     /// Re-runs the start-up decision about the lock, as a relaunch would, so
     /// a test can change the verifier first and watch what a machine like
     /// that would really do (R3, R4).
@@ -8120,6 +10054,29 @@ enum DialogSnapshot {
     DeleteTrust {
         host: String,
         port: u16,
+        algorithm: String,
+    },
+    BatchDeleteTrust {
+        entries: Vec<(String, u16, String)>,
+    },
+    TrustDetails,
+    SetupLocalMaster {
+        passphrase: String,
+        confirm: String,
+    },
+    UnlockLocalMaster {
+        passphrase: String,
+    },
+    ChangeLocalMaster {
+        current: String,
+        next: String,
+        confirm: String,
+    },
+    DisableLocalMaster {
+        current: String,
+    },
+    ResetLocalMaster {
+        confirmed: bool,
     },
     BiometricRisk,
 }
@@ -8197,9 +10154,46 @@ fn security_dialog_snapshot(dialog: Option<&SecurityDialog>, cx: &App) -> Option
         SecurityDialog::DeleteCredential { credential, .. } => {
             DialogSnapshot::DeleteCredential(*credential)
         }
-        SecurityDialog::DeleteTrust { host, port } => DialogSnapshot::DeleteTrust {
+        SecurityDialog::DeleteTrust {
+            host,
+            port,
+            algorithm,
+            ..
+        } => DialogSnapshot::DeleteTrust {
             host: host.clone(),
             port: *port,
+            algorithm: algorithm.clone(),
+        },
+        SecurityDialog::BatchDeleteTrust { entries } => DialogSnapshot::BatchDeleteTrust {
+            entries: entries.clone(),
+        },
+        SecurityDialog::TrustDetails { .. } => DialogSnapshot::TrustDetails,
+        SecurityDialog::SetupLocalMaster {
+            passphrase,
+            confirm,
+            ..
+        } => DialogSnapshot::SetupLocalMaster {
+            passphrase: text(passphrase),
+            confirm: text(confirm),
+        },
+        SecurityDialog::UnlockLocalMaster { passphrase, .. } => DialogSnapshot::UnlockLocalMaster {
+            passphrase: text(passphrase),
+        },
+        SecurityDialog::ChangeLocalMaster {
+            current,
+            next,
+            confirm,
+            ..
+        } => DialogSnapshot::ChangeLocalMaster {
+            current: text(current),
+            next: text(next),
+            confirm: text(confirm),
+        },
+        SecurityDialog::DisableLocalMaster { current, .. } => DialogSnapshot::DisableLocalMaster {
+            current: text(current),
+        },
+        SecurityDialog::ResetLocalMaster { confirmed, .. } => DialogSnapshot::ResetLocalMaster {
+            confirmed: *confirmed,
         },
         SecurityDialog::BiometricRisk => DialogSnapshot::BiometricRisk,
     })
@@ -8337,15 +10331,20 @@ fn security_parent_hwnd(_window: &Window) -> Option<isize> {
 // ---------------------------------------------------------------------------
 
 /// The ways a save of this machine's vault keeps itself openable: the local
-/// unseal secret, plus every passphrase wrap the file already carries whose
-/// secret the system store can still hand over (T5's handoff: an app-side
-/// save must not quietly drop the travelling wrap a sync left beside the
-/// local one, or the vault becomes a ciphertext only this machine can open).
-pub(super) fn vault_unseal_sources(
+/// unseal secret (or an in-memory `local_secret` from local master passphrase /
+/// macOS `BiometryProtectedEntry` so saves never write a plaintext
+/// `AppSecret::VaultLocalUnseal` back into the OS keyring), plus every passphrase
+/// wrap the file already carries whose secret the system store can still hand over
+/// (R4).
+pub(super) fn vault_unseal_sources_with_local(
     store: &VaultStore,
     secrets: &dyn SecretStore,
+    local_secret: Option<&SecretString>,
 ) -> Vec<UnsealSource> {
-    let mut sources = vec![UnsealSource::LocalMachine];
+    let mut sources = vec![match local_secret {
+        Some(secret) => UnsealSource::LocalSecret(secret.clone()),
+        None => UnsealSource::LocalMachine,
+    }];
     if let Ok(Some(cipher)) = store.read_cipher() {
         for purpose in cipher.passphrase_purposes() {
             let held = match purpose {
@@ -8371,11 +10370,16 @@ pub(super) fn vault_unseal_sources(
 fn security_apply(
     store: VaultStore,
     secrets: std::sync::Arc<dyn SecretStore>,
+    local_secret: Option<SecretString>,
     hosts: Vec<HostConfig>,
     connections: Vec<ConnectionRecord>,
     edit: SecurityEdit,
 ) -> SecurityResult {
-    let mut content = match store.open(&UnsealSource::LocalMachine, secrets.as_ref()) {
+    let open_source = match &local_secret {
+        Some(secret) => UnsealSource::LocalSecret(secret.clone()),
+        None => UnsealSource::LocalMachine,
+    };
+    let mut content = match store.open(&open_source, secrets.as_ref()) {
         Ok(content) => content,
         // No vault yet: the first record creates one, sealed for this machine
         // only, which is the no-master-password local mode of R2.
@@ -8430,7 +10434,7 @@ fn security_apply(
             if let Err(error) = store.save_records(
                 &content,
                 &mirror_records,
-                &vault_unseal_sources(&store, secrets.as_ref()),
+                &vault_unseal_sources_with_local(&store, secrets.as_ref(), local_secret.as_ref()),
                 KdfParams::default(),
                 secrets.as_ref(),
             ) {
@@ -8531,6 +10535,7 @@ fn security_report_text(report: &SecurityReport, strings: &SecurityStrings) -> (
             Tone::Positive,
             copy::fill(strings.rotate_done, &[("count", &count.to_string())]),
         ),
+        SecurityReport::RotationRetired => (Tone::Positive, strings.rotate_retired_done.to_owned()),
         SecurityReport::Exported { path } => (
             Tone::Positive,
             copy::fill(
@@ -8563,6 +10568,13 @@ fn security_report_text(report: &SecurityReport, strings: &SecurityStrings) -> (
         SecurityReport::TrustForgotten { server } => (
             Tone::Positive,
             copy::fill(strings.trust_deleted_note, &[("server", server)]),
+        ),
+        SecurityReport::TrustBatchForgotten { count } => (
+            Tone::Positive,
+            copy::fill(
+                strings.trust_batch_deleted,
+                &[("count", &count.to_string())],
+            ),
         ),
         // The mirror runs behind a connection; its own line never displaces
         // what the connection is saying, so it is drawn nowhere on its own.
@@ -8822,16 +10834,21 @@ fn security_rotate(
     retire: bool,
     device: String,
 ) -> Result<SecurityChange, String> {
-    let key = keys_api::generate(kind).map_err(|error| error.to_string())?;
+    let previous_name = content
+        .key(previous)
+        .map(|record| record.meta().name().to_owned())
+        .unwrap_or_default();
+    let key = keys_api::generate_with_comment(kind, name).map_err(|error| error.to_string())?;
     let public = keys_api::public_data(&key).map_err(|error| error.to_string())?;
     let body = keys_api::export_private_key(&key, None).map_err(|error| error.to_string())?;
+    let new_key_id = KeyId::new();
     let new_meta = ManagedKeyMeta::new(
-        KeyId::new(),
+        new_key_id,
         name,
         public.algorithm.clone(),
         public.authorized_key.clone(),
         public.fingerprint.clone(),
-        None,
+        (!name.trim().is_empty()).then(|| name.trim().to_owned()),
         VaultRecordVersion::new(1, device),
     );
     // The catalog holds the metadata of every record; the rotation is checked
@@ -8869,8 +10886,12 @@ fn security_rotate(
         .collect();
     Ok(SecurityChange::Save {
         report: SecurityReport::Rotated {
+            previous_key: previous,
+            previous_name,
+            new_key: new_key_id,
             count: moving.len(),
             public_key: public.authorized_key,
+            retired: retire,
         },
         records: moved_records,
     })
@@ -8945,66 +10966,67 @@ fn security_delete(
 // Metadata editing: new metadata under the same identity
 // ---------------------------------------------------------------------------
 
-/// A key's metadata with its name and comment replaced.
-///
-/// The identity, the algorithm, the public key and the fingerprint are carried
-/// over exactly, which is what "editing the name changes neither the key nor
-/// its fingerprint" asks for; the version moves on, because the record changed.
-/// The model has one constructor, so the record's life starts a new clock -
-/// a limitation of this build's editing, not of its fingerprints.
-fn renamed_key_meta(
+/// A key's metadata with its name, comment, and optional refreshed `authorized_keys`
+/// line replaced while preserving `created_at` and updating `device_id` (R1, R4).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn renamed_key_meta(
     meta: &ManagedKeyMeta,
     name: String,
     comment: Option<String>,
+    device_id: &str,
 ) -> ManagedKeyMeta {
-    ManagedKeyMeta::new(
-        meta.id(),
-        name,
-        meta.algorithm().to_owned(),
-        meta.public_key().to_owned(),
-        meta.fingerprint().to_owned(),
-        comment,
-        VaultRecordVersion::new(
-            meta.version().counter() + 1,
-            meta.version().device_id().to_owned(),
-        ),
-    )
+    renamed_key_meta_with_public(meta, name, meta.public_key().to_owned(), comment, device_id)
 }
 
-/// A credential's metadata with its name and user replaced, under the same
-/// identity.
-fn renamed_credential_meta(
+/// Same as [`renamed_key_meta`], also updating the embedded-comment `authorized_keys` line.
+pub(crate) fn renamed_key_meta_with_public(
+    meta: &ManagedKeyMeta,
+    name: String,
+    public_key: String,
+    comment: Option<String>,
+    device_id: &str,
+) -> ManagedKeyMeta {
+    meta.revised(name, public_key, comment, device_id)
+}
+
+/// A credential's metadata with its name and user replaced while preserving
+/// `created_at` and updating `device_id` (R4).
+pub(crate) fn renamed_credential_meta(
     meta: &CredentialMeta,
     name: String,
     user: Option<String>,
+    device_id: &str,
 ) -> CredentialMeta {
-    CredentialMeta::new(
-        meta.id(),
-        name,
-        user,
-        VaultRecordVersion::new(
-            meta.version().counter() + 1,
-            meta.version().device_id().to_owned(),
-        ),
-    )
+    meta.revised(name, user, device_id)
 }
 
-/// Replaces one key record with the same record under edited metadata. The
-/// content is rebuilt record by record, because a vault record's identity is
-/// the one thing an edit must not change.
-fn replace_key_meta(
+/// Replaces one key record's metadata while preserving EVERY other vault record
+/// (keys, credentials, remembered `host_secrets`, `ai_secrets`, references, trust) (R4).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn replace_key_meta(
     content: &mut VaultContent,
     id: KeyId,
     meta: ManagedKeyMeta,
+) -> Result<(), String> {
+    replace_key_record(content, id, meta, None)
+}
+
+/// Replaces one key record's metadata and optionally its comment-updated private PEM,
+/// preserving all `host_secrets`, `ai_secrets`, keys, credentials, references, and trust (R1, R4).
+pub(crate) fn replace_key_record(
+    content: &mut VaultContent,
+    id: KeyId,
+    meta: ManagedKeyMeta,
+    updated_body: Option<SecretString>,
 ) -> Result<(), String> {
     let mut rebuilt = VaultContent::new();
     rebuilt.set_references(content.references());
     rebuilt.set_trust(content.trust().clone());
     for record in content.keys() {
         if record.meta().id() == id {
-            let body = record
-                .private_key()
-                .cloned()
+            let body = updated_body
+                .clone()
+                .or_else(|| record.private_key().cloned())
                 .ok_or_else(|| "the vault holds no such key".to_owned())?;
             rebuilt
                 .insert_key(VaultKeyRecord::new(meta.clone(), body))
@@ -9028,13 +11050,23 @@ fn replace_key_meta(
             .insert_credential(VaultCredentialRecord::new(record.meta().clone(), secret))
             .map_err(|error| error.to_string())?;
     }
+    for record in content.host_secret_records() {
+        rebuilt
+            .insert_host_secret(record.clone())
+            .map_err(|error| error.to_string())?;
+    }
+    for record in content.ai_secret_records() {
+        rebuilt
+            .insert_ai_secret(record.clone())
+            .map_err(|error| error.to_string())?;
+    }
     *content = rebuilt;
     Ok(())
 }
 
 /// Replaces one credential record with the same record under edited metadata
-/// and, when a new password was typed, that password.
-fn replace_credential(
+/// and password, preserving all `host_secrets` and `ai_secrets` (R4).
+pub(crate) fn replace_credential(
     content: &mut VaultContent,
     id: CredentialId,
     meta: CredentialMeta,
@@ -9066,6 +11098,16 @@ fn replace_credential(
                 .insert_credential(VaultCredentialRecord::new(record.meta().clone(), body))
                 .map_err(|error| error.to_string())?;
         }
+    }
+    for record in content.host_secret_records() {
+        rebuilt
+            .insert_host_secret(record.clone())
+            .map_err(|error| error.to_string())?;
+    }
+    for record in content.ai_secret_records() {
+        rebuilt
+            .insert_ai_secret(record.clone())
+            .map_err(|error| error.to_string())?;
     }
     *content = rebuilt;
     Ok(())
@@ -9124,7 +11166,7 @@ impl ShelluneView {
         let mut trust = vault.trust().clone();
         for index in 0..count {
             let suffix = capture_suffix(index);
-            let key = HostKey::new(
+            let key = shellune_storage::HostKey::new(
                 "ssh-ed25519".to_owned(),
                 format!("SHA256:{suffix}"),
                 format!("AAAA{suffix}"),
@@ -9199,53 +11241,240 @@ fn capture_suffix(index: usize) -> String {
 /// leave open; and the rename replaces the target in one step, so a write that
 /// fails halfway leaves the previous file exactly as it was instead of a
 /// truncated key.
-fn write_private_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+/// Default directory for SSH key and `known_hosts` export/import: `~/.ssh` when it
+/// exists, otherwise the user's home directory, falling back to `.` (R1, R3).
+pub(crate) fn default_ssh_directory() -> PathBuf {
+    let Some(home) = shellune_storage::home_directory() else {
+        return PathBuf::from(".");
+    };
+    let dot_ssh = home.join(".ssh");
+    if dot_ssh.is_dir() { dot_ssh } else { home }
+}
+
+/// Companion `.pub` file path for a private key export (e.g. `id_ed25519` -> `id_ed25519.pub`).
+pub(crate) fn companion_pub_path(private_path: &std::path::Path) -> PathBuf {
+    let mut os = private_path.as_os_str().to_os_string();
+    os.push(".pub");
+    PathBuf::from(os)
+}
+
+/// Generates 16 random hex bytes from `getrandom` for collision-free temporary filenames (R1).
+fn random_temp_suffix() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| format!("OS random source failed: {error}"))?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Hardened atomic private key export: `getrandom` temp filename, `sync_all()`,
+/// Unix `0600` / Windows current-user protected DACL, and non-destructive replacement (R1).
+pub(crate) fn write_private_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     let directory = path
         .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let suffix = random_temp_suffix()?;
     let temp = directory.join(format!(
-        ".{}.part-{}",
+        ".{}.part-{suffix}",
         path.file_name()
             .map(std::ffi::OsStr::to_string_lossy)
             .unwrap_or_default(),
-        remote_now(),
     ));
     let write = || -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?
-                .write_all(bytes)?;
+            options.mode(0o600);
         }
-        #[cfg(not(unix))]
+        let mut file = options.open(&temp)?;
+        #[cfg(unix)]
         {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?
-                .write_all(bytes)?;
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        file.write_all(bytes)?;
+        file.sync_all()?;
         Ok(())
     };
     write().map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         error.to_string()
     })?;
-    // A rename replaces in one step on the Unix-like platforms; Windows refuses
-    // to rename over an existing file, so the target steps aside there first -
-    // the window is the platform's own, and the copy that lands is complete.
-    if std::fs::rename(&temp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&temp, path).map_err(|error| {
-            let _ = std::fs::remove_file(&temp);
-            error.to_string()
-        })?;
+    #[cfg(windows)]
+    if let Err(error) = restrict_windows_private_dacl(&temp) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    replace_file_safely(&temp, path)
+}
+
+/// Writes a public export (`.pub` or `known_hosts`) atomically with `getrandom` temp file + `sync_all`.
+fn write_public_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let suffix = random_temp_suffix()?;
+    let temp = directory.join(format!(
+        ".{}.part-{suffix}",
+        path.file_name()
+            .map(std::ffi::OsStr::to_string_lossy)
+            .unwrap_or_default(),
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o644);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    write().map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        error.to_string()
+    })?;
+    replace_file_safely(&temp, path)
+}
+
+/// Replaces `target` with `temp` without ever deleting `target` before a backup exists.
+fn replace_file_safely(temp: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    if std::fs::rename(temp, target).is_ok() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let err = std::fs::rename(temp, target).err();
+        let _ = std::fs::remove_file(temp);
+        Err(err.map_or_else(|| "rename failed".to_owned(), |e| e.to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let suffix = random_temp_suffix()?;
+        let backup = target.with_file_name(format!(
+            ".{}.bak-{suffix}",
+            target
+                .file_name()
+                .map(std::ffi::OsStr::to_string_lossy)
+                .unwrap_or_default(),
+        ));
+        let had_existing = target.exists();
+        if had_existing {
+            if let Err(error) = std::fs::rename(target, &backup) {
+                let _ = std::fs::remove_file(temp);
+                return Err(error.to_string());
+            }
+        }
+        match std::fs::rename(temp, target) {
+            Ok(()) => {
+                if had_existing {
+                    let _ = std::fs::remove_file(&backup);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(temp);
+                if had_existing {
+                    let _ = std::fs::rename(&backup, target);
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
+/// Tightens `path` on Windows to a protected current-user-only DACL (granting FILE_ALL_ACCESS
+/// solely to the current process token user SID, stripping inherited ACEs) (R1).
+#[cfg(windows)]
+fn restrict_windows_private_dacl(path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, NO_INHERITANCE,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // Win32 FILE_ALL_ACCESS (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x1FF).
+    const FILE_ALL_ACCESS: u32 = 2_032_127;
+
+    let mut wide_path: Vec<u16> = OsStr::new(path).encode_wide().collect();
+    wide_path.push(0);
+
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("could not open current process token to set file ACL".to_owned());
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return Err("could not query current user SID length".to_owned());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return Err("could not read current user SID".to_owned());
+        }
+        let user_sid = (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: user_sid.cast(),
+            },
+        };
+        let mut new_dacl: *mut ACL = ptr::null_mut();
+        let acl_status = SetEntriesInAclW(1, &ea, ptr::null(), &mut new_dacl);
+        if acl_status != ERROR_SUCCESS || new_dacl.is_null() {
+            return Err(format!("could not build private DACL (error {acl_status})"));
+        }
+        let sec_status = SetNamedSecurityInfoW(
+            wide_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_dacl,
+            ptr::null_mut(),
+        );
+        LocalFree(new_dacl.cast());
+        if sec_status != ERROR_SUCCESS {
+            return Err(format!("could not apply private DACL (error {sec_status})"));
+        }
     }
     Ok(())
 }
@@ -9398,11 +11627,9 @@ pub(crate) fn generate_password_for_test(
 /// Generates a password of `length` characters from the chosen classes, with
 /// uniform character choice over the operating system's random source.
 ///
-/// The entropy comes from freshly drawn `KeyId` values (UUID v4, which is the
-/// OS CSPRNG under `uuid`); the two bytes that carry the version and variant
-/// bits are skipped, and each character is chosen by rejection sampling over
-/// pairs of the remaining bytes, so every character of the set is equally
-/// likely - no modulo bias, no predictable positions (R1).
+/// The entropy comes directly from `getrandom::fill`, and each character is
+/// chosen by rejection sampling over byte pairs, so every character of the set
+/// is equally likely - no modulo bias, no predictable positions (R1).
 pub(crate) fn generate_password(
     length: usize,
     letters: bool,
@@ -9458,34 +11685,24 @@ pub(crate) fn generate_password(
     }
 }
 
-/// A stream of uniform bytes from the CSPRNG behind `KeyId::new`, skipping the
-/// version and variant bytes a v4 UUID fixes.
+/// A stream of uniform cryptographically secure bytes directly from OS `getrandom` (R1).
 struct Entropy {
-    bytes: Vec<u8>,
+    bytes: [u8; 64],
     at: usize,
 }
 
 impl Entropy {
     fn new() -> Self {
         Self {
-            bytes: Vec::new(),
-            at: 0,
+            bytes: [0u8; 64],
+            at: 64,
         }
     }
 
-    /// Refills the buffer with the uniform bytes of fresh random identifiers.
+    /// Refills the buffer directly from the operating system's CSPRNG via `getrandom`.
     fn refill(&mut self) {
-        self.bytes.clear();
+        getrandom::fill(&mut self.bytes).expect("OS CSPRNG unavailable for password generation");
         self.at = 0;
-        let id = KeyId::new().as_uuid();
-        let raw = id.as_bytes();
-        for (index, byte) in raw.iter().enumerate() {
-            // Bytes 6 and 8 carry the UUID version and variant bits, which are
-            // fixed rather than random; the rest are uniform.
-            if index != 6 && index != 8 {
-                self.bytes.push(*byte);
-            }
-        }
     }
 
     /// One uniform value below `limit`, by rejection sampling on byte pairs.
@@ -9577,5 +11794,256 @@ mod strength_tests {
         }
         let digits = generate_password(12, false, true, false);
         assert!(digits.bytes().all(|b| b.is_ascii_digit()), "{digits}");
+    }
+}
+
+#[cfg(test)]
+mod t4_regression_tests {
+    use std::sync::Arc;
+
+    use shellune_core::{
+        AiProviderId, CredentialId, CredentialMeta, HostConfig, HostId, KeyId, ManagedKeyMeta,
+        SecretString, VaultRecordVersion,
+    };
+    use shellune_storage::{
+        AiSecretState, BiometricCapability, HostKey, HostReference, HostSecretState, HostTrust,
+        LockPolicy, ScriptedAuthenticator, SecuritySettings, VaultContent, VaultCredentialRecord,
+        VaultKeyRecord,
+    };
+
+    use super::{
+        VaultLock, renamed_credential_meta, renamed_key_meta, replace_credential, replace_key_meta,
+        write_private_export, write_public_export,
+    };
+
+    #[test]
+    fn replace_key_meta_and_replace_credential_preserve_host_and_ai_secrets_and_created_at() {
+        let key_id = KeyId::new();
+        let cred_id = CredentialId::new();
+        let mut live_host_cfg = HostConfig::new("live", "10.0.0.1", 22, "ops").expect("host");
+        live_host_cfg.set_managed_key_id(Some(key_id));
+        let host_live = live_host_cfg.id();
+        let host_tomb = HostId::new();
+        let ai_live = AiProviderId::new();
+        let ai_tomb = AiProviderId::new();
+
+        let key_meta = ManagedKeyMeta::new(
+            key_id,
+            "prod-key".to_owned(),
+            "ssh-mldsa44-ed25519".to_owned(),
+            "SHA256:testfp".to_owned(),
+            "ssh-mldsa44-ed25519 AAAAtest".to_owned(),
+            Some("ops@prod".to_owned()),
+            VaultRecordVersion::new(1, "device-a"),
+        );
+        let original_key_created = key_meta.created_at();
+
+        let cred_meta = CredentialMeta::new(
+            cred_id,
+            "shared-db".to_owned(),
+            Some("admin".to_owned()),
+            VaultRecordVersion::new(1, "device-a"),
+        );
+        let original_cred_created = cred_meta.created_at();
+
+        let mut content = VaultContent::new();
+        content
+            .insert_key(VaultKeyRecord::new(
+                key_meta.clone(),
+                SecretString::new("PRIVATE-PEM-BODY".to_owned()),
+            ))
+            .expect("insert key");
+        content
+            .insert_credential(VaultCredentialRecord::new(
+                cred_meta.clone(),
+                SecretString::new("shared-pw".to_owned()),
+            ))
+            .expect("insert credential");
+        content.set_host_secret(
+            host_live,
+            SecretString::new("remembered-host-pw".to_owned()),
+            "device-a",
+        );
+        content.set_host_secret(
+            host_tomb,
+            SecretString::new("old-host-pw".to_owned()),
+            "device-a",
+        );
+        content.remove_host_secret(host_tomb);
+        content.set_ai_secret(
+            ai_live,
+            SecretString::new("sk-live-secret".to_owned()),
+            "device-a",
+        );
+        content.set_ai_secret(
+            ai_tomb,
+            SecretString::new("sk-old-secret".to_owned()),
+            "device-a",
+        );
+        content.remove_ai_secret(ai_tomb);
+        content.set_references(&[HostReference::of(&live_host_cfg)]);
+
+        let host_key = HostKey::new(
+            "ssh-ed25519".to_owned(),
+            "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            "AAAAhost".to_owned(),
+        )
+        .expect("valid host key");
+        let mut trust = HostTrust::new();
+        trust
+            .accept("db.internal", 22, &host_key, 1_700_000_000)
+            .expect("accept trust");
+        content.set_trust(trust);
+
+        let edited_key = renamed_key_meta(
+            &key_meta,
+            "prod-key-renamed".to_owned(),
+            Some("ops2@prod".to_owned()),
+            "device-b",
+        );
+        assert_eq!(edited_key.created_at(), original_key_created);
+        assert_eq!(edited_key.version().device_id(), "device-b");
+        replace_key_meta(&mut content, key_id, edited_key).expect("replace_key_meta succeeds");
+
+        assert_eq!(
+            content.host_secret(host_live).map(SecretString::expose),
+            Some("remembered-host-pw"),
+            "replace_key_meta must preserve live host secrets"
+        );
+        assert_eq!(
+            content.host_secret_state(host_tomb),
+            HostSecretState::Tombstoned,
+            "replace_key_meta must preserve host secret tombstones"
+        );
+        assert_eq!(
+            content.ai_secret(ai_live).map(SecretString::expose),
+            Some("sk-live-secret"),
+            "replace_key_meta must preserve live AI secrets"
+        );
+        assert_eq!(
+            content.ai_secret_state(ai_tomb),
+            AiSecretState::Tombstoned,
+            "replace_key_meta must preserve AI secret tombstones"
+        );
+        assert!(
+            content
+                .trust()
+                .entry_for("db.internal", 22, "ssh-ed25519")
+                .is_some()
+        );
+
+        let edited_cred = renamed_credential_meta(
+            &cred_meta,
+            "shared-db-v2".to_owned(),
+            Some("dba".to_owned()),
+            "device-c",
+        );
+        assert_eq!(edited_cred.created_at(), original_cred_created);
+        assert_eq!(edited_cred.version().device_id(), "device-c");
+        replace_credential(
+            &mut content,
+            cred_id,
+            edited_cred,
+            SecretString::new("shared-pw-v2".to_owned()),
+        )
+        .expect("replace_credential succeeds");
+
+        assert_eq!(
+            content.host_secret(host_live).map(SecretString::expose),
+            Some("remembered-host-pw"),
+            "replace_credential must preserve live host secrets"
+        );
+        assert_eq!(
+            content.host_secret_state(host_tomb),
+            HostSecretState::Tombstoned,
+            "replace_credential must preserve host secret tombstones"
+        );
+        assert_eq!(
+            content.ai_secret(ai_live).map(SecretString::expose),
+            Some("sk-live-secret"),
+            "replace_credential must preserve live AI secrets"
+        );
+        assert_eq!(
+            content.ai_secret_state(ai_tomb),
+            AiSecretState::Tombstoned,
+            "replace_credential must preserve AI secret tombstones"
+        );
+        assert_eq!(
+            content
+                .credential(cred_id)
+                .and_then(|rec| rec.secret())
+                .map(SecretString::expose),
+            Some("shared-pw-v2"),
+            "replace_credential updates credential secret cleanly"
+        );
+    }
+
+    #[test]
+    fn write_private_export_sets_strict_permissions_and_writes_companion_pub() {
+        let dir = std::env::temp_dir().join(format!("shellune-t4-export-{}", KeyId::new()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let priv_path = dir.join("id_mldsa44_ed25519");
+        let pub_path = dir.join("id_mldsa44_ed25519.pub");
+
+        write_private_export(&priv_path, b"PRIVATE-V1").expect("first private export");
+        assert_eq!(std::fs::read(&priv_path).expect("read v1"), b"PRIVATE-V1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&priv_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "private key export must be mode 0600");
+        }
+
+        // Atomic overwrite replaces cleanly without leaving part files behind.
+        write_private_export(&priv_path, b"PRIVATE-V2").expect("overwrite private export");
+        assert_eq!(std::fs::read(&priv_path).expect("read v2"), b"PRIVATE-V2");
+
+        write_public_export(&pub_path, b"ssh-mldsa44-ed25519 AAAA\n").expect("write .pub");
+        assert_eq!(
+            std::fs::read(&pub_path).expect("read .pub"),
+            b"ssh-mldsa44-ed25519 AAAA\n"
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "no leftover temp files: {entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_lock_engages_without_biometrics_when_local_master_is_configured() {
+        let auth = Arc::new(ScriptedAuthenticator::new(BiometricCapability::Unavailable));
+        let mut lock = VaultLock {
+            settings: SecuritySettings {
+                biometric_unlock: Some(false),
+                policy: LockPolicy::EverySensitiveOperation,
+                idle_lock_minutes: None,
+            },
+            problem: None,
+            authenticator: auth,
+            local_master_configured: false,
+            locked: false,
+            verifying: false,
+            pending: Vec::new(),
+            idle_deadline: None,
+            idle_generation: 0,
+        };
+        assert!(!lock.engaged());
+        assert!(!lock.has_protection());
+
+        lock.local_master_configured = true;
+        assert!(lock.engaged());
+        assert!(lock.verifies_every_operation());
+        assert!(lock.has_protection());
+
+        lock.settings.policy = LockPolicy::Disabled;
+        assert!(!lock.engaged());
     }
 }

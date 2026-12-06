@@ -873,6 +873,7 @@ impl ShelluneView {
                             metrics,
                         ));
                     } else {
+                        let hover = theme::swatch(palette::SURFACE_HOVER);
                         let mut list = div()
                             .id("hosts.auth.managed.list")
                             .debug_selector(|| "hosts.auth.managed.list".to_owned())
@@ -880,39 +881,83 @@ impl ShelluneView {
                             .flex_col()
                             .gap(metrics.scale(spacing::HAIRLINE))
                             .w_full()
+                            .p(metrics.scale(spacing::HAIRLINE))
+                            .rounded(px(radius::MEDIUM))
+                            .bg(theme::swatch(palette::CANVAS))
+                            .border_1()
+                            .border_color(theme::swatch(palette::BORDER))
                             .max_h(metrics.scale(Self::PICKER_LIST_MAX_HEIGHT))
                             .overflow_y_scroll()
                             .track_scroll(&self.host_key_scroll);
                         for (index, meta) in filtered.iter().enumerate() {
                             let id = meta.id();
                             let selected = chosen == Some(id);
-                            let label = format!("{} · {}", meta.name(), meta.fingerprint());
+                            let name = meta.name().to_owned();
+                            let detail = format!("{} · {}", meta.algorithm(), meta.fingerprint());
                             let selector = format!("hosts.auth.managed.key.{index}");
-                            let reserved =
-                                components::compact_label_reserved_width(&label, metrics);
                             list = list.child(
-                                components::compact_button(
-                                    SharedString::from(label.clone()),
-                                    if selected {
-                                        components::Variant::Primary
-                                    } else {
-                                        components::Variant::Secondary
-                                    },
-                                    metrics,
-                                )
-                                .min_w(reserved)
-                                .max_w_full()
-                                .flex_shrink()
-                                .whitespace_normal()
-                                .h(gpui::auto())
-                                .min_h(metrics.compact_control_height())
-                                .id(SharedString::from(selector.clone()))
-                                .debug_selector({
-                                    let selector = selector.clone();
-                                    move || selector.clone()
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
+                                div()
+                                    .id(SharedString::from(selector.clone()))
+                                    .debug_selector({
+                                        let selector = selector.clone();
+                                        move || selector.clone()
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .min_h(metrics.compact_control_height())
+                                    .px(metrics.scale(spacing::TIGHT))
+                                    .py(metrics.scale(spacing::HAIRLINE))
+                                    .rounded(px(radius::SMALL))
+                                    .cursor_pointer()
+                                    .when(selected, |row| {
+                                        row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                                    })
+                                    .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+                                    .child(icons::icon(
+                                        Icon::Key,
+                                        metrics.small_icon_size(),
+                                        theme::swatch(if selected {
+                                            palette::ACCENT
+                                        } else {
+                                            palette::TEXT_MUTED
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(metrics.label_size())
+                                                    .text_color(theme::swatch(
+                                                        palette::TEXT_PRIMARY,
+                                                    ))
+                                                    .child(SharedString::from(name)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family(
+                                                        crate::app::terminal::monospace_family(),
+                                                    )
+                                                    .text_size(metrics.caption_size())
+                                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                                    .child(SharedString::from(detail)),
+                                            ),
+                                    )
+                                    .when(selected, |row| {
+                                        row.child(icons::icon(
+                                            Icon::Check,
+                                            metrics.small_icon_size(),
+                                            theme::swatch(palette::ACCENT),
+                                        ))
+                                    })
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
                                         if let Some(draft) = this.hosts.draft_mut()
                                             && draft.set_managed_key(Some(id))
                                         {
@@ -921,8 +966,7 @@ impl ShelluneView {
                                             this.clear_resolved_host_validation(cx);
                                         }
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             );
                         }
                         picker = picker.child(div().relative().w_full().child(list).child(
@@ -1096,6 +1140,7 @@ impl ShelluneView {
                             metrics,
                         ));
                     } else {
+                        let hover = theme::swatch(palette::SURFACE_HOVER);
                         let mut list = div()
                             .id("hosts.auth.credential.list")
                             .debug_selector(|| "hosts.auth.credential.list".to_owned())
@@ -1103,42 +1148,84 @@ impl ShelluneView {
                             .flex_col()
                             .gap(metrics.scale(spacing::HAIRLINE))
                             .w_full()
+                            .p(metrics.scale(spacing::HAIRLINE))
+                            .rounded(px(radius::MEDIUM))
+                            .bg(theme::swatch(palette::CANVAS))
+                            .border_1()
+                            .border_color(theme::swatch(palette::BORDER))
                             .max_h(metrics.scale(Self::PICKER_LIST_MAX_HEIGHT))
                             .overflow_y_scroll()
                             .track_scroll(&self.host_cred_scroll);
                         for (index, meta) in filtered.iter().enumerate() {
                             let id = meta.id();
                             let selected = chosen == Some(id);
-                            let label = match meta.user() {
-                                Some(user) => format!("{} · {}", meta.name(), user),
-                                None => meta.name().to_owned(),
-                            };
+                            let name = meta.name().to_owned();
+                            let user = meta.user().map(str::to_owned);
                             let selector = format!("hosts.auth.credential.{index}");
-                            let reserved =
-                                components::compact_label_reserved_width(&label, metrics);
                             list = list.child(
-                                components::compact_button(
-                                    SharedString::from(label.clone()),
-                                    if selected {
-                                        components::Variant::Primary
-                                    } else {
-                                        components::Variant::Secondary
-                                    },
-                                    metrics,
-                                )
-                                .min_w(reserved)
-                                .max_w_full()
-                                .flex_shrink()
-                                .whitespace_normal()
-                                .h(gpui::auto())
-                                .min_h(metrics.compact_control_height())
-                                .id(SharedString::from(selector.clone()))
-                                .debug_selector({
-                                    let selector = selector.clone();
-                                    move || selector.clone()
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
+                                div()
+                                    .id(SharedString::from(selector.clone()))
+                                    .debug_selector({
+                                        let selector = selector.clone();
+                                        move || selector.clone()
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .min_h(metrics.compact_control_height())
+                                    .px(metrics.scale(spacing::TIGHT))
+                                    .py(metrics.scale(spacing::HAIRLINE))
+                                    .rounded(px(radius::SMALL))
+                                    .cursor_pointer()
+                                    .when(selected, |row| {
+                                        row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                                    })
+                                    .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+                                    .child(icons::icon(
+                                        Icon::Lock,
+                                        metrics.small_icon_size(),
+                                        theme::swatch(if selected {
+                                            palette::ACCENT
+                                        } else {
+                                            palette::TEXT_MUTED
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(metrics.label_size())
+                                                    .text_color(theme::swatch(
+                                                        palette::TEXT_PRIMARY,
+                                                    ))
+                                                    .child(SharedString::from(name)),
+                                            )
+                                            .when_some(user, |col, user| {
+                                                col.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(metrics.caption_size())
+                                                        .text_color(theme::swatch(
+                                                            palette::TEXT_MUTED,
+                                                        ))
+                                                        .child(SharedString::from(user)),
+                                                )
+                                            }),
+                                    )
+                                    .when(selected, |row| {
+                                        row.child(icons::icon(
+                                            Icon::Check,
+                                            metrics.small_icon_size(),
+                                            theme::swatch(palette::ACCENT),
+                                        ))
+                                    })
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
                                         if let Some(draft) = this.hosts.draft_mut() {
                                             // Choosing a record again goes back to a typed
                                             // password, which is the other way this method
@@ -1152,8 +1239,7 @@ impl ShelluneView {
                                             }
                                         }
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             );
                         }
                         picker = picker.child(div().relative().w_full().child(list).child(
@@ -1297,7 +1383,30 @@ impl ShelluneView {
                             cx,
                         );
                     })),
-                );
+                )
+                .when(!self.vault_locked(), |col| {
+                    let security = copy::security_for(self.workspace.locale());
+                    col.child(
+                        div().flex().items_center().child(
+                            components::compact_button(
+                                security.generate_key,
+                                components::Variant::Secondary,
+                                metrics,
+                            )
+                            .id("hosts.key.generate")
+                            .debug_selector(|| "hosts.key.generate".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.security_open_inline(
+                                        super::security::SecurityAction::Generate,
+                                        super::security::PendingVaultBind::SshManagedKey,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                    )
+                });
         }
         if draft.needs_secret() {
             let (label, remember_label) = if auth.needs_passphrase() {
@@ -1532,6 +1641,86 @@ impl ShelluneView {
                         .child(strings.agent_forward_warning),
                 )
             })
+    }
+
+    /// Per-host SSH transport security profile override (R2).
+    fn ssh_security_profile_section(
+        &self,
+        draft: &HostDraft,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sec_strings = self.security_strings();
+        let global = self.ssh_security_profile();
+        let global_label = match global {
+            shellune_core::SshSecurityProfile::Modern => sec_strings.ssh_profile_modern,
+            shellune_core::SshSecurityProfile::StrictPostQuantum => {
+                sec_strings.ssh_profile_strict_pq
+            }
+            shellune_core::SshSecurityProfile::LegacyCompat => sec_strings.ssh_profile_legacy,
+        };
+        let inherit_label =
+            copy::fill(sec_strings.ssh_profile_global, &[("profile", global_label)]);
+        let current = draft.security_profile();
+        let choices: [(
+            Option<shellune_core::SshSecurityProfile>,
+            &'static str,
+            String,
+        ); 4] = [
+            (None, "inherit", inherit_label),
+            (
+                Some(shellune_core::SshSecurityProfile::Modern),
+                "modern",
+                sec_strings.ssh_profile_modern.to_owned(),
+            ),
+            (
+                Some(shellune_core::SshSecurityProfile::StrictPostQuantum),
+                "strict_pq",
+                sec_strings.ssh_profile_strict_pq.to_owned(),
+            ),
+            (
+                Some(shellune_core::SshSecurityProfile::LegacyCompat),
+                "legacy",
+                sec_strings.ssh_profile_legacy.to_owned(),
+            ),
+        ];
+        let mut row = components::segmented(metrics)
+            .debug_selector(|| "hosts.editor.security_profile".to_owned());
+        for (candidate, id, label) in choices {
+            let selector = format!("hosts.editor.security_profile.{id}");
+            row = row.child(
+                components::segment(SharedString::from(label), current == candidate, metrics)
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        if let Some(draft) = view.hosts.draft_mut()
+                            && draft.set_security_profile(candidate)
+                        {
+                            view.mark_host_draft_dirty();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let effective = current.unwrap_or(global);
+        let note = match effective {
+            shellune_core::SshSecurityProfile::Modern => sec_strings.ssh_profile_modern_hint,
+            shellune_core::SshSecurityProfile::StrictPostQuantum => {
+                sec_strings.ssh_profile_strict_pq_hint
+            }
+            shellune_core::SshSecurityProfile::LegacyCompat => sec_strings.ssh_profile_legacy_hint,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::NARROW))
+            .child(div().flex().child(row))
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(note),
+            )
     }
 
     /// The host's own keepalive choice: inherit the global default, switch the probe off,
@@ -2203,6 +2392,11 @@ impl ShelluneView {
                             .child(self.agent_forward_section(&draft, metrics, strings, cx)),
                     )
                     .child(
+                        group(Icon::Lock, self.security_strings().ssh_profile_title)
+                            .debug_selector(|| "hosts.group.security_profile".to_owned())
+                            .child(self.ssh_security_profile_section(&draft, metrics, cx)),
+                    )
+                    .child(
                         group(Icon::Clock, ux.host_connection_title)
                             .debug_selector(|| "hosts.group.keepalive".to_owned())
                             .child(self.connection_section(&draft, metrics, cx)),
@@ -2707,6 +2901,7 @@ impl ShelluneView {
                                     metrics,
                                 ));
                             } else {
+                                let hover = theme::swatch(palette::SURFACE_HOVER);
                                 let mut list = div()
                                     .id("connection.auth.credential.list")
                                     .debug_selector(|| "connection.auth.credential.list".to_owned())
@@ -2714,58 +2909,107 @@ impl ShelluneView {
                                     .flex_col()
                                     .gap(metrics.scale(spacing::HAIRLINE))
                                     .w_full()
+                                    .p(metrics.scale(spacing::HAIRLINE))
+                                    .rounded(px(radius::MEDIUM))
+                                    .bg(theme::swatch(palette::CANVAS))
+                                    .border_1()
+                                    .border_color(theme::swatch(palette::BORDER))
                                     .max_h(metrics.scale(Self::PICKER_LIST_MAX_HEIGHT))
                                     .overflow_y_scroll()
                                     .track_scroll(&self.host_cred_scroll);
                                 for (index, meta) in filtered.iter().enumerate() {
                                     let id = meta.id();
                                     let selected = chosen == Some(id);
-                                    let label = match meta.user() {
-                                        Some(user) => format!("{} · {}", meta.name(), user),
-                                        None => meta.name().to_owned(),
-                                    };
+                                    let name = meta.name().to_owned();
+                                    let user = meta.user().map(str::to_owned);
                                     let selector = format!("connection.auth.credential.{index}");
-                                    let reserved =
-                                        components::compact_label_reserved_width(&label, metrics);
                                     list = list.child(
-                                        components::compact_button(
-                                            SharedString::from(label),
-                                            if selected {
-                                                components::Variant::Primary
-                                            } else {
-                                                components::Variant::Secondary
-                                            },
-                                            metrics,
-                                        )
-                                        .min_w(reserved)
-                                        .max_w_full()
-                                        .flex_shrink()
-                                        .whitespace_normal()
-                                        .h(gpui::auto())
-                                        .min_h(metrics.compact_control_height())
-                                        .id(SharedString::from(selector.clone()))
-                                        .debug_selector({
-                                            let selector = selector.clone();
-                                            move || selector.clone()
-                                        })
-                                        .on_click(
-                                            cx.listener(move |this, _event, _window, cx| {
-                                                if let Some(draft) = this.hosts.protocol_draft_mut()
-                                                {
-                                                    // Choosing a record again goes back to a
-                                                    // typed password, which is the other way a
-                                                    // desktop connection signs in.
-                                                    let next = (draft.credential_id() != Some(id))
+                                        div()
+                                            .id(SharedString::from(selector.clone()))
+                                            .debug_selector({
+                                                let selector = selector.clone();
+                                                move || selector.clone()
+                                            })
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(metrics.scale(spacing::TIGHT))
+                                            .min_h(metrics.compact_control_height())
+                                            .px(metrics.scale(spacing::TIGHT))
+                                            .py(metrics.scale(spacing::HAIRLINE))
+                                            .rounded(px(radius::SMALL))
+                                            .cursor_pointer()
+                                            .when(selected, |row| {
+                                                row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                                            })
+                                            .when(!selected, |row| {
+                                                row.hover(move |style| style.bg(hover))
+                                            })
+                                            .child(icons::icon(
+                                                Icon::Lock,
+                                                metrics.small_icon_size(),
+                                                theme::swatch(if selected {
+                                                    palette::ACCENT
+                                                } else {
+                                                    palette::TEXT_MUTED
+                                                }),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(metrics.label_size())
+                                                            .text_color(theme::swatch(
+                                                                palette::TEXT_PRIMARY,
+                                                            ))
+                                                            .child(SharedString::from(name)),
+                                                    )
+                                                    .when_some(user, |col, user| {
+                                                        col.child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(metrics.caption_size())
+                                                                .text_color(theme::swatch(
+                                                                    palette::TEXT_MUTED,
+                                                                ))
+                                                                .child(SharedString::from(user)),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(selected, |row| {
+                                                row.child(icons::icon(
+                                                    Icon::Check,
+                                                    metrics.small_icon_size(),
+                                                    theme::swatch(palette::ACCENT),
+                                                ))
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, _event, _window, cx| {
+                                                    if let Some(draft) =
+                                                        this.hosts.protocol_draft_mut()
+                                                    {
+                                                        // Choosing a record again goes back to a
+                                                        // typed password, which is the other way a
+                                                        // desktop connection signs in.
+                                                        let next = (draft.credential_id()
+                                                            != Some(id))
                                                         .then_some(id);
-                                                    if draft.set_credential(next) {
-                                                        this.host_draft_dirty = true;
-                                                        this.host_confirm_discard = false;
-                                                        this.clear_resolved_protocol_validation(cx);
+                                                        if draft.set_credential(next) {
+                                                            this.host_draft_dirty = true;
+                                                            this.host_confirm_discard = false;
+                                                            this.clear_resolved_protocol_validation(
+                                                                cx,
+                                                            );
+                                                        }
                                                     }
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
+                                                    cx.notify();
+                                                },
+                                            )),
                                     );
                                 }
                                 picker = picker.child(div().relative().w_full().child(list).child(
@@ -2776,6 +3020,26 @@ impl ShelluneView {
                                 ));
                             }
                         }
+                        picker = picker.child(
+                            div().flex().items_center().child(
+                                components::compact_button(
+                                    security.new_password,
+                                    components::Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("connection.auth.credential.new")
+                                .debug_selector(|| "connection.auth.credential.new".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.security_open_inline(
+                                        super::security::SecurityAction::NewCredential,
+                                        super::security::PendingVaultBind::DesktopSharedCredential,
+                                        cx,
+                                    );
+                                    },
+                                )),
+                            ),
+                        );
                     }
                     if chosen.is_some() {
                         picker = picker.child(

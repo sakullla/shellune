@@ -188,6 +188,7 @@ enum BackupVaultOutcome {
 /// Applies a plan that brings host passwords: the files are written and the
 /// passwords set in this machine's vault (created when there is none), saved as
 /// one step - a vault that cannot be saved puts the files back (R4, ADR-6).
+#[allow(clippy::too_many_arguments)]
 fn apply_into_vault(
     preview: &BackupPreview,
     data: &LocalData,
@@ -195,9 +196,14 @@ fn apply_into_vault(
     device: &str,
     reason: &str,
     secrets: &dyn shellune_storage::SecretStore,
+    local_secret: Option<&SecretString>,
 ) -> (Result<ApplyOutcome, PortableError>, BackupVaultOutcome) {
     let store = VaultStore::at(root);
-    let mut content = match store.open(&UnsealSource::LocalMachine, secrets) {
+    let open_source = match local_secret {
+        Some(secret) => UnsealSource::LocalSecret(secret.clone()),
+        None => UnsealSource::LocalMachine,
+    };
+    let mut content = match store.open(&open_source, secrets) {
         Ok(content) => content,
         Err(shellune_storage::VaultStoreError::Missing { .. }) => VaultContent::new(),
         Err(error) => {
@@ -213,7 +219,7 @@ fn apply_into_vault(
     let previous = content.clone();
     let records = preview.plan.result().hosts.records();
     let providers = preview.plan.result().ai_providers.providers();
-    let sources = super::security::vault_unseal_sources(&store, secrets);
+    let sources = super::security::vault_unseal_sources_with_local(&store, secrets, local_secret);
     let mut commit = |written: &VaultContent| {
         let mut written = written.clone();
         let mirror = super::security::records_for_vault_mirror(&previous, &written, &records);
@@ -250,17 +256,22 @@ fn restore_into_vault(
     reason: &str,
     secrets: &dyn shellune_storage::SecretStore,
     local_vault: Option<VaultContent>,
+    local_secret: Option<&SecretString>,
 ) -> (Result<ApplyOutcome, PortableError>, BackupVaultOutcome) {
     let store = VaultStore::at(root);
     let records = preview.plan.result().hosts.records();
     let providers = preview.plan.result().ai_providers.providers();
+    let local_source = match local_secret {
+        Some(secret) => UnsealSource::LocalSecret(secret.clone()),
+        None => UnsealSource::LocalMachine,
+    };
     // This machine's vault as it stands: the window's open copy, else the
     // file. One that exists but cannot be read fails the restore before any
     // file is written: treating it as absent would drop the host passwords
     // and AI API keys only this machine holds (R4, R5).
     let local = match local_vault {
         Some(content) => Some(content),
-        None => match store.open(&UnsealSource::LocalMachine, secrets) {
+        None => match store.open(&local_source, secrets) {
             Ok(content) => Some(content),
             Err(shellune_storage::VaultStoreError::Missing { .. }) => None,
             Err(error) => {
@@ -276,7 +287,7 @@ fn restore_into_vault(
     };
     let mut content = restored_vault(&vault.content, local.as_ref(), &records, providers);
     let sources = [
-        UnsealSource::LocalMachine,
+        local_source,
         UnsealSource::SyncPassphrase(vault.passphrase.clone()),
     ];
     let mut saved: Option<Result<(), String>> = None;
@@ -787,6 +798,7 @@ impl ShelluneView {
         let with_secrets = passphrase.is_some();
         let with_vault = vault_passphrase.is_some();
         let vault_passphrase_in = vault_passphrase.clone();
+        let local_unseal = self.vault_local_unseal_source();
         let work = cx.background_executor().spawn(async move {
             let local = LocalData::at(&root).load()?;
             let mut options = ExportOptions::new(DataPlatform::current());
@@ -800,7 +812,7 @@ impl ShelluneView {
                 // unseal secret, sealed into the file under the passphrase
                 // alone: a copy no WebDAV password is needed to read (R9).
                 let content = VaultStore::at(&root)
-                    .open(&UnsealSource::LocalMachine, secrets.as_ref())
+                    .open(&local_unseal, secrets.as_ref())
                     .map_err(|error| PortableError::Local {
                         label: "vault",
                         reason: error.to_string(),
@@ -1404,6 +1416,7 @@ impl ShelluneView {
         // The vault this machine holds as the window has it open: a restore
         // keeps the host passwords the backup says nothing about.
         let local_vault = self.security.content().cloned();
+        let local_secret = self.security.local_unseal_secret().cloned();
         let reason = match preview.mode {
             ApplyMode::Merge => "backup-merge",
             ApplyMode::Replace => "backup-replace",
@@ -1431,8 +1444,15 @@ impl ShelluneView {
                 // vault, saved together with the files: a vault that cannot be
                 // saved puts the files back, and nothing is asked of the system
                 // store per host (R4).
-                let (outcome, vault_outcome) =
-                    apply_into_vault(&preview, &data, &root, &device, reason, secrets.as_ref());
+                let (outcome, vault_outcome) = apply_into_vault(
+                    &preview,
+                    &data,
+                    &root,
+                    &device,
+                    reason,
+                    secrets.as_ref(),
+                    local_secret.as_ref(),
+                );
                 return (preview, outcome, vault_outcome);
             }
             let (outcome, vault_outcome) = match preview.vault.as_ref() {
@@ -1449,6 +1469,7 @@ impl ShelluneView {
                     reason,
                     secrets.as_ref(),
                     local_vault,
+                    local_secret.as_ref(),
                 ),
                 None => (
                     preview.plan.apply(&data, reason),
@@ -2395,7 +2416,13 @@ impl ShelluneView {
                             copy::fill(
                                 strings.preview_trust_line,
                                 &[
-                                    ("server", &format!("{}:{}", conflict.host, conflict.port)),
+                                    (
+                                        "server",
+                                        &format!(
+                                            "{}:{} ({})",
+                                            conflict.host, conflict.port, conflict.algorithm
+                                        ),
+                                    ),
                                     ("local", &short_fingerprint(&conflict.local_fingerprint)),
                                     ("file", &short_fingerprint(&conflict.document_fingerprint)),
                                 ],

@@ -26,7 +26,7 @@ use shellune_core::{
     DEFAULT_KEEPALIVE_INTERVAL_SECS, GroupBook, GroupPath, HostConfig, HostConnection, HostId,
     KeyId, MAX_CONNECT_TIMEOUT_SECS, MAX_KEEPALIVE_INTERVAL_SECS, MAX_KEEPALIVE_MAX_MISSES, Port,
     ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialParity,
-    SerialStopBits, TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
+    SerialStopBits, SshSecurityProfile, TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
 };
 use shellune_storage::{
     DEFAULT_CONFIG_TEXT, HostBook, HostEdit, ImportOutcome, ImportPlan, ImportPreview,
@@ -784,6 +784,9 @@ pub struct HostDraft {
     ///
     /// Off by default so local keys are never exposed unless explicitly enabled.
     forward_agent: bool,
+    /// Optional per-host SSH transport security profile override (R2).
+    /// `None` inherits the global security profile preference.
+    security_profile: Option<SshSecurityProfile>,
     /// What this host says about its own keepalive and timeout (R20).
     ///
     /// The record the form opened with is kept beside the three-state choice, so the
@@ -818,6 +821,7 @@ impl HostDraft {
             protocol: TransferProtocol::Sftp,
             x11: X11Forwarding::Off,
             forward_agent: false,
+            security_profile: None,
             connection: HostConnectionDraft::of(None, ConnectionDefaults::default()),
             connection_record: None,
         }
@@ -861,6 +865,7 @@ impl HostDraft {
             protocol: host.transfer_protocol(),
             x11: host.x11(),
             forward_agent: host.forward_agent(),
+            security_profile: host.security_profile(),
             connection: HostConnectionDraft::of(host.connection(), ConnectionDefaults::default()),
             connection_record: host.connection(),
         }
@@ -902,6 +907,19 @@ impl HostDraft {
     pub fn set_forward_agent(&mut self, forward: bool) -> bool {
         let changed = self.forward_agent != forward;
         self.forward_agent = forward;
+        changed
+    }
+
+    /// Optional per-host SSH transport security profile override (`None` inherits global) (R2).
+    #[must_use]
+    pub fn security_profile(&self) -> Option<SshSecurityProfile> {
+        self.security_profile
+    }
+
+    /// Sets the per-host SSH transport security profile override, returning whether it changed.
+    pub fn set_security_profile(&mut self, profile: Option<SshSecurityProfile>) -> bool {
+        let changed = self.security_profile != profile;
+        self.security_profile = profile;
         changed
     }
 
@@ -1026,6 +1044,7 @@ impl HostDraft {
             || self.protocol != TransferProtocol::Sftp
             || self.x11 != X11Forwarding::Off
             || self.forward_agent
+            || self.security_profile.is_some()
             || self.connection.choice() != ConnectionChoice::Inherit
     }
 
@@ -1100,7 +1119,7 @@ impl HostDraft {
 
     /// Forgets the typed secret, once it has been handed to the store.
     pub fn clear_secret(&mut self) {
-        self.secret.clear();
+        let _wipe = shellune_core::SecretString::new(std::mem::take(&mut self.secret));
     }
 
     /// The host this form changes, when it is not a new one.
@@ -1346,6 +1365,7 @@ impl HostDraft {
         host.set_transfer_protocol(self.protocol);
         host.set_x11(self.x11);
         host.set_forward_agent(self.forward_agent);
+        host.set_security_profile(self.security_profile);
     }
 
     /// Writes this host's own keepalive numbers, or clears them when it inherits.

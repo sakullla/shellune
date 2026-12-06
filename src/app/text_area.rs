@@ -301,6 +301,15 @@ impl TextArea {
         });
     }
 
+    /// Clears and zeroizes the underlying text buffer (used for PEM key editors on close, R4).
+    pub fn zeroize_and_clear(&mut self, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.model.zeroize_and_clear();
+        self.invalid = false;
+        self.goal_x = None;
+        cx.notify();
+    }
+
     /// Replaces the text, for a test.
     #[cfg(test)]
     pub fn set_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {

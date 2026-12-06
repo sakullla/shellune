@@ -555,6 +555,10 @@ impl ShelluneView {
                     .cloned(),
                 |row, status| row.child(self.agent_forward_chip(&status, metrics)),
             )
+            .when_some(
+                self.negotiated_security_chip(id, metrics, cx),
+                |row, chip| row.child(chip),
+            )
             .when(unsaved, |row| {
                 row.child(
                     div()

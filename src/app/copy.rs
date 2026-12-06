@@ -2720,6 +2720,10 @@ pub fn transfer_state_label(state: &TransferState, locale: Locale) -> String {
             Locale::English => "Running".to_owned(),
             Locale::Chinese => "进行中".to_owned(),
         },
+        TransferState::Paused { .. } => match locale {
+            Locale::English => "Paused".to_owned(),
+            Locale::Chinese => "已暂停".to_owned(),
+        },
         TransferState::Completed { .. } => match locale {
             Locale::English => "Completed".to_owned(),
             Locale::Chinese => "已完成".to_owned(),
@@ -2761,6 +2765,12 @@ pub fn next_step_text(english: &str, locale: Locale) -> &str {
             }
             "Check the credentials, or change the authentication method." => {
                 "检查凭据，或者换一种登录方式。"
+            }
+            "Ensure the remote server runs OpenSSH 10.6+ with this public key authorized, or switch this host to an Ed25519 key." => {
+                "请确认远端服务器已运行 OpenSSH 10.6+ 并授权此公钥，或将此主机切换为 Ed25519 密钥。"
+            }
+            "Upgrade the remote SSH server to support mlkem768x25519-sha256, or set this host's SSH security profile to Modern." => {
+                "请升级远端 SSH 服务器以支持 mlkem768x25519-sha256，或将此主机的 SSH 安全档位切换为「现代安全」。"
             }
             "Connect again and complete the interactive authentication prompt." => {
                 "重新连接，并完成交互式认证提示。"
@@ -7235,6 +7245,182 @@ security_strings! {
     /// Host dialog: why
     host_key_to_vault_hint: "A key file path only works on this device. Move the key into the vault so this connection works on every synced device, on any platform.",
         "密钥文件路径只在本机有效。把密钥移入密码库后，此连接可在所有同步设备、任何平台上使用。";
+    /// Post-quantum hybrid key chip
+    pq_chip: "PQ Hybrid", "抗量子混合";
+    /// Compatibility notice shown when a post-quantum hybrid key kind is selected
+    generate_pq_notice: "Requires OpenSSH 10.6+ on the remote server. Connecting to older servers? Switch to Ed25519.",
+        "需服务端运行 OpenSSH 10.6+；连接存量旧版服务器请改选 Ed25519。";
+    /// One-click switch button to Ed25519 inside the PQ notice
+    generate_switch_ed25519: "Use Ed25519", "改用 Ed25519";
+    /// Export dialog KDF strength selector label
+    export_kdf_label: "Key derivation strength (bcrypt-pbkdf)", "密钥派生强度（bcrypt-pbkdf）";
+    /// Export KDF preset: standard 32 rounds
+    export_kdf_standard: "Standard (32)", "标准（32 轮）";
+    /// Export KDF preset: recommended 100 rounds
+    export_kdf_recommended: "Recommended (100)", "推荐（100 轮）";
+    /// Export KDF preset: high 200 rounds
+    export_kdf_high: "High (200)", "高强度（200 轮）";
+    /// Export checkbox: also write companion .pub public key file
+    export_include_pub: "Also write companion .pub public key file", "同时写出配套的 .pub 公钥文件";
+    /// Rotate dialog stage 1 guidance
+    rotate_stage1_hint: "Step 1 generates the new key and switches the chosen connections while keeping the old key intact. Retire the old key in Step 2 after deploying and testing.",
+        "第 1 步生成新密钥并切换所选连接，同时保留旧密钥不删。请在远端部署并验证可用后，再执行第 2 步退役旧密钥。";
+    /// Rotate stage 2 button: retire previous key after deployment confirmation
+    rotate_retire_old_action: "Deployed — Retire old key", "已部署——退役旧密钥";
+    /// Rotate stage 2 dismiss button: keep previous key
+    rotate_keep_old_action: "Keep old key", "保留旧密钥";
+    /// Rotate stage 2 completed notice
+    rotate_retired_done: "Old key retired", "旧密钥已退役";
+    /// Global & per-host SSH transport security profile label
+    ssh_profile_title: "SSH transport security profile", "SSH 传输安全档位";
+    /// Settings description for SSH transport security profile
+    ssh_profile_hint: "Controls preferred key exchange, ciphers, and host key algorithms for SSH sessions.",
+        "控制 SSH 会话优先协商的密钥交换、加密套件与主机密钥算法。";
+    /// Per-host option inheriting global security profile
+    ssh_profile_global: "Follow global ({profile})", "跟随全局（{profile}）";
+    /// Profile name: Modern
+    ssh_profile_modern: "Modern", "现代安全";
+    /// Profile description: Modern
+    ssh_profile_modern_hint: "Prefers post-quantum mlkem768x25519-sha256 KEX and AEAD ciphers; compatible with modern servers.",
+        "优先抗量子 mlkem768x25519-sha256 与现代 AEAD 加密套件，兼容主流服务器。";
+    /// Profile name: Strict Post-Quantum
+    ssh_profile_strict_pq: "Strict PQ", "严格抗量子";
+    /// Profile description: Strict Post-Quantum
+    ssh_profile_strict_pq_hint: "Requires post-quantum hybrid KEX (mlkem768x25519-sha256) and AEAD ciphers; refuses weaker servers.",
+        "仅允许抗量子混合 KEX（mlkem768x25519-sha256）与 AEAD 加密套件，不满足则拒绝连接。";
+    /// Profile name: Legacy Compat
+    ssh_profile_legacy: "Legacy compat", "老旧设备兼容";
+    /// Profile description: Legacy Compat
+    ssh_profile_legacy_hint: "Adds classical DH/CBC/SHA-1 fallbacks after modern algorithms for older network devices.",
+        "在现代算法之后追加经典 DH/CBC/SHA-1 兼容算法，用于老旧网络设备。";
+    /// Active SSH session badge when PQ KEX is negotiated
+    session_security_pq_badge: "PQ KEX", "抗量子 KEX";
+    /// Active SSH session badge when classical KEX is negotiated
+    session_security_classic_badge: "Classic KEX", "经典 KEX";
+    /// Active SSH session badge when weak crypto is negotiated
+    session_security_weak_badge: "Weak crypto", "弱加密警示";
+    /// Negotiated security popover heading
+    session_security_title: "Negotiated SSH security", "SSH 协商安全详情";
+    /// Negotiated security row label
+    session_security_kex: "Key exchange", "密钥交换";
+    /// Negotiated security row label
+    session_security_host_key: "Host key", "主机密钥";
+    /// Negotiated security row label
+    session_security_cipher: "Cipher", "加密算法";
+    /// Negotiated security row label
+    session_security_mac: "MAC", "消息认证";
+    /// Negotiated security row label
+    session_security_auth: "Authentication", "认证方式";
+    /// Negotiated security PQ active note
+    session_security_pq_active: "Post-quantum key exchange active", "已启用抗量子密钥交换";
+    /// Negotiated security PQ inactive note
+    session_security_pq_inactive: "Classical key exchange only", "仅协商经典密钥交换";
+    /// Negotiated security warnings heading
+    session_security_warnings: "Security notices", "安全提示";
+    /// Prompt heading when server presents an additional host key algorithm
+    trust_additional_title: "Additional server key algorithm", "服务器新增算法主机密钥";
+    /// Prompt body when server presents an additional host key algorithm
+    trust_additional_body: "This server already has trusted key(s) under another algorithm ({existing}). Confirm adding this new algorithm key:",
+        "此服务器已信任其他算法的主机密钥（{existing}）。请核验后确认是否新增此算法密钥：";
+    /// Public key details label
+    trust_public_key_label: "Public key", "公钥";
+    /// SSH randomart label
+    trust_randomart_label: "Visual fingerprint (randomart)", "可视化指纹（randomart）";
+    /// Button to inspect trust entry public key & randomart
+    trust_details_action: "Details", "详情";
+    /// Dialog title for trust entry details
+    trust_details_title: "Trusted server key details", "受信任主机密钥详情";
+    /// Button to import OpenSSH known_hosts
+    trust_import_known_hosts: "Import known_hosts…", "导入 known_hosts…";
+    /// Button to export OpenSSH known_hosts
+    trust_export_known_hosts: "Export known_hosts…", "导出 known_hosts…";
+    /// Structured summary after importing known_hosts
+    trust_import_done: "Imported {imported} identities ({already} already trusted, {conflicts} conflicts, {skipped} skipped: {revoked} revoked, {hashed} hashed, {malformed} malformed)",
+        "已导入 {imported} 条身份（{already} 条已信任，{conflicts} 条冲突，{skipped} 条跳过：{revoked} 条已吊销、{hashed} 条哈希主机名、{malformed} 条损坏行）";
+    /// Summary after exporting known_hosts
+    trust_export_done: "Exported {count} trusted identities to {path}",
+        "已导出 {count} 条受信任身份至 {path}";
+    /// Trust batch selection: select all
+    trust_select_all: "Select all", "全选";
+    /// Trust batch selection: clear selection
+    trust_clear_selection: "Clear", "取消选择";
+    /// Trust batch delete button
+    trust_batch_delete: "Remove selected ({count})", "批量移除（{count}）";
+    /// Trust batch delete dialog title
+    trust_batch_delete_title: "Remove {count} trusted identities", "批量移除 {count} 条受信任身份";
+    /// Trust batch delete dialog body
+    trust_batch_delete_body: "The selected host keys will be removed from both this device and the vault. Future connections to those hosts will ask to verify their keys again.",
+        "所选主机密钥将从本机和密码库中一并移除，下次连接这些主机时将重新询问核验。";
+    /// Trust batch delete finished notice
+    trust_batch_deleted: "Removed {count} trusted identities", "已移除 {count} 条受信任身份";
+    /// Randomart heading for previously stored key
+    trust_stored_randomart: "Previously trusted key", "此前信任的密钥";
+    /// Randomart heading for newly presented key
+    trust_presented_randomart: "Presented key now", "当前服务器出示的密钥";
+    /// Local master passphrase section title
+    master_title: "Local master passphrase", "本地主密码";
+    /// Local master passphrase section description
+    master_hint: "Protects this device's vault unseal key with Argon2id + AES-256-GCM. Stays strictly on this device and never breaks WebDAV sync.",
+        "使用 Argon2id + AES-256-GCM 保护本机密码库解封密钥。仅存本机，不影响 WebDAV 同步兼容性。";
+    /// Local master passphrase status when configured
+    master_status_active: "Local master passphrase enabled", "已启用本地主密码保护";
+    /// Local master passphrase status when not configured
+    master_status_off: "Not set — vault unseals automatically with the OS keyring",
+        "未设置——当前通过系统钥匙串自动解封";
+    /// Button: set up local master passphrase
+    master_setup_action: "Set up master passphrase…", "设置本地主密码…";
+    /// Button: change local master passphrase
+    master_change_action: "Change passphrase…", "修改主密码…";
+    /// Button: disable local master passphrase
+    master_disable_action: "Disable…", "关闭主密码…";
+    /// Button: forgot / reset local master passphrase
+    master_reset_action: "Forgot passphrase? Reset…", "忘记主密码？重置…";
+    /// Dialog title: setup local master passphrase
+    master_setup_title: "Set up local master passphrase", "设置本地主密码";
+    /// Dialog intro: setup local master passphrase
+    master_setup_intro: "Your local unseal key will be encrypted on disk and removed from the plain OS keyring. Remember this passphrase — it cannot be recovered.",
+        "本机解封密钥将加密落盘并从明文系统钥匙串移除。请牢记此主密码，忘记后无法绕过解密。";
+    /// Dialog title: unlock with local master passphrase
+    master_unlock_title: "Unlock vault with master passphrase", "输入本地主密码解锁密码库";
+    /// Dialog intro: unlock with local master passphrase
+    master_unlock_intro: "Enter this device's local master passphrase to unseal the vault.",
+        "请输入此设备的本地主密码以解封密码库。";
+    /// Dialog title: change local master passphrase
+    master_change_title: "Change local master passphrase", "修改本地主密码";
+    /// Dialog title: disable local master passphrase
+    master_disable_title: "Disable local master passphrase", "关闭本地主密码";
+    /// Dialog intro: disable local master passphrase
+    master_disable_intro: "Enter your current master passphrase to move the unseal key back to the OS keyring.",
+        "请输入当前主密码，验证通过后将解封密钥迁回系统钥匙串。";
+    /// Dialog title: reset forgotten local master passphrase
+    master_reset_title: "Reset forgotten local master passphrase", "重置遗忘的本地主密码";
+    /// Dialog warning: reset forgotten local master passphrase
+    master_reset_warning: "A forgotten local master passphrase cannot be bypassed or decrypted. Resetting removes this device's vault-local-master.json and locked local vault so you can start fresh (or pull again from WebDAV sync).",
+        "遗忘的本地主密码无法绕过或解密。重置将删除本机 vault-local-master.json 及无法解封的本机密码库文件，随后可重新建立或从 WebDAV 同步拉取。";
+    /// Secondary confirmation checkbox for resetting forgotten local master passphrase
+    master_reset_confirm: "I understand this cannot recover local-only vault records",
+        "我已理解此操作无法找回仅存本机的密码库记录";
+    /// Field label: current master passphrase
+    master_current_label: "Current master passphrase", "当前主密码";
+    /// Field label: new master passphrase
+    master_new_label: "New master passphrase", "新主密码";
+    /// Field label: confirm master passphrase
+    master_confirm_label: "Confirm master passphrase", "确认主密码";
+    /// Refusal: empty master passphrase
+    master_passphrase_required: "Enter a non-empty master passphrase.", "请输入非空的本地主密码。";
+    /// Refusal: mismatched master passphrases
+    master_mismatch: "The two master passphrases do not match.", "两次输入的主密码不一致。";
+    /// Refusal: wrong master passphrase
+    master_wrong: "Incorrect local master passphrase. Your vault file was not changed.",
+        "本地主密码错误，原密码库文件未受任何改动。";
+    /// Notice: enabled local master passphrase
+    master_enabled_done: "Local master passphrase enabled", "已启用本地主密码保护";
+    /// Notice: changed local master passphrase
+    master_changed_done: "Local master passphrase updated", "本地主密码已修改";
+    /// Notice: disabled local master passphrase
+    master_disabled_done: "Local master passphrase disabled", "已关闭本地主密码保护";
+    /// Notice: reset local master passphrase
+    master_reset_done: "Local master passphrase reset", "本地主密码已重置";
 }
 
 /// The security strings of one language.
