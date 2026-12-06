@@ -32,7 +32,9 @@ use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::color::COUNT as COLOR_COUNT;
 use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{
+    CursorShape, CursorStyle, NamedColor, Processor, Rgb, StdSyncHandler,
+};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use shellune_core::TerminalMode;
@@ -45,8 +47,41 @@ use crate::blocks::{
 use crate::metrics::GridSize;
 use crate::palette;
 
-/// Lines of history kept above the screen.
+/// Lines of history kept above the screen by default.
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
+
+/// Smallest user-configured scrollback line limit.
+pub const MIN_SCROLLBACK: usize = 1_000;
+
+/// Largest scrollback line limit allowed to keep terminal memory bounded.
+pub const MAX_SCROLLBACK: usize = 100_000;
+
+/// Brings a user-configured scrollback line limit into `MIN_SCROLLBACK..=MAX_SCROLLBACK`.
+#[must_use]
+pub const fn sanitize_scrollback(lines: usize) -> usize {
+    if lines < MIN_SCROLLBACK {
+        MIN_SCROLLBACK
+    } else if lines > MAX_SCROLLBACK {
+        MAX_SCROLLBACK
+    } else {
+        lines
+    }
+}
+
+/// Parses a persisted cursor shape preference (`"block"`, `"beam"`, `"underline"`).
+///
+/// Unrecognized values fall back to [`CursorShape::Block`].
+#[must_use]
+pub fn parse_cursor_shape(name: &str) -> CursorShape {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("beam") {
+        CursorShape::Beam
+    } else if trimmed.eq_ignore_ascii_case("underline") {
+        CursorShape::Underline
+    } else {
+        CursorShape::Block
+    }
+}
 
 /// Something the terminal needs the application to do after parsing bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,6 +184,21 @@ impl Default for ShownPalette {
 }
 
 impl ShownPalette {
+    /// Builds a shown palette from explicit foreground, background, cursor, and
+    /// 16 ANSI colours while keeping the standard xterm 16-255 indexed colours.
+    #[must_use]
+    pub fn from_theme(foreground: Rgb, background: Rgb, cursor: Rgb, ansi: [Rgb; 16]) -> Self {
+        let mut colors = [Rgb::default(); 259];
+        colors[..16].copy_from_slice(&ansi);
+        for (index, color) in colors.iter_mut().enumerate().take(256).skip(16) {
+            *color = palette::indexed(index as u8);
+        }
+        colors[NamedColor::Foreground as usize] = foreground;
+        colors[NamedColor::Background as usize] = background;
+        colors[NamedColor::Cursor as usize] = cursor;
+        Self { colors }
+    }
+
     /// The default palette with every entry passed through `map`.
     ///
     /// This is how a light terminal carries the app's light mapping into the core:
@@ -167,6 +217,56 @@ impl ShownPalette {
     #[must_use]
     pub fn color(&self, index: usize) -> Option<Rgb> {
         self.colors.get(index).copied()
+    }
+
+    /// Default foreground colour carried by this palette.
+    #[must_use]
+    pub fn foreground(&self) -> Rgb {
+        self.colors[NamedColor::Foreground as usize]
+    }
+
+    /// Default background colour carried by this palette.
+    #[must_use]
+    pub fn background(&self) -> Rgb {
+        self.colors[NamedColor::Background as usize]
+    }
+
+    /// Default cursor colour carried by this palette.
+    #[must_use]
+    pub fn cursor(&self) -> Rgb {
+        self.colors[NamedColor::Cursor as usize]
+    }
+
+    /// The 16 ANSI palette slots (`0..16`).
+    #[must_use]
+    pub fn ansi(&self) -> &[Rgb; 16] {
+        self.colors[..16]
+            .try_into()
+            .expect("shown palette always carries 16 ANSI slots")
+    }
+
+    /// Maps a colour resolved from the default dark palette into this palette,
+    /// leaving explicit TrueColor and xterm 16-255 colours unchanged.
+    #[must_use]
+    pub fn map_default_color(&self, color: Rgb) -> Rgb {
+        if color == palette::FOREGROUND {
+            return self.foreground();
+        }
+        if color == palette::BACKGROUND {
+            return self.background();
+        }
+        if color == palette::CURSOR {
+            return self.cursor();
+        }
+        if let Some(index) = palette::ANSI.iter().position(|entry| *entry == color) {
+            return self.colors[index];
+        }
+        for index in 0..8 {
+            if color == palette::dim(palette::ANSI[index]) {
+                return palette::dim(self.colors[index]);
+            }
+        }
+        color
     }
 }
 
@@ -1292,9 +1392,11 @@ pub struct TerminalCore {
     lines_dropped: i64,
     /// History size after the previous chunk, to see how many lines were dropped.
     last_history: usize,
-    /// `scrolling_history` from construction. The grid stops growing at this size
+    /// Configured `scrolling_history` limit. The grid stops growing at this size
     /// and then rotates.
     scrollback: usize,
+    /// Default cursor style applied when the program has not overridden it.
+    default_cursor_style: CursorStyle,
     row_addresses: Vec<usize>,
     /// The default palette exactly as this pane shows it, for colour queries.
     ///
@@ -1341,12 +1443,19 @@ pub struct TerminalCore {
 
 impl TerminalCore {
     /// An empty terminal of the given size.
+    ///
+    /// `scrollback` is capped at [`MAX_SCROLLBACK`] to prevent unbounded memory
+    /// growth; callers applying user preferences should normalize through
+    /// [`sanitize_scrollback`] or [`Self::set_scrollback`].
     #[must_use]
     pub fn new(cols: usize, rows: usize, scrollback: usize) -> Self {
         let grid = GridSize::new(cols, rows);
+        let scrollback = scrollback.min(MAX_SCROLLBACK);
+        let default_cursor_style = CursorStyle::default();
         let sink = EffectSink::default();
         let config = Config {
             scrolling_history: scrollback,
+            default_cursor_style,
             ..Config::default()
         };
         let term = Term::new(config, &grid, sink.clone());
@@ -1368,6 +1477,7 @@ impl TerminalCore {
             lines_dropped: 0,
             last_history: 0,
             scrollback,
+            default_cursor_style,
             row_addresses: Vec::new(),
             shown: ShownPalette::default(),
             long_command: None,
@@ -1387,6 +1497,87 @@ impl TerminalCore {
             #[cfg(test)]
             running_output_refreshes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn current_config(&self) -> Config {
+        Config {
+            scrolling_history: self.scrollback,
+            default_cursor_style: self.default_cursor_style,
+            ..Config::default()
+        }
+    }
+
+    /// Configured scrollback line limit.
+    #[must_use]
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback
+    }
+
+    /// Updates the scrollback line limit, clamped to `MIN_SCROLLBACK..=MAX_SCROLLBACK`.
+    ///
+    /// Currently visible screen contents are always preserved. Shrinking the limit
+    /// below retained history trims only the oldest scrollback rows while keeping
+    /// viewport offsets, anchors, and placed images consistent.
+    pub fn set_scrollback(&mut self, scrollback: usize) {
+        let scrollback = sanitize_scrollback(scrollback);
+        if scrollback == self.scrollback {
+            return;
+        }
+        let on_alt = self.on_alternate_screen();
+        let before_history = if on_alt { 0 } else { self.history() };
+        let mut wraps = Vec::new();
+        if !on_alt && before_history > scrollback {
+            let dropped = before_history - scrollback;
+            let mut rows = Vec::new();
+            self.line_addrs(dropped, &mut rows, &mut wraps);
+        }
+        self.scrollback = scrollback;
+        self.term.set_options(self.current_config());
+        // `Term::set_options` emits a synthetic title event; discard it so it
+        // never leaks into the next `feed` call's `TerminalEffects`.
+        let _ = self.sink.take_effects();
+        if !on_alt {
+            let after_history = self.history();
+            let dropped = before_history.saturating_sub(after_history);
+            if dropped > 0 {
+                self.note_top(dropped, &wraps);
+                self.lines_dropped += dropped as i64;
+            }
+            self.last_history = after_history;
+            if !self.images.is_empty() {
+                self.drop_stale_images();
+            }
+        }
+    }
+
+    /// Default cursor style applied when the running program has not set one.
+    #[must_use]
+    pub fn default_cursor_style(&self) -> CursorStyle {
+        self.default_cursor_style
+    }
+
+    /// Updates the default cursor shape and blinking preference without
+    /// clobbering an active program override (such as DECSCUSR).
+    pub fn set_default_cursor_style(&mut self, style: CursorStyle) {
+        if style == self.default_cursor_style {
+            return;
+        }
+        self.default_cursor_style = style;
+        self.term.set_options(self.current_config());
+        let _ = self.sink.take_effects();
+    }
+
+    /// Effective cursor style, combining program overrides (DECSCUSR / DECSET 12)
+    /// with [`Self::default_cursor_style`].
+    #[must_use]
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.term.cursor_style()
+    }
+
+    /// The palette this pane shows, used when answering OSC 4/10/11/12 queries.
+    #[must_use]
+    pub fn shown_palette(&self) -> &ShownPalette {
+        &self.shown
     }
 
     /// Sets the palette this pane shows, so colour queries are answered with what
@@ -7596,5 +7787,250 @@ mod tests {
         assert_eq!(terminal.selection_text(), before_text);
         assert_eq!(terminal.selection_range(), before_range);
         assert_eq!(terminal.display_offset(), before_offset);
+    }
+
+    #[test]
+    fn sanitize_scrollback_clamps_to_bounded_range() {
+        assert_eq!(sanitize_scrollback(0), MIN_SCROLLBACK);
+        assert_eq!(sanitize_scrollback(500), MIN_SCROLLBACK);
+        assert_eq!(sanitize_scrollback(MIN_SCROLLBACK), MIN_SCROLLBACK);
+        assert_eq!(sanitize_scrollback(25_000), 25_000);
+        assert_eq!(sanitize_scrollback(MAX_SCROLLBACK), MAX_SCROLLBACK);
+        assert_eq!(sanitize_scrollback(500_000), MAX_SCROLLBACK);
+
+        let bounded = TerminalCore::new(40, 5, usize::MAX);
+        assert_eq!(bounded.scrollback_limit(), MAX_SCROLLBACK);
+    }
+
+    #[test]
+    fn set_scrollback_shrinks_history_without_losing_visible_screen_or_anchors() {
+        let mut terminal = TerminalCore::new(40, 5, 2_000);
+        terminal.feed(b"\x1b]0;shell-title\x07");
+        for index in 0..1_504 {
+            terminal.feed(format!("line-{index:04}\r\n").as_bytes());
+        }
+        terminal.feed(b"live-bottom");
+        assert_eq!(terminal.history(), 1_500);
+
+        let visible_before = terminal.snapshot().text();
+        assert_eq!(
+            visible_before,
+            vec![
+                "line-1500",
+                "line-1501",
+                "line-1502",
+                "line-1503",
+                "live-bottom",
+            ]
+        );
+
+        let dropped_anchor = terminal.anchor_line(-1_400, 0);
+        let surviving_anchor = terminal.anchor_line(-200, 0);
+        let visible_anchor = terminal.anchor_line(2, 0);
+        assert_eq!(terminal.line_text(Line(-200)), "line-1300");
+
+        terminal.scroll(1_400);
+        assert_eq!(terminal.display_offset(), 1_400);
+
+        // Values below MIN_SCROLLBACK clamp to MIN_SCROLLBACK (1_000).
+        terminal.set_scrollback(200);
+        assert_eq!(terminal.scrollback_limit(), MIN_SCROLLBACK);
+        assert_eq!(terminal.history(), MIN_SCROLLBACK);
+        assert_eq!(terminal.display_offset(), MIN_SCROLLBACK);
+
+        // Surviving anchors still point to the exact same rows; dropped ones report None.
+        assert_eq!(terminal.line_of(dropped_anchor), None);
+        assert_eq!(terminal.offset_of(dropped_anchor), MIN_SCROLLBACK);
+        let surviving_line = terminal
+            .line_of(surviving_anchor)
+            .expect("surviving history row remains anchored");
+        assert_eq!(terminal.line_text(Line(surviving_line)), "line-1300");
+        assert_eq!(terminal.line_of(visible_anchor), Some(2));
+
+        // Returning to live bottom shows every visible screen line intact.
+        terminal.scroll_to_bottom();
+        assert_eq!(terminal.snapshot().text(), visible_before);
+
+        // Internal `set_options` must not leak a synthetic title effect into the next feed.
+        let effects = terminal.feed(b"!");
+        assert_eq!(effects.title, None);
+        assert_eq!(terminal.title(), Some("shell-title"));
+        assert_eq!(
+            terminal.snapshot().row_text(4).as_deref(),
+            Some("live-bottom!")
+        );
+    }
+
+    #[test]
+    fn set_scrollback_grows_limit_and_clamps_upper_bound() {
+        let mut terminal = TerminalCore::new(40, 5, MIN_SCROLLBACK);
+        for index in 0..1_204 {
+            terminal.feed(format!("row-{index:04}\r\n").as_bytes());
+        }
+        assert_eq!(terminal.history(), MIN_SCROLLBACK);
+        let anchor = terminal.anchor_line(-100, 0);
+        let expected_row = terminal.line_text(Line(-100));
+
+        terminal.set_scrollback(2_500);
+        assert_eq!(terminal.scrollback_limit(), 2_500);
+        assert_eq!(terminal.history(), MIN_SCROLLBACK);
+
+        for index in 1_204..1_704 {
+            terminal.feed(format!("row-{index:04}\r\n").as_bytes());
+        }
+        assert_eq!(terminal.history(), MIN_SCROLLBACK + 500);
+        let moved_line = terminal.line_of(anchor).expect("anchor survives growth");
+        assert_eq!(terminal.line_text(Line(moved_line)), expected_row);
+
+        terminal.set_scrollback(MAX_SCROLLBACK + 50_000);
+        assert_eq!(terminal.scrollback_limit(), MAX_SCROLLBACK);
+    }
+
+    #[test]
+    fn set_scrollback_on_alternate_screen_preserves_alt_screen_and_primary_anchors() {
+        let mut terminal = TerminalCore::new(40, 5, 2_000);
+        for index in 0..1_504 {
+            terminal.feed(format!("prim-{index:04}\r\n").as_bytes());
+        }
+        terminal.feed(b"prim-live");
+        let surviving = terminal.anchor_line(-150, 0);
+        let expected_line = terminal.line_text(Line(-150));
+
+        // Enter alternate screen and draw full-screen content.
+        terminal.feed(b"\x1b[?1049h\x1b[Halt-top\r\nalt-second");
+        assert!(terminal.on_alternate_screen());
+
+        terminal.set_scrollback(MIN_SCROLLBACK);
+        assert_eq!(terminal.scrollback_limit(), MIN_SCROLLBACK);
+        assert_eq!(terminal.snapshot().row_text(0).as_deref(), Some("alt-top"));
+        assert_eq!(
+            terminal.snapshot().row_text(1).as_deref(),
+            Some("alt-second")
+        );
+
+        // Leave alternate screen: primary history was trimmed to MIN_SCROLLBACK,
+        // visible primary lines remain intact, and surviving anchor still matches.
+        terminal.feed(b"\x1b[?1049l");
+        assert!(!terminal.on_alternate_screen());
+        assert_eq!(terminal.history(), MIN_SCROLLBACK);
+        assert_eq!(
+            terminal.snapshot().row_text(4).as_deref(),
+            Some("prim-live")
+        );
+        let line = terminal
+            .line_of(surviving)
+            .expect("surviving primary anchor stays valid after alt-screen trim");
+        assert_eq!(terminal.line_text(Line(line)), expected_line);
+    }
+
+    #[test]
+    fn default_cursor_style_updates_live_and_respects_program_overrides() {
+        assert_eq!(parse_cursor_shape("block"), CursorShape::Block);
+        assert_eq!(parse_cursor_shape("beam"), CursorShape::Beam);
+        assert_eq!(parse_cursor_shape("UNDERLINE"), CursorShape::Underline);
+        assert_eq!(parse_cursor_shape("unknown"), CursorShape::Block);
+
+        let mut terminal = TerminalCore::new(40, 5, MIN_SCROLLBACK);
+        terminal.feed(b"\x1b]0;cursor-test\x07prompt$ ");
+        assert_eq!(terminal.default_cursor_style(), CursorStyle::default());
+        assert_eq!(
+            terminal.snapshot().cursor.map(|cursor| cursor.shape),
+            Some(CursorShape::Block)
+        );
+
+        let beam = CursorStyle {
+            shape: CursorShape::Beam,
+            blinking: true,
+        };
+        terminal.set_default_cursor_style(beam);
+        assert_eq!(terminal.default_cursor_style(), beam);
+        assert_eq!(terminal.cursor_style(), beam);
+        assert_eq!(
+            terminal.snapshot().cursor.map(|cursor| cursor.shape),
+            Some(CursorShape::Beam)
+        );
+        // Updating cursor options does not leak a synthetic title effect.
+        assert_eq!(terminal.feed(b"a").title, None);
+        assert_eq!(terminal.title(), Some("cursor-test"));
+
+        // Program override via DECSCUSR (steady underline = 4) wins over user default.
+        terminal.feed(b"\x1b[4 q");
+        assert_eq!(
+            terminal.cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Underline,
+                blinking: false,
+            }
+        );
+        // Reset via DECSCUSR 0 returns to the user's configured default.
+        terminal.feed(b"\x1b[0 q");
+        assert_eq!(terminal.cursor_style(), beam);
+    }
+
+    #[test]
+    fn shown_palette_from_theme_answers_queries_and_maps_default_colors() {
+        let fg = palette::from_rgb_u32(0xcdd6f4);
+        let bg = palette::from_rgb_u32(0x1e1e2e);
+        let cursor = palette::from_rgb_u32(0xf5e0dc);
+        let mut ansi = palette::ANSI;
+        ansi[1] = palette::from_rgb_u32(0xf38ba8);
+        ansi[4] = palette::from_rgb_u32(0x89b4fa);
+
+        let theme = ShownPalette::from_theme(fg, bg, cursor, ansi);
+        assert_eq!(theme.foreground(), fg);
+        assert_eq!(theme.background(), bg);
+        assert_eq!(theme.cursor(), cursor);
+        assert_eq!(theme.ansi()[1], ansi[1]);
+        assert_eq!(theme.color(196), Some(palette::indexed(196)));
+
+        assert_eq!(theme.map_default_color(palette::FOREGROUND), fg);
+        assert_eq!(theme.map_default_color(palette::BACKGROUND), bg);
+        assert_eq!(theme.map_default_color(palette::CURSOR), cursor);
+        assert_eq!(theme.map_default_color(palette::ANSI[1]), ansi[1]);
+        assert_eq!(
+            theme.map_default_color(palette::dim(palette::ANSI[4])),
+            palette::dim(ansi[4])
+        );
+        let explicit = palette::from_rgb_u32(0x123456);
+        assert_eq!(theme.map_default_color(explicit), explicit);
+
+        let mut terminal = TerminalCore::new(40, 5, MIN_SCROLLBACK);
+        terminal.set_shown_palette(theme.clone());
+        assert_eq!(terminal.shown_palette(), &theme);
+        let effects = terminal.feed(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07");
+        let reply = String::from_utf8_lossy(&effects.writes);
+        assert!(
+            reply.contains("\x1b]10;rgb:cdcd/d6d6/f4f4\x07"),
+            "{reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b]11;rgb:1e1e/1e1e/2e2e\x07"),
+            "{reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b]12;rgb:f5f5/e0e0/dcdc\x07"),
+            "{reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b]4;1;rgb:f3f3/8b8b/a8a8\x07"),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn set_scrollback_drops_trimmed_sixel_images_and_keeps_visible_ones() {
+        let mut terminal = TerminalCore::new(40, 5, 2_000);
+        // Place one Sixel image at the top, push it beyond MIN_SCROLLBACK, then place a visible one.
+        terminal.feed(b"\x1bP0;0q#1;2;0;0;0#1@\x1b\\");
+        assert_eq!(terminal.image_count(), 1);
+        for index in 0..1_205 {
+            terminal.feed(format!("pad-{index:04}\r\n").as_bytes());
+        }
+        terminal.feed(b"\x1bP0;0q#1;2;100;0;0#1@\x1b\\");
+        assert_eq!(terminal.image_count(), 2);
+
+        terminal.set_scrollback(MIN_SCROLLBACK);
+        assert_eq!(terminal.image_count(), 1);
+        assert_eq!(terminal.snapshot().images.len(), 1);
     }
 }

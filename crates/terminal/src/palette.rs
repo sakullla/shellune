@@ -134,10 +134,26 @@ pub const ANSI: [Rgb; 16] = [
 /// Resolves any cell colour against the current overrides.
 #[must_use]
 pub fn resolve(color: Color, colors: &Colors) -> Rgb {
+    resolve_in(color, colors, FOREGROUND, BACKGROUND, CURSOR, &ANSI)
+}
+
+/// Resolves any cell colour against program overrides first, then a custom
+/// foreground, background, cursor, and 16-colour ANSI palette while keeping the
+/// xterm 16-255 indexed colours and explicit RGB values untouched.
+#[must_use]
+pub fn resolve_in(
+    color: Color,
+    colors: &Colors,
+    foreground: Rgb,
+    background: Rgb,
+    cursor: Rgb,
+    ansi: &[Rgb; 16],
+) -> Rgb {
     match color {
         Color::Spec(rgb) => rgb,
-        Color::Indexed(index) => colors[index as usize].unwrap_or_else(|| indexed(index)),
-        Color::Named(named) => colors[named].unwrap_or_else(|| named_color(named)),
+        Color::Indexed(index) => colors[index as usize].unwrap_or_else(|| indexed_in(index, ansi)),
+        Color::Named(named) => colors[named]
+            .unwrap_or_else(|| named_color_in(named, foreground, background, cursor, ansi)),
     }
 }
 
@@ -149,38 +165,50 @@ pub fn resolve(color: Color, colors: &Colors) -> Rgb {
 /// program uses it.
 #[must_use]
 pub fn named_color(color: NamedColor) -> Rgb {
+    named_color_in(color, FOREGROUND, BACKGROUND, CURSOR, &ANSI)
+}
+
+/// The palette entry for a named colour using custom theme slots.
+#[must_use]
+pub fn named_color_in(
+    color: NamedColor,
+    foreground: Rgb,
+    background: Rgb,
+    cursor: Rgb,
+    ansi: &[Rgb; 16],
+) -> Rgb {
     match color {
-        NamedColor::Black => ANSI[0],
-        NamedColor::Red => ANSI[1],
-        NamedColor::Green => ANSI[2],
-        NamedColor::Yellow => ANSI[3],
-        NamedColor::Blue => ANSI[4],
-        NamedColor::Magenta => ANSI[5],
-        NamedColor::Cyan => ANSI[6],
-        NamedColor::White => ANSI[7],
-        NamedColor::BrightBlack => ANSI[8],
-        NamedColor::BrightRed => ANSI[9],
-        NamedColor::BrightGreen => ANSI[10],
-        NamedColor::BrightYellow => ANSI[11],
-        NamedColor::BrightBlue => ANSI[12],
-        NamedColor::BrightMagenta => ANSI[13],
-        NamedColor::BrightCyan => ANSI[14],
-        NamedColor::BrightWhite => ANSI[15],
-        NamedColor::Background => BACKGROUND,
-        NamedColor::Cursor => CURSOR,
+        NamedColor::Black => ansi[0],
+        NamedColor::Red => ansi[1],
+        NamedColor::Green => ansi[2],
+        NamedColor::Yellow => ansi[3],
+        NamedColor::Blue => ansi[4],
+        NamedColor::Magenta => ansi[5],
+        NamedColor::Cyan => ansi[6],
+        NamedColor::White => ansi[7],
+        NamedColor::BrightBlack => ansi[8],
+        NamedColor::BrightRed => ansi[9],
+        NamedColor::BrightGreen => ansi[10],
+        NamedColor::BrightYellow => ansi[11],
+        NamedColor::BrightBlue => ansi[12],
+        NamedColor::BrightMagenta => ansi[13],
+        NamedColor::BrightCyan => ansi[14],
+        NamedColor::BrightWhite => ansi[15],
+        NamedColor::Background => background,
+        NamedColor::Cursor => cursor,
         // The dim variants exist so a program can ask for "regular but dimmer"
         // without knowing the palette; halving the regular colour is what the
         // reference terminals do.
-        NamedColor::DimBlack => dim(ANSI[0]),
-        NamedColor::DimRed => dim(ANSI[1]),
-        NamedColor::DimGreen => dim(ANSI[2]),
-        NamedColor::DimYellow => dim(ANSI[3]),
-        NamedColor::DimBlue => dim(ANSI[4]),
-        NamedColor::DimMagenta => dim(ANSI[5]),
-        NamedColor::DimCyan => dim(ANSI[6]),
-        NamedColor::DimWhite => dim(ANSI[7]),
+        NamedColor::DimBlack => dim(ansi[0]),
+        NamedColor::DimRed => dim(ansi[1]),
+        NamedColor::DimGreen => dim(ansi[2]),
+        NamedColor::DimYellow => dim(ansi[3]),
+        NamedColor::DimBlue => dim(ansi[4]),
+        NamedColor::DimMagenta => dim(ansi[5]),
+        NamedColor::DimCyan => dim(ansi[6]),
+        NamedColor::DimWhite => dim(ansi[7]),
         NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
-            FOREGROUND
+            foreground
         }
     }
 }
@@ -192,8 +220,15 @@ pub fn named_color(color: NamedColor) -> Rgb {
 /// gets the same red strip everywhere.
 #[must_use]
 pub fn indexed(index: u8) -> Rgb {
+    indexed_in(index, &ANSI)
+}
+
+/// The colour for a 256-colour index using a custom 16-colour ANSI palette for
+/// slots `0..=15` and the standard xterm cube and grey ramp for `16..=255`.
+#[must_use]
+pub fn indexed_in(index: u8, ansi: &[Rgb; 16]) -> Rgb {
     match index {
-        0..=15 => ANSI[index as usize],
+        0..=15 => ansi[index as usize],
         16..=231 => {
             let index = index - 16;
             let steps = [0u8, 95, 135, 175, 215, 255];
@@ -215,12 +250,29 @@ pub fn indexed(index: u8) -> Rgb {
 }
 
 /// The same hue at roughly half the luminance.
-fn dim(color: Rgb) -> Rgb {
+#[must_use]
+pub const fn dim(color: Rgb) -> Rgb {
     Rgb {
         r: color.r / 2,
         g: color.g / 2,
         b: color.b / 2,
     }
+}
+
+/// Converts a packed `0xRRGGBB` integer into an [`Rgb`] colour.
+#[must_use]
+pub const fn from_rgb_u32(value: u32) -> Rgb {
+    Rgb {
+        r: ((value >> 16) & 0xff) as u8,
+        g: ((value >> 8) & 0xff) as u8,
+        b: (value & 0xff) as u8,
+    }
+}
+
+/// Packs an [`Rgb`] colour into a `0xRRGGBB` integer.
+#[must_use]
+pub const fn to_rgb_u32(color: Rgb) -> u32 {
+    ((color.r as u32) << 16) | ((color.g as u32) << 8) | (color.b as u32)
 }
 
 /// The CSS style value for a colour, used when a view needs a string.
@@ -406,5 +458,128 @@ mod tests {
             }),
             "#0b0d12"
         );
+    }
+
+    #[test]
+    fn rgb_u32_conversions_round_trip() {
+        let color = from_rgb_u32(0x1a_2b_3c);
+        assert_eq!(
+            color,
+            Rgb {
+                r: 0x1a,
+                g: 0x2b,
+                b: 0x3c
+            }
+        );
+        assert_eq!(to_rgb_u32(color), 0x1a_2b_3c);
+    }
+
+    #[test]
+    fn custom_palette_resolution_preserves_overrides_and_explicit_rgb() {
+        let fg = from_rgb_u32(0xc0caf5);
+        let bg = from_rgb_u32(0x1a1b26);
+        let cursor = from_rgb_u32(0x7aa2f7);
+        let mut ansi = ANSI;
+        ansi[1] = from_rgb_u32(0xf7768e);
+
+        let mut colors = Colors::default();
+        assert_eq!(
+            resolve_in(
+                Color::Named(NamedColor::Foreground),
+                &colors,
+                fg,
+                bg,
+                cursor,
+                &ansi
+            ),
+            fg
+        );
+        assert_eq!(
+            resolve_in(
+                Color::Named(NamedColor::Background),
+                &colors,
+                fg,
+                bg,
+                cursor,
+                &ansi
+            ),
+            bg
+        );
+        assert_eq!(
+            resolve_in(
+                Color::Named(NamedColor::Cursor),
+                &colors,
+                fg,
+                bg,
+                cursor,
+                &ansi
+            ),
+            cursor
+        );
+        assert_eq!(
+            resolve_in(
+                Color::Named(NamedColor::Red),
+                &colors,
+                fg,
+                bg,
+                cursor,
+                &ansi
+            ),
+            ansi[1]
+        );
+        assert_eq!(
+            resolve_in(
+                Color::Named(NamedColor::DimRed),
+                &colors,
+                fg,
+                bg,
+                cursor,
+                &ansi
+            ),
+            dim(ansi[1])
+        );
+        assert_eq!(
+            resolve_in(Color::Indexed(1), &colors, fg, bg, cursor, &ansi),
+            ansi[1]
+        );
+        assert_eq!(
+            resolve_in(Color::Indexed(196), &colors, fg, bg, cursor, &ansi),
+            indexed(196)
+        );
+        let explicit = from_rgb_u32(0x112233);
+        assert_eq!(
+            resolve_in(Color::Spec(explicit), &colors, fg, bg, cursor, &ansi),
+            explicit
+        );
+
+        let program_override = from_rgb_u32(0x445566);
+        colors[NamedColor::Red] = Some(program_override);
+        assert_eq!(
+            resolve_in(
+                Color::Named(NamedColor::Red),
+                &colors,
+                fg,
+                bg,
+                cursor,
+                &ansi
+            ),
+            program_override
+        );
+    }
+
+    #[test]
+    fn default_palette_slots_are_pairwise_distinct() {
+        let mut seen = std::collections::HashSet::new();
+        for color in [FOREGROUND, BACKGROUND, CURSOR]
+            .into_iter()
+            .chain(ANSI)
+            .chain(ANSI[..8].iter().copied().map(dim))
+        {
+            assert!(
+                seen.insert(to_rgb_u32(color)),
+                "duplicate default palette colour: {}",
+                to_hex(color)
+            );
+        }
     }
 }

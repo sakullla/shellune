@@ -39,6 +39,12 @@ pub const MONOSPACE_ADVANCE_RATIO: f32 = 0.6;
 /// Line box height relative to the font size.
 pub const LINE_HEIGHT_RATIO: f32 = 1.25;
 
+/// Tightest line-height ratio the controls allow.
+pub const MIN_LINE_HEIGHT_RATIO: f32 = 1.0;
+
+/// Loosest line-height ratio the controls allow.
+pub const MAX_LINE_HEIGHT_RATIO: f32 = 1.8;
+
 /// Size of one character cell in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CellSize {
@@ -49,21 +55,41 @@ pub struct CellSize {
 }
 
 impl CellSize {
-    /// The size a font size implies when the advance is not measured.
+    /// The size a font size implies when the advance is not measured, using the
+    /// default [`LINE_HEIGHT_RATIO`].
     #[must_use]
     pub fn for_font_size(font_size: f32) -> Self {
+        Self::for_font_size_with_line_height(font_size, LINE_HEIGHT_RATIO)
+    }
+
+    /// The size a font size and line-height ratio imply when the advance is not
+    /// measured.
+    ///
+    /// Non-finite ratios fall back to [`LINE_HEIGHT_RATIO`]; out-of-range ratios
+    /// clamp to [`MIN_LINE_HEIGHT_RATIO`]..=[`MAX_LINE_HEIGHT_RATIO`].
+    #[must_use]
+    pub fn for_font_size_with_line_height(font_size: f32, line_height_ratio: f32) -> Self {
         Self {
             width: font_size * MONOSPACE_ADVANCE_RATIO,
-            height: font_size * LINE_HEIGHT_RATIO,
+            height: line_height_for(font_size, line_height_ratio),
         }
     }
 
-    /// The same cell with non-positive values replaced, so a caller can divide.
+    /// The same cell with non-positive or non-finite values replaced, so a caller
+    /// can divide.
     #[must_use]
     pub fn sanitized(self) -> Self {
         Self {
-            width: if self.width > 0.0 { self.width } else { 1.0 },
-            height: if self.height > 0.0 { self.height } else { 1.0 },
+            width: if self.width.is_finite() && self.width > 0.0 {
+                self.width
+            } else {
+                1.0
+            },
+            height: if self.height.is_finite() && self.height > 0.0 {
+                self.height
+            } else {
+                1.0
+            },
         }
     }
 }
@@ -200,6 +226,21 @@ pub fn sanitize_font_size(size: f32) -> f32 {
     size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
 }
 
+/// A line-height ratio brought into the allowed range.
+#[must_use]
+pub fn sanitize_line_height_ratio(ratio: f32) -> f32 {
+    if !ratio.is_finite() {
+        return LINE_HEIGHT_RATIO;
+    }
+    ratio.clamp(MIN_LINE_HEIGHT_RATIO, MAX_LINE_HEIGHT_RATIO)
+}
+
+/// Unsnapped logical line height for `font_size` at `line_height_ratio`.
+#[must_use]
+pub fn line_height_for(font_size: f32, line_height_ratio: f32) -> f32 {
+    font_size * sanitize_line_height_ratio(line_height_ratio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +336,52 @@ mod tests {
         assert_eq!(grid.screen_lines(), 40);
         assert_eq!(grid.total_lines(), 40);
         assert_eq!(grid.cells(), 4800);
+    }
+
+    #[test]
+    fn line_height_ratio_clamps_to_supported_bounds_and_handles_non_finite() {
+        assert_eq!(sanitize_line_height_ratio(0.5), MIN_LINE_HEIGHT_RATIO);
+        assert_eq!(sanitize_line_height_ratio(2.5), MAX_LINE_HEIGHT_RATIO);
+        assert_eq!(sanitize_line_height_ratio(1.4), 1.4);
+        assert_eq!(sanitize_line_height_ratio(f32::NAN), LINE_HEIGHT_RATIO);
+        assert_eq!(sanitize_line_height_ratio(f32::INFINITY), LINE_HEIGHT_RATIO);
+        assert_eq!(
+            sanitize_line_height_ratio(f32::NEG_INFINITY),
+            LINE_HEIGHT_RATIO
+        );
+    }
+
+    #[test]
+    fn cell_size_parameterizes_line_height_alongside_default_ratio() {
+        let default_cell = CellSize::for_font_size(DEFAULT_FONT_SIZE);
+        assert_eq!(
+            default_cell,
+            CellSize::for_font_size_with_line_height(DEFAULT_FONT_SIZE, LINE_HEIGHT_RATIO)
+        );
+        let compact = CellSize::for_font_size_with_line_height(16.0, 1.0);
+        let airy = CellSize::for_font_size_with_line_height(16.0, 1.6);
+        assert_eq!(compact.width, airy.width);
+        assert_eq!(compact.height, 16.0);
+        assert!((airy.height - 25.6).abs() < 1e-4);
+
+        let compact_grid = grid_for(800.0, 600.0, compact);
+        let airy_grid = grid_for(800.0, 600.0, airy);
+        assert_eq!(compact_grid.cols, airy_grid.cols);
+        assert!(compact_grid.rows > airy_grid.rows);
+    }
+
+    #[test]
+    fn cell_size_sanitized_replaces_non_finite_dimensions() {
+        let bad = CellSize {
+            width: f32::INFINITY,
+            height: f32::NAN,
+        };
+        assert_eq!(
+            bad.sanitized(),
+            CellSize {
+                width: 1.0,
+                height: 1.0,
+            }
+        );
     }
 }

@@ -34,16 +34,16 @@ pub mod sixel;
 pub use alacritty_terminal::index::Side;
 pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
-pub use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+pub use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
 pub use blocks::{
     BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart, MAX_NOTICE_BODY,
     MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, ProgramNotice, RerunCheck, WorkingDirectory,
 };
 pub use core::{
     BoundedTerminalText, CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand,
-    HistoryMatch, LinkKind, MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, RenderedCell, RenderedCursor,
-    RenderedRow, RowLink, SIXEL_DA1, ShownPalette, Snapshot, TerminalCore, TerminalEffects,
-    VisibleImage,
+    HistoryMatch, LinkKind, MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, MAX_SCROLLBACK, MIN_SCROLLBACK,
+    RenderedCell, RenderedCursor, RenderedRow, RowLink, SIXEL_DA1, ShownPalette, Snapshot,
+    TerminalCore, TerminalEffects, VisibleImage, parse_cursor_shape, sanitize_scrollback,
 };
 pub use highlight::{LinkRefusal, osc8_target_allowed};
 pub use input::{
@@ -52,13 +52,17 @@ pub use input::{
 };
 pub use metrics::{
     CellSize, DEFAULT_FONT_SIZE, FONT_SIZE_STEP, GridSize, LINE_HEIGHT_RATIO, MAX_FONT_SIZE,
-    MIN_FONT_SIZE, MONOSPACE_ADVANCE_RATIO, grid_for, sanitize_font_size, step_font_size,
+    MAX_LINE_HEIGHT_RATIO, MIN_FONT_SIZE, MIN_LINE_HEIGHT_RATIO, MONOSPACE_ADVANCE_RATIO, grid_for,
+    line_height_for, sanitize_font_size, sanitize_line_height_ratio, step_font_size,
 };
 pub use mouse::{
     MouseAction, MouseButton, MouseModifiers, encode_alternate_scroll, encode_mouse,
     mouse_reporting,
 };
-pub use palette::{ANSI, BACKGROUND, CURSOR, FOREGROUND, indexed, named_color, resolve, to_hex};
+pub use palette::{
+    ANSI, BACKGROUND, CURSOR, FOREGROUND, dim, from_rgb_u32, indexed, indexed_in, named_color,
+    named_color_in, resolve, resolve_in, to_hex, to_rgb_u32,
+};
 pub use pty::{
     ExitReport, LocalSession, OutputReady as LocalOutputReady, PtyEvent, ShellLaunchError,
     TERM_VALUE,
