@@ -2312,6 +2312,15 @@ impl TerminalPane {
         pane
     }
 
+    /// Returns the currently active serial device path for this pane, if any (R11).
+    #[must_use]
+    pub fn serial_device(&self) -> Option<&str> {
+        self.serial
+            .as_ref()
+            .map(SerialPane::device)
+            .filter(|device| !device.is_empty())
+    }
+
     /// Current formatted serial line settings summary, for tests.
     #[cfg(test)]
     #[must_use]

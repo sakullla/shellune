@@ -74991,6 +74991,41 @@ async fn t6_palette_snippets_cap_mcp_isolation_tab_reorder_and_serial_baud_switc
         updated_settings_2.starts_with("57600 "),
         "second baud switch updates settings: {updated_settings_2:?}"
     );
+    // P3 #4: switching device in-session and then switching baud preserves the switched device
+    // instead of falling back to the saved record's original device path.
+    let (link4, _dev4, _peer4) = scripted_serial();
+    let (link5, _dev5, _peer5) = scripted_serial();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("/dev/ttyUSB1", link4);
+            view.switch_serial_device_for_test(sess, "/dev/ttyUSB1".to_owned(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("/dev/ttyUSB1", link5);
+            view.switch_serial_baud_for_test(sess, 38_400, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let (kept_device, updated_settings_3) = vcx.update(|_window, app| {
+        let pane = view.read(app).pane_for_test(sess).expect("serial pane");
+        let p = pane.read(app);
+        (
+            p.serial_device().map(str::to_owned),
+            p.serial_settings_for_test(),
+        )
+    });
+    assert_eq!(
+        kept_device.as_deref(),
+        Some("/dev/ttyUSB1"),
+        "baud switch preserves the active in-session switched device"
+    );
+    assert!(
+        updated_settings_3.starts_with("38400 "),
+        "baud switch on switched device updates line settings: {updated_settings_3:?}"
+    );
 
     // 4. Tab drag-reorder moves tabs cleanly while preserving active tab.
     if let Some((tab_view, tcx)) = two_shells(cx) {
@@ -75125,5 +75160,329 @@ async fn t6_ssh_multiplexed_split_pane_and_graceful_fallback(cx: &mut TestAppCon
                     .is_some()
         }),
         "both primary and multiplexed split panes are live and share SharedSshTransport"
+    );
+}
+
+#[gpui::test]
+async fn t6_sftp_terminal_cd_rejects_control_characters_and_remote_edit_keepalive_and_order(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let remote = FileAnswers::accepting();
+    let remote_ch = remote.clone();
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(remote_ch), cx);
+        });
+    });
+    vcx.run_until_parked();
+    click(vcx, "session.files");
+    remote.reply(
+        1,
+        "/var/app's dir",
+        &[
+            ("first.toml", shellune_core::FileKind::File),
+            ("second.toml", shellune_core::FileKind::File),
+        ],
+    );
+    pump_files(vcx, &view);
+
+    // P1 #1: Every path containing PTY control characters (\x03, \x15, \r, \n, \x1b)
+    // must be rejected before writing anything to the terminal.
+    let before = sent_text(vcx, &view, id).len();
+    for malicious in [
+        "/tmp/dir\x03whoami",
+        "/tmp/dir\x15rm -rf /",
+        "/tmp/dir\rid",
+        "/tmp/dir\nid",
+        "/tmp/dir\x1b[2J",
+    ] {
+        vcx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.files_cd_in_terminal(id, Some(malicious.to_owned()), cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            sent_text(vcx, &view, id).len(),
+            before,
+            "control-character path {malicious:?} must write 0 bytes to terminal"
+        );
+    }
+    // Sanity check: a normal safe path still sends quoted cd.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_cd_in_terminal(id, Some("/var/app's dir".to_owned()), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        sent_text(vcx, &view, id).contains("cd -- '/var/app'\\''s dir'\r"),
+        "normal path still sends shell-quoted cd"
+    );
+
+    // P3 #3: Pending remote edit download/upload keeps pump_files alive even when SFTP panel is closed,
+    // and opening multiple remote files displays the newest one first.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_open_remote_external_edit(id, "first.toml", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let (req1, temp1) = match remote.op_requests().last() {
+        Some(shellune_ssh::FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp for first.toml, got {other:?}"),
+    };
+    // Close SFTP panel while download is still pending -> pump_files must still return true!
+    click(vcx, "files.close");
+    assert!(
+        !vcx.update(|_window, app| view.read(app).files_visible(id)),
+        "SFTP panel is closed"
+    );
+    let keep_polling_dl =
+        vcx.update(|_window, app| view.update(app, |view, cx| view.pump_files_for_test(cx)));
+    assert!(
+        keep_polling_dl,
+        "pump_files stays alive while pending_remote_edits is non-empty"
+    );
+
+    std::fs::write(&temp1, "a = 1\n").expect("write temp1");
+    let meta = shellune_ssh::RemoteFileMeta {
+        size: 6,
+        modified_unix: Some(1_700_000_000),
+        permissions: Some(0o644),
+    };
+    remote.reply_op(shellune_ssh::FileOpResponse::DownloadedToTemp {
+        request: req1,
+        remote_path: "/var/app's dir/first.toml".to_owned(),
+        local_temp_path: temp1.clone(),
+        meta: meta.clone(),
+    });
+    pump_files(vcx, &view);
+
+    // Reopen SFTP and open a second remote file -> newest edit bar ("second.toml") takes precedence.
+    click(vcx, "session.files");
+    let reopen_req = remote.requests().last().expect("reopen list").request();
+    remote.reply(
+        reopen_req,
+        "/var/app's dir",
+        &[
+            ("first.toml", shellune_core::FileKind::File),
+            ("second.toml", shellune_core::FileKind::File),
+        ],
+    );
+    pump_files(vcx, &view);
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_open_remote_external_edit(id, "second.toml", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let (req2, temp2) = match remote.op_requests().last() {
+        Some(shellune_ssh::FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp for second.toml, got {other:?}"),
+    };
+    assert_ne!(
+        req2, req1,
+        "second.toml starts a distinct DownloadToTemp request"
+    );
+    std::fs::write(&temp2, "b = 2\n").expect("write temp2");
+    remote.reply_op(shellune_ssh::FileOpResponse::DownloadedToTemp {
+        request: req2,
+        remote_path: "/var/app's dir/second.toml".to_owned(),
+        local_temp_path: temp2.clone(),
+        meta,
+    });
+    pump_files(vcx, &view);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).active_remote_edit_bar_path_for_test(id)),
+        Some("/var/app's dir/second.toml".to_owned()),
+        "files_remote_edit_bar prioritizes the most recently opened remote edit"
+    );
+
+    // Start upload-back for second.toml, close SFTP panel -> pump_files must stay alive while upload is pending!
+    click(vcx, "files.edit.upload");
+    assert!(
+        matches!(
+            remote.op_requests().last(),
+            Some(shellune_ssh::FileOpRequest::UploadFromTemp { .. })
+        ),
+        "clicking files.edit.upload starts UploadFromTemp; ops={:?}, bounds={:?}",
+        remote.op_requests(),
+        vcx.debug_bounds("files.edit.upload")
+    );
+    click(vcx, "files.close");
+    let keep_polling_ul =
+        vcx.update(|_window, app| view.update(app, |view, cx| view.pump_files_for_test(cx)));
+    assert!(
+        keep_polling_ul,
+        "pump_files stays alive while pending_remote_uploads is non-empty"
+    );
+    let _ = std::fs::remove_file(&temp1);
+    let _ = std::fs::remove_file(&temp2);
+}
+
+#[gpui::test]
+async fn t6_auto_reconnect_failed_attempt_keeps_terminal_and_countdown_banner_visible(
+    cx: &mut TestAppContext,
+) {
+    // Part A: Attempt 1 fails -> Attempt 2 countdown banner AND preserved terminal screen stay
+    // visible (unobscured by failed connection form), and Retry Now + Cancel both work cleanly.
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_auto_reconnect_for_test(
+                shellune_core::AutoReconnectConfig {
+                    enabled: true,
+                    max_attempts: 3,
+                    initial_delay_secs: 2,
+                    max_delay_secs: 30,
+                },
+                cx,
+            );
+            view.simulate_remote_drop_for_test(id, SessionFailure::ConnectionLost, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        Some((1, 3, 2, true))
+    );
+
+    // Trigger Attempt 1 immediately -> moves pane into reconnect_screens & opens reconnect form.
+    click(vcx, "terminal.auto_reconnect.retry_now");
+    assert!(
+        vcx.update(|_window, app| view.read(app).keeps_reconnect_screen_for_test(id)),
+        "Attempt 1 preserves the previous terminal screen"
+    );
+
+    // Attempt 1 fails with a transient refused error -> schedules Attempt 2/3 (delay 4s).
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.fail_remote_for_test(
+                shellune_ssh::ConnectError::Refused {
+                    target: "10.0.0.5:22".to_owned(),
+                },
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        Some((2, 3, 4, true)),
+        "Attempt 1 failure advances to Attempt 2/3 countdown"
+    );
+    assert!(
+        !vcx.update(|_window, app| view.read(app).showing_connection_form_for_test()),
+        "failed reconnect form is cleared so Attempt 2 countdown is never obscured"
+    );
+    assert!(
+        vcx.update(|_window, app| view.read(app).reconnect_screen(id).is_some()),
+        "preserved terminal screen stays exposed during Attempt 2 countdown"
+    );
+    assert!(
+        vcx.debug_bounds("terminal.auto_reconnect").is_some()
+            && vcx
+                .debug_bounds("terminal.auto_reconnect.retry_now")
+                .is_some()
+            && vcx.debug_bounds("terminal.auto_reconnect.cancel").is_some(),
+        "Attempt 2 countdown banner with Retry now and Cancel is visible"
+    );
+
+    // Retry Now works on Attempt 2, and failing Attempt 2 moves cleanly to Attempt 3/3.
+    click(vcx, "terminal.auto_reconnect.retry_now");
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.fail_remote_for_test(
+                shellune_ssh::ConnectError::Refused {
+                    target: "10.0.0.5:22".to_owned(),
+                },
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        Some((3, 3, 8, true))
+    );
+    assert!(
+        !vcx.update(|_window, app| view.read(app).showing_connection_form_for_test())
+            && vcx.update(|_window, app| view.read(app).reconnect_screen(id).is_some()),
+        "Attempt 3 countdown still exposes preserved terminal screen without form overlay"
+    );
+
+    // Clicking Cancel during Attempt 3 countdown clears auto-reconnect and cleanly returns to Ended banner.
+    click(vcx, "terminal.auto_reconnect.cancel");
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(id)),
+        None,
+        "Cancel clears active auto-reconnect"
+    );
+    assert!(
+        !vcx.update(|_window, app| view.read(app).showing_connection_form_for_test())
+            && vcx.update(|_window, app| view.read(app).reconnect_screen(id).is_some()),
+        "Cancel preserves terminal screen without form overlay"
+    );
+    assert!(
+        vcx.debug_bounds("terminal.failure").is_some(),
+        "Cancelling auto-reconnect returns cleanly to the Ended banner"
+    );
+
+    // Part B: Exhausting max_attempts also clears the failed connection form and returns to Ended banner.
+    let (view2, vcx2) = remote_view(cx);
+    let id2 = live_remote(vcx2, &view2);
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.set_auto_reconnect_for_test(
+                shellune_core::AutoReconnectConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    initial_delay_secs: 2,
+                    max_delay_secs: 30,
+                },
+                cx,
+            );
+            view.simulate_remote_drop_for_test(id2, SessionFailure::ConnectionLost, cx);
+        });
+    });
+    vcx2.run_until_parked();
+    click(vcx2, "terminal.auto_reconnect.retry_now");
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.fail_remote_for_test(
+                shellune_ssh::ConnectError::Refused {
+                    target: "10.0.0.5:22".to_owned(),
+                },
+                cx,
+            );
+        });
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).auto_reconnect_state_for_test(id2)),
+        None,
+        "exhausting max_attempts halts auto-reconnect"
+    );
+    assert!(
+        !vcx2.update(|_window, app| view2.read(app).showing_connection_form_for_test())
+            && vcx2.update(|_window, app| view2.read(app).reconnect_screen(id2).is_some()),
+        "exhausted auto-reconnect clears the failed form and preserves the terminal screen"
+    );
+    assert!(
+        vcx2.debug_bounds("terminal.failure").is_some(),
+        "exhausted auto-reconnect cleanly shows the Ended banner"
     );
 }

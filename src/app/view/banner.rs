@@ -219,7 +219,7 @@ impl ShelluneView {
     ///
     /// While the attempt asks a question or has failed, its card is what the tab shows,
     /// so the screen is not offered then.
-    pub(super) fn reconnect_screen(&self, id: SessionId) -> Option<&Entity<TerminalPane>> {
+    pub(crate) fn reconnect_screen(&self, id: SessionId) -> Option<&Entity<TerminalPane>> {
         if self.pane_for(id).is_some() {
             return None;
         }
@@ -230,9 +230,13 @@ impl ShelluneView {
             .remote
             .as_ref()
             .is_some_and(|panel| panel.status().is_busy() && !panel.status().is_asking());
+        let auto_waiting = self
+            .auto_reconnects
+            .get(&id)
+            .is_some_and(|state| state.waiting);
         match phase {
             SessionPhase::Starting if !form || quiet => Some(screen),
-            SessionPhase::Ended if !form => Some(screen),
+            SessionPhase::Ended if !form || auto_waiting => Some(screen),
             _ => None,
         }
     }
@@ -289,23 +293,8 @@ impl ShelluneView {
         if let Some(index) = self.attempt_index(id) {
             self.attempts.remove(index);
         }
-        if self.form_session == Some(id) {
-            if let Some(panel) = self.remote.as_mut() {
-                panel.clear_secrets();
-            }
-            self.remote = None;
-            self.chain = None;
-            self.form_session = None;
-            self.showing_connection_form = false;
-            self.reconnect = None;
-            self.pending_ephemeral = None;
-            self.active_forward_dial = None;
-        }
+        self.clear_reconnect_form_for(id);
         self.workspace.session_failed(id, failure);
-        // The tab shows the kept screen again, so the session is the one on screen.
-        if self.workspace.layout().active_session() == Some(id) {
-            self.active = Some(id);
-        }
         cx.notify();
     }
 

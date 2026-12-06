@@ -7145,13 +7145,19 @@ impl ShelluneView {
         let Some(mut target) = crate::app::serial::SerialTarget::of_record(&record) else {
             return;
         };
+        let existing_pane = self.pane_for(session).cloned();
         if let Some(device) = override_device {
             target = target.with_device(device);
+        } else if let Some(current_device) = existing_pane
+            .as_ref()
+            .and_then(|pane| pane.read(cx).serial_device().map(str::to_owned))
+        {
+            target = target.with_device(current_device);
         }
         if let Some(baud) = override_baud {
             target = target.with_baud(baud);
         }
-        let Some(pane) = self.pane_for(session).cloned() else {
+        let Some(pane) = existing_pane else {
             self.open_serial_port(session, target, cx);
             return;
         };
@@ -7330,6 +7336,32 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.reconnect_serial_in_place(session, None, Some(baud), cx);
+    }
+
+    /// Triggers an in-place serial device switch in tests.
+    #[cfg(test)]
+    pub fn switch_serial_device_for_test(
+        &mut self,
+        session: SessionId,
+        device: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconnect_serial_in_place(session, Some(device), None, cx);
+    }
+
+    /// Whether the inline connection form is currently shown (for tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn showing_connection_form_for_test(&self) -> bool {
+        self.showing_connection_form
+    }
+
+    /// Returns the newest active remote edit path shown by `files_remote_edit_bar` (for tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn active_remote_edit_bar_path_for_test(&self, id: SessionId) -> Option<String> {
+        self.active_remote_edit_for(id)
+            .map(|edit| edit.remote_path.clone())
     }
 
     /// Uploads what a remote terminal was given, then types where it went.
@@ -8920,6 +8952,26 @@ impl ShelluneView {
         self.schedule_auto_reconnect_attempt(id, 1, config, cx);
     }
 
+    /// Clears the inline reconnect connection form belonging to `id` so the preserved
+    /// terminal screen and status/auto-reconnect banner remain unobstructed (ADR-6, R10).
+    pub(super) fn clear_reconnect_form_for(&mut self, id: SessionId) {
+        if self.form_session == Some(id) {
+            if let Some(panel) = self.remote.as_mut() {
+                panel.clear_secrets();
+            }
+            self.remote = None;
+            self.chain = None;
+            self.form_session = None;
+            self.showing_connection_form = false;
+            self.reconnect = None;
+            self.pending_ephemeral = None;
+            self.active_forward_dial = None;
+        }
+        if self.workspace.layout().active_session() == Some(id) {
+            self.active = Some(id);
+        }
+    }
+
     /// Advances or halts an active auto-reconnect sequence after a retry attempt fails (R10).
     fn on_auto_reconnect_attempt_failed(
         &mut self,
@@ -8930,12 +8982,22 @@ impl ShelluneView {
         let Some(current) = self.auto_reconnects.get(&id).cloned() else {
             return;
         };
+        if let Some(kept) = self.reconnect_screens.get_mut(&id) {
+            kept.1 = failure.clone();
+        }
         let manual = self.manual_disconnects.contains(&id);
         let locked = self.vault_locked();
         if auto_reconnect_blocked(failure, locked, manual)
             || current.attempt >= current.max_attempts
         {
             self.auto_reconnects.remove(&id);
+            if self.reconnect_screens.contains_key(&id) {
+                self.discard_attempt(id);
+                if let Some(index) = self.attempt_index(id) {
+                    self.attempts.remove(index);
+                }
+                self.clear_reconnect_form_for(id);
+            }
             return;
         }
         self.schedule_auto_reconnect_attempt(id, current.attempt + 1, current.config, cx);
@@ -8948,6 +9010,13 @@ impl ShelluneView {
         config: shellune_core::AutoReconnectConfig,
         cx: &mut Context<Self>,
     ) {
+        if self.reconnect_screens.contains_key(&id) {
+            self.discard_attempt(id);
+            if let Some(index) = self.attempt_index(id) {
+                self.attempts.remove(index);
+            }
+            self.clear_reconnect_form_for(id);
+        }
         let delay = config.delay_for_attempt(attempt);
         self.auto_reconnect_generation = self.auto_reconnect_generation.saturating_add(1);
         let generation = self.auto_reconnect_generation;
@@ -9017,7 +9086,13 @@ impl ShelluneView {
     /// Cancels an active auto-reconnect countdown and prevents further automatic retries (R10).
     pub(super) fn cancel_auto_reconnect(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.manual_disconnects.insert(id);
-        if self.auto_reconnects.remove(&id).is_some() {
+        let had = self.auto_reconnects.remove(&id).is_some();
+        let cleared_form =
+            self.reconnect_screens.contains_key(&id) && self.form_session == Some(id);
+        if cleared_form {
+            self.clear_reconnect_form_for(id);
+        }
+        if had || cleared_form {
             cx.notify();
         }
     }
@@ -21235,6 +21310,19 @@ impl ShelluneView {
             );
             return;
         };
+        if path.chars().any(char::is_control) {
+            self.toast(
+                Tone::Warning,
+                if zh {
+                    "目录路径包含控制字符，已拒绝发送到终端"
+                } else {
+                    "Directory path contains control characters; refused to send cd to terminal"
+                },
+                None,
+                cx,
+            );
+            return;
+        }
         let Some(pane) = self.pane_for(id).cloned() else {
             self.toast(
                 Tone::Warning,
@@ -21467,13 +21555,21 @@ impl ShelluneView {
         self.active_remote_edits = retained;
     }
 
+    /// Selects the most recently opened active remote edit for `id` (R9).
+    fn active_remote_edit_for(&self, id: SessionId) -> Option<&RemoteEditSession> {
+        self.active_remote_edits
+            .iter()
+            .rev()
+            .find(|e| e.session == id)
+    }
+
     /// Renders the lightweight preview / external-edit upload-back banner inside the SFTP panel (R9, R14).
     fn files_remote_edit_bar(
         &self,
         id: SessionId,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let edit = self.active_remote_edits.iter().find(|e| e.session == id)?;
+        let edit = self.active_remote_edit_for(id)?;
         let metrics = self.metrics();
         let zh = self.workspace.locale() == Locale::Chinese;
         let remote_path = edit.remote_path.clone();
@@ -22392,7 +22488,9 @@ impl ShelluneView {
         // its worker flushed after the last checkpoint.
         let open = self.files.any_open()
             || self.transfers.any_active()
-            || self.transfers.awaiting_settlement();
+            || self.transfers.awaiting_settlement()
+            || !self.pending_remote_edits.is_empty()
+            || !self.pending_remote_uploads.is_empty();
         if !open {
             self.files_polling = false;
         }
