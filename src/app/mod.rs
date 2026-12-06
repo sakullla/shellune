@@ -414,7 +414,10 @@ fn open_startup_windows(cx: &mut App) -> Result<(), String> {
         })
         .map_err(|error| format!("{error:#}"))?;
     let first_saved = gpui_window_bounds_to_saved(first_bounds);
-    AppHub::register_window(first_handle, data_root.clone(), first_saved, cx);
+    let first_slot = AppHub::register_window(first_handle, data_root.clone(), first_saved, cx);
+    let _ = first_handle.update(cx, |view, window, cx| {
+        view.attach_window_registration(first_handle.window_id(), first_slot, window, cx);
+    });
 
     // Restore additional windows (window index 1..N) with their clamped bounds and layouts.
     for (idx, saved) in saved_windows.into_iter().enumerate().skip(1) {
@@ -435,12 +438,15 @@ fn open_startup_windows(cx: &mut App) -> Result<(), String> {
                 view
             })
             .map_err(|error| format!("{error:#}"))?;
-        AppHub::register_window(
+        let slot = AppHub::register_window(
             handle,
             data_root.clone(),
             gpui_window_bounds_to_saved(bounds),
             cx,
         );
+        let _ = handle.update(cx, |view, window, cx| {
+            view.attach_window_registration(handle.window_id(), slot, window, cx);
+        });
     }
     Ok(())
 }

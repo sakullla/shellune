@@ -769,7 +769,7 @@ impl ShelluneView {
     /// Starts automatic sync once the stores are loaded: a pull now and a check every
     /// [`POLL_INTERVAL`]. Without a saved server, or with automatic sync off, nothing is
     /// sent (R8).
-    pub(super) fn start_sync(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_sync(&mut self, cx: &mut Context<Self>) {
         if !self.sync.automatic() {
             return;
         }
@@ -778,6 +778,113 @@ impl ShelluneView {
         }
         self.ensure_sync_polling(cx);
         self.run_sync_job(SyncJob::Auto, cx);
+    }
+
+    /// Publishes WebDAV sync configuration, status, error, and conflict summary to [`AppHub`]
+    /// and broadcasts [`HubBroadcast::SyncUpdated`] to sibling windows (R5).
+    pub(super) fn publish_hub_sync_state(&self, cx: &mut Context<Self>) {
+        if self.applying_hub_broadcast {
+            return;
+        }
+        {
+            let mut shared = self.hub_sync.borrow_mut();
+            shared.initialized = true;
+            shared.config = self.sync.config.clone();
+            shared.state = self.sync.state.clone();
+            shared.failure = self.sync.failure.clone();
+            shared.conflict = self.sync.conflict.clone();
+            shared.deferred_locked = self.sync.deferred_locked;
+        }
+        self.broadcast_hub(crate::app::hub::HubBroadcast::SyncUpdated, cx);
+    }
+
+    /// Applies WebDAV sync state broadcast from a sibling window without re-broadcasting (R5).
+    pub(super) fn apply_hub_sync_state(&mut self, cx: &mut Context<Self>) {
+        let snapshot = {
+            let shared = self.hub_sync.borrow();
+            if !shared.initialized {
+                return;
+            }
+            shared.clone()
+        };
+        let config_changed = self.sync.config != snapshot.config;
+        let was_auto = self.sync.automatic();
+        self.sync.config = snapshot.config.clone();
+        self.sync.state = snapshot.state;
+        self.sync.failure = snapshot.failure;
+        self.sync.deferred_locked = snapshot.deferred_locked;
+        if let Some(config) = &snapshot.config {
+            self.sync.draft_auto = config.auto;
+            self.sync.draft_separate_passphrase = config.separate_vault_passphrase;
+            self.sync.draft_allow_insecure_http = config.allow_insecure_http;
+            if config_changed {
+                let url = config.url.clone();
+                let username = config.username.clone();
+                let remote_dir = config.remote_dir.clone();
+                self.sync.url.update(cx, |f, cx| f.set_text(url, cx));
+                self.sync
+                    .username
+                    .update(cx, |f, cx| f.set_text(username, cx));
+                self.sync
+                    .remote_dir
+                    .update(cx, |f, cx| f.set_text(remote_dir, cx));
+            }
+        }
+        self.sync.password_saved = matches!(self.sync.service.password(), Ok(Some(_)));
+        self.sync.passphrase_saved = matches!(self.sync.service.passphrase(), Ok(Some(_)));
+        match snapshot.conflict {
+            Some(report) => {
+                self.sync.vault_choices = report
+                    .vault
+                    .iter()
+                    .map(|conflict| (choice_key_of(conflict), None))
+                    .collect();
+                self.sync.document_choices = document_choices_of(&report);
+                self.sync.conflict = Some(report);
+            }
+            None => {
+                self.sync.conflict = None;
+                self.sync.vault_choices.clear();
+                self.sync.document_choices.clear();
+                self.sync.dialog = false;
+            }
+        }
+        // If automatic sync was enabled from a sibling window, ensure the designated
+        // sync leader arms its periodic poll loop (R5).
+        if !was_auto
+            && self.sync.automatic()
+            && crate::app::hub::AppHub::is_sync_leader(self.window_id, self.store.root(), cx)
+        {
+            self.ensure_sync_polling(cx);
+        }
+        cx.notify();
+    }
+
+    /// Schedules a debounced automatic WebDAV upload on the sync leader (R5, R8).
+    pub(super) fn schedule_debounced_sync_upload(&mut self, cx: &mut Context<Self>) {
+        if !self.sync.automatic()
+            || !crate::app::hub::AppHub::is_sync_leader(self.window_id, self.store.root(), cx)
+        {
+            return;
+        }
+        self.sync.change_generation += 1;
+        let generation = self.sync.change_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.sync.change_generation == generation
+                    && view.sync.automatic()
+                    && crate::app::hub::AppHub::is_sync_leader(
+                        view.window_id,
+                        view.store.root(),
+                        cx,
+                    )
+                {
+                    view.run_sync_job(SyncJob::Auto, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Whether an automatic sync would carry the vault while this device's
@@ -800,24 +907,11 @@ impl ShelluneView {
         }
         // Broadcast persistent store edits to all sibling windows sharing this data root (R5).
         self.broadcast_hub(crate::app::hub::HubBroadcast::Stores, cx);
-        if !self.sync.automatic() {
-            return;
-        }
-        self.sync.change_generation += 1;
-        let generation = self.sync.change_generation;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(DEBOUNCE).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.sync.change_generation == generation && view.sync.automatic() {
-                    view.run_sync_job(SyncJob::Auto, cx);
-                }
-            });
-        })
-        .detach();
+        self.schedule_debounced_sync_upload(cx);
     }
 
     /// Checks the cloud every [`POLL_INTERVAL`] while automatic sync is on. One loop per
-    /// window; it asks the switch every time it wakes.
+    /// leader window; it asks the switch and leader role every time it wakes (R5).
     fn ensure_sync_polling(&mut self, cx: &mut Context<Self>) {
         if self.sync.polling || !self.sync.network {
             return;
@@ -828,7 +922,13 @@ impl ShelluneView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let alive = this
                     .update(cx, |view, cx| {
-                        if view.sync.automatic() {
+                        if view.sync.automatic()
+                            && crate::app::hub::AppHub::is_sync_leader(
+                                view.window_id,
+                                view.store.root(),
+                                cx,
+                            )
+                        {
                             view.run_sync_job(SyncJob::Auto, cx);
                         }
                     })
@@ -854,6 +954,7 @@ impl ShelluneView {
         // unlock picks it up again.
         if job == SyncJob::Auto && self.automatic_sync_blocked_by_lock() {
             self.sync.deferred_locked = true;
+            self.publish_hub_sync_state(cx);
             cx.notify();
             return;
         }
@@ -985,6 +1086,7 @@ impl ShelluneView {
         // after the re-read of a vault it applied, which they wait for.
         self.host_secrets_flush(cx);
         self.ai_secrets_flush(cx);
+        self.publish_hub_sync_state(cx);
         self.start_next_in_sync_slot(cx);
         cx.notify();
     }
@@ -1499,13 +1601,21 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let strings = self.sync_strings();
+        let prefs_changed = preferences || report.preferences_changed || report.keymap_changed;
         self.sync.applying = true;
-        self.adopt_imported_data(
-            preferences || report.preferences_changed || report.keymap_changed,
-            cx,
-        );
+        self.adopt_imported_data(prefs_changed, cx);
         self.key_presence.forget();
         self.sync.applying = false;
+        // Broadcast pulled stores and preferences/keymap to all sibling windows (R5).
+        self.broadcast_hub(crate::app::hub::HubBroadcast::Stores, cx);
+        if prefs_changed {
+            let now_prefs = self.current_preferences();
+            self.last_broadcast_prefs = Some(now_prefs.clone());
+            self.broadcast_hub(
+                crate::app::hub::HubBroadcast::Preferences(Box::new(now_prefs)),
+                cx,
+            );
+        }
         if !report.secrets_to_forget.is_empty() {
             // The vault took the deletions; an old entry of those hosts that
             // is still on this machine goes with them (R1).
@@ -1670,8 +1780,15 @@ impl ShelluneView {
                     });
                 }
                 self.toast(Tone::Positive, strings.saved, None, cx);
+                self.publish_hub_sync_state(cx);
                 if self.sync.automatic() {
-                    self.ensure_sync_polling(cx);
+                    if crate::app::hub::AppHub::is_sync_leader(
+                        self.window_id,
+                        self.store.root(),
+                        cx,
+                    ) {
+                        self.ensure_sync_polling(cx);
+                    }
                     self.run_sync_job(SyncJob::Auto, cx);
                 }
             }
@@ -1691,8 +1808,15 @@ impl ShelluneView {
             match self.sync.service.save_config(&config) {
                 Ok(()) => {
                     self.sync.config = Some(config);
+                    self.publish_hub_sync_state(cx);
                     if self.sync.automatic() {
-                        self.ensure_sync_polling(cx);
+                        if crate::app::hub::AppHub::is_sync_leader(
+                            self.window_id,
+                            self.store.root(),
+                            cx,
+                        ) {
+                            self.ensure_sync_polling(cx);
+                        }
                         self.run_sync_job(SyncJob::Auto, cx);
                     }
                 }
@@ -3331,6 +3455,37 @@ impl ShelluneView {
         } else {
             None
         }
+    }
+
+    /// Whether this window's periodic background WebDAV poll loop is running, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_polling_for_test(&self) -> bool {
+        self.sync.polling
+    }
+
+    /// Current WebDAV sync failure string, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_failure_for_test(&self) -> Option<String> {
+        self.sync.failure.clone()
+    }
+
+    /// Publishes current sync state into `AppHub`, for tests simulating a leader status update.
+    #[cfg(test)]
+    pub fn publish_hub_sync_state_for_test(&self, cx: &mut Context<Self>) {
+        self.publish_hub_sync_state(cx);
+    }
+
+    /// Adopts a `PullReport` through the real `adopt_pulled_data` path, for tests.
+    #[cfg(test)]
+    pub fn adopt_pulled_data_for_test(
+        &mut self,
+        report: &PullReport,
+        preferences: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.adopt_pulled_data(report, preferences, "Synced", cx);
     }
 
     /// Opens the sync category, for a capture. The capture window is offline: the page

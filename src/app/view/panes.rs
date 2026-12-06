@@ -66,6 +66,7 @@ impl ShelluneView {
     ) {
         if self.skip_workspace_restore {
             self.layout_persist = true;
+            self.publish_own_workspace_to_hub();
             return;
         }
         match read {
@@ -75,20 +76,22 @@ impl ShelluneView {
             }
             Ok(snapshot) => {
                 self.layout_persist = true;
-                if snapshot_is_blank(&snapshot) {
-                    return;
-                }
                 // A pane may name a host or a connection of another protocol; both are
                 // saved records, so a restore asks the book about either one.
                 let restored = snapshot.restore(|id| self.book.contains_connection(id));
                 let target_index = self.restore_window_index.unwrap_or(0);
                 let Some(window_restored) = restored.windows().get(target_index) else {
+                    self.publish_own_workspace_to_hub();
                     return;
                 };
                 if let Some(bounds) = window_restored.bounds()
                     && self.window_bounds.is_none()
                 {
                     self.window_bounds = Some(bounds);
+                }
+                if window_is_blank(window_restored) {
+                    self.publish_own_workspace_to_hub();
+                    return;
                 }
                 let section = window_restored.panel().section();
                 let visible = window_restored.panel().visible();
@@ -112,8 +115,42 @@ impl ShelluneView {
                     self.session_terminal = true;
                     self.active = self.workspace.layout().active_session();
                 }
+                self.publish_own_workspace_to_hub();
             }
         }
+    }
+
+    /// Publishes this window's latest layout and bounds into [`AppHub`]'s shared
+    /// multi-window workspace table without writing `workspace.json` to disk (R5).
+    pub(super) fn publish_own_workspace_to_hub(&self) {
+        let Some(wid) = self.window_id else {
+            return;
+        };
+        let Ok(own_window) = self.workspace.capture_window_workspace(self.window_bounds) else {
+            return;
+        };
+        let mut shared = self.hub_workspaces.borrow_mut();
+        if let Some((num, _, slot)) = shared.iter_mut().find(|(_, id, _)| *id == wid) {
+            *num = self.window_number;
+            *slot = own_window;
+        } else {
+            shared.push((self.window_number, wid, own_window));
+        }
+        shared.sort_by_key(|(num, _, _)| *num);
+    }
+
+    /// Whether this window is allowed to persist `workspace.json`.
+    pub(crate) fn layout_persist_enabled(&self) -> bool {
+        self.layout_persist
+    }
+
+    /// Captures this window's live layout, bounds, and `layout_persist` flag for the
+    /// process-wide `on_app_quit` multi-window snapshot freeze (R5).
+    pub(crate) fn capture_for_app_quit(&self) -> Option<(shellune_core::WindowWorkspace, bool)> {
+        self.workspace
+            .capture_window_workspace(self.window_bounds)
+            .ok()
+            .map(|ws| (ws, self.layout_persist))
     }
 
     /// Writes the multi-window v2 layout (including per-window device-local bounds)
@@ -124,6 +161,7 @@ impl ShelluneView {
     /// sockets or process handles.
     pub(super) fn checkpoint_layout(&mut self) {
         if !self.layout_persist {
+            self.publish_own_workspace_to_hub();
             return;
         }
         let Ok(own_window) = self.workspace.capture_window_workspace(self.window_bounds) else {
@@ -2590,8 +2628,8 @@ impl ShelluneView {
     }
 }
 
-fn snapshot_is_blank(snapshot: &WorkspaceSnapshot) -> bool {
-    snapshot.tabs().is_empty() && snapshot.active_tab().is_none() && !snapshot.panel().visible()
+fn window_is_blank(window: &shellune_core::RestoredWindow) -> bool {
+    window.tabs().is_empty() && window.active_tab().is_none() && !window.panel().visible()
 }
 
 #[cfg(test)]

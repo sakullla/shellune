@@ -128,7 +128,7 @@ impl ShelluneView {
     /// Starts the window's update work: removes what earlier updates left, and checks
     /// once after [`STARTUP_CHECK_DELAY`] when the automatic switch is on then. Without
     /// a backend nothing happens.
-    pub(super) fn start_updates(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_updates(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.update.backend.clone() else {
             return;
         };

@@ -22,6 +22,7 @@ use shellune_mcp::{McpAuditEvent, McpBackendError, McpServerHandle, PendingAppro
 use shellune_storage::{
     LockPolicy, McpSettings, Preferences, SecretStore, VaultContent, WorkspaceStore,
 };
+use shellune_sync::{ConflictReport, SyncConfig, SyncState};
 use uuid::Uuid;
 
 use crate::app::DEFAULT_WINDOW_SIZE;
@@ -205,6 +206,8 @@ pub struct SharedVaultState {
     pub policy: Option<LockPolicy>,
     /// Active biometric switch, when published.
     pub biometric: Option<bool>,
+    /// Configured idle lock timeout in minutes (`None` = disabled), when published.
+    pub idle_lock_minutes: Option<Option<u16>>,
     /// Whether a local master passphrase file is active.
     pub has_local_master: Option<bool>,
     /// Unlocked Vault content snapshot (always `None` while locked).
@@ -223,11 +226,13 @@ impl SharedVaultState {
     }
 
     /// Publishes the latest lock settings and unlocked state (or clears secrets if locked).
+    #[allow(clippy::too_many_arguments)]
     pub fn publish(
         &mut self,
         locked: bool,
         policy: LockPolicy,
         biometric: bool,
+        idle_lock_minutes: Option<u16>,
         has_local_master: bool,
         content: Option<VaultContent>,
         local_unseal_secret: Option<SecretString>,
@@ -236,6 +241,7 @@ impl SharedVaultState {
         self.locked = locked;
         self.policy = Some(policy);
         self.biometric = Some(biometric);
+        self.idle_lock_minutes = Some(idle_lock_minutes);
         self.has_local_master = Some(has_local_master);
         if locked {
             self.content = None;
@@ -245,6 +251,23 @@ impl SharedVaultState {
             self.local_unseal_secret = local_unseal_secret;
         }
     }
+}
+
+/// Process-shared WebDAV sync configuration, status, error and conflict summary across windows (R5).
+#[derive(Clone, Debug, Default)]
+pub struct SharedSyncState {
+    /// Whether any window has published sync state into the hub yet.
+    pub initialized: bool,
+    /// Saved WebDAV configuration.
+    pub config: Option<SyncConfig>,
+    /// Last persisted sync state (timestamps, last result, conflict marker).
+    pub state: SyncState,
+    /// Latest live failure string, if any.
+    pub failure: Option<String>,
+    /// Latest live conflict report awaiting user choice, if any.
+    pub conflict: Option<ConflictReport>,
+    /// Whether an automatic sync was deferred because the Vault is locked.
+    pub deferred_locked: bool,
 }
 
 /// Shared map of each open window's latest transfer summary for process-wide topbar pills (R5).
@@ -267,6 +290,8 @@ pub enum HubBroadcast {
     VaultSynced,
     /// Singleton MCP state changed (enabled/stopped/port/token/approvals/audit).
     McpUpdated,
+    /// WebDAV sync configuration, status, error, or conflict summary changed.
+    SyncUpdated,
 }
 
 struct RegisteredWindow {
@@ -280,6 +305,7 @@ struct RegisteredWindow {
 struct RootHubState {
     mcp: Rc<RefCell<SharedMcpState>>,
     vault: Rc<RefCell<SharedVaultState>>,
+    sync: Rc<RefCell<SharedSyncState>>,
     transfers: SharedTransferSummaries,
     workspaces: SharedWindowWorkspaces,
     secrets: Option<Arc<dyn SecretStore>>,
@@ -292,6 +318,7 @@ impl Default for RootHubState {
         Self {
             mcp: Rc::new(RefCell::new(SharedMcpState::default())),
             vault: Rc::new(RefCell::new(SharedVaultState::default())),
+            sync: Rc::new(RefCell::new(SharedSyncState::default())),
             transfers: Rc::new(RefCell::new(HashMap::new())),
             workspaces: Rc::new(RefCell::new(Vec::new())),
             secrets: None,
@@ -306,6 +333,7 @@ pub struct AppHub {
     windows: Vec<RegisteredWindow>,
     last_active: Option<WindowId>,
     next_window_number: usize,
+    quitting: bool,
     roots: HashMap<PathBuf, RootHubState>,
 }
 
@@ -315,6 +343,7 @@ impl Default for AppHub {
             windows: Vec::new(),
             last_active: None,
             next_window_number: 1,
+            quitting: false,
             roots: HashMap::new(),
         }
     }
@@ -323,11 +352,81 @@ impl Default for AppHub {
 impl Global for AppHub {}
 
 impl AppHub {
-    /// Ensures an [`AppHub`] global exists on `cx`.
+    /// Ensures an [`AppHub`] global exists on `cx` and registers the process-wide
+    /// `on_app_quit` freeze hook once (R5).
     pub fn ensure(cx: &mut App) {
         if !cx.has_global::<Self>() {
             cx.set_global(Self::default());
+            cx.on_app_quit(|cx| {
+                Self::begin_app_quit(cx);
+                async {}
+            })
+            .detach();
         }
+    }
+
+    /// Freezes multi-window `workspace.json` persistence right as the application quits
+    /// (called from `cx.on_app_quit`), capturing all surviving windows once so per-window
+    /// teardown in [`Self::unregister_window`] never strips closing windows from the saved
+    /// multi-window snapshot (R5).
+    pub fn begin_app_quit(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        type QuitWindowEntry = (usize, WindowId, WindowHandle<ShelluneView>);
+        let open: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+        let by_root: Vec<(PathBuf, Vec<QuitWindowEntry>)> =
+            cx.update_global::<Self, _>(|hub, _cx| {
+                hub.quitting = true;
+                let mut grouped: HashMap<PathBuf, Vec<QuitWindowEntry>> = HashMap::new();
+                for win in &hub.windows {
+                    if open.contains(&win.id) {
+                        grouped
+                            .entry(win.data_root.clone())
+                            .or_default()
+                            .push((win.number, win.id, win.handle));
+                    }
+                }
+                for list in grouped.values_mut() {
+                    list.sort_by_key(|(num, _, _)| *num);
+                }
+                grouped.into_iter().collect()
+            });
+
+        for (data_root, entries) in by_root {
+            let mut captured: Vec<(usize, WindowId, WindowWorkspace)> = Vec::new();
+            let mut any_persist = false;
+            for (num, wid, handle) in entries {
+                if let Ok(Some((ws, persist))) =
+                    handle.read_with(cx, |view, _| view.capture_for_app_quit())
+                {
+                    if persist {
+                        any_persist = true;
+                    }
+                    captured.push((num, wid, ws));
+                }
+            }
+            if any_persist && !captured.is_empty() {
+                captured.sort_by_key(|(num, _, _)| *num);
+                let windows: Vec<WindowWorkspace> =
+                    captured.iter().map(|(_, _, w)| w.clone()).collect();
+                if let Ok(snapshot) = WorkspaceSnapshot::from_windows(windows) {
+                    let _ = WorkspaceStore::at(&data_root).save(&snapshot);
+                }
+                cx.update_global::<Self, ()>(|hub, _cx| {
+                    if let Some(root) = hub.roots.get(&data_root) {
+                        *root.workspaces.borrow_mut() = captured;
+                    }
+                });
+            }
+        }
+    }
+
+    /// Whether the application is currently in its quit teardown phase.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_quitting(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|hub| hub.quitting)
     }
 
     /// Registers a window handle in the hub and returns its stable display number (`#1`, `#2`, ...).
@@ -386,8 +485,9 @@ impl AppHub {
         if !cx.has_global::<Self>() {
             return;
         }
-        let notify_targets: Vec<WindowHandle<ShelluneView>> = cx
-            .update_global::<Self, Vec<WindowHandle<ShelluneView>>>(|hub, _cx| {
+        let open_now = cx.windows().len();
+        let (notify_targets, promoted_sync, promoted_update, should_resave_siblings) = cx
+            .update_global::<Self, _>(|hub, _cx| {
                 hub.windows.retain(|w| w.id != id);
                 if hub.last_active == Some(id) {
                     hub.last_active = hub.windows.last().map(|w| w.id);
@@ -398,44 +498,84 @@ impl AppHub {
                     .filter(|w| w.data_root == data_root)
                     .map(|w| (w.id, w.handle))
                     .collect();
+                let mut promoted_sync = None;
+                let mut promoted_update = None;
+                let mut should_resave_siblings = false;
+                let app_tearing_down = hub.quitting || open_now == 0;
                 if let Some(root) = hub.roots.get_mut(data_root) {
                     root.transfers.borrow_mut().remove(&id);
                     if remaining_for_root.is_empty() {
                         root.mcp.borrow_mut().stop_server();
                         hub.roots.remove(data_root);
                     } else {
-                        // Closing one window while siblings remain removes it from the
-                        // persisted multi-window workspace snapshot so the next launch
-                        // restores the surviving windows (R5).
-                        {
+                        // Only remove the closed window from `workspace.json` when this
+                        // is a genuine single-window close while the app stays alive
+                        // (NOT during `on_app_quit` multi-window teardown) (R5).
+                        if !app_tearing_down {
                             let mut workspaces = root.workspaces.borrow_mut();
                             workspaces.retain(|(_, wid, _)| *wid != id);
-                            let windows: Vec<WindowWorkspace> =
-                                workspaces.iter().map(|(_, _, w)| w.clone()).collect();
-                            if !windows.is_empty()
-                                && let Ok(snapshot) = WorkspaceSnapshot::from_windows(windows)
-                            {
-                                let _ = WorkspaceStore::at(data_root).save(&snapshot);
-                            }
+                            should_resave_siblings = !workspaces.is_empty();
                         }
-                        let next_leader = remaining_for_root[0].0;
+                        let (next_leader_id, next_leader_handle) = remaining_for_root[0];
                         if root.sync_leader == Some(id) {
-                            root.sync_leader = Some(next_leader);
+                            root.sync_leader = Some(next_leader_id);
+                            promoted_sync = Some(next_leader_handle);
                         }
                         if root.update_leader == Some(id) {
-                            root.update_leader = Some(next_leader);
+                            root.update_leader = Some(next_leader_id);
+                            promoted_update = Some(next_leader_handle);
                         }
                     }
                 }
-                remaining_for_root
+                let targets: Vec<WindowHandle<ShelluneView>> = remaining_for_root
                     .into_iter()
                     .map(|(_, handle)| handle)
-                    .collect()
+                    .collect();
+                (
+                    targets,
+                    promoted_sync,
+                    promoted_update,
+                    should_resave_siblings,
+                )
             });
+
+        if should_resave_siblings {
+            let any_persist = notify_targets.iter().any(|handle| {
+                handle
+                    .read_with(cx, |view, _| view.layout_persist_enabled())
+                    .unwrap_or(false)
+            });
+            if any_persist {
+                let windows: Vec<WindowWorkspace> = cx
+                    .try_global::<Self>()
+                    .and_then(|hub| hub.roots.get(data_root))
+                    .map(|root| {
+                        root.workspaces
+                            .borrow()
+                            .iter()
+                            .map(|(_, _, w)| w.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !windows.is_empty()
+                    && let Ok(snapshot) = WorkspaceSnapshot::from_windows(windows)
+                {
+                    let _ = WorkspaceStore::at(data_root).save(&snapshot);
+                }
+            }
+        }
+
         // Notify surviving windows so the newly active window picks up any pending MCP
-        // approval banner and refreshes its sibling-window menus and transfer pill.
-        if !notify_targets.is_empty() {
+        // approval banner, refreshes sibling-window menus/transfer pill, and starts
+        // background Sync/Update polling if newly promoted to leader (R5).
+        if !notify_targets.is_empty() || promoted_sync.is_some() || promoted_update.is_some() {
             cx.defer(move |cx| {
+                if let Some(handle) = promoted_sync {
+                    let _ = handle.update(cx, |view, _window, cx| view.start_sync(cx));
+                }
+                if let Some(handle) = promoted_update {
+                    let _ = handle.update(cx, |view, _window, cx| view.start_updates(cx));
+                }
                 for handle in notify_targets {
                     let _ = handle.update(cx, |_view, _window, cx| cx.notify());
                 }
@@ -509,6 +649,14 @@ impl AppHub {
         Self::ensure(cx);
         cx.update_global::<Self, Rc<RefCell<SharedVaultState>>>(|hub, _cx| {
             Rc::clone(&hub.roots.entry(data_root.to_path_buf()).or_default().vault)
+        })
+    }
+
+    /// Returns the shared WebDAV sync state for `data_root`.
+    pub fn sync_shared(data_root: &Path, cx: &mut App) -> Rc<RefCell<SharedSyncState>> {
+        Self::ensure(cx);
+        cx.update_global::<Self, Rc<RefCell<SharedSyncState>>>(|hub, _cx| {
+            Rc::clone(&hub.roots.entry(data_root.to_path_buf()).or_default().sync)
         })
     }
 
@@ -587,6 +735,7 @@ impl AppHub {
         };
         match (id, root.sync_leader) {
             (Some(id), Some(leader)) => id == leader,
+            (None, Some(_)) => false,
             _ => true,
         }
     }
@@ -602,8 +751,33 @@ impl AppHub {
         };
         match (id, root.update_leader) {
             (Some(id), Some(leader)) => id == leader,
+            (None, Some(_)) => false,
             _ => true,
         }
+    }
+
+    /// Hit-tests a desktop screen point `(screen_x, screen_y)` against all open sibling
+    /// windows sharing `data_root` (excluding `source_id`) for cross-window tab drop (R5).
+    #[must_use]
+    pub fn hit_test_sibling_window_for_root(
+        source_id: Option<WindowId>,
+        data_root: &Path,
+        screen_x: f32,
+        screen_y: f32,
+        cx: &App,
+    ) -> Option<WindowId> {
+        let windows = Self::windows_for_root(data_root, cx);
+        let candidates: Vec<(WindowId, Option<SavedWindowBounds>)> = windows
+            .into_iter()
+            .map(|(id, _, bounds)| (id, bounds))
+            .collect();
+        hit_test_sibling_window(
+            source_id,
+            screen_x,
+            screen_y,
+            &candidates,
+            Self::last_active(cx),
+        )
     }
 
     /// Returns all sibling windows sharing `data_root` (excluding `self_id`) with their
@@ -1091,4 +1265,72 @@ pub fn initial_window_bounds(
         }
     }
     WindowBounds::Windowed(bounds)
+}
+
+/// Converts window-local pointer coordinates into desktop screen coordinates using the
+/// source window's latest observed [`SavedWindowBounds`] origin (R5).
+#[must_use]
+pub fn pointer_to_screen(
+    source_bounds: Option<SavedWindowBounds>,
+    pointer: Point<Pixels>,
+) -> Option<(f32, f32)> {
+    let bounds = source_bounds?;
+    Some((
+        bounds.x as f32 + f32::from(pointer.x),
+        bounds.y as f32 + f32::from(pointer.y),
+    ))
+}
+
+/// Hit-tests a desktop screen point `(screen_x, screen_y)` against sibling window bounds
+/// (excluding `source_id`), preferring `last_active` when multiple sibling windows overlap.
+///
+/// If `(screen_x, screen_y)` still lies inside the source window's own rectangle, returns
+/// `None` so an occluded sibling window sitting behind the active source window never
+/// steals a vertical tear-off drag (R5).
+#[must_use]
+pub fn hit_test_sibling_window(
+    source_id: Option<WindowId>,
+    screen_x: f32,
+    screen_y: f32,
+    candidates: &[(WindowId, Option<SavedWindowBounds>)],
+    last_active: Option<WindowId>,
+) -> Option<WindowId> {
+    if let Some(src) = source_id
+        && let Some((_, Some(b))) = candidates.iter().find(|(id, _)| *id == src)
+    {
+        let left = b.x as f32;
+        let top = b.y as f32;
+        let right = left + b.width as f32;
+        let bottom = top + b.height as f32;
+        if screen_x >= left && screen_x < right && screen_y >= top && screen_y < bottom {
+            return None;
+        }
+    }
+    let mut matched: Vec<WindowId> = candidates
+        .iter()
+        .filter_map(|(id, bounds)| {
+            if Some(*id) == source_id {
+                return None;
+            }
+            let b = (*bounds)?;
+            let left = b.x as f32;
+            let top = b.y as f32;
+            let right = left + b.width as f32;
+            let bottom = top + b.height as f32;
+            if screen_x >= left && screen_x <= right && screen_y >= top && screen_y <= bottom {
+                Some(*id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    if let Some(active) = last_active
+        && matched.contains(&active)
+    {
+        return Some(active);
+    }
+    matched.pop()
 }

@@ -64,8 +64,8 @@ use crate::app::hosts::{
     ProtocolDraft, group_path_from_text, import_message, unimported_hosts,
 };
 use crate::app::hub::{
-    AppHub, HubBroadcast, SharedTransferSummaries, SharedVaultState, SharedWindowWorkspaces,
-    gpui_window_bounds_to_saved,
+    AppHub, HubBroadcast, SharedSyncState, SharedTransferSummaries, SharedVaultState,
+    SharedWindowWorkspaces, gpui_window_bounds_to_saved, pointer_to_screen,
 };
 use crate::app::icons::{self, Icon};
 use crate::app::keymap::{
@@ -383,7 +383,8 @@ pub(crate) fn auto_reconnect_blocked(
     )
 }
 
-/// Active pointer drag-to-reorder and vertical tear-off state for the session tab strip (R5, R11).
+/// Active pointer drag-to-reorder, cross-window drop, and vertical tear-off state for the
+/// session tab strip (R5, R11).
 #[derive(Clone, Copy, Debug)]
 struct TabDrag {
     tab_id: TabId,
@@ -392,6 +393,7 @@ struct TabDrag {
     origin_y: f32,
     active: bool,
     tear_off_ready: bool,
+    target_window: Option<gpui::WindowId>,
 }
 
 const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
@@ -1550,8 +1552,15 @@ pub struct ShelluneView {
     hub_transfers: SharedTransferSummaries,
     /// Process-shared Vault lock/unseal coordinator for this data root (R5).
     hub_vault: Rc<RefCell<SharedVaultState>>,
+    /// Process-shared WebDAV sync coordinator for this data root (R5).
+    hub_sync: Rc<RefCell<SharedSyncState>>,
     /// Process-shared ordered per-window layouts for multi-window `workspace.json` v2 (R5).
     hub_workspaces: SharedWindowWorkspaces,
+    /// Whether `begin_work` has loaded all stores and is ready for leader sync/update startup.
+    work_ready: bool,
+    /// Whether this window has already run its initial `start_sync`/`start_updates` check
+    /// after `AppHub` assigned its `window_id` and leader role (R5).
+    sync_update_started: bool,
     /// Which window index inside a multi-window `WorkspaceSnapshot` v2 this window restores.
     restore_window_index: Option<usize>,
     /// When `true`, skips restoring tabs from `workspace.json` (used for freshly opened
@@ -3362,12 +3371,16 @@ impl ShelluneView {
         // replayed: the summary and the log say what it had finished, and a retry is
         // the user's own decision from the history (R13).
         self.batch.recover(crate::app::remote::now_unix());
-        // Every store is loaded: automatic sync pulls now, when a server is saved and
-        // the switch is on, and nothing is sent otherwise (R8).
-        self.start_sync(cx);
-        // Old update files are removed, and one check runs a while after the window
-        // opened when the automatic switch is on (R2).
-        self.start_updates(cx);
+        self.work_ready = true;
+        // Defer automatic Sync and Update startup until `AppHub::register_window` has
+        // assigned `self.window_id` and elected a single leader per `data_root` (R5).
+        // When `launching()` finishes behind the splash, `window_id` is already assigned,
+        // so leader startup runs right away here.
+        if self.window_id.is_some() && !self.sync_update_started {
+            self.sync_update_started = true;
+            self.start_sync(cx);
+            self.start_updates(cx);
+        }
         // Hydrate any existing local MCP token from the OS keyring without starting
         // a listener; the server starts only when explicitly enabled in `mcp.json` (R1, R7).
         self.mcp_hydrate_token();
@@ -3563,6 +3576,7 @@ impl ShelluneView {
         AppHub::register_secrets(&data_root, secrets.clone(), cx);
         let hub_mcp = AppHub::mcp_shared(&data_root, cx);
         let hub_vault = AppHub::vault_shared(&data_root, cx);
+        let hub_sync = AppHub::sync_shared(&data_root, cx);
         let hub_transfers = AppHub::transfers_shared(&data_root, cx);
         let hub_workspaces = AppHub::workspaces_shared(&data_root, cx);
         let mcp_controller = McpController::load(mcp_store, hub_mcp, online, mcp_port_field);
@@ -3951,7 +3965,10 @@ impl ShelluneView {
             last_broadcast_prefs: None,
             hub_transfers,
             hub_vault,
+            hub_sync,
             hub_workspaces,
+            work_ready: false,
+            sync_update_started: false,
             restore_window_index: None,
             skip_workspace_restore: false,
             last_log_dir: None,
@@ -8777,7 +8794,18 @@ impl ShelluneView {
             self.window_bounds = Some(saved);
             AppHub::update_window_bounds(id, saved, cx);
         }
+        self.publish_own_workspace_to_hub();
         self.sync_hub_transfer_summary(cx);
+        if self.hub_sync.borrow().initialized {
+            self.applying_hub_broadcast = true;
+            self.apply_hub_sync_state(cx);
+            self.applying_hub_broadcast = false;
+        }
+        if self.work_ready && !self.sync_update_started {
+            self.sync_update_started = true;
+            self.start_sync(cx);
+            self.start_updates(cx);
+        }
     }
 
     /// Updates this window's entry in the process-wide transfer summary table and notifies
@@ -8810,12 +8838,14 @@ impl ShelluneView {
             return;
         }
         self.applying_hub_broadcast = true;
+        let mut schedule_sync_upload = false;
         match event {
             HubBroadcast::Stores => {
                 self.sync.applying = true;
                 self.adopt_imported_data(false, cx);
                 self.key_presence.forget();
                 self.sync.applying = false;
+                schedule_sync_upload = true;
             }
             HubBroadcast::Preferences(prefs) => {
                 let had_saved = self.saved_preferences.is_some();
@@ -8833,6 +8863,7 @@ impl ShelluneView {
                     let shortcuts = shortcuts.clone();
                     pane.update(cx, |pane, cx| pane.set_shortcuts(shortcuts, cx));
                 }
+                schedule_sync_upload = true;
             }
             HubBroadcast::VaultLocked => {
                 self.apply_hub_vault_locked(cx);
@@ -8847,14 +8878,23 @@ impl ShelluneView {
                     .update(cx, |field, cx| field.set_text(&port_text, cx));
                 self.mcp.forget_settled_approvals();
             }
+            HubBroadcast::SyncUpdated => {
+                self.apply_hub_sync_state(cx);
+            }
         }
         self.applying_hub_broadcast = false;
+        if schedule_sync_upload {
+            self.schedule_debounced_sync_upload(cx);
+        }
         cx.notify();
     }
 
     /// Opens an additional Shellune window sharing this window's data directory, Vault,
     /// stores, preferences, and singleton MCP server (R5).
     pub fn open_new_window(&mut self, cx: &mut Context<Self>) {
+        // Ensure this window's latest layout and bounds are published in `hub_workspaces`
+        // before the new window opens and checkpoints `workspace.json` (R5).
+        self.publish_own_workspace_to_hub();
         let data_root = self.store.root().to_path_buf();
         let secrets = Some(self.secrets.clone());
         let online = self.mcp.online;
@@ -8871,6 +8911,23 @@ impl ShelluneView {
         });
     }
 
+    /// Whether `tab_id` currently owns a session still completing its connection handshake
+    /// (`self.attempts`), which cannot safely be detached mid-handshake (R5).
+    pub(super) fn tab_has_connecting_attempt(&self, tab_id: TabId) -> bool {
+        let Some(tab) = self
+            .workspace
+            .layout()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == tab_id)
+        else {
+            return false;
+        };
+        tab.session_ids()
+            .iter()
+            .any(|id| self.attempts.iter().any(|attempt| attempt.id == *id))
+    }
+
     /// Detaches one tab and all of its live sessions (terminal/desktop panes, SFTP file
     /// views, transfers, forwarding carriers, security telemetry, auto-reconnect state)
     /// from this window WITHOUT disconnecting anything (R5).
@@ -8883,6 +8940,11 @@ impl ShelluneView {
         self.session_menu = None;
         self.session_more = None;
         self.tab_drag = None;
+        if self.tab_has_connecting_attempt(tab_id) {
+            let message = self.strings().tab_move_blocked_connecting.to_owned();
+            self.toast(theme::Tone::Warning, message, None, cx);
+            return None;
+        }
         let tab = self.workspace.layout_mut().remove_tab_struct(tab_id)?;
         let unread = self.workspace.take_tab_unread(tab_id);
         let session_ids = tab.session_ids();
@@ -9397,7 +9459,15 @@ impl ShelluneView {
         }
         if self.hidden_for_reopen {
             self.reveal_after_reopen(window, cx);
-            cx.activate(true);
+        } else {
+            if window.is_minimized_window() {
+                window.deminiaturize_window();
+            }
+            window.activate_window();
+        }
+        cx.activate(true);
+        if let Some(wid) = self.window_id {
+            AppHub::note_window_active(wid, cx);
         }
         self.terminate_pending = true;
         self.closing_app = true;
@@ -28149,9 +28219,9 @@ impl ShelluneView {
         let dragging_this = self
             .tab_drag
             .is_some_and(|drag| drag.active && drag.current_index == index);
-        let tearing_off_this = self
-            .tab_drag
-            .is_some_and(|drag| drag.tear_off_ready && drag.current_index == index);
+        let tearing_off_this = self.tab_drag.is_some_and(|drag| {
+            (drag.tear_off_ready || drag.target_window.is_some()) && drag.current_index == index
+        });
         let tab = browser_tab(
             ("session.tab", index),
             format!("session.tab.{index}"),
@@ -28181,9 +28251,11 @@ impl ShelluneView {
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                let can_drag = this.workspace.layout().tabs().len() > 1
+                    || !AppHub::sibling_windows(this.window_id, this.store.root(), cx).is_empty();
                 if event.click_count == 1
                     && !this.header_compact()
-                    && this.workspace.layout().tabs().len() > 1
+                    && can_drag
                     && let Some(tab_id) = tab_id_for_drag
                 {
                     this.tab_drag = Some(TabDrag {
@@ -28193,6 +28265,7 @@ impl ShelluneView {
                         origin_y: f32::from(event.position.y),
                         active: false,
                         tear_off_ready: false,
+                        target_window: None,
                     });
                     this.tab_drag_suppress_click = false;
                     cx.notify();
@@ -28541,37 +28614,59 @@ impl ShelluneView {
         self.move_tab(from, to, cx)
     }
 
-    /// Tracks pointer motion while dragging a tab horizontally along the strip or
-    /// vertically off the strip to detach into a new window (R5, R11).
+    /// Tracks pointer motion while dragging a tab horizontally along the strip, across
+    /// into a sibling window (including side-by-side windows), or vertically off the strip
+    /// to detach into a new window (R5, R11).
     fn tab_drag_canvas(&self, cx: &mut Context<Self>) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
         let view = cx.entity().downgrade();
         gpui::canvas(
             |bounds, _window, _app| bounds,
             move |_bounds, _prepaint, window, _app| {
                 let view_move = view.clone();
-                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, app| {
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, app| {
                     if phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
+                    let fallback_bounds = gpui_window_bounds_to_saved(window.window_bounds());
                     let _ = view_move.update(app, |this, cx| {
-                        this.update_tab_drag(event.position, event.pressed_button, cx);
+                        this.update_tab_drag(
+                            event.position,
+                            event.pressed_button,
+                            fallback_bounds,
+                            cx,
+                        );
                     });
                 });
                 let view_up = view.clone();
-                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, app| {
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, app| {
                     if phase != gpui::DispatchPhase::Bubble
                         || event.button != gpui::MouseButton::Left
                     {
                         return;
                     }
                     let position = event.position;
+                    let fallback_bounds = gpui_window_bounds_to_saved(window.window_bounds());
                     let _ = view_up.update(app, |this, cx| {
                         if let Some(drag) = this.tab_drag.take() {
                             if drag.active {
                                 this.tab_drag_suppress_click = true;
-                            }
-                            if drag.tear_off_ready {
-                                this.move_tab_to_new_window(drag.tab_id, Some(position), cx);
+                                let source_bounds = this.window_bounds.or(fallback_bounds);
+                                let hit_sibling = pointer_to_screen(source_bounds, position)
+                                    .and_then(|(sx, sy)| {
+                                        AppHub::hit_test_sibling_window_for_root(
+                                            this.window_id,
+                                            this.store.root(),
+                                            sx,
+                                            sy,
+                                            cx,
+                                        )
+                                    })
+                                    .or(drag.target_window);
+                                if let Some(target_window) = hit_sibling {
+                                    this.move_tab_to_window(drag.tab_id, target_window, cx);
+                                } else if drag.tear_off_ready {
+                                    this.move_tab_to_new_window(drag.tab_id, Some(position), cx);
+                                }
                             }
                             cx.notify();
                         }
@@ -28587,6 +28682,7 @@ impl ShelluneView {
         &mut self,
         pointer: gpui::Point<gpui::Pixels>,
         pressed: Option<gpui::MouseButton>,
+        fallback_bounds: Option<shellune_core::SavedWindowBounds>,
         cx: &mut Context<Self>,
     ) {
         let Some(mut drag) = self.tab_drag else {
@@ -28609,13 +28705,18 @@ impl ShelluneView {
             self.tab_drag = Some(drag);
             cx.notify();
         }
+        let source_bounds = self.window_bounds.or(fallback_bounds);
+        let hit_sibling = pointer_to_screen(source_bounds, pointer).and_then(|(sx, sy)| {
+            AppHub::hit_test_sibling_window_for_root(self.window_id, self.store.root(), sx, sy, cx)
+        });
         let tear_off = dy >= TAB_TEAR_OFF_THRESHOLD_PX;
-        if drag.tear_off_ready != tear_off {
+        if drag.tear_off_ready != tear_off || drag.target_window != hit_sibling {
             drag.tear_off_ready = tear_off;
+            drag.target_window = hit_sibling;
             self.tab_drag = Some(drag);
             cx.notify();
         }
-        if drag.tear_off_ready {
+        if drag.tear_off_ready || drag.target_window.is_some() {
             return;
         }
         let count = self.workspace.layout().tabs().len();

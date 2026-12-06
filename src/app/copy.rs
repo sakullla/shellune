@@ -1179,6 +1179,8 @@ pub struct Strings {
     pub new_window_hint: &'static str,
     /// Drag hint shown when a tab is dragged vertically out of the tab strip (R5).
     pub tab_drag_tear_off_hint: &'static str,
+    /// Warning shown when trying to move a tab whose session is still handshaking (R5).
+    pub tab_move_blocked_connecting: &'static str,
     /// Tab menu: give this tab a name of its own.
     pub tab_menu_rename: &'static str,
     /// Title of the tab-name dialog.
@@ -1938,6 +1940,7 @@ pub static ENGLISH: Strings = Strings {
     new_window: "New window",
     new_window_hint: "Open another Shellune window sharing hosts, settings and Vault",
     tab_drag_tear_off_hint: "Release to open in new window",
+    tab_move_blocked_connecting: "Wait for the connection to finish before moving this tab to another window",
     tab_menu_rename: "Rename tab\u{2026}",
     tab_rename_title: "Rename tab",
     tab_rename_placeholder: "Tab name",
@@ -2587,6 +2590,7 @@ pub static CHINESE: Strings = Strings {
     new_window: "新建窗口",
     new_window_hint: "打开一个新的 Shellune 窗口，共享主机、配置与 Vault",
     tab_drag_tear_off_hint: "松开以在新窗口打开",
+    tab_move_blocked_connecting: "请等待连接建立完成后再将该标签页移至其他窗口",
     tab_menu_rename: "重命名标签\u{2026}",
     tab_rename_title: "重命名标签",
     tab_rename_placeholder: "标签名称",

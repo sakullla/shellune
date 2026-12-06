@@ -2442,18 +2442,21 @@ impl ShelluneView {
             .when_some(tab, |menu, tab_id| {
                 let siblings =
                     crate::app::hub::AppHub::sibling_windows(self.window_id, self.store.root(), cx);
+                let can_move_window = !self.tab_has_connecting_attempt(tab_id);
                 let mut menu = menu.child(
                     item(
                         strings.tab_menu_move_to_new_window,
                         "tab.menu.move_new_window",
                         Icon::Maximize,
                         None,
-                        true,
+                        can_move_window,
                     )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.close_tab_menu(window, cx);
-                        this.move_tab_to_new_window(tab_id, None, cx);
-                    })),
+                    .when(can_move_window, |entry| {
+                        entry.on_click(cx.listener(move |this, _event, window, cx| {
+                            this.close_tab_menu(window, cx);
+                            this.move_tab_to_new_window(tab_id, None, cx);
+                        }))
+                    }),
                 );
                 for (target_window_id, number, _handle) in siblings {
                     let label = copy::fill(
@@ -2465,18 +2468,18 @@ impl ShelluneView {
                             label,
                             "tab.menu.move_window",
                             Some(Icon::ArrowRight),
-                            true,
+                            can_move_window,
                             false,
                             metrics,
                         )
                         .id(("tab.menu.move_window", number))
                         .debug_selector(move || format!("tab.menu.move_window.{number}"))
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
+                        .when(can_move_window, |entry| {
+                            entry.on_click(cx.listener(move |this, _event, window, cx| {
                                 this.close_tab_menu(window, cx);
                                 this.move_tab_to_window(tab_id, target_window_id, cx);
-                            },
-                        )),
+                            }))
+                        }),
                     );
                 }
                 menu

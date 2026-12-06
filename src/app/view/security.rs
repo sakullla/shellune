@@ -6351,6 +6351,7 @@ impl ShelluneView {
             self.security.lock.locked,
             self.security.lock.settings.policy,
             self.security.lock.settings.biometric_unlock == Some(true),
+            self.security.lock.settings.idle_lock_minutes,
             self.security.lock.local_master_configured,
             self.security.content.clone(),
             self.security.local_unseal_secret.clone(),
@@ -6381,7 +6382,7 @@ impl ShelluneView {
 
     /// Applies a Vault unlock/content/settings broadcast received from a sibling window (R5).
     pub(super) fn apply_hub_vault_synced(&mut self, cx: &mut Context<Self>) {
-        let (locked, policy, biometric, has_local_master, content, unseal) = {
+        let (locked, policy, biometric, idle_lock_minutes, has_local_master, content, unseal) = {
             let state = self.hub_vault.borrow();
             if !state.initialized {
                 return;
@@ -6390,6 +6391,7 @@ impl ShelluneView {
                 state.locked,
                 state.policy,
                 state.biometric,
+                state.idle_lock_minutes,
                 state.has_local_master,
                 state.content.clone(),
                 state.local_unseal_secret.clone(),
@@ -6401,6 +6403,9 @@ impl ShelluneView {
         if let Some(biometric) = biometric {
             self.security.lock.settings.biometric_unlock = Some(biometric);
         }
+        if let Some(minutes) = idle_lock_minutes {
+            self.security.lock.settings.idle_lock_minutes = minutes;
+        }
         if let Some(has_master) = has_local_master {
             self.security.lock.local_master_configured = has_master;
         }
@@ -6410,6 +6415,7 @@ impl ShelluneView {
             self.security.lock.locked = false;
             self.security.content = content;
             self.security.local_unseal_secret = unseal;
+            self.security_touch(cx);
             cx.notify();
         }
     }
@@ -7091,6 +7097,7 @@ impl ShelluneView {
                             dialog.zeroize_sensitive_inputs(cx);
                         }
                         view.security_touch(cx);
+                        view.publish_hub_vault_state(cx);
                         view.security_set_notice(
                             Tone::Positive,
                             view.security_strings().master_enabled_done.to_owned(),
@@ -7216,6 +7223,7 @@ impl ShelluneView {
                         if let Some(dialog) = view.security.dialog.take() {
                             dialog.zeroize_sensitive_inputs(cx);
                         }
+                        view.publish_hub_vault_state(cx);
                         view.security_set_notice(
                             Tone::Positive,
                             view.security_strings().master_changed_done.to_owned(),
@@ -7277,6 +7285,7 @@ impl ShelluneView {
                             view.security.lock.locked = false;
                             view.vault_open_quietly(cx);
                         }
+                        view.publish_hub_vault_state(cx);
                         view.security_set_notice(
                             Tone::Positive,
                             view.security_strings().master_disabled_done.to_owned(),
@@ -7344,6 +7353,7 @@ impl ShelluneView {
                         if let Some(dialog) = view.security.dialog.take() {
                             dialog.zeroize_sensitive_inputs(cx);
                         }
+                        view.publish_hub_vault_state(cx);
                         view.security_set_notice(
                             Tone::Positive,
                             view.security_strings().master_reset_done.to_owned(),
@@ -9607,6 +9617,7 @@ impl ShelluneView {
                 match written {
                     Ok(()) => {
                         form_saved = true;
+                        self.publish_hub_vault_state(cx);
                     }
                     Err(message) => {
                         self.security_rollback(*previous, cx);
@@ -9724,6 +9735,7 @@ impl ShelluneView {
                     Ok(()) => {
                         form_saved = true;
                         self.host_legacy_forget(migrated, cx);
+                        self.publish_hub_vault_state(cx);
                     }
                     Err(reason) => {
                         self.security_rollback(*previous, cx);
@@ -10330,6 +10342,53 @@ impl ShelluneView {
     /// passwordless WebDAV share (R9).
     pub fn saved_sync_passphrase_for_test(&self) -> Option<SecretString> {
         self.saved_sync_passphrase()
+    }
+
+    /// Configured idle lock timeout in minutes, for multi-window sync tests.
+    pub fn security_idle_lock_minutes_for_test(&self) -> Option<u16> {
+        self.security.lock.settings.idle_lock_minutes
+    }
+
+    /// Whether an idle auto-lock timer deadline is currently armed on this window.
+    pub fn security_has_idle_deadline_for_test(&self) -> bool {
+        self.security.lock.idle_deadline.is_some()
+    }
+
+    /// Sets the idle lock timeout through the real save & broadcast path, for tests.
+    pub fn security_set_idle_minutes_for_test(
+        &mut self,
+        minutes: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.security_set_idle_minutes(minutes, cx)
+    }
+
+    /// Writes a host password into the Vault via the real `host_secrets_flush` ->
+    /// `host_secrets_finished` path, for multi-window sync tests.
+    pub fn security_save_host_password_for_test(
+        &mut self,
+        id: HostId,
+        secret: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.security
+            .pending_host_secrets
+            .insert(id, PendingHostSecret::Set(SecretString::new(secret)));
+        self.host_secrets_flush(cx);
+    }
+
+    /// Writes an AI provider key into the Vault via the real `ai_secrets_flush` ->
+    /// `ai_secrets_finished` path, for multi-window sync tests.
+    pub fn security_save_ai_key_for_test(
+        &mut self,
+        id: shellune_core::AiProviderId,
+        secret: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.security
+            .pending_ai_secrets
+            .insert(id, PendingAiSecret::Set(SecretString::new(secret)));
+        self.ai_secrets_flush(cx);
     }
 }
 
