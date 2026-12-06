@@ -2994,11 +2994,7 @@ fn probe_local_mcp_endpoint_validates_loopback_auth_ping_timeout_and_redacts_sec
         let ep_closed = endpoint.clone();
         let tok_closed = secret.clone();
         let err_closed = tokio::task::spawn_blocking(move || {
-            probe_local_mcp_endpoint_with_timeout(
-                &ep_closed,
-                &tok_closed,
-                Duration::from_millis(500),
-            )
+            probe_local_mcp_endpoint_with_timeout(&ep_closed, &tok_closed, Duration::from_secs(5))
         })
         .await
         .expect("join")

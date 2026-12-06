@@ -18899,6 +18899,7 @@ impl ShelluneView {
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
+                    .justify_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .px(metrics.scale(spacing::TIGHT))
                     .py(metrics.scale(spacing::HAIRLINE))
@@ -18917,20 +18918,18 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(ai_strings.panel_title),
-                    );
+                    .child(div().min_w_0().truncate().child(ai_strings.panel_title));
                 if ai_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER_STRONG))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::swatch(palette::TEXT_PRIMARY));
                 } else {
                     seg = seg
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .hover(|style| {
                             style
@@ -18963,6 +18962,7 @@ impl ShelluneView {
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
+                    .justify_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .px(metrics.scale(spacing::TIGHT))
                     .py(metrics.scale(spacing::HAIRLINE))
@@ -18981,20 +18981,18 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(notes_strings.title),
-                    );
+                    .child(div().min_w_0().truncate().child(notes_strings.title));
                 if notes_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER_STRONG))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::swatch(palette::TEXT_PRIMARY));
                 } else {
                     seg = seg
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .hover(|style| {
                             style
@@ -19026,7 +19024,7 @@ impl ShelluneView {
                         .rounded(px(radius::MEDIUM))
                         .bg(theme::swatch(palette::SEGMENT_TRACK))
                         .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
+                        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.8))
                         .debug_selector(|| "side_panel.segmented".to_owned())
                         .child(ai_segment)
                         .child(notes_segment),

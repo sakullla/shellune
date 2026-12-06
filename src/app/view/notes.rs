@@ -670,6 +670,7 @@ impl ShelluneView {
             // The body takes the height the editor leaves it and scrolls inside.
             let mut area = TextArea::new(body, least, cx);
             area.set_fills_height(true, cx);
+            area.set_frameless(true, cx);
             area.set_placeholder(strings.field_body_placeholder, cx);
             area
         });
@@ -2083,11 +2084,14 @@ impl ShelluneView {
             .child(header)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .p(metrics.scale(spacing::SNUG))
+                    .px(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::TIGHT))
                     .child(self.notes_body(true, None, None, false, cx)),
             )
     }
@@ -2247,10 +2251,16 @@ impl ShelluneView {
                     .child(search.clone()),
             );
         }
+        let library_empty = self.notes.notes().is_empty();
+        let new_button_variant = if library_empty {
+            Variant::Secondary
+        } else {
+            Variant::Primary
+        };
         toolbar = toolbar.child(
             components::compact_button_with_state(
-                strings.new_note,
-                Variant::Primary,
+                "",
+                new_button_variant,
                 if self.notes.can_write() {
                     ControlState::Resting
                 } else {
@@ -2258,8 +2268,20 @@ impl ShelluneView {
                 },
                 metrics,
             )
+            .flex_none()
+            .gap(metrics.scale(spacing::HAIRLINE))
             .id("notes.new")
             .debug_selector(|| "notes.new".to_owned())
+            .child(icons::icon(
+                Icon::Plus,
+                metrics.small_icon_size(),
+                if library_empty {
+                    theme::swatch(palette::TEXT_PRIMARY)
+                } else {
+                    theme::swatch(palette::ON_ACCENT)
+                },
+            ))
+            .child(strings.new_note)
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.notes_start_new(cx);
             })),
@@ -2437,7 +2459,16 @@ impl ShelluneView {
         let strings = copy::notes_for(self.workspace.locale());
         let filter = self.notes_panel.scope_filter.clone();
 
-        let mut segments = components::segmented(metrics);
+        let mut segments = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .p(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SEGMENT_TRACK))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7));
         if self.active.is_some() {
             segments = segments.child(self.notes_segment(
                 strings.scope_session,
@@ -2469,9 +2500,12 @@ impl ShelluneView {
             .flex_none()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.scale(spacing::HALF))
             .w_full()
             .min_w_0()
+            .pb(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
             .debug_selector(|| "notes.filters".to_owned())
             .child(segments);
 
@@ -2609,22 +2643,26 @@ impl ShelluneView {
             PickerItem::new("notes.sort.title", strings.sort_title)
                 .chosen(current_sort == NotesSort::Title),
         ];
-        let sort_control = self.select_control(
-            PickerKind::NotesSort,
-            "notes.filter.sort.trigger",
-            sort_label.to_owned(),
-            Some(SharedString::from(strings.sort_hint)),
-            true,
-            sort_items,
-            |this, index, _window, cx| {
-                let next = match index {
-                    1 => NotesSort::Title,
-                    _ => NotesSort::Updated,
-                };
-                this.set_notes_sort(next, cx);
-            },
-            cx,
-        );
+        let sort_control = div()
+            .id("notes.filter.sort.wrap")
+            .flex_none()
+            .tooltip(components::tooltip(strings.sort_hint))
+            .child(self.select_control(
+                PickerKind::NotesSort,
+                "notes.filter.sort.trigger",
+                sort_label.to_owned(),
+                None,
+                true,
+                sort_items,
+                |this, index, _window, cx| {
+                    let next = match index {
+                        1 => NotesSort::Title,
+                        _ => NotesSort::Updated,
+                    };
+                    this.set_notes_sort(next, cx);
+                },
+                cx,
+            ));
         bar = bar.child(sort_control);
 
         if in_side_panel && has_visible_notes {
@@ -2728,11 +2766,19 @@ impl ShelluneView {
             "filter"
         };
         div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
             .w_full()
             .min_w_0()
             .debug_selector(|| "notes.empty".to_owned())
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .w_full()
                     .min_w_0()
                     .debug_selector(move || format!("notes.empty.{kind}"))
@@ -3584,14 +3630,24 @@ impl ShelluneView {
             );
         }
 
-        // Compact single-line editor header: explicit New/Edit heading, plaintext notice
-        // (with full hover tooltip), and Edit | Preview [| Split] segmented mode switch (R6).
+        // Compact single-line editor header: explicit Back + New/Edit heading on left,
+        // and non-wrapping Edit | Preview [| Split] mode switch on right (R6).
         let heading_label = if editor.id.is_none() {
             strings.new_note
         } else {
             strings.edit_note
         };
-        let mut mode_segments = components::segmented(metrics)
+        let mut mode_segments = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .p(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SEGMENT_TRACK))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+            .debug_selector(|| "notes.editor.mode".to_owned())
             .child(
                 components::segment(
                     strings.mode_edit,
@@ -3639,6 +3695,33 @@ impl ShelluneView {
                 })),
             );
         }
+        let plaintext_notice = div()
+            .id("notes.plaintext_warning")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .debug_selector(|| "notes.plaintext_warning".to_owned())
+            .tooltip(components::tooltip(strings.plaintext_warning))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(
+                icons::icon(
+                    Icon::Info,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_MUTED),
+                )
+                .flex_none(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(strings.plaintext_warning),
+            );
+
         let top_bar = div()
             .flex()
             .flex_none()
@@ -3656,34 +3739,7 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(heading_label),
             )
-            .child(
-                div()
-                    .id("notes.plaintext_warning")
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .debug_selector(|| "notes.plaintext_warning".to_owned())
-                    .tooltip(components::tooltip(strings.plaintext_warning))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(
-                        icons::icon(
-                            Icon::Info,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        )
-                        .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(strings.plaintext_warning),
-                    ),
-            );
+            .child(plaintext_notice);
 
         // The fields above the body keep their height down to the smallest window at
         // the largest text (720×480 at 115%), where the body takes what is left. Only a
@@ -3719,38 +3775,82 @@ impl ShelluneView {
         )
         .absolute()
         .size_0();
-        let fields = div()
-            .id("notes.editor.fields")
-            .debug_selector(|| "notes.editor.fields".to_owned())
-            .track_scroll(&editor.fields_scroll)
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_shrink()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .overflow_y_scroll()
-            .child(components::field_row(strings.field_title, metrics).child(title_cell))
-            .child(components::field_row(strings.field_tags, metrics).child(tags_cell))
-            .child(
-                components::field_row(strings.field_scope, metrics)
-                    .child(div().flex_1().min_w_0().child(scope_control)),
-            )
-            .child(reveal_focus)
-            .child(crate::app::scrollbar::bar(
-                "notes.editor.fields.scrollbar",
-                editor.fields_scroll.clone(),
-            ));
+        let in_side_panel = height.is_none();
+        let fields = if in_side_panel {
+            // Document-flow vertical fields for the side panel in [Title, Tags, Scope]
+            // order (matching focus-reveal indices): full-width title and tags, compact scope row.
+            div()
+                .id("notes.editor.fields")
+                .debug_selector(|| "notes.editor.fields".to_owned())
+                .track_scroll(&editor.fields_scroll)
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_shrink()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .overflow_y_scroll()
+                .child(title_cell)
+                .child(tags_cell)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(strings.field_scope),
+                        )
+                        .child(div().flex_1().min_w_0().child(scope_control)),
+                )
+                .child(reveal_focus)
+                .child(crate::app::scrollbar::bar(
+                    "notes.editor.fields.scrollbar",
+                    editor.fields_scroll.clone(),
+                ))
+        } else {
+            div()
+                .id("notes.editor.fields")
+                .debug_selector(|| "notes.editor.fields".to_owned())
+                .track_scroll(&editor.fields_scroll)
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_shrink()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .overflow_y_scroll()
+                .child(components::field_row(strings.field_title, metrics).child(title_cell))
+                .child(components::field_row(strings.field_tags, metrics).child(tags_cell))
+                .child(
+                    components::field_row(strings.field_scope, metrics)
+                        .child(div().flex_1().min_w_0().child(scope_control)),
+                )
+                .child(reveal_focus)
+                .child(crate::app::scrollbar::bar(
+                    "notes.editor.fields.scrollbar",
+                    editor.fields_scroll.clone(),
+                ))
+        };
 
-        // Formatting toolbar + monospace toggle over the body editor (R6).
+        // Dedicated Markdown formatting toolbar inside the editor card header (R6).
+        // Mode switching lives in `top_bar` above so these controls never collide.
         let fmt_button = |id: &'static str,
                           label: &'static str,
                           hint: &'static str,
                           fmt: MarkdownFormat,
                           cx: &mut Context<Self>| {
             components::compact_button(label, Variant::Ghost, metrics)
+                .px(metrics.scale(spacing::NARROW))
                 .id(id)
                 .debug_selector(move || id.to_owned())
                 .tooltip(components::tooltip(hint))
@@ -3764,28 +3864,42 @@ impl ShelluneView {
                 }))
         };
         let mono_active = editor.monospace;
-        let toolbar = if effective_mode == NoteEditorMode::Preview {
-            div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .w_full()
-                .min_w_0()
-                .debug_selector(|| "notes.editor.toolbar".to_owned())
-                .child(div().flex_none().child(mode_segments))
-        } else {
+        let mono_button = components::compact_button(
+            strings.fmt_mono,
+            if mono_active {
+                Variant::Secondary
+            } else {
+                Variant::Ghost
+            },
+            metrics,
+        )
+        .flex_none()
+        .px(metrics.scale(spacing::NARROW))
+        .id("notes.editor.fmt.mono")
+        .debug_selector(|| "notes.editor.fmt.mono".to_owned())
+        .when(mono_active, |btn| {
+            btn.border_color(theme::swatch(palette::ACCENT))
+                .text_color(theme::swatch(palette::ACCENT))
+        })
+        .tooltip(components::tooltip(strings.fmt_mono_hint))
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            if let Some(editor) = this.notes_panel.editor.as_mut() {
+                editor.monospace = !editor.monospace;
+                let next = editor.monospace;
+                let body = editor.body.clone();
+                body.update(cx, |area, cx| area.set_monospace(next, cx));
+                cx.notify();
+            }
+        }));
+
+        let fmt_buttons = |cx: &mut Context<Self>| {
             div()
                 .flex()
                 .flex_none()
                 .flex_wrap()
                 .items_center()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .w_full()
                 .min_w_0()
-                .debug_selector(|| "notes.editor.toolbar".to_owned())
-                .child(div().flex_none().child(mode_segments))
                 .child(fmt_button(
                     "notes.editor.fmt.h2",
                     strings.fmt_h2,
@@ -3821,33 +3935,87 @@ impl ShelluneView {
                     MarkdownFormat::Checklist,
                     cx,
                 ))
-                .child(div().flex_1())
+        };
+
+        // Unified editor card header: in wide modal mode, Edit|Preview|Split and the
+        // formatting controls share one clean row; in the narrower side panel, the mode
+        // switch + monospace toggle sit on row 1 and the formatting buttons sit on row 2
+        // so neither group ever wraps into or overlaps the other.
+        let toolbar = if effective_mode == NoteEditorMode::Preview {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .bg(theme::swatch(palette::SURFACE))
+                .border_b_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(|| "notes.editor.toolbar".to_owned())
+                .child(mode_segments)
+        } else if split_available {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::TIGHT))
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .bg(theme::swatch(palette::SURFACE))
+                .border_b_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(|| "notes.editor.toolbar".to_owned())
+                .child(mode_segments)
                 .child(
-                    components::compact_button(
-                        strings.fmt_mono,
-                        if mono_active {
-                            Variant::Secondary
-                        } else {
-                            Variant::Ghost
-                        },
-                        metrics,
-                    )
-                    .id("notes.editor.fmt.mono")
-                    .debug_selector(|| "notes.editor.fmt.mono".to_owned())
-                    .when(mono_active, |btn| {
-                        btn.border_color(theme::swatch(palette::ACCENT))
-                            .text_color(theme::swatch(palette::ACCENT))
-                    })
-                    .tooltip(components::tooltip(strings.fmt_mono_hint))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if let Some(editor) = this.notes_panel.editor.as_mut() {
-                            editor.monospace = !editor.monospace;
-                            let next = editor.monospace;
-                            let body = editor.body.clone();
-                            body.update(cx, |area, cx| area.set_monospace(next, cx));
-                            cx.notify();
-                        }
-                    })),
+                    div()
+                        .flex_none()
+                        .w(px(components::HAIRLINE_WIDTH))
+                        .h(metrics.scale(spacing::BASE))
+                        .bg(theme::swatch(palette::BORDER)),
+                )
+                .child(fmt_buttons(cx))
+                .child(div().flex_1())
+                .child(mono_button)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .bg(theme::swatch(palette::SURFACE))
+                .border_b_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(|| "notes.editor.toolbar".to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .w_full()
+                        .min_w_0()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HAIRLINE))
+                        .border_b_1()
+                        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.6))
+                        .child(mode_segments)
+                        .child(mono_button),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HAIRLINE))
+                        .child(fmt_buttons(cx)),
                 )
         };
 
@@ -3865,10 +4033,7 @@ impl ShelluneView {
                 .h_full()
                 .overflow_y_scroll()
                 .track_scroll(&editor.preview_scroll)
-                .p(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .p(metrics.scale(spacing::SNUG))
                 .bg(theme::swatch(palette::CANVAS));
             if draft_body.trim().is_empty() {
                 pane = pane.child(
@@ -3896,7 +4061,6 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .w_full()
-                .gap(metrics.scale(spacing::TIGHT))
                 .child(
                     div()
                         .flex()
@@ -3906,11 +4070,39 @@ impl ShelluneView {
                         .min_h_0()
                         .child(editor.body.clone()),
                 )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(components::HAIRLINE_WIDTH))
+                        .h_full()
+                        .bg(theme::swatch(palette::BORDER)),
+                )
                 .child(render_preview())
                 .into_any_element(),
         };
 
-        // The body: its toolbar over it, and the area/preview filling the rest of the height.
+        // Unified rounded editor card: formatting toolbar seamlessly docked over the
+        // frameless body editor or live Markdown preview.
+        let body_invalid = editor.body_problem.is_some();
+        let body_card = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(theme::swatch(if body_invalid {
+                palette::DANGER
+            } else {
+                palette::BORDER_STRONG
+            }))
+            .bg(theme::swatch(palette::CANVAS))
+            .overflow_hidden()
+            .child(toolbar)
+            .child(body_content);
+
         let body = div()
             .debug_selector(|| "notes.editor.body".to_owned())
             .flex()
@@ -3919,8 +4111,8 @@ impl ShelluneView {
             .min_h(metrics.scale(NOTE_BODY_MIN_HEIGHT))
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .child(toolbar)
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(body_card)
             .when_some(editor.body_problem.as_ref(), |col, problem| {
                 col.child(
                     div()
@@ -3930,15 +4122,14 @@ impl ShelluneView {
                         .whitespace_normal()
                         .child(SharedString::from(problem.clone())),
                 )
-            })
-            .child(body_content);
+            });
 
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.scale(spacing::HALF))
             .debug_selector(|| "notes.editor".to_owned())
             .map(|column| match height {
                 Some(height) => column.flex_none().h(height),
@@ -3950,7 +4141,18 @@ impl ShelluneView {
             .child(fields)
             .child(body)
             .when(height.is_none(), |column| {
-                column.child(self.notes_editor_footer(editor, cx))
+                column.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .pt(metrics.scale(spacing::HAIRLINE))
+                        .border_t_1()
+                        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                        .child(self.notes_editor_footer(editor, cx)),
+                )
             })
     }
 

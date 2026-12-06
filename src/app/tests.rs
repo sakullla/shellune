@@ -72266,3 +72266,154 @@ fn t6_notes_template_fill_modal_focus_isolation_mcp_jump_markdown_copy_and_disab
         "switching back to raw Edit mode clears Markdown selection"
     );
 }
+
+#[gpui::test]
+fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layout_collapse(
+    cx: &mut TestAppContext,
+) {
+    fn rects_overlap(a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>) -> bool {
+        let ax1 = f32::from(a.origin.x);
+        let ay1 = f32::from(a.origin.y);
+        let ax2 = ax1 + f32::from(a.size.width);
+        let ay2 = ay1 + f32::from(a.size.height);
+        let bx1 = f32::from(b.origin.x);
+        let by1 = f32::from(b.origin.y);
+        let bx2 = bx1 + f32::from(b.size.width);
+        let by2 = by1 + f32::from(b.size.height);
+        ax1 < bx2 - 0.5 && ax2 > bx1 + 0.5 && ay1 < by2 - 0.5 && ay2 > by1 + 0.5
+    }
+
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+
+    // Exercise Chinese locale to match the live Windows layout conditions.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_capture_locale(crate::app::copy::Locale::Chinese, cx);
+            view.set_ai_enabled(true, cx);
+            view.set_notes_enabled(true, cx);
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Docked AI side panel: left terminal must fill full split height (no blank canvas).
+    let split = bounds_of(cx, "side_panel.split");
+    let pane = bounds_of(cx, "pane.active");
+    let ai_side = bounds_of(cx, "ai.side_panel");
+    assert!(
+        f32::from(pane.size.height) >= f32::from(split.size.height) * 0.9,
+        "left terminal pane collapsed vertically beside AI side panel: pane={pane:?} split={split:?}"
+    );
+    assert!(
+        f32::from(pane.size.width) >= 300.0,
+        "left terminal pane must retain usable width beside AI side panel: {pane:?}"
+    );
+    assert!(
+        f32::from(ai_side.size.height) >= f32::from(split.size.height) * 0.9,
+        "AI side panel must fill full split height: side={ai_side:?} split={split:?}"
+    );
+    for selector in [
+        "ai.thread_bar",
+        "ai.transcript",
+        "ai.empty_chat",
+        "ai.composer",
+        "ai.attach.trigger",
+        "ai.send",
+        "ai.toolbar",
+        "ai.send_hint",
+    ] {
+        assert_inside_bounds(bounds_of(cx, selector), ai_side, selector);
+    }
+    let transcript = bounds_of(cx, "ai.transcript");
+    let empty_chat = bounds_of(cx, "ai.empty_chat");
+    let ai_toolbar = bounds_of(cx, "ai.toolbar");
+    let composer = bounds_of(cx, "ai.composer");
+    assert!(
+        f32::from(empty_chat.size.width) >= f32::from(transcript.size.width) * 0.85,
+        "AI empty state must fill transcript width: empty={empty_chat:?} transcript={transcript:?}"
+    );
+    assert!(
+        (f32::from(ai_toolbar.size.width) - f32::from(transcript.size.width)).abs() <= 1.0,
+        "AI provider toolbar must match transcript width: toolbar={ai_toolbar:?} transcript={transcript:?}"
+    );
+    assert!(
+        !rects_overlap(composer, ai_toolbar),
+        "AI composer card and bottom provider toolbar must not overlap"
+    );
+
+    // 2. Docked Runbook Notes empty state: search bar must expand and empty state must fill width.
+    click(cx, "ai.side.switch_notes");
+    let notes_side = bounds_of(cx, "notes.side_panel");
+    let pane_notes = bounds_of(cx, "pane.active");
+    assert!(
+        f32::from(pane_notes.size.height) >= f32::from(split.size.height) * 0.9,
+        "left terminal pane collapsed vertically beside Notes side panel: pane={pane_notes:?}"
+    );
+    let search = bounds_of(cx, "notes.search");
+    let empty_notes = bounds_of(cx, "notes.empty");
+    assert!(
+        f32::from(search.size.width) >= f32::from(notes_side.size.width) * 0.5,
+        "Notes search bar must expand across toolbar instead of collapsing to icon width: search={search:?} side={notes_side:?}"
+    );
+    assert!(
+        f32::from(empty_notes.size.width) >= f32::from(notes_side.size.width) * 0.8,
+        "Notes empty state must span full side panel width instead of squishing left: empty={empty_notes:?} side={notes_side:?}"
+    );
+
+    // 3. Docked Runbook Notes editor: Edit/Preview stays single-line and never overlaps format buttons.
+    click(cx, "notes.new");
+    let pane_editor = bounds_of(cx, "pane.active");
+    assert!(
+        f32::from(pane_editor.size.height) >= f32::from(split.size.height) * 0.9,
+        "left terminal pane collapsed vertically beside Notes editor: pane={pane_editor:?}"
+    );
+    let mode_track = bounds_of(cx, "notes.editor.mode");
+    let mode_edit = bounds_of(cx, "notes.editor.mode.edit");
+    let mode_preview = bounds_of(cx, "notes.editor.mode.preview");
+    assert!(
+        (f32::from(mode_edit.origin.y) - f32::from(mode_preview.origin.y)).abs() <= 2.0,
+        "Edit and Preview segments must stay on one horizontal row: edit={mode_edit:?} preview={mode_preview:?}"
+    );
+    assert!(
+        f32::from(mode_track.size.height) <= 44.0,
+        "Mode segmented track must remain single-line: {mode_track:?}"
+    );
+    assert!(
+        !rects_overlap(mode_edit, mode_preview),
+        "Edit and Preview segments must not overlap"
+    );
+    for fmt_selector in [
+        "notes.editor.fmt.h2",
+        "notes.editor.fmt.bold",
+        "notes.editor.fmt.code",
+        "notes.editor.fmt.code_block",
+        "notes.editor.fmt.checklist",
+        "notes.editor.fmt.mono",
+    ] {
+        let btn = bounds_of(cx, fmt_selector);
+        assert_inside_bounds(btn, notes_side, fmt_selector);
+        assert!(
+            !rects_overlap(mode_track, btn),
+            "Mode switch {mode_track:?} overlaps formatting button {fmt_selector} {btn:?}"
+        );
+        assert!(
+            !rects_overlap(mode_preview, btn),
+            "Preview segment {mode_preview:?} overlaps formatting button {fmt_selector} {btn:?}"
+        );
+    }
+    let editor_body = bounds_of(cx, "notes.editor.body");
+    assert!(
+        f32::from(editor_body.size.height) >= 180.0,
+        "Notes editor body should have comfortable vertical room: {editor_body:?}"
+    );
+    for selector in [
+        "notes.editor.save",
+        "notes.editor.cancel",
+        "notes.plaintext_warning",
+    ] {
+        assert_inside_bounds(bounds_of(cx, selector), notes_side, selector);
+    }
+}

@@ -851,15 +851,27 @@ impl ShelluneView {
                 if self.side_panel_dock_capable() {
                     let mut split = div()
                         .flex()
+                        .flex_row()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .size_full()
                         .debug_selector(|| "side_panel.split".to_owned())
-                        .child(div().flex_1().min_w_0().min_h_0().child(tree))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(tree),
+                        )
                         .child(self.side_panel_divider(cx))
                         .child(
                             div()
+                                .flex()
+                                .flex_col()
                                 .flex_none()
                                 .w(self.side_panel_width())
                                 .h_full()
@@ -873,7 +885,16 @@ impl ShelluneView {
                     column = column.child(split);
                 } else {
                     column = column
-                        .child(div().flex_1().min_w_0().min_h_0().size_full().child(panel))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .size_full()
+                                .child(panel),
+                        )
                         .children(self.standalone_session_bar(cx));
                 }
             } else {

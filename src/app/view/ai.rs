@@ -51,6 +51,11 @@ const AI_PROMPT_MAX_HEIGHT: f32 = 120.0;
 
 /// Maximum height of the AI transcript in modal form, before zoom.
 const AI_MODAL_CHAT_MAX_HEIGHT: f32 = 360.0;
+const AI_EMPTY_PROMPTS_MAX_WIDTH: f32 = 340.0;
+const AI_EMPTY_COPY_MAX_WIDTH: f32 = 300.0;
+const AI_EMPTY_EMBLEM_SIZE: f32 = 40.0;
+const AI_EMPTY_EMBLEM_ICON_SIZE: f32 = 20.0;
+const AI_COMPOSER_MIN_HEIGHT: f32 = 48.0;
 
 /// Minimum height of the AI transcript in modal form, before zoom.
 const AI_MODAL_CHAT_MIN_HEIGHT: f32 = 128.0;
@@ -800,6 +805,7 @@ impl ShelluneView {
         let area = cx.new(|cx| {
             let mut area = TextArea::new("", metrics.scale(AI_PROMPT_MAX_HEIGHT), cx);
             area.set_placeholder(placeholder, cx);
+            area.set_frameless(true, cx);
             area
         });
         // Send is available only while there is something to send; changing text
@@ -1648,9 +1654,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::TIGHT))
             .when(in_side_panel, |d| d.h_full().min_h_0());
 
-        root = root
-            .child(self.ai_thread_bar(&conv_id, cx))
-            .child(self.ai_toolbar(!messages.is_empty(), cx));
+        root = root.child(self.ai_thread_bar(&conv_id, cx));
         if let Some((ref target_id, ref rename_field)) = self.ai_panel.renaming_thread
             && target_id == &conv_id
         {
@@ -1817,8 +1821,19 @@ impl ShelluneView {
 
         // A reply streaming into another conversation is not drawn here (R2).
         let partial = self.ai_panel.partial_for(&conv_id);
-        if messages.is_empty() && partial.is_none() {
-            lines = lines.child(self.ai_empty_state(cx));
+        let is_empty_chat = messages.is_empty() && partial.is_none();
+        if is_empty_chat {
+            lines = lines.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_center()
+                    .when(in_side_panel, |wrap| wrap.flex_1())
+                    .child(self.ai_empty_state(cx)),
+            );
         } else {
             for (idx, msg) in messages.iter().enumerate() {
                 lines = lines.child(self.render_ai_message(idx, msg, cx));
@@ -1835,7 +1850,6 @@ impl ShelluneView {
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .bg(theme::swatch(palette::CANVAS))
                 .when(in_side_panel, |d| d.flex_1().min_h_0())
                 .child(lines)
                 // Dragging the bar moves only the handle; the render-time sync above
@@ -1854,8 +1868,8 @@ impl ShelluneView {
             root = root.child(problem);
         }
 
-        // The chips, their one privacy line and the composer are one input area under a
-        // single rule, outside the transcript so the words can always be reached (R1, R2).
+        // Bottom dock: integrated composer card, full-width provider/actions row,
+        // and compact keyboard hint under one hairline rule.
         let mut input = div()
             .debug_selector(|| "ai.input".to_owned())
             .flex()
@@ -1863,37 +1877,10 @@ impl ShelluneView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.scale(spacing::TIGHT))
             .pt(metrics.scale(spacing::TIGHT))
             .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .child(self.ai_context_row(cx));
-        if !self.ai_panel.context.is_empty() {
-            input = input.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::HALF))
-                    .debug_selector(|| "ai.privacy_hint".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(icons::icon(
-                        Icon::Info,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(strings.context_privacy_hint),
-                    ),
-            );
-        }
+            .border_color(theme::swatch(palette::BORDER));
 
         // A reply streaming into another conversation keeps its Stop and its outcome
         // there; offer direct Jump and Stop controls so the user is never stuck (R4).
@@ -2002,7 +1989,11 @@ impl ShelluneView {
             );
         }
 
-        root.child(input.child(self.ai_composer(&conv_id, active_provider.is_some(), cx)))
+        root.child(
+            input
+                .child(self.ai_composer(&conv_id, active_provider.is_some(), cx))
+                .child(self.ai_toolbar(!messages.is_empty(), cx)),
+        )
     }
 
     /// The way back to the newest text, drawn over the bottom of the transcript: it
@@ -2140,6 +2131,9 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HAIRLINE))
             .w_full()
             .min_w_0()
+            .pb(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
             .debug_selector(|| "ai.thread_bar".to_owned())
             .child(
                 div()
@@ -2267,21 +2261,39 @@ impl ShelluneView {
             bar = bar
                 .child(
                     div()
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .items_center()
+                        .gap(metrics.scale(spacing::HAIRLINE))
                         .debug_selector(|| "ai.no_providers".to_owned())
-                        .child(strings.no_providers),
+                        .child(
+                            icons::icon(
+                                Icon::Sparkle,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::TEXT_MUTED),
+                            )
+                            .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(strings.no_providers),
+                        ),
                 )
                 .child(
                     components::compact_button(
                         strings.open_provider_settings,
-                        Variant::Primary,
+                        Variant::Secondary,
                         metrics,
                     )
                     .flex_none()
+                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.45))
+                    .text_color(theme::swatch(palette::ACCENT))
                     .id("ai.open_settings")
                     .debug_selector(|| "ai.open_settings".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2415,46 +2427,19 @@ impl ShelluneView {
             )
     }
 
-    /// What an empty conversation shows: what the assistant is for and three
-    /// questions that fill the composer when pressed.
+    /// What an empty conversation shows: a centered Sparkle emblem, concise privacy
+    /// reassurance, and three elevated starter prompt cards that fill the composer.
     fn ai_empty_state(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
-        let mut state = div()
+        let mut prompts = div()
             .flex()
             .flex_col()
             .w_full()
+            .max_w(metrics.scale(AI_EMPTY_PROMPTS_MAX_WIDTH))
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::SNUG))
-            .debug_selector(|| "ai.empty_chat".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .child(icons::icon(
-                        Icon::Sparkle,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::ACCENT),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.empty_title),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .whitespace_normal()
-                    .child(strings.empty_chat),
-            );
+            .gap(metrics.scale(spacing::HALF))
+            .mt(metrics.scale(spacing::TIGHT));
         for (idx, example) in [
             strings.example_one,
             strings.example_two,
@@ -2463,31 +2448,97 @@ impl ShelluneView {
         .into_iter()
         .enumerate()
         {
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            state = state.child(
+            let hover_bg = theme::swatch(palette::RAISED);
+            let hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.5);
+            prompts = prompts.child(
                 div()
                     .id(("ai.example", idx))
                     .debug_selector(move || format!("ai.example.{idx}"))
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::NARROW))
+                    .px(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::MEDIUM))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::RAISED))
+                    .bg(theme::swatch(palette::CANVAS))
                     .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .whitespace_normal()
-                    .child(example)
+                    .hover(move |style| style.bg(hover_bg).border_color(hover_border))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.ai_use_example(example, window, cx);
-                    })),
+                    }))
+                    .child(
+                        icons::icon(
+                            Icon::Sparkle,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        )
+                        .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .whitespace_normal()
+                            .child(example),
+                    ),
             );
         }
-        state
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::LOOSE))
+            .debug_selector(|| "ai.empty_chat".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(metrics.scale(AI_EMPTY_EMBLEM_SIZE))
+                    .rounded(px(radius::XLARGE))
+                    .bg(theme::swatch(palette::ACCENT_TINT))
+                    .child(icons::icon(
+                        Icon::Sparkle,
+                        metrics.scale(AI_EMPTY_EMBLEM_ICON_SIZE),
+                        theme::swatch(palette::ACCENT_ON_TINT),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(metrics.scale(AI_EMPTY_COPY_MAX_WIDTH))
+                    .min_w_0()
+                    .text_center()
+                    .whitespace_normal()
+                    .text_size(metrics.title_size())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(strings.empty_title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(metrics.scale(AI_EMPTY_COPY_MAX_WIDTH))
+                    .min_w_0()
+                    .text_center()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .whitespace_normal()
+                    .child(strings.empty_chat),
+            )
+            .child(prompts)
     }
 
     /// The reply still arriving, drawn as the assistant's message is drawn.
@@ -2567,9 +2618,8 @@ impl ShelluneView {
         )
     }
 
-    /// The "+ Attach" menu, clickable chips (with inline content/size preview), and
-    /// removable controls (R5, R6).
-    fn ai_context_row(&self, cx: &mut Context<Self>) -> Div {
+    /// Compact `+ Attach` trigger button with its grouped context popover (R5).
+    fn ai_attach_button(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let items = if self.picker_is_open(PickerKind::AiAttach) {
@@ -2577,6 +2627,36 @@ impl ShelluneView {
         } else {
             Vec::new()
         };
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .child(
+                components::compact_button(strings.attach_menu, Variant::Ghost, metrics)
+                    .id("ai.attach.trigger")
+                    .debug_selector(|| "ai.attach.trigger".to_owned())
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        cx.stop_propagation();
+                        let count = this.ai_attach_items(cx).0.len();
+                        this.toggle_picker(PickerKind::AiAttach, count, window, cx);
+                    })),
+            )
+            .children(self.picker_popover(
+                PickerKind::AiAttach,
+                items,
+                |this, index, _window, cx| this.ai_attach_pick(index, cx),
+                cx,
+            ))
+    }
+
+    /// Clickable attached context chips (with inline content/size preview) and
+    /// removable controls, rendered inside the top of the composer card when non-empty.
+    fn ai_context_chips_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.ai_panel.context.is_empty() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let strings = copy::ai_for(self.workspace.locale());
         let mut row = div()
             .flex()
             .flex_none()
@@ -2585,29 +2665,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "ai.context.chips".to_owned())
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .child(
-                        components::compact_button(strings.attach_menu, Variant::Ghost, metrics)
-                            .id("ai.attach.trigger")
-                            .debug_selector(|| "ai.attach.trigger".to_owned())
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                cx.stop_propagation();
-                                let count = this.ai_attach_items(cx).0.len();
-                                this.toggle_picker(PickerKind::AiAttach, count, window, cx);
-                            })),
-                    )
-                    .children(self.picker_popover(
-                        PickerKind::AiAttach,
-                        items,
-                        |this, index, _window, cx| this.ai_attach_pick(index, cx),
-                        cx,
-                    )),
-            );
+            .debug_selector(|| "ai.context.chips".to_owned());
         for (idx, chip) in self.ai_panel.context.chips().iter().enumerate() {
             let selected = self.ai_panel.preview_chip == Some(idx);
             let border = if selected {
@@ -2629,7 +2687,7 @@ impl ShelluneView {
                     .max_w_full()
                     .gap(metrics.scale(spacing::HALF))
                     .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HALF))
+                    .py(metrics.scale(spacing::HAIRLINE))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(theme::swatch(border))
@@ -2677,6 +2735,11 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HALF))
+            .px(metrics.scale(spacing::TIGHT))
+            .pt(metrics.scale(spacing::TIGHT))
+            .pb(metrics.scale(spacing::HALF))
+            .border_b_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
             .child(row);
 
         if let Some(preview_idx) = self.ai_panel.preview_chip
@@ -2765,7 +2828,35 @@ impl ShelluneView {
             );
         }
 
-        container
+        container = container.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .debug_selector(|| "ai.privacy_hint".to_owned())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(
+                    icons::icon(
+                        Icon::Info,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_MUTED),
+                    )
+                    .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(strings.context_privacy_hint),
+                ),
+        );
+
+        Some(container)
     }
 
     /// Grouped choices of the `+ Attach` menu: Terminal, Recent commands, and
@@ -3034,27 +3125,15 @@ impl ShelluneView {
             menu
         });
 
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .items_end()
-            .gap(metrics.scale(spacing::TIGHT))
-            .w_full()
-            .min_w_0();
-        if let Some(area) = self.ai_panel.prompt.as_ref() {
-            row = row.child(div().flex_1().min_w_0().child(area.clone()));
-        }
         let elsewhere = self.ai_panel.streaming_elsewhere(conversation);
-        if self.ai_panel.is_streaming() && !elsewhere {
-            row = row.child(
-                components::button(strings.stop, Variant::Danger, metrics)
-                    .flex_none()
-                    .id("ai.cancel")
-                    .debug_selector(|| "ai.cancel".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_cancel_stream(cx);
-                    })),
-            );
+        let action_button = if self.ai_panel.is_streaming() && !elsewhere {
+            components::compact_button(strings.stop, Variant::Danger, metrics)
+                .flex_none()
+                .id("ai.cancel")
+                .debug_selector(|| "ai.cancel".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.ai_cancel_stream(cx);
+                }))
         } else {
             let blocked = if elsewhere {
                 Some(strings.streaming_elsewhere)
@@ -3070,18 +3149,59 @@ impl ShelluneView {
             } else {
                 ControlState::Resting
             };
-            let send =
-                components::button_with_state(strings.send, Variant::Primary, state, metrics)
-                    .flex_none()
-                    .id("ai.send")
-                    .debug_selector(|| "ai.send".to_owned());
-            row = row.child(match blocked {
+            let send = components::compact_button_with_state(
+                strings.send,
+                Variant::Primary,
+                state,
+                metrics,
+            )
+            .flex_none()
+            .id("ai.send")
+            .debug_selector(|| "ai.send".to_owned());
+            match blocked {
                 Some(reason) => send.tooltip(components::tooltip(reason)),
                 None => send.on_click(cx.listener(|this, _event, _window, cx| {
                     this.ai_send_prompt(cx);
                 })),
-            });
+            }
+        };
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .rounded(px(radius::LARGE))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .bg(theme::swatch(palette::CANVAS))
+            .children(self.ai_context_chips_section(cx));
+        if let Some(area) = self.ai_panel.prompt.as_ref() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .min_h(metrics.scale(AI_COMPOSER_MIN_HEIGHT))
+                    .child(area.clone()),
+            );
         }
+        card = card.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .w_full()
+                .min_w_0()
+                .px(metrics.scale(spacing::TIGHT))
+                .pb(metrics.scale(spacing::TIGHT))
+                .pt(metrics.scale(spacing::HAIRLINE))
+                .child(self.ai_attach_button(cx))
+                .child(action_button),
+        );
+
         let (send_keys, newline_keys) = if self.ai_send_on_enter {
             let shift_enter = if cfg!(target_os = "macos") {
                 "⇧↵"
@@ -3097,6 +3217,10 @@ impl ShelluneView {
             };
             (mod_enter, "↵")
         };
+        let slash_label = strings
+            .slash_hint
+            .strip_prefix("/ ")
+            .unwrap_or(strings.slash_hint);
         let hint = div()
             .flex()
             .flex_none()
@@ -3108,11 +3232,12 @@ impl ShelluneView {
             .text_color(theme::swatch(palette::TEXT_MUTED))
             .child(components::kbd(send_keys, metrics))
             .child(strings.send_hint)
-            .child(div().w(metrics.scale(spacing::HALF)))
+            .child(div().w(metrics.scale(spacing::HAIRLINE)))
             .child(components::kbd(newline_keys, metrics))
             .child(strings.newline_hint)
-            .child(div().w(metrics.scale(spacing::HALF)))
-            .child(strings.slash_hint);
+            .child(div().w(metrics.scale(spacing::HAIRLINE)))
+            .child(components::kbd("/", metrics))
+            .child(slash_label);
         div()
             .flex()
             .flex_col()
@@ -3173,7 +3298,7 @@ impl ShelluneView {
                 }
             }))
             .children(slash_popover)
-            .child(row)
+            .child(card)
             .child(hint)
     }
 

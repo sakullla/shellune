@@ -76,6 +76,9 @@ pub struct TextArea {
     invalid: bool,
     /// Whether the text renders in the monospace terminal font family (R6).
     monospace: bool,
+    /// Whether the area omits its own outer frame/background so a parent card
+    /// (such as the AI composer or Notes editor surface) can frame it cleanly.
+    frameless: bool,
     /// Where the right-click context menu is open, in window coordinates.
     menu: Option<Point<Pixels>>,
     /// Whether the left button is down after a press in the area: dragging selects.
@@ -177,6 +180,7 @@ impl TextArea {
             tab: None,
             invalid: false,
             monospace: false,
+            frameless: false,
             menu: None,
             selecting: false,
             goal_x: None,
@@ -247,6 +251,15 @@ impl TextArea {
     #[must_use]
     pub fn monospace(&self) -> bool {
         self.monospace
+    }
+
+    /// Removes the area's own outer border, focus halo, and background so a parent
+    /// container can provide a unified card frame around the editor and its toolbar.
+    pub fn set_frameless(&mut self, frameless: bool, cx: &mut Context<Self>) {
+        if self.frameless != frameless {
+            self.frameless = frameless;
+            cx.notify();
+        }
     }
 
     /// Applies a lightweight Markdown formatting action to the current selection or caret (R6).
@@ -763,6 +776,7 @@ impl Render for TextArea {
         let fills = self.fills_height;
         let max_height = self.max_height;
         let monospace = self.monospace;
+        let frameless = self.frameless;
         let box_view = div()
             .id(self.id.clone())
             .w_full()
@@ -779,34 +793,40 @@ impl Render for TextArea {
             })
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .rounded(px(radius::MEDIUM))
-            .map(|area| {
-                if invalid {
-                    area.border_2().border_color(danger)
-                } else {
-                    area.border_1().border_color(if focused {
-                        accent
-                    } else {
-                        theme::swatch(palette::BORDER_STRONG)
+            .when(!frameless, |area| {
+                area.rounded(px(radius::MEDIUM))
+                    .map(|area| {
+                        if invalid {
+                            area.border_2().border_color(danger)
+                        } else {
+                            area.border_1().border_color(if focused {
+                                accent
+                            } else {
+                                theme::swatch(palette::BORDER_STRONG)
+                            })
+                        }
                     })
-                }
+                    .when(focused, |area| {
+                        let halo = if invalid { danger } else { accent };
+                        area.shadow(vec![BoxShadow {
+                            color: theme::faded(halo, 0.22).into(),
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(FOCUS_HALO),
+                        }])
+                    })
+                    .when(!focused && !invalid, |area| {
+                        let hover = theme::swatch(palette::TEXT_MUTED);
+                        area.hover(move |style| style.border_color(hover))
+                    })
+                    .bg(theme::swatch(palette::CANVAS))
             })
-            .when(focused, |area| {
-                let halo = if invalid { danger } else { accent };
-                area.shadow(vec![BoxShadow {
-                    color: theme::faded(halo, 0.22).into(),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(FOCUS_HALO),
-                }])
-            })
-            .when(!focused && !invalid, |area| {
-                let hover = theme::swatch(palette::TEXT_MUTED);
-                area.hover(move |style| style.border_color(hover))
-            })
-            .bg(theme::swatch(palette::CANVAS))
             .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HALF + 2.0))
+            .py(metrics.scale(if frameless {
+                spacing::TIGHT
+            } else {
+                spacing::HALF + 2.0
+            }))
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .track_focus(&self.focus)
             .cursor_text()
