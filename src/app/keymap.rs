@@ -46,7 +46,8 @@ gpui::actions!(
         NotesTogglePanel,
         NotesNew,
         McpApprovalFocus,
-        McpApprovalFocusPrev
+        McpApprovalFocusPrev,
+        OpenTabsOverview
     ]
 );
 use crate::app::copy::Locale;
@@ -151,6 +152,12 @@ pub enum DefaultKey {
     /// The platform's command modifier in front of a key: Ctrl on Windows and Linux,
     /// Cmd on macOS.
     Modifier(&'static str),
+    /// The platform's command modifier combined with Alt/Option, in canonical order:
+    /// `alt-cmd-<key>` on macOS, `ctrl-alt-<key>` on Windows and Linux.
+    ModifierAlt(&'static str),
+    /// The platform's command modifier combined with Alt/Option and Shift, in canonical
+    /// order: `alt-cmd-shift-<key>` on macOS, `ctrl-alt-shift-<key>` on Windows/Linux.
+    ModifierAltShift(&'static str),
     /// A page's own number shortcut.
     Page(Destination),
     /// The platform's new-shell shortcut.
@@ -178,13 +185,35 @@ impl DefaultKey {
         match self {
             Self::Literal(keystroke) => vec![(*keystroke).to_owned()],
             Self::Modifier(key) => vec![format!("{}-{key}", platform.keystroke_modifier())],
+            Self::ModifierAlt(key) => vec![match platform {
+                Platform::MacOs => format!("alt-cmd-{key}"),
+                Platform::Windows | Platform::Linux => format!("ctrl-alt-{key}"),
+            }],
+            Self::ModifierAltShift(key) => vec![match platform {
+                Platform::MacOs => format!("alt-cmd-shift-{key}"),
+                Platform::Windows | Platform::Linux => format!("ctrl-alt-shift-{key}"),
+            }],
             Self::Page(destination) => vec![destination.keystroke(platform)],
             Self::NewShell => vec![platform.new_shell_keystroke().to_owned()],
             Self::Palette => vec![platform.palette_keystroke().to_owned()],
             Self::CloseSession => vec![platform.close_tab_keystroke().to_owned()],
             Self::Search => vec![platform.search_keystroke().to_owned()],
-            Self::NextTab => vec![platform.tab_cycle_keystrokes().0.to_owned()],
-            Self::PreviousTab => vec![platform.tab_cycle_keystrokes().1.to_owned()],
+            Self::NextTab => {
+                let primary = platform.tab_cycle_keystrokes().0.to_owned();
+                let alias = match platform {
+                    Platform::MacOs => "ctrl-tab",
+                    Platform::Windows | Platform::Linux => "ctrl-pagedown",
+                };
+                vec![primary, alias.to_owned()]
+            }
+            Self::PreviousTab => {
+                let primary = platform.tab_cycle_keystrokes().1.to_owned();
+                let alias = match platform {
+                    Platform::MacOs => "ctrl-shift-tab",
+                    Platform::Windows | Platform::Linux => "ctrl-pageup",
+                };
+                vec![primary, alias.to_owned()]
+            }
             Self::TabJump(number) => vec![format!("{}-{number}", platform.tab_jump_modifier())],
             Self::JumpBottom => vec![match platform {
                 Platform::MacOs => "cmd-down".to_owned(),
@@ -264,21 +293,21 @@ pub const ACTIONS: &[ActionSpec] = &[
         context: Context::Shell,
         name_en: "Next page",
         name_zh: "下一个页面",
-        defaults: &[DefaultKey::Modifier("tab")],
+        defaults: &[DefaultKey::ModifierAlt("]")],
     },
     ActionSpec {
         id: "nav.previous",
         context: Context::Shell,
         name_en: "Previous page",
         name_zh: "上一个页面",
-        defaults: &[DefaultKey::Modifier("shift-tab")],
+        defaults: &[DefaultKey::ModifierAlt("[")],
     },
     ActionSpec {
         id: "text.size",
         context: Context::Shell,
         name_en: "Interface text size",
         name_zh: "界面文字大小",
-        defaults: &[DefaultKey::Modifier("=")],
+        defaults: &[DefaultKey::Modifier("shift-=")],
     },
     ActionSpec {
         id: "shell.new",
@@ -336,6 +365,13 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Previous tab",
         name_zh: "上一个标签",
         defaults: &[DefaultKey::PreviousTab],
+    },
+    ActionSpec {
+        id: "tabs.overview",
+        context: Context::Shell,
+        name_en: "All tabs overview",
+        name_zh: "全部标签页总览",
+        defaults: &[DefaultKey::Modifier("shift-a")],
     },
     ActionSpec {
         id: "tab.move-left",
@@ -454,28 +490,28 @@ pub const ACTIONS: &[ActionSpec] = &[
         context: Context::Shell,
         name_en: "Focus the pane on the left",
         name_zh: "焦点移到左侧窗格",
-        defaults: &[DefaultKey::Literal("alt-left")],
+        defaults: &[DefaultKey::ModifierAlt("left")],
     },
     ActionSpec {
         id: "pane.focus-right",
         context: Context::Shell,
         name_en: "Focus the pane on the right",
         name_zh: "焦点移到右侧窗格",
-        defaults: &[DefaultKey::Literal("alt-right")],
+        defaults: &[DefaultKey::ModifierAlt("right")],
     },
     ActionSpec {
         id: "pane.focus-up",
         context: Context::Shell,
         name_en: "Focus the pane above",
         name_zh: "焦点移到上方窗格",
-        defaults: &[DefaultKey::Literal("alt-up")],
+        defaults: &[DefaultKey::ModifierAlt("up")],
     },
     ActionSpec {
         id: "pane.focus-down",
         context: Context::Shell,
         name_en: "Focus the pane below",
         name_zh: "焦点移到下方窗格",
-        defaults: &[DefaultKey::Literal("alt-down")],
+        defaults: &[DefaultKey::ModifierAlt("down")],
     },
     ActionSpec {
         id: "pane.resize-left",
@@ -510,28 +546,28 @@ pub const ACTIONS: &[ActionSpec] = &[
         context: Context::Shell,
         name_en: "Move the pane left",
         name_zh: "窗格左移",
-        defaults: &[DefaultKey::Literal("ctrl-alt-left")],
+        defaults: &[DefaultKey::ModifierAltShift("left")],
     },
     ActionSpec {
         id: "pane.move-right",
         context: Context::Shell,
         name_en: "Move the pane right",
         name_zh: "窗格右移",
-        defaults: &[DefaultKey::Literal("ctrl-alt-right")],
+        defaults: &[DefaultKey::ModifierAltShift("right")],
     },
     ActionSpec {
         id: "pane.move-up",
         context: Context::Shell,
         name_en: "Move the pane up",
         name_zh: "窗格上移",
-        defaults: &[DefaultKey::Literal("ctrl-alt-up")],
+        defaults: &[DefaultKey::ModifierAltShift("up")],
     },
     ActionSpec {
         id: "pane.move-down",
         context: Context::Shell,
         name_en: "Move the pane down",
         name_zh: "窗格下移",
-        defaults: &[DefaultKey::Literal("ctrl-alt-down")],
+        defaults: &[DefaultKey::ModifierAltShift("down")],
     },
     ActionSpec {
         id: "files.upload",
@@ -638,16 +674,14 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_zh: "键盘进入命令块面板",
         defaults: &[DefaultKey::Modifier("shift-b")],
     },
-    // The terminal's own font size, apart from the interface text size that the
-    // unshifted Ctrl+= cycles everywhere: Ctrl++ (shift and equals), Ctrl+- and
-    // Ctrl+0, the keys other terminals use. Ctrl+_ (shifted minus) stays the
-    // program's own undo key.
+    // The terminal's own font size uses Cmd/Ctrl+=, Cmd/Ctrl+- and Cmd/Ctrl+0, matching
+    // muscle memory across terminals; whole-app UI zoom lives on Cmd/Ctrl+Shift+= (R6).
     ActionSpec {
         id: "terminal.font_increase",
         context: Context::Terminal,
         name_en: "Larger terminal text",
         name_zh: "增大终端字号",
-        defaults: &[DefaultKey::Modifier("shift-=")],
+        defaults: &[DefaultKey::Modifier("=")],
     },
     ActionSpec {
         id: "terminal.font_decrease",
@@ -882,13 +916,9 @@ impl Keymap {
         self.platform
     }
 
-    /// The saved bindings laid over the defaults, or the defaults with the reason they
-    /// could not be applied.
-    ///
-    /// A set that names an unknown action, was made in another context, holds a
-    /// keystroke this build cannot parse or makes two actions collide is not applied
-    /// halfway: the whole set falls back to the defaults and the first problem is
-    /// returned so the settings page can say so.
+    /// The saved bindings laid over the defaults, using resilient per-entry resolution
+    /// so one stale, unknown, or conflicting saved binding never discards the rest of
+    /// the user's custom overrides (R6).
     #[must_use]
     pub fn resolve(
         platform: Platform,
@@ -902,40 +932,81 @@ impl Keymap {
         if entries.is_empty() {
             return (defaults, None);
         }
+        let mut first_problem: Option<Problem> = None;
+        let mut record = |problem: Problem| {
+            if first_problem.is_none() {
+                first_problem = Some(problem);
+            }
+        };
+        // Step 1: validate each saved entry independently; skip malformed or stale
+        // entries while keeping all other valid user choices.
+        let mut accepted: Vec<(usize, &'static ActionSpec, Vec<String>)> = Vec::new();
+        for entry in entries {
+            let Some(spec) = action(&entry.action) else {
+                record(Problem::UnknownAction(entry.action.clone()));
+                continue;
+            };
+            if Context::from_id(&entry.context) != Some(spec.context) {
+                record(Problem::ContextChanged(entry.action.clone()));
+                continue;
+            }
+            let Some(index) = index_of(spec.id) else {
+                record(Problem::UnknownAction(entry.action.clone()));
+                continue;
+            };
+            let bindings = match &entry.keystroke {
+                None => Vec::new(),
+                Some(keystroke) => match canonical(keystroke) {
+                    Some(canonical) if is_bindable(&canonical) => vec![canonical],
+                    _ => {
+                        record(Problem::InvalidKeystroke(keystroke.clone()));
+                        continue;
+                    }
+                },
+            };
+            if let Some(existing) = accepted.iter_mut().find(|(i, _, _)| *i == index) {
+                existing.2 = bindings;
+            } else {
+                accepted.push((index, spec, bindings));
+            }
+        }
+        // Step 2: detect direct collisions between two user-customized actions and drop
+        // only the colliding pair(s) back to defaults, keeping all unrelated overrides.
+        let mut rejected_user: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
+        for (i, (_, spec_a, keys_a)) in accepted.iter().enumerate() {
+            if rejected_user.contains(spec_a.id) {
+                continue;
+            }
+            for (_, spec_b, keys_b) in accepted.iter().skip(i + 1) {
+                if rejected_user.contains(spec_b.id) || !spec_a.context.overlaps(spec_b.context) {
+                    continue;
+                }
+                if let Some(shared) = keys_a.iter().find(|k| keys_b.contains(k)) {
+                    record(Problem::Conflict {
+                        keystroke: shared.clone(),
+                        first: spec_a.id,
+                        second: spec_b.id,
+                    });
+                    rejected_user.insert(spec_a.id);
+                    rejected_user.insert(spec_b.id);
+                }
+            }
+        }
+        // Step 3: lay every surviving user override onto the new defaults.
         let mut keymap = defaults.clone();
         let mut user_set: std::collections::HashSet<&'static str> =
             std::collections::HashSet::new();
-        for entry in entries {
-            let Some(spec) = action(&entry.action) else {
-                return (defaults, Some(Problem::UnknownAction(entry.action.clone())));
-            };
-            if Context::from_id(&entry.context) != Some(spec.context) {
-                return (
-                    defaults,
-                    Some(Problem::ContextChanged(entry.action.clone())),
-                );
+        for (index, spec, bindings) in accepted {
+            if rejected_user.contains(spec.id) {
+                continue;
             }
-            let Some(index) = index_of(spec.id) else {
-                return (defaults, Some(Problem::UnknownAction(entry.action.clone())));
-            };
-            match &entry.keystroke {
-                None => keymap.bindings[index] = Vec::new(),
-                Some(keystroke) => match canonical(keystroke) {
-                    Some(canonical) if is_bindable(&canonical) => {
-                        keymap.bindings[index] = vec![canonical];
-                    }
-                    _ => {
-                        return (defaults, Some(Problem::InvalidKeystroke(keystroke.clone())));
-                    }
-                },
-            }
+            keymap.bindings[index] = bindings;
             user_set.insert(spec.id);
         }
-        // A binding the user chose is never sacrificed to a default they never asked
-        // for: when a catalogue addition takes a combination a saved binding already
-        // uses, the new action's default steps aside for exactly that combination
-        // instead of the whole saved set being thrown away. Two saved bindings that
-        // collide with each other are still a broken set and fall back whole (R5).
+        // Step 4: a binding the user chose is never sacrificed to a default they never
+        // asked for: when a catalogue default collides with a saved user binding, the
+        // default steps aside for that keystroke so the user's customization survives.
         for _ in 0..ACTIONS.len() {
             let Some(Problem::Conflict {
                 keystroke,
@@ -943,7 +1014,7 @@ impl Keymap {
                 second,
             }) = keymap.first_conflict()
             else {
-                return (keymap, None);
+                return (keymap, first_problem);
             };
             let first_user = user_set.contains(first);
             let second_user = user_set.contains(second);
@@ -953,23 +1024,22 @@ impl Keymap {
                 _ => None,
             };
             let Some(owner) = default_owner else {
-                return (
-                    defaults,
-                    Some(Problem::Conflict {
-                        keystroke,
-                        first,
-                        second,
-                    }),
-                );
+                record(Problem::Conflict {
+                    keystroke,
+                    first,
+                    second,
+                });
+                return (defaults, first_problem);
             };
             if let Some(index) = index_of(owner) {
                 keymap.bindings[index].retain(|bound| bound != &keystroke);
             }
         }
         if let Some(conflict) = keymap.first_conflict() {
-            return (defaults, Some(conflict));
+            record(conflict);
+            return (defaults, first_problem);
         }
-        (keymap, None)
+        (keymap, first_problem)
     }
 
     /// The saved form of the changes made to the defaults, for this platform.
@@ -1219,6 +1289,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "session.reconnect" => KeyBinding::new(keystroke, ReconnectSession, context),
         "tab.next" => KeyBinding::new(keystroke, NextTab, context),
         "tab.previous" => KeyBinding::new(keystroke, PreviousTab, context),
+        "tabs.overview" => KeyBinding::new(keystroke, OpenTabsOverview, context),
         "tab.move-left" => KeyBinding::new(keystroke, MoveTabLeft, context),
         "tab.move-right" => KeyBinding::new(keystroke, MoveTabRight, context),
         "tab.select.1" => KeyBinding::new(keystroke, SelectTab1, context),
@@ -1872,7 +1943,7 @@ mod tests {
             );
             assert_eq!(
                 keymap.keystroke("terminal.font_increase"),
-                Some("ctrl-shift-="),
+                Some("ctrl-="),
                 "{platform:?}"
             );
             assert_eq!(
@@ -1940,5 +2011,176 @@ mod tests {
         let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
         assert_eq!(keymap, Keymap::defaults(Platform::Windows));
         assert!(matches!(problem, Some(Problem::Conflict { .. })));
+    }
+
+    #[test]
+    fn t5_alt_arrows_are_released_to_shell_and_pane_focus_uses_modifier_alt() {
+        for platform in PLATFORMS {
+            let keymap = Keymap::defaults(platform);
+            for released in ["alt-left", "alt-right", "alt-up", "alt-down"] {
+                let bound = ACTIONS
+                    .iter()
+                    .find(|spec| keymap.keystrokes(spec.id).iter().any(|k| k == released));
+                assert!(
+                    bound.is_none(),
+                    "{released} must stay free for shell word navigation on {platform:?}, bound to {:?}",
+                    bound.map(|s| s.id)
+                );
+            }
+            let expected_prefix = match platform {
+                Platform::MacOs => "alt-cmd",
+                Platform::Windows | Platform::Linux => "ctrl-alt",
+            };
+            for dir in ["left", "right", "up", "down"] {
+                assert_eq!(
+                    keymap.keystroke(&format!("pane.focus-{dir}")),
+                    Some(format!("{expected_prefix}-{dir}").as_str()),
+                    "{platform:?} pane.focus-{dir}"
+                );
+                assert_eq!(
+                    keymap.keystroke(&format!("pane.move-{dir}")),
+                    Some(format!("{expected_prefix}-shift-{dir}").as_str()),
+                    "{platform:?} pane.move-{dir}"
+                );
+            }
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn t5_terminal_zoom_ui_zoom_tabs_nav_and_overview_defaults() {
+        for platform in PLATFORMS {
+            let keymap = Keymap::defaults(platform);
+            let m = platform.keystroke_modifier();
+            assert_eq!(
+                keymap.keystroke("terminal.font_increase"),
+                Some(format!("{m}-=").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.font_decrease"),
+                Some(format!("{m}--").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("terminal.font_reset"),
+                Some(format!("{m}-0").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("text.size"),
+                Some(format!("{m}-shift-=").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("nav.hosts"),
+                Some(format!("{m}-shift-1").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("nav.local"),
+                Some(format!("{m}-shift-2").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("nav.settings"),
+                Some(format!("{m}-shift-3").as_str())
+            );
+            assert_eq!(
+                keymap.keystroke("tabs.overview"),
+                Some(format!("{m}-shift-a").as_str())
+            );
+            for digit in 1..=9 {
+                assert_eq!(
+                    keymap.keystroke(&format!("tab.select.{digit}")),
+                    Some(format!("{m}-{digit}").as_str())
+                );
+            }
+            assert!(
+                keymap
+                    .keystrokes("tab.next")
+                    .iter()
+                    .any(|k| k == "ctrl-tab"),
+                "ctrl-tab switches to next tab on {platform:?}"
+            );
+            assert!(
+                keymap
+                    .keystrokes("tab.previous")
+                    .iter()
+                    .any(|k| k == "ctrl-shift-tab"),
+                "ctrl-shift-tab switches to previous tab on {platform:?}"
+            );
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+        }
+        // macOS never binds Cmd+Tab (OS app switcher) to any action.
+        let mac = Keymap::defaults(Platform::MacOs);
+        assert!(
+            ACTIONS
+                .iter()
+                .all(|spec| !mac.keystrokes(spec.id).iter().any(|k| k == "cmd-tab")),
+            "macOS must never dead-bind cmd-tab"
+        );
+    }
+
+    #[test]
+    fn t5_resilient_per_entry_resolution_preserves_valid_user_overrides() {
+        // Mix of valid user overrides + stale unknown action + context mismatch + invalid key
+        // + a user override colliding with a new default (`ctrl-=`): every valid override survives.
+        let saved = KeymapPreferences {
+            windows: vec![
+                KeymapEntry::new("palette.open", "shell", Some("ctrl-alt-p".to_owned())),
+                KeymapEntry::new("pane.focus-left", "shell", Some("alt-left".to_owned())),
+                KeymapEntry::new("terminal.copy", "terminal", Some("ctrl-=".to_owned())),
+                KeymapEntry::new("future.removed", "shell", Some("ctrl-alt-z".to_owned())),
+                KeymapEntry::new("language.toggle", "shell", Some("ctrl-alt-l".to_owned())),
+                KeymapEntry::new("tab.close", "shell", Some("not-a-key".to_owned())),
+            ],
+            macos: Vec::new(),
+            linux: Vec::new(),
+        };
+        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
+        assert_eq!(
+            problem,
+            Some(Problem::UnknownAction("future.removed".to_owned())),
+            "first malformed entry is still reported"
+        );
+        assert_eq!(
+            keymap.keystroke("palette.open"),
+            Some("ctrl-alt-p"),
+            "valid override survives alongside stale/invalid entries"
+        );
+        assert_eq!(
+            keymap.keystroke("pane.focus-left"),
+            Some("alt-left"),
+            "explicit user override for old pane.focus-left is preserved"
+        );
+        assert_eq!(
+            keymap.keystroke("terminal.copy"),
+            Some("ctrl-="),
+            "user override wins over new terminal.font_increase default"
+        );
+        assert!(
+            keymap.is_unbound("terminal.font_increase"),
+            "conflicting new default steps aside for the user override"
+        );
+        assert_eq!(
+            keymap.keystroke("tab.close"),
+            Keymap::defaults(Platform::Windows).keystroke("tab.close"),
+            "invalid entry falls back to its own default without harming other entries"
+        );
+        assert_eq!(keymap.first_conflict(), None);
+
+        // Colliding pair of user overrides drops only the colliding pair while keeping unrelated valid ones.
+        let partial_conflict = KeymapPreferences {
+            windows: vec![
+                KeymapEntry::new("palette.open", "shell", Some("ctrl-alt-p".to_owned())),
+                KeymapEntry::new("nav.hosts", "shell", Some("ctrl-alt-x".to_owned())),
+                KeymapEntry::new("nav.settings", "shell", Some("ctrl-alt-x".to_owned())),
+            ],
+            macos: Vec::new(),
+            linux: Vec::new(),
+        };
+        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&partial_conflict));
+        assert!(matches!(problem, Some(Problem::Conflict { .. })));
+        assert_eq!(keymap.keystroke("palette.open"), Some("ctrl-alt-p"));
+        assert_eq!(
+            keymap.keystroke("nav.hosts"),
+            Keymap::defaults(Platform::Windows).keystroke("nav.hosts")
+        );
+        assert_eq!(keymap.first_conflict(), None);
     }
 }

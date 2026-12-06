@@ -1279,8 +1279,34 @@ pub struct ShelluneView {
     catalog_held: bool,
     /// What the user chose for the palette.
     theme_choice: theme::ThemeChoice,
-    /// The terminal's palette: the window's, or always dark or light.
+    /// The terminal's palette: the window's, or always dark/light or a named theme (R7).
     terminal_scheme: theme::TerminalScheme,
+    /// Preferred monospace terminal font family (`None` = platform default) (R7).
+    terminal_font_family: Option<String>,
+    /// Optional CJK fallback font family for terminal rendering (R7).
+    terminal_cjk_font_family: Option<String>,
+    /// Terminal line-height multiplier (`1.0..=1.8`, default `1.25`) (R7).
+    terminal_line_height: f32,
+    /// Default terminal cursor shape (R7).
+    terminal_cursor_shape: shellune_terminal::CursorShape,
+    /// Whether the terminal cursor blinks (R7).
+    terminal_cursor_blink: bool,
+    /// Configured terminal scrollback buffer line limit (`1_000..=100_000`) (R7).
+    terminal_scrollback: u32,
+    /// Whether dragging a selection in the terminal auto-copies (default `false`) (R7).
+    terminal_copy_on_select: bool,
+    /// Terminal right-click action (`ContextMenu` default / `Paste`) (R7).
+    terminal_right_click: terminal::TerminalRightClick,
+    /// Settings text field for custom monospace terminal font family (R7).
+    terminal_font_field: Entity<TextField>,
+    /// Settings text field for optional CJK fallback font family (R7).
+    terminal_cjk_font_field: Entity<TextField>,
+    /// Settings text field for scrollback buffer line limit (R7).
+    terminal_scrollback_field: Entity<TextField>,
+    /// Cached installed font family names from `window.text_system().all_font_names()`.
+    installed_fonts: Vec<String>,
+    /// Suppresses observer feedback loops while programmatically syncing terminal fields.
+    terminal_fields_syncing: bool,
     /// Whether terminals colour addresses, links and failures in plain output.
     highlight_output: bool,
     /// Whether host tiles show their operating system, and connections ask for it.
@@ -1893,6 +1919,77 @@ impl ShelluneView {
         }
         self.push_pane(tag, pane, cx);
         id
+    }
+
+    /// Attaches a display-only local terminal pane without spawning a PTY, for tests.
+    #[cfg(test)]
+    pub fn attach_local_session_for_test(
+        &mut self,
+        content: &[u8],
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> SessionId {
+        let shell = self
+            .workspace
+            .selected_shell()
+            .cloned()
+            .unwrap_or_else(|| LocalShell::new("sh", "sh"));
+        let grid = GridSize::initial();
+        let font_size = self.workspace.local_font_size();
+        let locale = self.workspace.locale();
+        let session = self.workspace.register_local_session(&shell);
+        let id = session.id();
+        let tag = session.tag();
+        let mode = self.workspace.layout().session_mode(id);
+        let terminal_appearance = self.terminal_appearance_now(cx);
+        let pane = cx.new(|pane_cx| {
+            let mut pane = TerminalPane::without_process(
+                shell,
+                tag,
+                grid,
+                font_size,
+                terminal_appearance,
+                locale,
+                pane_cx,
+            );
+            pane.apply_presentation(mode);
+            if !content.is_empty() {
+                pane.feed_for_test(content, pane_cx);
+            }
+            pane
+        });
+        self.workspace.session_connected(id);
+        self.workspace.clear_session_failure();
+        if let Some(window) = window {
+            let handle = pane.read(cx).focus_handle().clone();
+            window.focus(&handle);
+        }
+        self.push_pane(tag, pane, cx);
+        id
+    }
+
+    #[cfg(test)]
+    pub fn connection_interval_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
+        self.connection_fields
+            .interval
+            .read(cx)
+            .focus_handle()
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub fn terminal_font_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
+        self.terminal_font_field.read(cx).focus_handle().clone()
+    }
+
+    #[cfg(test)]
+    pub fn sync_url_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
+        self.settings_sync_url_focus(cx)
+    }
+
+    #[cfg(test)]
+    pub fn mcp_port_focus_for_test(&self, cx: &gpui::App) -> FocusHandle {
+        self.mcp.port_field.read(cx).focus_handle().clone()
     }
 
     /// Puts a display-only serial session on screen (R21).
@@ -3085,7 +3182,26 @@ impl ShelluneView {
             let mut field = TextField::new(strings.keys_search_placeholder, cx);
             field.set_leading_icon(Icon::Search, cx);
             field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
             field
+        });
+        let ux_init = copy::ux_for(workspace.locale());
+        let terminal_font_field = cx.new(|cx| {
+            let mut field = TextField::new(ux_init.settings_terminal_font_placeholder, cx);
+            field.set_clearable(true, cx);
+            field
+        });
+        let terminal_cjk_font_field = cx.new(|cx| {
+            let mut field = TextField::new(ux_init.settings_terminal_cjk_font_placeholder, cx);
+            field.set_clearable(true, cx);
+            field
+        });
+        let terminal_scrollback_field = cx.new(|cx| {
+            TextField::with_text(
+                "",
+                shellune_storage::DEFAULT_TERMINAL_SCROLLBACK.to_string(),
+                cx,
+            )
         });
         // The connection page's three numbers are created once: a field rebuilt per draw
         // would drop the caret on every keystroke that redraws the page (R20).
@@ -3541,6 +3657,19 @@ impl ShelluneView {
             desktop_starts: 0,
             theme_choice: theme::ThemeChoice::default(),
             terminal_scheme: theme::TerminalScheme::default(),
+            terminal_font_family: None,
+            terminal_cjk_font_family: None,
+            terminal_line_height: shellune_storage::DEFAULT_TERMINAL_LINE_HEIGHT,
+            terminal_cursor_shape: shellune_terminal::CursorShape::Block,
+            terminal_cursor_blink: true,
+            terminal_scrollback: shellune_storage::DEFAULT_TERMINAL_SCROLLBACK,
+            terminal_copy_on_select: false,
+            terminal_right_click: terminal::TerminalRightClick::ContextMenu,
+            terminal_font_field,
+            terminal_cjk_font_field,
+            terminal_scrollback_field,
+            installed_fonts: Vec::new(),
+            terminal_fields_syncing: false,
             highlight_output: true,
             os_icons: true,
             platforms: std::collections::BTreeMap::new(),
@@ -3601,6 +3730,7 @@ impl ShelluneView {
         view.bind_shell_path(cx);
         view.bind_host_search(cx);
         view.bind_keys_search(cx);
+        view.bind_terminal_fields(cx);
         view.bind_connection_fields(cx);
         view.bind_remote_fields(cx);
         view.bind_quick_fields(cx);
@@ -3672,15 +3802,31 @@ impl ShelluneView {
         if let Some(scheme) = saved
             .terminal_scheme
             .as_deref()
-            .and_then(|value| match value {
-                "app" => Some(theme::TerminalScheme::FollowApp),
-                "dark" => Some(theme::TerminalScheme::Dark),
-                "light" => Some(theme::TerminalScheme::Light),
-                _ => None,
-            })
+            .and_then(theme::TerminalScheme::from_id)
         {
             self.terminal_scheme = scheme;
         }
+        self.terminal_font_family = saved
+            .terminal_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.terminal_cjk_font_family = saved
+            .terminal_cjk_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.terminal_line_height = saved.terminal_line_height();
+        self.terminal_cursor_shape =
+            shellune_terminal::parse_cursor_shape(saved.terminal_cursor_style());
+        self.terminal_cursor_blink = saved.terminal_cursor_blink();
+        self.terminal_scrollback = saved.terminal_scrollback();
+        self.terminal_copy_on_select = saved.terminal_copy_on_select();
+        self.terminal_right_click =
+            terminal::TerminalRightClick::from_id(saved.terminal_right_click());
+        self.sync_terminal_fields(cx);
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);
         }
@@ -3773,6 +3919,7 @@ impl ShelluneView {
             let ai_enabled = self.ai_enabled;
             pane.update(cx, |pane, cx| pane.set_ai_enabled(ai_enabled, cx));
         }
+        self.repaint_terminals(cx);
         self.saved_preferences = Some(saved.clone());
         self.saved_preferences = Some(self.current_preferences());
     }
@@ -3808,14 +3955,22 @@ impl ShelluneView {
             // Cards are the default, so only the dense rows are written down.
             host_layout: (self.host_layout == home::HostLayout::List).then(|| "list".to_owned()),
             terminal_font_size: Some(self.workspace.local_font_size()),
-            terminal_scheme: Some(
-                match self.terminal_scheme {
-                    theme::TerminalScheme::FollowApp => "app",
-                    theme::TerminalScheme::Dark => "dark",
-                    theme::TerminalScheme::Light => "light",
+            terminal_scheme: Some(self.terminal_scheme.id().to_owned()),
+            terminal_font_family: self.terminal_font_family.clone(),
+            terminal_cjk_font_family: self.terminal_cjk_font_family.clone(),
+            terminal_line_height: Some(self.terminal_line_height),
+            terminal_cursor_style: Some(
+                match self.terminal_cursor_shape {
+                    shellune_terminal::CursorShape::Beam => "beam",
+                    shellune_terminal::CursorShape::Underline => "underline",
+                    _ => "block",
                 }
                 .to_owned(),
             ),
+            terminal_cursor_blink: Some(self.terminal_cursor_blink),
+            terminal_scrollback: Some(self.terminal_scrollback),
+            terminal_copy_on_select: Some(self.terminal_copy_on_select),
+            terminal_right_click: Some(self.terminal_right_click.id().to_owned()),
             keymap: {
                 // An untouched key map stays out of the file: the catalogue's defaults
                 // are the truth, and writing them down would freeze this build's
@@ -5962,6 +6117,14 @@ impl ShelluneView {
                 copy::ux_for(self.workspace.locale()).hosts_group_search_placeholder,
             ),
             (&self.keys_search, strings.keys_search_placeholder),
+            (
+                &self.terminal_font_field,
+                copy::ux_for(self.workspace.locale()).settings_terminal_font_placeholder,
+            ),
+            (
+                &self.terminal_cjk_font_field,
+                copy::ux_for(self.workspace.locale()).settings_terminal_cjk_font_placeholder,
+            ),
             (&self.remote_fields.password, strings.auth_password),
             (&self.remote_fields.key_path, strings.auth_key),
             (&self.remote_fields.passphrase, strings.auth_key_passphrase),
@@ -6143,11 +6306,14 @@ impl ShelluneView {
         let highlight = self.highlight_output;
         let focus_mode = self.focus_mode;
         let ai_enabled = self.ai_enabled;
+        let style_config = self.terminal_style_config();
+        let window_appearance = self.window_appearance_now(cx);
         pane.update(cx, |pane, cx| {
             pane.set_shortcuts(shortcuts, cx);
             pane.set_highlight(highlight, cx);
             pane.set_focus_mode(focus_mode);
             pane.set_ai_enabled(ai_enabled, cx);
+            pane.apply_style_config(style_config, window_appearance, cx);
         });
         let pane_focus = pane.read(cx).focus_handle().clone();
         let paste_waiting = Some(pane.read(cx).paste_waiting_flag());
@@ -16565,13 +16731,116 @@ impl ShelluneView {
     /// Pane construction needs this before the first frame: a program may send its
     /// startup colour queries during the 250ms probing window, and the answer must be
     /// the palette this window will really draw rather than the thread-local default.
-    fn terminal_appearance_now(&self, cx: &gpui::App) -> theme::Appearance {
+    fn window_appearance_now(&self, cx: &gpui::App) -> theme::Appearance {
         let system_dark = matches!(
             cx.window_appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
+        self.theme_choice.appearance(system_dark)
+    }
+
+    fn terminal_appearance_now(&self, cx: &gpui::App) -> theme::Appearance {
         self.terminal_scheme
-            .appearance(self.theme_choice.appearance(system_dark))
+            .appearance(self.window_appearance_now(cx))
+    }
+
+    /// Snapshot of all live terminal personalization and clipboard settings (R7).
+    pub(super) fn terminal_style_config(&self) -> terminal::TerminalStyleConfig {
+        terminal::TerminalStyleConfig {
+            font_family: self.terminal_font_family.clone(),
+            cjk_font_family: self.terminal_cjk_font_family.clone(),
+            line_height: self.terminal_line_height,
+            scheme: self.terminal_scheme,
+            cursor_shape: self.terminal_cursor_shape,
+            cursor_blink: self.terminal_cursor_blink,
+            scrollback: self.terminal_scrollback as usize,
+            copy_on_select: self.terminal_copy_on_select,
+            right_click: self.terminal_right_click,
+        }
+    }
+
+    /// Wires live observers for the Terminal settings text inputs (font, CJK fallback, scrollback).
+    fn bind_terminal_fields(&mut self, cx: &mut Context<Self>) {
+        let font_field = self.terminal_font_field.clone();
+        cx.observe(&font_field, |view, field, cx| {
+            if view.terminal_fields_syncing {
+                return;
+            }
+            let next = field.read(cx).text().trim().to_owned();
+            let next = (!next.is_empty()).then_some(next);
+            if view.terminal_font_family != next {
+                view.terminal_font_family = next;
+                view.repaint_terminals(cx);
+                view.persist_preferences();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let cjk_field = self.terminal_cjk_font_field.clone();
+        cx.observe(&cjk_field, |view, field, cx| {
+            if view.terminal_fields_syncing {
+                return;
+            }
+            let next = field.read(cx).text().trim().to_owned();
+            let next = (!next.is_empty()).then_some(next);
+            if view.terminal_cjk_font_family != next {
+                view.terminal_cjk_font_family = next;
+                view.repaint_terminals(cx);
+                view.persist_preferences();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let scrollback_field = self.terminal_scrollback_field.clone();
+        cx.observe(&scrollback_field, |view, field, cx| {
+            if view.terminal_fields_syncing {
+                return;
+            }
+            let raw = field.read(cx).text().trim().to_owned();
+            if let Ok(parsed) = raw.parse::<u32>()
+                && (shellune_storage::MIN_TERMINAL_SCROLLBACK
+                    ..=shellune_storage::MAX_TERMINAL_SCROLLBACK)
+                    .contains(&parsed)
+            {
+                field.update(cx, |f, cx| f.set_invalid(false, cx));
+                if view.terminal_scrollback != parsed {
+                    view.terminal_scrollback = parsed;
+                    view.repaint_terminals(cx);
+                    view.persist_preferences();
+                    cx.notify();
+                }
+            } else {
+                field.update(cx, |f, cx| f.set_invalid(true, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Synchronizes the Settings terminal text fields from current state without triggering loops.
+    fn sync_terminal_fields(&mut self, cx: &mut Context<Self>) {
+        self.terminal_fields_syncing = true;
+        let font = self.terminal_font_family.clone().unwrap_or_default();
+        self.terminal_font_field.update(cx, |field, cx| {
+            if field.text() != font {
+                field.set_text(font, cx);
+            }
+        });
+        let cjk = self.terminal_cjk_font_family.clone().unwrap_or_default();
+        self.terminal_cjk_font_field.update(cx, |field, cx| {
+            if field.text() != cjk {
+                field.set_text(cjk, cx);
+            }
+        });
+        let scrollback = self.terminal_scrollback.to_string();
+        self.terminal_scrollback_field.update(cx, |field, cx| {
+            field.set_invalid(false, cx);
+            if field.text() != scrollback {
+                field.set_text(scrollback, cx);
+            }
+        });
+        self.terminal_fields_syncing = false;
     }
 
     /// Changes the terminal's palette and redraws every open terminal in it.
@@ -16582,6 +16851,117 @@ impl ShelluneView {
     ) {
         self.terminal_scheme = scheme;
         self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets the custom terminal monospace font family and updates all open terminals.
+    pub(super) fn set_terminal_font_family(
+        &mut self,
+        family: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.terminal_font_family = normalized;
+        self.sync_terminal_fields(cx);
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets the custom terminal CJK fallback font family and updates all open terminals.
+    pub(super) fn set_terminal_cjk_font_family(
+        &mut self,
+        family: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.terminal_cjk_font_family = normalized;
+        self.sync_terminal_fields(cx);
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets the terminal line-height ratio (clamped to `1.0..=1.8`) and updates live panes.
+    pub(super) fn set_terminal_line_height(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let rounded = (shellune_terminal::sanitize_line_height_ratio(ratio) * 20.0).round() / 20.0;
+        let clamped = shellune_terminal::sanitize_line_height_ratio(rounded);
+        if (self.terminal_line_height - clamped).abs() < f32::EPSILON {
+            return;
+        }
+        self.terminal_line_height = clamped;
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets the default terminal cursor shape and updates all open terminals.
+    pub(super) fn set_terminal_cursor_shape(
+        &mut self,
+        shape: shellune_terminal::CursorShape,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_cursor_shape == shape {
+            return;
+        }
+        self.terminal_cursor_shape = shape;
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Toggles terminal cursor blinking and updates all open terminals.
+    pub(super) fn set_terminal_cursor_blink(&mut self, blink: bool, cx: &mut Context<Self>) {
+        if self.terminal_cursor_blink == blink {
+            return;
+        }
+        self.terminal_cursor_blink = blink;
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Updates the scrollback buffer line limit (clamped to `1_000..=100_000`) live.
+    pub(super) fn set_terminal_scrollback(&mut self, lines: u32, cx: &mut Context<Self>) {
+        let clamped = lines.clamp(
+            shellune_storage::MIN_TERMINAL_SCROLLBACK,
+            shellune_storage::MAX_TERMINAL_SCROLLBACK,
+        );
+        self.terminal_scrollback = clamped;
+        self.sync_terminal_fields(cx);
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Toggles opt-in mouse Copy-on-Select and updates all open terminals.
+    pub(super) fn set_terminal_copy_on_select(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.terminal_copy_on_select == on {
+            return;
+        }
+        self.terminal_copy_on_select = on;
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Sets terminal right-click behaviour (`ContextMenu` / `Paste`) on all open terminals.
+    pub(super) fn set_terminal_right_click(
+        &mut self,
+        action: terminal::TerminalRightClick,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_right_click == action {
+            return;
+        }
+        self.terminal_right_click = action;
+        self.repaint_terminals(cx);
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -17023,14 +17403,15 @@ impl ShelluneView {
         self.forwards.editor().is_some()
     }
 
-    /// Asks every terminal to draw again, so a new palette reaches the ones that are
-    /// not on screen too.
+    /// Asks every terminal to apply the current style config and draw again, so a new
+    /// palette, font, line height, cursor, scrollback or clipboard setting reaches all
+    /// open panes immediately (R7).
     fn repaint_terminals(&self, cx: &mut Context<Self>) {
-        let terminal_appearance = self.terminal_appearance_now(cx);
+        let window_appearance = self.window_appearance_now(cx);
+        let style_config = self.terminal_style_config();
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
             pane.update(cx, |pane, cx| {
-                pane.set_terminal_appearance(terminal_appearance);
-                cx.notify();
+                pane.apply_style_config(style_config.clone(), window_appearance, cx);
             });
         }
     }
@@ -26807,7 +27188,10 @@ impl Render for ShelluneView {
         );
         let appearance = self.theme_choice.appearance(system_dark);
         theme::set_appearance(appearance);
-        theme::set_terminal_appearance(self.terminal_scheme.appearance(appearance));
+        theme::set_terminal_scheme(self.terminal_scheme, appearance);
+        if self.installed_fonts.is_empty() {
+            self.installed_fonts = window.text_system().all_font_names();
+        }
         theme::set_motion(self.effective_motion());
         // The terminal's frame and the tooltips are drawn outside this pass; they read
         // the text size from here instead of falling back to 100%.
@@ -27296,6 +27680,11 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                 this.cycle_tab(-1, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &keymap::OpenTabsOverview, window, cx| {
+                    this.toggle_tab_list(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
                 this.select_tab(0, window, cx);
             }))

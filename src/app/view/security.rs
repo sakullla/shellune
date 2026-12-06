@@ -934,6 +934,12 @@ impl SecurityDialog {
 }
 
 impl SecurityPage {
+    /// Whether any inline security settings text field currently owns keyboard focus.
+    pub(super) fn any_field_focused(&self, window: &Window, cx: &App) -> bool {
+        [&self.search, &self.trust_search, &self.idle_field]
+            .iter()
+            .any(|field| field.read(cx).focus_handle().is_focused(window))
+    }
     /// The page's fields, with its searches created and nothing read yet.
     ///
     /// The lock choices come from `security.json` beside the data, and the

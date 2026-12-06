@@ -13,6 +13,12 @@ pub(super) struct SettingsSearch {
     _leave_page: gpui::Subscription,
 }
 
+impl SettingsSearch {
+    pub(super) fn field_focused(&self, window: &Window, cx: &App) -> bool {
+        self.field.read(cx).focus_handle().is_focused(window)
+    }
+}
+
 fn title(locale: Locale) -> &'static str {
     match locale {
         Locale::Chinese => "搜索设置",
@@ -30,6 +36,24 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
             let aliases = match (item, locale) {
                 (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
                 (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
+                (Item::FontFamily, Locale::Chinese) => "字体 nerd font cjk 回退 等宽",
+                (Item::FontFamily, Locale::English) => {
+                    "font family nerd font cjk fallback monospace"
+                }
+                (Item::LineHeight, Locale::Chinese) => "行高 行距",
+                (Item::LineHeight, Locale::English) => "line height row spacing",
+                (Item::Cursor, Locale::Chinese) => "光标 闪烁 块状 竖线 下划线",
+                (Item::Cursor, Locale::English) => "cursor block beam underline blink",
+                (Item::Scrollback, Locale::Chinese) => "回滚 缓冲 历史 行数",
+                (Item::Scrollback, Locale::English) => "scrollback history buffer lines",
+                (Item::Clipboard, Locale::Chinese) => "划词 复制 剪贴板 右键 粘贴",
+                (Item::Clipboard, Locale::English) => "copy on select clipboard right click paste",
+                (Item::Scheme, Locale::Chinese) => {
+                    "主题 配色 catppuccin tokyo night dracula nord solarized gruvbox"
+                }
+                (Item::Scheme, Locale::English) => {
+                    "theme palette catppuccin tokyo night dracula nord solarized gruvbox"
+                }
                 (Item::McpServer, Locale::Chinese) => "mcp 本地服务 令牌 端口 stdio",
                 (Item::McpServer, Locale::English) => "mcp server stdio http token port",
                 _ => "",
@@ -210,7 +234,16 @@ impl ShelluneView {
             Item::Motion => control(self, "settings.motion"),
             Item::OsIcons => control(self, "settings.os_icons"),
             Item::Scheme => control(self, "settings.scheme"),
+            Item::FontFamily => self.terminal_font_field.read(cx).focus_handle().clone(),
             Item::FontSize => control(self, "settings.font.more"),
+            Item::LineHeight => control(self, "settings.line_height.more"),
+            Item::Cursor => control(self, "settings.cursor.shape"),
+            Item::Scrollback => self
+                .terminal_scrollback_field
+                .read(cx)
+                .focus_handle()
+                .clone(),
+            Item::Clipboard => control(self, "settings.clipboard.copy_on_select"),
             Item::DefaultShell => control(self, "settings.shell"),
             Item::Highlight => control(self, "settings.highlight"),
             Item::Policy => control(self, "settings.keepalive"),
@@ -438,10 +471,17 @@ mod tests {
     #[test]
     fn workspace_ux_settings_matches_names_hints_categories_and_local_font_terms() {
         for (locale, query) in [(Locale::English, " FONT "), (Locale::Chinese, "字体")] {
-            assert_eq!(matches(locale, query), [Item::TextSize, Item::FontSize]);
+            let found = matches(locale, query);
+            assert!(found.contains(&Item::TextSize), "{locale:?}: {found:?}");
+            assert!(found.contains(&Item::FontSize), "{locale:?}: {found:?}");
+            assert!(found.contains(&Item::FontFamily), "{locale:?}: {found:?}");
             assert!(matches(locale, Item::Motion.hint(locale)).contains(&Item::Motion));
             assert!(matches(locale, Category::Connection.label(locale)).contains(&Item::Policy));
         }
+        assert!(matches(Locale::English, "Tokyo Night").contains(&Item::Scheme));
+        assert!(matches(Locale::English, "cursor").contains(&Item::Cursor));
+        assert!(matches(Locale::Chinese, "回滚").contains(&Item::Scrollback));
+        assert!(matches(Locale::Chinese, "划词").contains(&Item::Clipboard));
     }
 
     #[gpui::test]

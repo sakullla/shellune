@@ -351,7 +351,35 @@ impl TextArea {
     fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.marked = None;
-            self.edit(cx, |model| model.insert(&text));
+            self.edit(cx, |model| model.insert_boundary(&text));
+        }
+    }
+
+    /// Undoes the last edit in this text area.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        self.marked = None;
+        if self.model.undo() {
+            self.invalid = false;
+            self.goal_x = None;
+            self.reveal = true;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redoes the last undone edit in this text area.
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        self.marked = None;
+        if self.model.redo() {
+            self.invalid = false;
+            self.goal_x = None;
+            self.reveal = true;
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -464,6 +492,15 @@ impl TextArea {
                 self.edit(cx, |model| line_go(model, end, shift));
             }
             "a" if command => self.edit(cx, LineModel::select_all),
+            "z" if command && shift && !modifiers.alt => {
+                self.redo(cx);
+            }
+            "z" if command && !shift && !modifiers.alt => {
+                self.undo(cx);
+            }
+            "y" if command && !shift && !modifiers.alt => {
+                self.redo(cx);
+            }
             "c" if command => {
                 if self.has_selection() {
                     self.copy(cx);

@@ -630,6 +630,180 @@ pub fn monospace_family() -> &'static str {
     }
 }
 
+/// Popular monospace / Nerd Font presets offered in Terminal Settings (R7).
+pub const TERMINAL_FONT_PRESETS: &[&str] =
+    &["JetBrains Mono", "MesloLGS NF", "Fira Code", "Maple Mono"];
+
+/// What right-clicking inside the terminal grid does when the program did not claim
+/// the mouse (R7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalRightClick {
+    /// Open the terminal context menu (default).
+    #[default]
+    ContextMenu,
+    /// Paste directly from the system clipboard (respecting paste confirmation).
+    Paste,
+}
+
+impl TerminalRightClick {
+    /// Every option in settings display order.
+    pub const ALL: [Self; 2] = [Self::ContextMenu, Self::Paste];
+
+    /// Preference string stored in `preferences.json`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ContextMenu => "context_menu",
+            Self::Paste => "paste",
+        }
+    }
+
+    /// Parses a persisted preference value (unknown values default to `ContextMenu`).
+    #[must_use]
+    pub fn from_id(value: &str) -> Self {
+        match value {
+            "paste" => Self::Paste,
+            _ => Self::ContextMenu,
+        }
+    }
+}
+
+/// Live personalization and clipboard policy applied to every [`TerminalPane`] (R7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalStyleConfig {
+    /// Preferred monospace font family (e.g. a Nerd Font); `None` uses platform default.
+    pub font_family: Option<String>,
+    /// Optional CJK fallback font family.
+    pub cjk_font_family: Option<String>,
+    /// Line-height ratio (`1.0..=1.8`, default `1.25`).
+    pub line_height: f32,
+    /// Terminal colour scheme.
+    pub scheme: theme::TerminalScheme,
+    /// Default cursor shape when the running program has not overridden it.
+    pub cursor_shape: CursorShape,
+    /// Whether the terminal cursor blinks.
+    pub cursor_blink: bool,
+    /// Scrollback line limit (`1_000..=100_000`, default `10_000`).
+    pub scrollback: usize,
+    /// Whether mouse selection automatically copies on release (default `false`).
+    pub copy_on_select: bool,
+    /// Right-click action when mouse reporting is inactive (default `ContextMenu`).
+    pub right_click: TerminalRightClick,
+}
+
+impl Default for TerminalStyleConfig {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            cjk_font_family: None,
+            line_height: shellune_terminal::LINE_HEIGHT_RATIO,
+            scheme: theme::TerminalScheme::default(),
+            cursor_shape: CursorShape::Block,
+            cursor_blink: true,
+            scrollback: shellune_terminal::DEFAULT_SCROLLBACK,
+            copy_on_select: false,
+            right_click: TerminalRightClick::ContextMenu,
+        }
+    }
+}
+
+/// Result of resolving configured primary + CJK font families against installed fonts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedTerminalFont {
+    /// Effective primary font family (falls back to [`monospace_family`] if missing).
+    pub primary: String,
+    /// Ordered fallback font families (CJK fallback first, then platform monospace).
+    pub fallbacks: Vec<String>,
+    /// True when the user configured a primary font name that is not installed.
+    pub primary_missing: bool,
+    /// True when the user configured a CJK fallback font name that is not installed.
+    pub cjk_missing: bool,
+}
+
+impl Default for ResolvedTerminalFont {
+    fn default() -> Self {
+        Self {
+            primary: monospace_family().to_owned(),
+            fallbacks: Vec::new(),
+            primary_missing: false,
+            cjk_missing: false,
+        }
+    }
+}
+
+impl ResolvedTerminalFont {
+    /// Builds a GPUI [`gpui::Font`] carrying both the primary face and fallback chain.
+    #[must_use]
+    pub fn to_gpui_font(&self) -> gpui::Font {
+        let mut font = gpui::font(self.primary.clone());
+        if !self.fallbacks.is_empty() {
+            font.fallbacks = Some(gpui::FontFallbacks::from_fonts(self.fallbacks.clone()));
+        }
+        font
+    }
+}
+
+/// Checks whether a font family name is present in the platform's installed font list.
+#[must_use]
+pub fn font_family_available(name: &str, installed: &[String]) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && installed
+            .iter()
+            .any(|candidate| candidate.trim().eq_ignore_ascii_case(trimmed))
+}
+
+/// Resolves custom primary + CJK fallback font preferences against `installed`.
+///
+/// If `installed` is non-empty and a configured family is absent, the primary face
+/// gracefully falls back to [`monospace_family`] and reports `primary_missing` /
+/// `cjk_missing` so the Settings page can warn the user without breaking rendering.
+#[must_use]
+pub fn resolve_terminal_font(
+    primary: Option<&str>,
+    cjk: Option<&str>,
+    installed: &[String],
+) -> ResolvedTerminalFont {
+    let default_mono = monospace_family();
+    let validate = !installed.is_empty();
+    let primary_trimmed = primary.map(str::trim).filter(|name| !name.is_empty());
+    let cjk_trimmed = cjk.map(str::trim).filter(|name| !name.is_empty());
+
+    let (effective_primary, primary_missing) = match primary_trimmed {
+        Some(name) if !validate || font_family_available(name, installed) => {
+            (name.to_owned(), false)
+        }
+        Some(_) => (default_mono.to_owned(), true),
+        None => (default_mono.to_owned(), false),
+    };
+
+    let mut fallbacks = Vec::new();
+    let mut cjk_missing = false;
+    if let Some(cjk_name) = cjk_trimmed {
+        if !validate || font_family_available(cjk_name, installed) {
+            if !cjk_name.eq_ignore_ascii_case(&effective_primary) {
+                fallbacks.push(cjk_name.to_owned());
+            }
+        } else {
+            cjk_missing = true;
+        }
+    }
+    if !effective_primary.eq_ignore_ascii_case(default_mono)
+        && !fallbacks
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(default_mono))
+    {
+        fallbacks.push(default_mono.to_owned());
+    }
+
+    ResolvedTerminalFont {
+        primary: effective_primary,
+        fallbacks,
+        primary_missing,
+        cjk_missing,
+    }
+}
+
 /// What a close left behind, said where a person can still read it (R7, R21).
 ///
 /// The closes whose result a person has to read share one shape: a serial driver
@@ -1206,6 +1380,12 @@ pub struct TerminalPane {
     scrollbar_drag: bool,
     /// Where the focused cursor is in its blink.
     cursor_blink: CursorBlink,
+    /// Personalization & clipboard policy in force for this pane (R7).
+    style_config: TerminalStyleConfig,
+    /// Resolved GPUI primary font + fallback chain for grid measurement & drawing.
+    resolved_font: ResolvedTerminalFont,
+    /// Whether `resolved_font` has been checked against the window's installed fonts.
+    font_validated: bool,
     /// The button a program is being told is held, while it asked for the mouse.
     mouse_held: Option<TerminalMouseButton>,
     /// The cell the last motion report named, so moving inside one cell does not
@@ -1751,6 +1931,9 @@ impl TerminalPane {
             autoscrolling: false,
             scrollbar_drag: false,
             cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -1886,6 +2069,9 @@ impl TerminalPane {
             autoscrolling: false,
             scrollbar_drag: false,
             cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2020,6 +2206,9 @@ impl TerminalPane {
             autoscrolling: false,
             scrollbar_drag: false,
             cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2247,6 +2436,9 @@ impl TerminalPane {
             autoscrolling: false,
             scrollbar_drag: false,
             cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2752,6 +2944,9 @@ impl TerminalPane {
             autoscrolling: false,
             scrollbar_drag: false,
             cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
             mouse_held: None,
             last_report_cell: None,
             menu: None,
@@ -2911,8 +3106,108 @@ impl TerminalPane {
     /// The renderer still resolves colours for the current frame, but protocol answers
     /// must not depend on that frame or on another pane's render pass; they read this
     /// concrete snapshot instead.
+    #[cfg(test)]
     pub fn set_terminal_appearance(&mut self, appearance: theme::Appearance) {
         self.core.set_shown_palette(shown_palette(appearance));
+    }
+
+    /// Applies updated terminal personalization, cursor, scrollback, theme and
+    /// clipboard/right-click settings live to this pane (R7).
+    pub fn apply_style_config(
+        &mut self,
+        mut config: TerminalStyleConfig,
+        window_appearance: theme::Appearance,
+        cx: &mut Context<Self>,
+    ) {
+        config.font_family = config
+            .font_family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        config.cjk_font_family = config
+            .cjk_font_family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        config.line_height = shellune_terminal::sanitize_line_height_ratio(config.line_height);
+        config.scrollback = shellune_terminal::sanitize_scrollback(config.scrollback);
+
+        let fonts_changed = self.style_config.font_family != config.font_family
+            || self.style_config.cjk_font_family != config.cjk_font_family;
+        let line_height_changed =
+            (self.style_config.line_height - config.line_height).abs() >= f32::EPSILON;
+
+        if fonts_changed {
+            self.font_validated = false;
+            self.resolved_font = resolve_terminal_font(
+                config.font_family.as_deref(),
+                config.cjk_font_family.as_deref(),
+                &[],
+            );
+        }
+        self.core.set_scrollback(config.scrollback);
+        self.core
+            .set_default_cursor_style(shellune_terminal::CursorStyle {
+                shape: config.cursor_shape,
+                blinking: config.cursor_blink,
+            });
+        if !config.cursor_blink {
+            self.cursor_blink.dark = false;
+        }
+        self.core
+            .set_shown_palette(shown_palette_for_scheme(config.scheme, window_appearance));
+        self.style_config = config;
+        if line_height_changed {
+            self.cell = CellSize::for_font_size_with_line_height(
+                self.font_size,
+                self.style_config.line_height,
+            );
+            self.core.set_cell_pixels(self.cell.width, self.cell.height);
+            if let Some(bounds) = self.viewport {
+                self.resize_grid(bounds.size, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The personalization configuration currently applied to this pane.
+    #[cfg(test)]
+    #[must_use]
+    pub fn style_config(&self) -> &TerminalStyleConfig {
+        &self.style_config
+    }
+
+    /// Resolved font family and fallback chain currently in use by this pane.
+    #[cfg(test)]
+    #[must_use]
+    pub fn resolved_font(&self) -> &ResolvedTerminalFont {
+        &self.resolved_font
+    }
+
+    /// Scrollback line limit configured on the underlying terminal core.
+    #[cfg(test)]
+    #[must_use]
+    pub fn scrollback_limit(&self) -> usize {
+        self.core.scrollback_limit()
+    }
+
+    /// Default cursor style configured on the underlying terminal core.
+    #[cfg(test)]
+    #[must_use]
+    pub fn default_cursor_style(&self) -> shellune_terminal::CursorStyle {
+        self.core.default_cursor_style()
+    }
+
+    /// Current shown palette used to answer OSC 4/10/11/12 queries.
+    #[cfg(test)]
+    #[must_use]
+    pub fn shown_palette_for_test(&self) -> &ShownPalette {
+        self.core.shown_palette()
+    }
+
+    /// Whether the right-click context menu is currently open.
+    #[cfg(test)]
+    #[must_use]
+    pub fn context_menu_open(&self) -> bool {
+        self.menu.is_some()
     }
 
     /// Switches the language of the labels the pane draws itself.
@@ -6388,10 +6683,24 @@ impl TerminalPane {
         cx.notify();
     }
 
+    fn ensure_font_resolved(&mut self, window: &Window) {
+        if self.font_validated {
+            return;
+        }
+        let installed = window.text_system().all_font_names();
+        self.resolved_font = resolve_terminal_font(
+            self.style_config.font_family.as_deref(),
+            self.style_config.cjk_font_family.as_deref(),
+            &installed,
+        );
+        self.font_validated = true;
+    }
+
     /// Recomputes the cell size from the font the window resolved.
     fn measure_cell(&mut self, window: &Window) -> CellSize {
+        self.ensure_font_resolved(window);
         let text_system = window.text_system().clone();
-        let font_id = text_system.resolve_font(&gpui::font(monospace_family()));
+        let font_id = text_system.resolve_font(&self.resolved_font.to_gpui_font());
         let advance = text_system
             .em_advance(font_id, px(self.font_size))
             .unwrap_or_else(|_| px(self.font_size * shellune_terminal::MONOSPACE_ADVANCE_RATIO));
@@ -6400,7 +6709,10 @@ impl TerminalPane {
         // rows the layout rounds one by one leave a dark crack between two lines of
         // the same background every few rows.
         let height = device_pixel(
-            px(self.font_size * shellune_terminal::LINE_HEIGHT_RATIO),
+            px(shellune_terminal::line_height_for(
+                self.font_size,
+                self.style_config.line_height,
+            )),
             window.scale_factor(),
         );
         let cell = CellSize {
@@ -6470,7 +6782,7 @@ impl TerminalPane {
             return;
         }
         self.font_size = size;
-        self.cell = CellSize::for_font_size(size);
+        self.cell = CellSize::for_font_size_with_line_height(size, self.style_config.line_height);
         self.core.set_cell_pixels(self.cell.width, self.cell.height);
         if let Some(bounds) = self.viewport {
             self.resize_grid(bounds.size, cx);
@@ -6760,8 +7072,8 @@ impl TerminalPane {
         self.paste(window, cx);
     }
 
-    /// The right button opens the terminal's menu, unless the program took the
-    /// mouse.
+    /// The right button opens the terminal's menu or pastes (per user setting),
+    /// unless the program took the mouse (R7).
     fn on_right_down(
         &mut self,
         event: &MouseDownEvent,
@@ -6777,6 +7089,14 @@ impl TerminalPane {
             cx,
         ) {
             self.mouse_held = Some(TerminalMouseButton::Right);
+            return;
+        }
+        if self.style_config.right_click == TerminalRightClick::Paste {
+            self.menu = None;
+            self.menu_link = None;
+            self.menu_cursor = None;
+            self.more_menu = None;
+            self.paste(window, cx);
             return;
         }
         self.menu_link = self.hit_test_link(event.position).map(|link| link.url);
@@ -6924,9 +7244,11 @@ impl TerminalPane {
             return;
         };
         if drag.started && self.core.has_selection() {
-            // Copying on release is what makes "select with the mouse, paste" work
-            // without a second step; the copy button stays for a repeat.
-            self.copy_selection(cx);
+            // Auto-copy on selection release is opt-in (default false, R7) so casual
+            // mouse drags never silently overwrite credentials or commands on the clipboard.
+            if self.style_config.copy_on_select {
+                self.copy_selection(cx);
+            }
         } else {
             // A click selected nothing: no one-cell highlight claims it did, and
             // the clipboard keeps what the user put there.
@@ -8535,15 +8857,21 @@ impl TerminalPane {
         self.cursor_blink.lit_until = Some(std::time::Instant::now() + CURSOR_BLINK);
     }
 
+    fn cursor_should_blink(&self) -> bool {
+        self.style_config.cursor_blink
+            && self.core.cursor_style().blinking
+            && theme::motion_allowed()
+    }
+
     /// Starts the blink while the pane holds the keyboard; the timer stops on its own
-    /// once the pane loses it.
+    /// once the pane loses it or cursor blinking is turned off.
     fn drive_cursor_blink(&mut self, focused: bool, cx: &mut Context<Self>) {
         self.cursor_blink.focused = focused;
-        if !focused {
+        if !focused || !self.cursor_should_blink() {
             self.cursor_blink.dark = false;
             return;
         }
-        if self.cursor_blink.running || !theme::motion_allowed() {
+        if self.cursor_blink.running {
             return;
         }
         self.cursor_blink.running = true;
@@ -8552,17 +8880,17 @@ impl TerminalPane {
                 cx.background_executor().timer(CURSOR_BLINK).await;
                 let keep = pane
                     .update(cx, |pane, cx| {
-                        let blink = &mut pane.cursor_blink;
-                        if !blink.focused || !theme::motion_allowed() {
-                            blink.running = false;
-                            blink.dark = false;
+                        if !pane.cursor_blink.focused || !pane.cursor_should_blink() {
+                            pane.cursor_blink.running = false;
+                            pane.cursor_blink.dark = false;
                             cx.notify();
                             return false;
                         }
-                        let held = blink
+                        let held = pane
+                            .cursor_blink
                             .lit_until
                             .is_some_and(|until| std::time::Instant::now() < until);
-                        blink.dark = !held && !blink.dark;
+                        pane.cursor_blink.dark = !held && !pane.cursor_blink.dark;
                         cx.notify();
                         true
                     })
@@ -10786,7 +11114,7 @@ impl TerminalPane {
             .flex_col()
             .absolute()
             .inset_0()
-            .font_family(monospace_family())
+            .font(self.resolved_font.to_gpui_font())
             .debug_selector(|| "terminal.viewport".to_owned());
         // A terminal whose session is over keeps its last screen, but its cursor is
         // drawn as an outline that does not blink: nothing typed there reaches a
@@ -11137,15 +11465,33 @@ pub fn default_log_name(label: &str, now_unix: u64) -> String {
 
 /// The terminal palette as concrete RGB entries, snapshotted for one pane.
 fn shown_palette(appearance: theme::Appearance) -> ShownPalette {
-    ShownPalette::mapped(|color| {
-        let value = u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b);
-        let value = theme::terminal_color_in(value, appearance);
-        Rgb {
-            r: (value >> 16) as u8,
-            g: (value >> 8) as u8,
-            b: value as u8,
-        }
-    })
+    let scheme = match appearance {
+        theme::Appearance::Dark => theme::TerminalScheme::Dark,
+        theme::Appearance::Light => theme::TerminalScheme::Light,
+    };
+    shown_palette_for_scheme(scheme, appearance)
+}
+
+fn rgb_from_u32(value: u32) -> Rgb {
+    Rgb {
+        r: (value >> 16) as u8,
+        g: (value >> 8) as u8,
+        b: value as u8,
+    }
+}
+
+/// Builds the OSC 4/10/11/12 palette snapshot for a configured terminal theme.
+pub(crate) fn shown_palette_for_scheme(
+    scheme: theme::TerminalScheme,
+    window_appearance: theme::Appearance,
+) -> ShownPalette {
+    let pal = scheme.palette(window_appearance);
+    ShownPalette::from_theme(
+        rgb_from_u32(pal.foreground),
+        rgb_from_u32(pal.background),
+        rgb_from_u32(pal.cursor),
+        pal.ansi.map(rgb_from_u32),
+    )
 }
 
 /// A terminal core that answers colour queries with the palette this pane draws.
@@ -11156,6 +11502,10 @@ fn new_core(
 ) -> TerminalCore {
     let mut core = TerminalCore::new(grid.cols, grid.rows, scrollback);
     core.set_shown_palette(shown_palette(terminal_appearance));
+    core.set_default_cursor_style(shellune_terminal::CursorStyle {
+        shape: CursorShape::Block,
+        blinking: true,
+    });
     // Every command of at least the shortest threshold a user can choose is reported
     // with its text; the window compares it with the threshold actually chosen (R2).
     core.set_long_command_threshold(Some(Duration::from_secs(u64::from(
@@ -11203,11 +11553,8 @@ fn color_of(color: Rgb) -> gpui::Rgba {
 /// The background a cell paints over the canvas, or `None` when it shows the canvas.
 fn cell_background(cell: &RenderedCell, canvas: gpui::Rgba) -> Option<gpui::Rgba> {
     if cell.selected {
-        // The selection is a token derived from the accent, resolved in the terminal's
-        // own palette, which may differ from the window's.
-        return Some(gpui::rgb(
-            theme::palette::SELECTION.value(theme::terminal_appearance()),
-        ));
+        // The selection is resolved in the active terminal theme's own palette.
+        return Some(gpui::rgb(theme::terminal_selection_color()));
     }
     let background = color_of(cell.background);
     (background != canvas).then_some(background)
@@ -13674,6 +14021,81 @@ mod search_isolation_tests {
         assert_eq!(
             after.pixel_height,
             (after.rows as f32 * after_cell.height).round() as u16
+        );
+    }
+
+    #[test]
+    fn t5_terminal_font_resolution_and_missing_font_fallback() {
+        let installed = vec![
+            monospace_family().to_owned(),
+            "JetBrains Mono".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+        ];
+
+        // Default when nothing custom is set.
+        let default = resolve_terminal_font(None, None, &installed);
+        assert_eq!(default.primary, monospace_family());
+        assert!(!default.primary_missing);
+        assert!(!default.cjk_missing);
+
+        // Installed Nerd Font + installed CJK fallback + system monospace trailing fallback.
+        let custom = resolve_terminal_font(
+            Some("  JetBrains Mono "),
+            Some("Noto Sans CJK SC"),
+            &installed,
+        );
+        assert_eq!(custom.primary, "JetBrains Mono");
+        assert!(!custom.primary_missing);
+        assert!(!custom.cjk_missing);
+        assert_eq!(
+            custom.fallbacks,
+            vec!["Noto Sans CJK SC".to_owned(), monospace_family().to_owned()]
+        );
+
+        // Missing primary + missing CJK fall back cleanly without crashing.
+        let missing = resolve_terminal_font(
+            Some("DefinitelyNotInstalledFont"),
+            Some("MissingCJKFont"),
+            &installed,
+        );
+        assert_eq!(missing.primary, monospace_family());
+        assert!(missing.primary_missing);
+        assert!(missing.cjk_missing);
+        assert!(missing.fallbacks.is_empty());
+    }
+
+    #[test]
+    fn t5_terminal_themes_preserve_truecolor_and_round_trip_ids() {
+        let mut seen_ids = std::collections::HashSet::new();
+        for scheme in theme::TerminalScheme::ALL {
+            assert!(seen_ids.insert(scheme.id()), "duplicate id {}", scheme.id());
+            assert_eq!(theme::TerminalScheme::from_id(scheme.id()), Some(scheme));
+            let pal = scheme.palette(theme::Appearance::Dark);
+            assert_ne!(pal.foreground, pal.background, "{scheme:?}");
+            // Explicit TrueColor values not matching default slots pass through untouched.
+            assert_eq!(
+                theme::terminal_color_in_palette(0x12_34_56, &pal),
+                0x12_34_56
+            );
+            // Default dark background slot maps to the theme's background.
+            assert_eq!(
+                theme::terminal_color_in_palette(0x0e_10_14, &pal),
+                pal.background
+            );
+        }
+        assert_eq!(
+            theme::TerminalScheme::TokyoNight
+                .palette(theme::Appearance::Dark)
+                .background,
+            0x1a_1b_26
+        );
+        assert_eq!(
+            theme::TerminalScheme::CatppuccinLatte.appearance(theme::Appearance::Dark),
+            theme::Appearance::Light
+        );
+        assert_eq!(
+            theme::TerminalScheme::SolarizedLight.appearance(theme::Appearance::Dark),
+            theme::Appearance::Light
         );
     }
 }

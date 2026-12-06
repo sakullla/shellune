@@ -16,9 +16,10 @@
 //! becoming a space the user cannot see. The snippet body uses this: a saved command may
 //! be a short block, and the text a user typed has to be the text that is saved.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -85,19 +86,61 @@ type TabHandler = Box<dyn Fn(bool, &mut Window, &mut App) -> bool + 'static>;
 // The editing model
 // ---------------------------------------------------------------------------
 
-/// One line of text with a selection, and every edit a text box offers.
+/// Maximum number of undo (and redo) snapshots kept by one [`LineModel`] (R8).
+pub const MAX_UNDO_FRAMES: usize = 200;
+
+/// Window within which contiguous single-character typing or single-character
+/// deletion merges into one undo frame (R8).
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UndoSnapshot {
+    text: String,
+    selection: Range<usize>,
+    reversed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    /// Single-character insertion at an empty selection.
+    Insert,
+    /// Single-character backspace/delete at an empty selection.
+    Delete,
+    /// Paste, cut, bulk/word/selection edit, or line break: always its own frame.
+    Boundary,
+}
+
+/// One line of text with a selection, bounded Undo/Redo history, and every edit a
+/// text box offers.
 ///
 /// Offsets are byte indices into `text`, always on a character boundary. An empty
 /// selection is the caret. `reversed` says which end the caret is at: a selection made
 /// leftwards keeps the caret at its start, so Shift+Right shrinks it from there.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct LineModel {
     text: String,
     selection: Range<usize>,
     pub(crate) reversed: bool,
     /// Whether a line break is text this field keeps, as a snippet body does.
     keeps_line_breaks: bool,
+    /// Whether this model holds sensitive text (masked password) whose evicted or
+    /// cleared undo/redo frames must be zeroized immediately.
+    sensitive: bool,
+    undo_stack: VecDeque<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    last_edit: Option<(EditKind, Instant, usize)>,
 }
+
+impl PartialEq for LineModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.selection == other.selection
+            && self.reversed == other.reversed
+            && self.keeps_line_breaks == other.keeps_line_breaks
+    }
+}
+
+impl Eq for LineModel {}
 
 impl LineModel {
     /// A model holding `text`, with the caret at its end.
@@ -110,6 +153,10 @@ impl LineModel {
             selection: end..end,
             reversed: false,
             keeps_line_breaks: false,
+            sensitive: false,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            last_edit: None,
         }
     }
 
@@ -139,22 +186,188 @@ impl LineModel {
         (!self.selection.is_empty()).then(|| &self.text[self.selection.clone()])
     }
 
-    /// Replaces everything, with the caret at the end.
+    /// Marks whether this model holds sensitive text (e.g. a masked password field).
+    pub fn set_sensitive(&mut self, sensitive: bool) {
+        self.sensitive = sensitive;
+        if sensitive && self.text.is_empty() {
+            self.clear_history();
+        }
+    }
+
+    /// Clears undo and redo history, zeroizing every buffered snapshot when
+    /// `zeroize` is true (or when the model is marked sensitive).
+    pub fn clear_history(&mut self) {
+        self.clear_history_with_zeroize(self.sensitive);
+    }
+
+    fn clear_history_with_zeroize(&mut self, zeroize: bool) {
+        if zeroize {
+            for snap in self.undo_stack.drain(..) {
+                let _wipe = shellune_core::SecretString::new(snap.text);
+            }
+            for snap in self.redo_stack.drain(..) {
+                let _wipe = shellune_core::SecretString::new(snap.text);
+            }
+        } else {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
+        self.last_edit = None;
+    }
+
+    /// Replaces everything, with the caret at the end, resetting undo history.
     ///
     /// What the field does with line breaks is a property of the field, not of the text
     /// it holds, so a new value does not change it.
     pub fn set_text(&mut self, text: impl Into<String>) {
         let keeps_line_breaks = self.keeps_line_breaks;
+        let sensitive = self.sensitive;
+        if sensitive {
+            self.zeroize_and_clear();
+        }
         *self = Self::new(text);
         self.keeps_line_breaks = keeps_line_breaks;
+        self.sensitive = sensitive;
     }
 
-    /// Wipes the underlying text buffer via [`shellune_core::SecretString`] and
-    /// resets the selection, leaving no sensitive plaintext behind in memory (R4).
+    /// Wipes the underlying text buffer and every Undo/Redo snapshot via
+    /// [`shellune_core::SecretString`] and resets the selection, leaving no sensitive
+    /// plaintext behind in memory (R4, R8).
     pub fn zeroize_and_clear(&mut self) {
         let _wipe = shellune_core::SecretString::new(std::mem::take(&mut self.text));
+        self.clear_history_with_zeroize(true);
         self.selection = 0..0;
         self.reversed = false;
+    }
+
+    /// Whether there is an edit that can be undone.
+    #[cfg(test)]
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Whether there is an undone edit that can be redone.
+    #[cfg(test)]
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Ends the current coalescing burst so the next edit creates its own undo frame.
+    #[cfg(test)]
+    pub fn break_undo_group(&mut self) {
+        self.last_edit = None;
+    }
+
+    /// Undoes the most recent edit frame, restoring text and selection/caret.
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let current = self.snapshot();
+        if self.redo_stack.len() >= MAX_UNDO_FRAMES {
+            let evicted = self.redo_stack.remove(0);
+            if self.sensitive {
+                let _wipe = shellune_core::SecretString::new(evicted.text);
+            }
+        }
+        self.redo_stack.push(current);
+        self.restore(prev);
+        self.last_edit = None;
+        true
+    }
+
+    /// Redoes the most recently undone edit frame, restoring text and selection/caret.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        if self.undo_stack.len() >= MAX_UNDO_FRAMES
+            && let Some(evicted) = self.undo_stack.pop_front()
+            && self.sensitive
+        {
+            let _wipe = shellune_core::SecretString::new(evicted.text);
+        }
+        self.undo_stack.push_back(current);
+        self.restore(next);
+        self.last_edit = None;
+        true
+    }
+
+    fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            text: self.text.clone(),
+            selection: self.selection.clone(),
+            reversed: self.reversed,
+        }
+    }
+
+    fn restore(&mut self, snapshot: UndoSnapshot) {
+        self.text = snapshot.text;
+        self.selection = snapshot.selection;
+        self.reversed = snapshot.reversed;
+    }
+
+    fn record_undo(&mut self, kind: EditKind, now: Instant) {
+        if self.sensitive {
+            for snap in self.redo_stack.drain(..) {
+                let _wipe = shellune_core::SecretString::new(snap.text);
+            }
+        } else {
+            self.redo_stack.clear();
+        }
+        let coalesced = kind != EditKind::Boundary
+            && !self.undo_stack.is_empty()
+            && self
+                .last_edit
+                .is_some_and(|(prev_kind, prev_time, prev_caret)| {
+                    prev_kind == kind
+                        && prev_caret == self.caret()
+                        && now.saturating_duration_since(prev_time) <= UNDO_COALESCE_WINDOW
+                });
+        if !coalesced {
+            if self.undo_stack.len() >= MAX_UNDO_FRAMES
+                && let Some(evicted) = self.undo_stack.pop_front()
+                && self.sensitive
+            {
+                let _wipe = shellune_core::SecretString::new(evicted.text);
+            }
+            self.undo_stack.push_back(self.snapshot());
+        }
+    }
+
+    fn apply_replace(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        kind: EditKind,
+        now: Instant,
+    ) {
+        if range.is_empty() && replacement.is_empty() {
+            return;
+        }
+        self.record_undo(kind, now);
+        self.text.replace_range(range.clone(), replacement);
+        self.move_to(range.start + replacement.len());
+        self.last_edit = if kind == EditKind::Boundary {
+            None
+        } else {
+            Some((kind, now, self.caret()))
+        };
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
     }
 
     /// Whether this field stores line breaks instead of flattening them.
@@ -269,46 +482,79 @@ impl LineModel {
     /// arrives whole. A field that keeps breaks keeps them, normalised to `\n`, so a
     /// body copied out of a script stays the block that was copied.
     pub fn insert(&mut self, text: &str) {
+        self.insert_with_kind(text, None, Instant::now());
+    }
+
+    /// Replaces the selection with `text` as an explicit undo boundary (used for
+    /// paste and bulk replacements so they never merge into adjacent typing).
+    pub fn insert_boundary(&mut self, text: &str) {
+        self.insert_with_kind(text, Some(EditKind::Boundary), Instant::now());
+    }
+
+    fn insert_with_kind(&mut self, text: &str, forced: Option<EditKind>, now: Instant) {
         let text = if self.keeps_line_breaks {
             kept_breaks(text)
         } else {
             single_line(text)
         };
         let range = self.selection.clone();
-        self.text.replace_range(range.clone(), &text);
-        self.move_to(range.start + text.len());
+        let kind = forced.unwrap_or_else(|| {
+            if !range.is_empty() || text.contains('\n') || text.chars().count() != 1 {
+                EditKind::Boundary
+            } else {
+                EditKind::Insert
+            }
+        });
+        self.apply_replace(range, &text, kind, now);
     }
 
     /// Deletes the selection, or the character (or word) before the caret.
     pub fn backspace(&mut self, by_word: bool) {
-        if self.selection.is_empty() {
+        let had_selection = !self.selection.is_empty();
+        let range = if had_selection {
+            self.selection.clone()
+        } else {
             let start = if by_word {
                 self.previous_word(self.caret())
             } else {
                 self.previous_char(self.caret())
             };
-            self.selection = start..self.caret();
-        }
-        self.insert("");
+            start..self.caret()
+        };
+        let kind = if had_selection || by_word {
+            EditKind::Boundary
+        } else {
+            EditKind::Delete
+        };
+        self.apply_replace(range, "", kind, Instant::now());
     }
 
     /// Deletes the selection, or the character (or word) after the caret.
     pub fn delete(&mut self, by_word: bool) {
-        if self.selection.is_empty() {
+        let had_selection = !self.selection.is_empty();
+        let range = if had_selection {
+            self.selection.clone()
+        } else {
             let end = if by_word {
                 self.next_word(self.caret())
             } else {
                 self.next_char(self.caret())
             };
-            self.selection = self.caret()..end;
-        }
-        self.insert("");
+            self.caret()..end
+        };
+        let kind = if had_selection || by_word {
+            EditKind::Boundary
+        } else {
+            EditKind::Delete
+        };
+        self.apply_replace(range, "", kind, Instant::now());
     }
 
     /// Removes the selection and returns it, for cut.
     pub fn take_selection(&mut self) -> Option<String> {
         let taken = self.selected_text()?.to_owned();
-        self.insert("");
+        let range = self.selection.clone();
+        self.apply_replace(range, "", EditKind::Boundary, Instant::now());
         Some(taken)
     }
 
@@ -485,6 +731,10 @@ pub struct TextField {
     bare: bool,
     /// Whether Escape empties the field when it holds text (for search/filter boxes).
     clear_on_escape: bool,
+    /// Whether Up/Down arrow keys are allowed to bubble to an enclosing list handler
+    /// (for search fields inside a list that listens in bubble phase, such as Notes).
+    /// Defaults to `false` so Settings and form inputs never let Up/Down jump focus (R8).
+    bubbles_vertical_arrows: bool,
     /// Whether the last submission rejected this field's value.
     invalid: bool,
     /// Whether the left button is down after a press in the field: dragging selects.
@@ -502,6 +752,9 @@ impl Drop for TextField {
     fn drop(&mut self) {
         if self.masked {
             self.model.zeroize_and_clear();
+            if let Some(marked) = self.marked.take() {
+                let _wipe = shellune_core::SecretString::new(marked);
+            }
         }
     }
 }
@@ -554,6 +807,7 @@ impl TextField {
             leading: None,
             bare: false,
             clear_on_escape: false,
+            bubbles_vertical_arrows: false,
             invalid: false,
             selecting: false,
             scroll: px(0.0),
@@ -591,9 +845,15 @@ impl TextField {
         if self.masked != masked {
             self.reveal_generation = self.reveal_generation.wrapping_add(1);
             self.masked = masked;
+            self.model.set_sensitive(masked);
             self.revealed = false;
             cx.notify();
         }
+    }
+
+    /// Controls whether Up/Down arrow keys bubble out of this field to an enclosing list.
+    pub fn set_bubbles_vertical_arrows(&mut self, bubbles: bool) {
+        self.bubbles_vertical_arrows = bubbles;
     }
 
     /// Offers a button that shows a masked field's text while the user wants it.
@@ -858,10 +1118,41 @@ impl TextField {
 
     /// A field that no longer holds anything is hidden again: the eye is not drawn on
     /// an empty field, and text typed after clearing must not reappear in the clear.
+    /// Masked password fields also wipe undo/redo history on empty so cleared secrets
+    /// never linger in memory (R8).
     fn veil_when_empty(&mut self) {
         if self.model.text().is_empty() {
             self.reveal_generation = self.reveal_generation.wrapping_add(1);
             self.revealed = false;
+            if self.masked {
+                self.model.clear_history();
+            }
+        }
+    }
+
+    /// Undoes the last edit in this field.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        self.marked = None;
+        if self.model.undo() {
+            self.invalid = false;
+            self.veil_when_empty();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redoes the last undone edit in this field.
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        self.marked = None;
+        if self.model.redo() {
+            self.invalid = false;
+            self.veil_when_empty();
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -889,7 +1180,7 @@ impl TextField {
     fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.marked = None;
-            self.edit(cx, |model| model.insert(&text));
+            self.edit(cx, |model| model.insert_boundary(&text));
         }
     }
 
@@ -955,9 +1246,22 @@ impl TextField {
             "right" if mac && command => self.edit(cx, |model| model.end(shift)),
             "left" => self.edit(cx, |model| model.left(by_word, shift)),
             "right" => self.edit(cx, |model| model.right(by_word, shift)),
+            "up" | "down" if !self.bubbles_vertical_arrows => {
+                // Single-line inputs own vertical arrows so enclosing pages (such as
+                // Settings category navigation) never hijack focus while editing (R8).
+            }
             "home" => self.edit(cx, |model| model.home(shift)),
             "end" => self.edit(cx, |model| model.end(shift)),
             "a" if command => self.edit(cx, LineModel::select_all),
+            "z" if command && shift && !modifiers.alt => {
+                self.redo(cx);
+            }
+            "z" if command && !shift && !modifiers.alt => {
+                self.undo(cx);
+            }
+            "y" if command && !shift && !modifiers.alt => {
+                self.redo(cx);
+            }
             "c" if command => {
                 if self.hidden() {
                     // Consume copy on hidden/masked fields without touching the clipboard.
@@ -2283,5 +2587,81 @@ mod tests {
                 "Shift+Tab from field.reveal returns to the input"
             );
         });
+    }
+
+    #[test]
+    fn t5_line_model_undo_redo_coalescing_boundaries_and_bound() {
+        let mut model = LineModel::new("");
+        assert!(!model.can_undo());
+        assert!(!model.can_redo());
+
+        // Contiguous single-character typing within 500ms coalesces into one undo frame.
+        model.insert("h");
+        model.insert("i");
+        assert_eq!(model.text(), "hi");
+        assert_eq!(model.undo_len(), 1);
+
+        // Paste (`insert_boundary`) creates a distinct boundary.
+        model.insert_boundary(" world");
+        assert_eq!(model.text(), "hi world");
+        assert_eq!(model.undo_len(), 2);
+
+        // Selecting and cutting creates another boundary and restores selection on undo.
+        model.move_to(3);
+        model.select_to(8);
+        assert_eq!(model.take_selection().as_deref(), Some("world"));
+        assert_eq!(model.text(), "hi ");
+        assert_eq!(model.undo_len(), 3);
+
+        assert!(model.undo());
+        assert_eq!(model.text(), "hi world");
+        assert_eq!(model.selection(), 3..8);
+        assert!(model.can_redo());
+        assert_eq!(model.redo_len(), 1);
+
+        assert!(model.undo());
+        assert_eq!(model.text(), "hi");
+        assert_eq!(model.caret(), 2);
+
+        assert!(model.undo());
+        assert_eq!(model.text(), "");
+        assert!(!model.can_undo());
+
+        // Redo replays forward in order.
+        assert!(model.redo());
+        assert_eq!(model.text(), "hi");
+        assert!(model.redo());
+        assert_eq!(model.text(), "hi world");
+
+        // A new edit clears redo history.
+        model.break_undo_group();
+        model.insert("!");
+        assert!(!model.can_redo());
+        assert_eq!(model.redo_len(), 0);
+
+        // History length is strictly bounded by MAX_UNDO_FRAMES (200).
+        for i in 0..(MAX_UNDO_FRAMES + 50) {
+            model.break_undo_group();
+            model.insert(&format!("-{i}"));
+        }
+        assert_eq!(model.undo_len(), MAX_UNDO_FRAMES);
+    }
+
+    #[test]
+    fn t5_masked_line_model_zeroizes_undo_history_on_clear_and_empty() {
+        let mut model = LineModel::new("");
+        model.set_sensitive(true);
+        model.insert_boundary("s3cr3t");
+        model.insert_boundary("-pass");
+        assert!(model.can_undo());
+        assert!(model.undo());
+        assert!(model.can_redo());
+
+        model.zeroize_and_clear();
+        assert_eq!(model.text(), "");
+        assert!(!model.can_undo());
+        assert!(!model.can_redo());
+        assert_eq!(model.undo_len(), 0);
+        assert_eq!(model.redo_len(), 0);
     }
 }

@@ -601,6 +601,7 @@ impl ShelluneView {
             let mut field = TextField::new(placeholder, cx);
             field.set_leading_icon(Icon::Search, cx);
             field.set_clearable(true, cx);
+            field.set_bubbles_vertical_arrows(true);
             field
         });
         if self.notes_panel.focus.is_none() {

@@ -91,7 +91,7 @@ impl Platform {
     pub fn tab_cycle_keystrokes(self) -> (&'static str, &'static str) {
         match self {
             Self::MacOs => ("cmd-shift-]", "cmd-shift-["),
-            Self::Windows | Self::Linux => ("ctrl-pagedown", "ctrl-pageup"),
+            Self::Windows | Self::Linux => ("ctrl-tab", "ctrl-shift-tab"),
         }
     }
 
@@ -107,14 +107,15 @@ impl Platform {
         }
     }
 
-    /// Modifier of the shortcuts that jump straight to tab 1-9.
+    /// Modifier of the shortcuts that jump straight to tab 1-9 (R6).
     ///
-    /// The command key already selects a page on macOS, and Ctrl+digit does on
-    /// Windows and Linux, so tabs take the next free modifier.
+    /// Top-level pages live on the shifted command digits (`Cmd/Ctrl+Shift+1..3`),
+    /// leaving `Cmd+1..9` (macOS) and `Ctrl+1..9` (Windows/Linux) for tabs like
+    /// browsers and modern terminals.
     pub fn tab_jump_modifier(self) -> &'static str {
         match self {
-            Self::MacOs => "ctrl",
-            Self::Windows | Self::Linux => "alt",
+            Self::MacOs => "cmd",
+            Self::Windows | Self::Linux => "ctrl",
         }
     }
 }
@@ -215,11 +216,13 @@ impl Destination {
 
     /// Keystroke string accepted by [`gpui::KeyBinding::new`].
     ///
-    /// The readable label of the same shortcut is the key map's job: it knows the
-    /// binding in force, which may no longer be this default (R5).
+    /// Top-level destinations use `Cmd/Ctrl+Shift+1..3` so `Cmd/Ctrl+1..9` stay free
+    /// for direct tab switching (R6). The readable label of the same shortcut is the
+    /// key map's job: it knows the binding in force, which may no longer be this
+    /// default (R5).
     pub fn keystroke(self, platform: Platform) -> String {
         format!(
-            "{}-{}",
+            "{}-shift-{}",
             platform.keystroke_modifier(),
             self.shortcut_digit()
         )

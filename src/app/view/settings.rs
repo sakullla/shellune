@@ -96,7 +96,12 @@ pub(crate) enum Item {
     Motion,
     OsIcons,
     Scheme,
+    FontFamily,
     FontSize,
+    LineHeight,
+    Cursor,
+    Scrollback,
+    Clipboard,
     DefaultShell,
     Highlight,
     Policy,
@@ -127,9 +132,14 @@ const APPEARANCE: [Item; 5] = [
     Item::Motion,
     Item::OsIcons,
 ];
-const TERMINAL: [Item; 4] = [
+const TERMINAL: [Item; 9] = [
     Item::Scheme,
     Item::FontSize,
+    Item::FontFamily,
+    Item::LineHeight,
+    Item::Cursor,
+    Item::Scrollback,
+    Item::Clipboard,
     Item::DefaultShell,
     Item::Highlight,
 ];
@@ -243,9 +253,15 @@ impl Item {
             Self::Theme | Self::Language | Self::TextSize | Self::Motion | Self::OsIcons => {
                 Category::Appearance
             }
-            Self::Scheme | Self::FontSize | Self::DefaultShell | Self::Highlight => {
-                Category::Terminal
-            }
+            Self::Scheme
+            | Self::FontFamily
+            | Self::FontSize
+            | Self::LineHeight
+            | Self::Cursor
+            | Self::Scrollback
+            | Self::Clipboard
+            | Self::DefaultShell
+            | Self::Highlight => Category::Terminal,
             Self::Policy => Category::Connection,
             Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
             Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
@@ -286,7 +302,12 @@ impl Item {
             Self::Motion => "motion",
             Self::OsIcons => "os-icons",
             Self::Scheme => "scheme",
+            Self::FontFamily => "font-family",
             Self::FontSize => "font-size",
+            Self::LineHeight => "line-height",
+            Self::Cursor => "cursor",
+            Self::Scrollback => "scrollback",
+            Self::Clipboard => "clipboard",
             Self::DefaultShell => "default-shell",
             Self::Highlight => "highlight",
             Self::Policy => "policy",
@@ -320,7 +341,12 @@ impl Item {
             Self::Motion => ux.settings_motion,
             Self::OsIcons => ux.settings_os_icons,
             Self::Scheme => ux.settings_scheme,
+            Self::FontFamily => ux.settings_terminal_font,
             Self::FontSize => ux.settings_font_size,
+            Self::LineHeight => ux.settings_line_height,
+            Self::Cursor => ux.settings_cursor,
+            Self::Scrollback => ux.settings_scrollback,
+            Self::Clipboard => ux.settings_clipboard,
             Self::DefaultShell => ux.settings_default_shell,
             Self::Highlight => ux.settings_highlight,
             Self::Policy => ux.settings_connection_policy,
@@ -354,7 +380,12 @@ impl Item {
             Self::Motion => ux.settings_motion_hint,
             Self::OsIcons => ux.settings_os_icons_hint,
             Self::Scheme => ux.settings_scheme_hint,
+            Self::FontFamily => ux.settings_terminal_font_hint,
             Self::FontSize => ux.settings_font_size_hint,
+            Self::LineHeight => ux.settings_line_height_hint,
+            Self::Cursor => ux.settings_cursor_hint,
+            Self::Scrollback => ux.settings_scrollback_hint,
+            Self::Clipboard => ux.settings_clipboard_hint,
             Self::DefaultShell => ux.settings_default_shell_hint,
             Self::Highlight => ux.settings_highlight_hint,
             Self::Policy => ux.settings_connection_hint,
@@ -1212,11 +1243,41 @@ impl ShelluneView {
                 ux.settings_scheme_hint,
                 self.settings_scheme_control(cx),
             ),
+            Item::FontFamily => self.settings_row(
+                "font-family",
+                label,
+                ux.settings_terminal_font_hint,
+                self.settings_terminal_font_control(cx),
+            ),
             Item::FontSize => self.settings_row(
                 "font-size",
                 label,
                 ux.settings_font_size_hint,
                 self.settings_font_control(cx),
+            ),
+            Item::LineHeight => self.settings_row(
+                "line-height",
+                label,
+                ux.settings_line_height_hint,
+                self.settings_line_height_control(cx),
+            ),
+            Item::Cursor => self.settings_row(
+                "cursor",
+                label,
+                ux.settings_cursor_hint,
+                self.settings_cursor_control(cx),
+            ),
+            Item::Scrollback => self.settings_row(
+                "scrollback",
+                label,
+                ux.settings_scrollback_hint,
+                self.settings_scrollback_control(cx),
+            ),
+            Item::Clipboard => self.settings_row(
+                "clipboard",
+                label,
+                ux.settings_clipboard_hint,
+                self.settings_clipboard_control(cx),
             ),
             Item::DefaultShell => self.settings_row(
                 "default-shell",
@@ -1496,7 +1557,7 @@ impl ShelluneView {
         )
     }
 
-    /// The terminal's own palette.
+    /// The terminal's own palette: FollowApp, Dark, Light, plus built-in themes (R7).
     fn settings_scheme_control(&self, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let strings = self.strings();
@@ -1510,6 +1571,7 @@ impl ShelluneView {
                         crate::app::theme::TerminalScheme::FollowApp => ux.settings_scheme_app,
                         crate::app::theme::TerminalScheme::Dark => strings.theme_dark,
                         crate::app::theme::TerminalScheme::Light => strings.theme_light,
+                        other => other.theme_name().unwrap_or(strings.theme_dark),
                     };
                     (label.to_owned(), *candidate == scheme)
                 })
@@ -1519,6 +1581,341 @@ impl ShelluneView {
                 view.set_terminal_scheme(crate::app::theme::TerminalScheme::ALL[index], cx);
             },
         )
+    }
+
+    /// Custom terminal monospace / Nerd Font and CJK fallback configuration with missing-font warning (R7).
+    fn settings_terminal_font_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let resolved = terminal::resolve_terminal_font(
+            self.terminal_font_family.as_deref(),
+            self.terminal_cjk_font_family.as_deref(),
+            &self.installed_fonts,
+        );
+        let current_primary = self.terminal_font_family.as_deref().unwrap_or("");
+
+        let mut presets = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .debug_selector(|| "settings.terminal.font.presets".to_owned());
+        for (idx, preset) in terminal::TERMINAL_FONT_PRESETS.iter().enumerate() {
+            let active = current_primary.eq_ignore_ascii_case(preset);
+            let name = (*preset).to_owned();
+            presets = presets.child(
+                components::segment(*preset, active, metrics)
+                    .id(SharedString::from(format!(
+                        "settings.terminal.font.preset.{idx}"
+                    )))
+                    .debug_selector(move || format!("settings.terminal.font.preset.{idx}"))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_terminal_font_family(Some(name.clone()), cx);
+                    })),
+            );
+        }
+        if self.terminal_font_family.is_some() {
+            presets = presets.child(
+                components::compact_button(
+                    ux.settings_terminal_font_clear,
+                    components::Variant::Ghost,
+                    metrics,
+                )
+                .id("settings.terminal.font.reset")
+                .debug_selector(|| "settings.terminal.font.reset".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.set_terminal_font_family(None, cx);
+                })),
+            );
+        }
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(components::settings_row_content_cap(metrics))
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.terminal.font".to_owned())
+                    .child(self.terminal_font_field.clone()),
+            )
+            .child(presets);
+
+        if resolved.primary_missing
+            && let Some(requested) = self.terminal_font_family.as_deref()
+        {
+            let msg = copy::fill(
+                ux.settings_terminal_font_missing,
+                &[("font", requested), ("fallback", &resolved.primary)],
+            );
+            column = column.child(
+                components::banner(theme::Tone::Warning, metrics)
+                    .debug_selector(|| "settings.terminal.font.missing".to_owned())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(SharedString::from(msg)),
+            );
+        }
+
+        column = column
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_cjk_font_label),
+                    )
+                    .when(self.terminal_cjk_font_family.is_some(), |row| {
+                        row.child(
+                            components::compact_button(
+                                ux.settings_terminal_font_clear,
+                                components::Variant::Ghost,
+                                metrics,
+                            )
+                            .id("settings.terminal.cjk_font.reset")
+                            .debug_selector(|| "settings.terminal.cjk_font.reset".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.set_terminal_cjk_font_family(None, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.terminal.cjk_font".to_owned())
+                    .child(self.terminal_cjk_font_field.clone()),
+            );
+
+        if resolved.cjk_missing
+            && let Some(requested) = self.terminal_cjk_font_family.as_deref()
+        {
+            let msg = copy::fill(ux.settings_terminal_cjk_missing, &[("font", requested)]);
+            column = column.child(
+                components::banner(theme::Tone::Warning, metrics)
+                    .debug_selector(|| "settings.terminal.cjk_font.missing".to_owned())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(SharedString::from(msg)),
+            );
+        }
+
+        column
+    }
+
+    /// Terminal line-height ratio stepper (`1.00..=1.80`, step `0.05`, default `1.25`) (R7).
+    fn settings_line_height_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ratio = self.terminal_line_height;
+        let changed = (ratio - shellune_terminal::LINE_HEIGHT_RATIO).abs() >= 0.005;
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .min_w_0()
+            .max_w_full()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                components::icon_button("-", metrics)
+                    .id("settings.line_height.less")
+                    .debug_selector(|| "settings.line_height.less".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_terminal_line_height(this.terminal_line_height - 0.05, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("settings.line_height.value")
+                    .debug_selector(|| "settings.line_height.value".to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w(metrics.scale(FONT_VALUE_WIDTH + 8.0))
+                    .min_h(metrics.hit_target())
+                    .px(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .when(changed, |badge| {
+                        badge
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.set_terminal_line_height(
+                                    shellune_terminal::LINE_HEIGHT_RATIO,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .child(SharedString::from(format!("{ratio:.2}×"))),
+            )
+            .child(
+                components::icon_button("+", metrics)
+                    .id("settings.line_height.more")
+                    .when_some(
+                        self.settings_target_focus("settings.line_height.more"),
+                        |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
+                    )
+                    .debug_selector(|| "settings.line_height.more".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_terminal_line_height(this.terminal_line_height + 0.05, cx);
+                    })),
+            )
+    }
+
+    /// Terminal cursor shape and blink toggle (R7).
+    fn settings_cursor_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let shapes = [
+            (
+                shellune_terminal::CursorShape::Block,
+                ux.settings_cursor_block,
+            ),
+            (
+                shellune_terminal::CursorShape::Beam,
+                ux.settings_cursor_beam,
+            ),
+            (
+                shellune_terminal::CursorShape::Underline,
+                ux.settings_cursor_underline,
+            ),
+        ];
+        let shape_picker = self.segments(
+            "settings.cursor.shape",
+            shapes
+                .iter()
+                .map(|(shape, label)| ((*label).to_owned(), *shape == self.terminal_cursor_shape))
+                .collect(),
+            cx,
+            move |view, index, cx| {
+                if let Some((shape, _)) = shapes.get(index) {
+                    view.set_terminal_cursor_shape(*shape, cx);
+                }
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(shape_picker)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::SNUG))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .child(ux.settings_cursor_blink),
+                    )
+                    .child(self.switch_control(
+                        "settings.cursor.blink",
+                        self.terminal_cursor_blink,
+                        cx,
+                        |view, on, cx| view.set_terminal_cursor_blink(on, cx),
+                    )),
+            )
+    }
+
+    /// Terminal scrollback line limit field + presets (`1_000..=100_000`) (R7).
+    fn settings_scrollback_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let presets: [u32; 5] = [2_000, 10_000, 25_000, 50_000, 100_000];
+        let options = presets
+            .iter()
+            .map(|&lines| (lines.to_string(), lines == self.terminal_scrollback))
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(
+                div()
+                    .w(metrics.scale(NUMBER_FIELD_WIDTH + 36.0))
+                    .debug_selector(|| "settings.scrollback.input".to_owned())
+                    .child(self.terminal_scrollback_field.clone()),
+            )
+            .child(self.segments(
+                "settings.scrollback.preset",
+                options,
+                cx,
+                move |view, index, cx| {
+                    if let Some(&lines) = presets.get(index) {
+                        view.set_terminal_scrollback(lines, cx);
+                    }
+                },
+            ))
+    }
+
+    /// Opt-in Copy-on-Select toggle (default false) and right-click behaviour selector (R7).
+    fn settings_clipboard_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let right_click_picker = self.segments(
+            "settings.clipboard.right_click",
+            terminal::TerminalRightClick::ALL
+                .iter()
+                .map(|choice| {
+                    let label = match choice {
+                        terminal::TerminalRightClick::ContextMenu => ux.settings_right_click_menu,
+                        terminal::TerminalRightClick::Paste => ux.settings_right_click_paste,
+                    };
+                    (label.to_owned(), *choice == self.terminal_right_click)
+                })
+                .collect(),
+            cx,
+            |view, index, cx| {
+                if let Some(&choice) = terminal::TerminalRightClick::ALL.get(index) {
+                    view.set_terminal_right_click(choice, cx);
+                }
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::SNUG))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .child(ux.settings_copy_on_select),
+                    )
+                    .child(self.switch_control(
+                        "settings.clipboard.copy_on_select",
+                        self.terminal_copy_on_select,
+                        cx,
+                        |view, on, cx| view.set_terminal_copy_on_select(on, cx),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::SNUG))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .child(ux.settings_right_click_label),
+                    )
+                    .child(right_click_picker),
+            )
     }
 
     /// The terminal font size: two buttons and the value between them.
@@ -2568,6 +2965,39 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Whether any text input inside the Settings page currently owns keyboard focus (R8).
+    ///
+    /// Guards [`Self::settings_page_key`] so Up/Down/Left/Right never jump categories or
+    /// steal focus while editing an input in Settings. The shortcut page's own search box
+    /// (`keys_search`) is only exempted when `allow_keys_search` is true so `Down` from the
+    /// shortcut filter still enters the filtered shortcut rows without changing categories.
+    fn settings_input_focused(&self, allow_keys_search: bool, window: &Window, cx: &App) -> bool {
+        let focused = |field: &gpui::Entity<crate::app::text_field::TextField>| {
+            field.read(cx).focus_handle().is_focused(window)
+        };
+        (!allow_keys_search && focused(&self.keys_search))
+            || focused(&self.terminal_font_field)
+            || focused(&self.terminal_cjk_font_field)
+            || focused(&self.terminal_scrollback_field)
+            || focused(&self.connection_fields.interval)
+            || focused(&self.connection_fields.misses)
+            || focused(&self.connection_fields.timeout)
+            || focused(&self.mcp.port_field)
+            || self.sync.any_field_focused(window, cx)
+            || self.security.any_field_focused(window, cx)
+            || self
+                .settings_nav
+                .search
+                .as_ref()
+                .is_some_and(|search| search.field_focused(window, cx))
+            || self.ai_provider_editor.as_ref().is_some_and(|editor| {
+                focused(&editor.name)
+                    || focused(&editor.base_url)
+                    || focused(&editor.model)
+                    || focused(&editor.api_key)
+            })
+    }
+
     /// Keys the settings page reads before anything else does (R16).
     ///
     /// On the shortcut page the arrow keys choose a row and then one of its controls, and
@@ -2620,6 +3050,10 @@ impl ShelluneView {
             return;
         }
         let on_shortcuts = self.settings_nav.category == Category::Keys;
+        // Never steal focus or jump categories/rows while a Settings text input is focused (R8).
+        if self.settings_input_focused(on_shortcuts, window, cx) {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "down" => {
                 if on_shortcuts {

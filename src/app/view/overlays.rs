@@ -3699,7 +3699,10 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let open = self.tab_list_open;
-        let tooltip = format!("{} ({})", strings.tab_list_title, count);
+        let tooltip = match self.keymap.label("tabs.overview") {
+            Some(shortcut) => format!("{} ({}) ({shortcut})", strings.tab_list_title, count),
+            None => format!("{} ({})", strings.tab_list_title, count),
+        };
         Some(
             // Its own drawing, not the stacked sheets of the task centre beside the page
             // tools: the two controls open different things (R2).

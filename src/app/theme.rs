@@ -796,29 +796,248 @@ impl ThemeChoice {
 }
 
 /// The terminal's own palette, which may differ from the window's: many programs
-/// are written for a dark terminal, and some people want one in a light window.
+/// are written for a dark terminal, and some people want one in a light window or a
+/// dedicated colour theme (R7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalScheme {
     /// The same palette as the window.
     #[default]
     FollowApp,
-    /// Always the dark terminal palette.
+    /// Always the Shellune dark terminal palette.
     Dark,
-    /// Always the light terminal palette.
+    /// Always the Shellune light terminal palette.
     Light,
+    /// Catppuccin Mocha (dark).
+    CatppuccinMocha,
+    /// Catppuccin Latte (light).
+    CatppuccinLatte,
+    /// Tokyo Night (dark).
+    TokyoNight,
+    /// Dracula (dark).
+    Dracula,
+    /// Nord (dark).
+    Nord,
+    /// Solarized Dark.
+    SolarizedDark,
+    /// Solarized Light.
+    SolarizedLight,
+    /// Gruvbox Dark.
+    GruvboxDark,
+}
+
+/// Concrete RGB slots for a terminal theme palette (24-bit `0xRRGGBB`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalThemePalette {
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    pub ansi: [u32; 16],
 }
 
 impl TerminalScheme {
     /// Every choice, in the order the settings show them.
-    pub const ALL: [Self; 3] = [Self::FollowApp, Self::Dark, Self::Light];
+    pub const ALL: [Self; 11] = [
+        Self::FollowApp,
+        Self::Dark,
+        Self::Light,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::TokyoNight,
+        Self::Dracula,
+        Self::Nord,
+        Self::SolarizedDark,
+        Self::SolarizedLight,
+        Self::GruvboxDark,
+    ];
 
-    /// The palette the terminal is drawn in, given the window's.
+    /// Stable preference identifier stored in `preferences.json` and portable sync.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::FollowApp => "app",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::CatppuccinMocha => "catppuccin_mocha",
+            Self::CatppuccinLatte => "catppuccin_latte",
+            Self::TokyoNight => "tokyo_night",
+            Self::Dracula => "dracula",
+            Self::Nord => "nord",
+            Self::SolarizedDark => "solarized_dark",
+            Self::SolarizedLight => "solarized_light",
+            Self::GruvboxDark => "gruvbox_dark",
+        }
+    }
+
+    /// Parses a stored preference identifier into a [`TerminalScheme`].
+    #[must_use]
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value {
+            "app" => Some(Self::FollowApp),
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "catppuccin_mocha" => Some(Self::CatppuccinMocha),
+            "catppuccin_latte" => Some(Self::CatppuccinLatte),
+            "tokyo_night" => Some(Self::TokyoNight),
+            "dracula" => Some(Self::Dracula),
+            "nord" => Some(Self::Nord),
+            "solarized_dark" => Some(Self::SolarizedDark),
+            "solarized_light" => Some(Self::SolarizedLight),
+            "gruvbox_dark" => Some(Self::GruvboxDark),
+            _ => None,
+        }
+    }
+
+    /// Display name for named built-in themes (theme names are proper nouns across locales).
+    #[must_use]
+    pub const fn theme_name(self) -> Option<&'static str> {
+        match self {
+            Self::FollowApp | Self::Dark | Self::Light => None,
+            Self::CatppuccinMocha => Some("Catppuccin Mocha"),
+            Self::CatppuccinLatte => Some("Catppuccin Latte"),
+            Self::TokyoNight => Some("Tokyo Night"),
+            Self::Dracula => Some("Dracula"),
+            Self::Nord => Some("Nord"),
+            Self::SolarizedDark => Some("Solarized Dark"),
+            Self::SolarizedLight => Some("Solarized Light"),
+            Self::GruvboxDark => Some("Gruvbox Dark"),
+        }
+    }
+
+    /// The light/dark polarity the terminal chrome uses for this scheme.
     #[must_use]
     pub fn appearance(self, window: Appearance) -> Appearance {
         match self {
             Self::FollowApp => window,
-            Self::Dark => Appearance::Dark,
-            Self::Light => Appearance::Light,
+            Self::Light | Self::CatppuccinLatte | Self::SolarizedLight => Appearance::Light,
+            Self::Dark
+            | Self::CatppuccinMocha
+            | Self::TokyoNight
+            | Self::Dracula
+            | Self::Nord
+            | Self::SolarizedDark
+            | Self::GruvboxDark => Appearance::Dark,
+        }
+    }
+
+    /// Concrete terminal RGB palette for this scheme under `window` appearance.
+    #[must_use]
+    pub fn palette(self, window: Appearance) -> TerminalThemePalette {
+        match self {
+            Self::FollowApp => match window {
+                Appearance::Dark => Self::Dark.palette(window),
+                Appearance::Light => Self::Light.palette(window),
+            },
+            Self::Dark => TerminalThemePalette {
+                foreground: 0xdd_e0_e5,
+                background: 0x0e_10_14,
+                cursor: 0x8e_b8_fe,
+                selection: palette::SELECTION.value(Appearance::Dark),
+                ansi: [
+                    0x35_39_41, 0xf8_98_92, 0x6b_c9_87, 0xe1_b8_56, 0x86_b4_f8, 0xd8_a0_e4,
+                    0x59_c4_d4, 0xba_be_c4, 0x94_99_a3, 0xfe_a6_a0, 0x71_e1_94, 0xfb_cc_5a,
+                    0x96_c0_fe, 0xe7_a1_f7, 0x52_dd_f0, 0xf0_f2_f5,
+                ],
+            },
+            Self::Light => TerminalThemePalette {
+                foreground: 0x27_2b_34,
+                background: 0xfd_fd_fe,
+                cursor: 0x1e_5a_d9,
+                selection: palette::SELECTION.value(Appearance::Light),
+                ansi: [
+                    0x39_3d_46, 0xba_35_38, 0x13_7d_41, 0x99_61_03, 0x1c_65_c8, 0x92_40_a4,
+                    0x06_7a_87, 0xd3_d6_db, 0x73_78_82, 0x9b_1c_24, 0x01_64_30, 0x7a_4d_04,
+                    0x02_4d_a9, 0x77_2a_88, 0x01_61_6b, 0xee_f0_f3,
+                ],
+            },
+            Self::CatppuccinMocha => TerminalThemePalette {
+                foreground: 0xcd_d6_f4,
+                background: 0x1e_1e_2e,
+                cursor: 0xf5_e0_dc,
+                selection: 0x45_47_5a,
+                ansi: [
+                    0x45_47_5a, 0xf3_8b_a8, 0xa6_e3_a1, 0xf9_e2_af, 0x89_b4_fa, 0xf5_c2_e7,
+                    0x94_e2_d5, 0xba_c2_de, 0x58_5b_70, 0xf3_8b_a8, 0xa6_e3_a1, 0xf9_e2_af,
+                    0x89_b4_fa, 0xf5_c2_e7, 0x94_e2_d5, 0xa6_ad_c8,
+                ],
+            },
+            Self::CatppuccinLatte => TerminalThemePalette {
+                foreground: 0x4c_4f_69,
+                background: 0xef_f1_f5,
+                cursor: 0xdc_8a_78,
+                selection: 0xcc_d0_da,
+                ansi: [
+                    0x5c_5f_77, 0xd2_0f_39, 0x40_a0_2b, 0xdf_8e_1d, 0x1e_66_f5, 0xea_76_cb,
+                    0x17_92_99, 0xac_b0_be, 0x6c_6f_85, 0xd2_0f_39, 0x40_a0_2b, 0xdf_8e_1d,
+                    0x1e_66_f5, 0xea_76_cb, 0x17_92_99, 0xbc_c0_cc,
+                ],
+            },
+            Self::TokyoNight => TerminalThemePalette {
+                foreground: 0xc0_ca_f5,
+                background: 0x1a_1b_26,
+                cursor: 0xc0_ca_f5,
+                selection: 0x33_46_7c,
+                ansi: [
+                    0x15_16_1e, 0xf7_76_8e, 0x9e_ce_6a, 0xe0_af_68, 0x7a_a2_f7, 0xbb_9a_f7,
+                    0x7d_cf_ff, 0xa9_b1_d6, 0x41_48_68, 0xf7_76_8e, 0x9e_ce_6a, 0xe0_af_68,
+                    0x7a_a2_f7, 0xbb_9a_f7, 0x7d_cf_ff, 0xc0_ca_f5,
+                ],
+            },
+            Self::Dracula => TerminalThemePalette {
+                foreground: 0xf8_f8_f2,
+                background: 0x28_2a_36,
+                cursor: 0xf8_f8_f2,
+                selection: 0x44_47_5a,
+                ansi: [
+                    0x21_22_2c, 0xff_55_55, 0x50_fa_7b, 0xf1_fa_8c, 0xbd_93_f9, 0xff_79_c6,
+                    0x8b_e9_fd, 0xf8_f8_f2, 0x62_72_a4, 0xff_6e_6e, 0x69_ff_94, 0xff_ff_a5,
+                    0xd6_ac_ff, 0xff_92_df, 0xa4_ff_ff, 0xff_ff_ff,
+                ],
+            },
+            Self::Nord => TerminalThemePalette {
+                foreground: 0xd8_de_e9,
+                background: 0x2e_34_40,
+                cursor: 0xd8_de_e9,
+                selection: 0x43_4c_5e,
+                ansi: [
+                    0x3b_42_52, 0xbf_61_6a, 0xa3_be_8c, 0xeb_cb_8b, 0x81_a1_c1, 0xb4_8e_ad,
+                    0x88_c0_d0, 0xe5_e9_f0, 0x4c_56_6a, 0xbf_61_6a, 0xa3_be_8c, 0xeb_cb_8b,
+                    0x81_a1_c1, 0xb4_8e_ad, 0x8f_bc_bb, 0xec_ef_f4,
+                ],
+            },
+            Self::SolarizedDark => TerminalThemePalette {
+                foreground: 0x83_94_96,
+                background: 0x00_2b_36,
+                cursor: 0x93_a1_a1,
+                selection: 0x07_36_42,
+                ansi: [
+                    0x07_36_42, 0xdc_32_2f, 0x85_99_00, 0xb5_89_00, 0x26_8b_d2, 0xd3_36_82,
+                    0x2a_a1_98, 0xee_e8_d5, 0x58_6e_75, 0xcb4b16, 0x58_6e_75, 0x65_7b_83,
+                    0x83_94_96, 0x6c_71_c4, 0x93_a1_a1, 0xfd_f6_e3,
+                ],
+            },
+            Self::SolarizedLight => TerminalThemePalette {
+                foreground: 0x65_7b_83,
+                background: 0xfd_f6_e3,
+                cursor: 0x58_6e_75,
+                selection: 0xee_e8_d5,
+                ansi: [
+                    0x07_36_42, 0xdc_32_2f, 0x85_99_00, 0xb5_89_00, 0x26_8b_d2, 0xd3_36_82,
+                    0x2a_a1_98, 0xee_e8_d5, 0x58_6e_75, 0xcb4b16, 0x58_6e_75, 0x65_7b_83,
+                    0x83_94_96, 0x6c_71_c4, 0x93_a1_a1, 0xfd_f6_e3,
+                ],
+            },
+            Self::GruvboxDark => TerminalThemePalette {
+                foreground: 0xeb_db_b2,
+                background: 0x28_28_28,
+                cursor: 0xeb_db_b2,
+                selection: 0x50_49_45,
+                ansi: [
+                    0x28_28_28, 0xcc_24_1d, 0x98_97_1a, 0xd7_99_21, 0x45_85_88, 0xb1_62_86,
+                    0x68_9d_6a, 0xa8_99_84, 0x92_83_74, 0xfb_49_34, 0xb8_bb_26, 0xfa_bd_2f,
+                    0x83_a5_98, 0xd3_86_9b, 0x8e_c0_7c, 0xeb_db_b2,
+                ],
+            },
         }
     }
 }
@@ -829,6 +1048,8 @@ thread_local! {
     static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::Dark) };
     /// The palette the terminal grid is drawn in.
     static TERMINAL_APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::Dark) };
+    /// The active terminal colour theme (may be a named palette beyond Dark/Light).
+    static TERMINAL_SCHEME: std::cell::Cell<TerminalScheme> = const { std::cell::Cell::new(TerminalScheme::FollowApp) };
     /// The motion of the window being drawn: the user's preference combined with the
     /// system's reduce-motion setting.
     static MOTION: std::cell::Cell<Motion> = const { std::cell::Cell::new(Motion::Full) };
@@ -853,10 +1074,27 @@ pub fn terminal_appearance() -> Appearance {
     TERMINAL_APPEARANCE.with(std::cell::Cell::get)
 }
 
-/// Sets the palette the terminal grid is drawn in; the window calls it before
-/// drawing.
-pub fn set_terminal_appearance(appearance: Appearance) {
-    TERMINAL_APPEARANCE.with(|current| current.set(appearance));
+/// The active terminal theme scheme for this thread.
+#[must_use]
+pub fn terminal_scheme() -> TerminalScheme {
+    TERMINAL_SCHEME.with(std::cell::Cell::get)
+}
+
+/// Sets both the terminal colour scheme and derived appearance for drawing.
+pub fn set_terminal_scheme(scheme: TerminalScheme, window: Appearance) {
+    TERMINAL_APPEARANCE.with(|current| current.set(scheme.appearance(window)));
+    TERMINAL_SCHEME.with(|current| current.set(scheme));
+}
+
+/// Active terminal colour palette for the current draw pass.
+#[must_use]
+pub fn terminal_palette_now() -> TerminalThemePalette {
+    let scheme = terminal_scheme();
+    let app_appearance = match scheme {
+        TerminalScheme::FollowApp => terminal_appearance(),
+        _ => appearance(),
+    };
+    scheme.palette(app_appearance)
 }
 
 /// Whether the window being drawn may play short motion.
@@ -1255,6 +1493,34 @@ pub trait Elevated: Styled + Sized {
 
 impl<T: Styled + Sized> Elevated for T {}
 
+/// Maps a default dark terminal RGB slot to the matching slot in `palette`, leaving
+/// any explicit TrueColor or xterm 16-255 colour untouched.
+#[must_use]
+pub fn terminal_color_in_palette(color: u32, palette: &TerminalThemePalette) -> u32 {
+    match color {
+        0xdd_e0_e5 => palette.foreground,
+        0x0e_10_14 => palette.background,
+        0x8e_b8_fe => palette.cursor,
+        0x35_39_41 => palette.ansi[0],
+        0xf8_98_92 => palette.ansi[1],
+        0x6b_c9_87 => palette.ansi[2],
+        0xe1_b8_56 => palette.ansi[3],
+        0x86_b4_f8 => palette.ansi[4],
+        0xd8_a0_e4 => palette.ansi[5],
+        0x59_c4_d4 => palette.ansi[6],
+        0xba_be_c4 => palette.ansi[7],
+        0x94_99_a3 => palette.ansi[8],
+        0xfe_a6_a0 => palette.ansi[9],
+        0x71_e1_94 => palette.ansi[10],
+        0xfb_cc_5a => palette.ansi[11],
+        0x96_c0_fe => palette.ansi[12],
+        0xe7_a1_f7 => palette.ansi[13],
+        0x52_dd_f0 => palette.ansi[14],
+        0xf0_f2_f5 => palette.ansi[15],
+        other => other,
+    }
+}
+
 /// A terminal colour in `appearance`, without reading the window being drawn.
 ///
 /// Keeping this pure lets a pane snapshot its palette when it is created: colour
@@ -1271,10 +1537,22 @@ pub fn terminal_color_in(color: u32, appearance: Appearance) -> u32 {
     }
 }
 
-/// A terminal colour in the current palette.
+/// A terminal colour in the current palette (respecting custom terminal colour themes).
 #[must_use]
 pub fn terminal_color(color: u32) -> u32 {
-    terminal_color_in(color, terminal_appearance())
+    let scheme = terminal_scheme();
+    match scheme {
+        TerminalScheme::FollowApp => terminal_color_in(color, terminal_appearance()),
+        TerminalScheme::Dark => color,
+        TerminalScheme::Light => terminal_color_in(color, Appearance::Light),
+        custom => terminal_color_in_palette(color, &custom.palette(appearance())),
+    }
+}
+
+/// Selection background colour for the active terminal palette.
+#[must_use]
+pub fn terminal_selection_color() -> u32 {
+    terminal_palette_now().selection
 }
 
 /// The light terminal's colour for a dark default, for the renderer's tests.

@@ -2660,28 +2660,34 @@ fn shortcuts_follow_each_platform_convention() {
     let windows = Keymap::defaults(Platform::Windows);
     let macos = Keymap::defaults(Platform::MacOs);
     let linux = Keymap::defaults(Platform::Linux);
-    assert_eq!(windows.label("nav.hosts").as_deref(), Some("Ctrl+1"));
-    assert_eq!(linux.label("nav.local").as_deref(), Some("Ctrl+2"));
-    assert_eq!(macos.label("nav.settings").as_deref(), Some("⌘3"));
+    assert_eq!(windows.label("nav.hosts").as_deref(), Some("Ctrl+Shift+1"));
+    assert_eq!(linux.label("nav.local").as_deref(), Some("Ctrl+Shift+2"));
+    assert_eq!(macos.label("nav.settings").as_deref(), Some("⇧⌘3"));
     assert_eq!(
         windows.label("nav.settings").as_deref(),
-        Some("Ctrl+3"),
+        Some("Ctrl+Shift+3"),
         "the first default is the one a hint shows; the comma alias is still bound"
     );
     assert_eq!(windows.keystrokes("nav.settings").len(), 2);
     assert_eq!(
         windows.label("tab.select.1").as_deref(),
-        Some("Alt+1"),
-        "tab jumps take the next free modifier"
+        Some("Ctrl+1"),
+        "tab jumps follow browser/terminal muscle memory on Windows and Linux"
     );
-    assert_eq!(macos.label("tab.select.1").as_deref(), Some("⌃1"));
+    assert_eq!(macos.label("tab.select.1").as_deref(), Some("⌘1"));
     assert_eq!(
         macos.label("palette.open").as_deref(),
         Some("⇧⌘P"),
         "the macOS label puts the symbols in the order users read them"
     );
-    assert_eq!(Destination::Hosts.keystroke(Platform::Windows), "ctrl-1");
-    assert_eq!(Destination::Settings.keystroke(Platform::MacOs), "cmd-3");
+    assert_eq!(
+        Destination::Hosts.keystroke(Platform::Windows),
+        "ctrl-shift-1"
+    );
+    assert_eq!(
+        Destination::Settings.keystroke(Platform::MacOs),
+        "cmd-shift-3"
+    );
     assert_eq!(Destination::Hosts.next(), Destination::LocalShells);
     assert_eq!(Destination::Settings.next(), Destination::Hosts);
     assert_eq!(Destination::Hosts.previous(), Destination::Settings);
@@ -2703,7 +2709,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
         Destination::PAGES.len()
             + 1
             + 6
-            + 5
+            + 8
             + crate::app::TAB_JUMP_COUNT
             + 2
             + 1
@@ -2716,11 +2722,11 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 6
             + 10,
         "three pages and the settings comma, next and previous, zoom, new shell, language \
-         and dismiss; the palette, close tab, reconnect, next and previous tab; one jump per \
-         tab digit; split right and split down, zoom pane, focus mode, focus, resize and move in \
-         four directions, move tab left and right; the keyboard's upload and download; \
-         the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, new note, \
-         focus MCP approval, return from MCP approval); \
+         and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
+         tabs overview; one jump per tab digit; split right and split down, zoom pane, focus mode, \
+         focus, resize and move in four directions, move tab left and right; the keyboard's upload \
+         and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
+         new note, focus MCP approval, return from MCP approval); \
          and the ten terminal actions (search, copy, paste, jump to bottom, context menu, \
          tools menu, focus blocks, and the font's larger, smaller and reset)"
     );
@@ -5792,6 +5798,9 @@ async fn chinese_text_is_sent_as_utf8_and_composition_is_not_sent_early(cx: &mut
 #[gpui::test]
 async fn a_mouse_selection_is_copied_when_it_is_released(cx: &mut TestAppContext) {
     let (pane, cx) = pane_with("hello world", cx);
+    cx.update(|_window, app| {
+        app.write_to_clipboard(ClipboardItem::new_string("keep-me".to_owned()));
+    });
     let viewport = bounds_of(cx, "terminal.viewport");
     let cell = cx.update(|_window, app| pane.read(app).cell_size());
     let origin = viewport.origin;
@@ -5801,6 +5810,36 @@ async fn a_mouse_selection_is_copied_when_it_is_released(cx: &mut TestAppContext
     let first = point(origin.x + px(cell.width * 0.25), y);
     let fifth = point(origin.x + px(cell.width * 4.75), y);
 
+    // By default (copy_on_select = false, R7), dragging selects without clobbering the clipboard.
+    cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(fifth, Some(MouseButton::Left), Modifiers::default());
+    cx.simulate_mouse_up(fifth, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).selected_text()),
+        Some("hello".to_owned()),
+        "dragging still creates a visible selection when copy_on_select is off"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned)),
+        None,
+        "default copy_on_select=false must not silently copy on drag release"
+    );
+    assert_eq!(
+        cx.update(|_window, app| app.read_from_clipboard().and_then(|item| item.text())),
+        Some("keep-me".to_owned()),
+        "existing clipboard content is preserved until explicit copy or opt-in"
+    );
+
+    // Opt-in copy_on_select = true copies immediately when the drag is released.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let mut config = pane.style_config().clone();
+            config.copy_on_select = true;
+            pane.apply_style_config(config, theme::Appearance::Dark, cx);
+        });
+    });
     cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(fifth, Some(MouseButton::Left), Modifiers::default());
     cx.simulate_mouse_up(fifth, MouseButton::Left, Modifiers::default());
@@ -5809,7 +5848,7 @@ async fn a_mouse_selection_is_copied_when_it_is_released(cx: &mut TestAppContext
     assert_eq!(
         cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned)),
         Some("hello".to_owned()),
-        "selecting with the mouse must put the text on the clipboard"
+        "with copy_on_select enabled, releasing a mouse drag copies to the clipboard"
     );
     let clipboard =
         cx.update(|_window, app| app.read_from_clipboard().and_then(|item| item.text()));
@@ -5833,7 +5872,7 @@ fn grid_point_at(
 }
 
 /// Presses at `from`, moves to `to` with the button held and releases there, all
-/// with the same modifiers; returns what the release copied.
+/// with the same modifiers; returns the resulting selection text.
 fn drag_in_grid(
     cx: &mut VisualTestContext,
     pane: &Entity<TerminalPane>,
@@ -5845,7 +5884,7 @@ fn drag_in_grid(
     cx.simulate_mouse_move(to, Some(MouseButton::Left), modifiers);
     cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
     cx.run_until_parked();
-    cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned))
+    cx.update(|_window, app| pane.read(app).selected_text())
 }
 
 /// The case from the report: dragging leftwards from just after
@@ -5980,7 +6019,7 @@ async fn shift_click_extends_the_selection(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(d, MouseButton::Left, Modifiers::shift());
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned)),
+        cx.update(|_window, app| pane.read(app).selected_text()),
         Some("hello world".to_owned()),
         "Shift+click moves the end of the selection to the click"
     );
@@ -5999,7 +6038,7 @@ async fn shift_click_extends_the_selection(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(w, MouseButton::Left, Modifiers::shift());
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned)),
+        cx.update(|_window, app| pane.read(app).selected_text()),
         Some("world".to_owned()),
         "with nothing selected, Shift+click selects from the cursor to the click"
     );
@@ -6054,9 +6093,9 @@ async fn a_drag_that_leaves_the_grid_keeps_selecting(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(outside_lower, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned)),
+        cx.update(|_window, app| pane.read(app).selected_text()),
         Some("hello world\nsecond line".to_owned()),
-        "a release outside the grid ends the drag and copies it"
+        "a release outside the grid ends the drag and keeps the selection"
     );
 
     // The drag is over: moving the pointer afterwards changes nothing.
@@ -6127,9 +6166,9 @@ async fn a_drag_past_the_edge_scrolls_the_history(cx: &mut TestAppContext) {
         .map(|line| format!("line {line}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let copied = cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned));
+    let selected = cx.update(|_window, app| pane.read(app).selected_text());
     assert_eq!(
-        copied.as_deref().map(str::trim_end),
+        selected.as_deref().map(str::trim_end),
         Some(expected.as_str()),
         "the selection runs from the row scrolled into view to where the drag began"
     );
@@ -6167,9 +6206,9 @@ async fn shift_drag_selects_locally_while_a_program_has_the_mouse(cx: &mut TestA
         "a plain drag is reported to the program: {sent:?}"
     );
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned)),
+        cx.update(|_window, app| pane.read(app).selected_text()),
         Some("hello".to_owned()),
-        "a reported drag copies nothing"
+        "a reported drag leaves the local selection untouched"
     );
 }
 
@@ -6194,11 +6233,11 @@ async fn double_and_triple_clicks_select_a_word_and_a_line(cx: &mut TestAppConte
         });
         cx.run_until_parked();
         // A line selection carries its line break, as it did before.
-        let copied = cx.update(|_window, app| pane.read(app).last_copy().map(str::to_owned));
+        let selected = cx.update(|_window, app| pane.read(app).selected_text());
         assert_eq!(
-            copied.as_deref().map(str::trim_end),
+            selected.as_deref().map(str::trim_end),
             Some(expected),
-            "a click {count} times selects and copies {expected:?}"
+            "a click {count} times selects {expected:?}"
         );
     }
 }
@@ -59246,9 +59285,9 @@ async fn the_terminal_font_keys_step_and_reset_to_the_size_in_the_settings(
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| pane.set_base_font_size_for_test(16.0, cx));
     });
-    cx.simulate_keystrokes(&format!("{modifier}-shift-="));
-    cx.simulate_keystrokes(&format!("{modifier}-shift-="));
-    assert_eq!(size(cx), 18.0, "Ctrl++ steps the terminal font up");
+    cx.simulate_keystrokes(&format!("{modifier}-="));
+    cx.simulate_keystrokes(&format!("{modifier}-="));
+    assert_eq!(size(cx), 18.0, "Ctrl+= steps the terminal font up");
     cx.simulate_keystrokes(&format!("{modifier}--"));
     assert_eq!(size(cx), 17.0, "Ctrl+- steps it down");
     cx.simulate_keystrokes(&format!("{modifier}-0"));
@@ -73515,4 +73554,465 @@ async fn t4_a2_known_hosts_import_checks_vault_conflicts_and_trust_dirty_clears_
             .is_some(),
         "brand-new.example.com was mirrored into Vault"
     );
+}
+
+#[gpui::test]
+async fn t5_terminal_customization_applies_live_to_panes_and_persists(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-terminal-custom");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::LocalShells);
+    cx.simulate_resize(tall_window());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Open a live terminal pane so we can assert settings propagate immediately.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"hello terminal\r\n", Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("live pane");
+    let initial_cell_height = cx.update(|_window, app| pane.read(app).cell_size().height);
+
+    // Apply all R7 terminal customizations via ShelluneView setters (same path Settings UI uses).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_terminal_scheme(theme::TerminalScheme::TokyoNight, cx);
+            view.set_terminal_font_family(Some("DefinitelyNotInstalledFont".to_owned()), cx);
+            view.set_terminal_cjk_font_family(Some("MissingCjkFont".to_owned()), cx);
+            view.set_terminal_line_height(1.55, cx);
+            view.set_terminal_cursor_shape(shellune_terminal::CursorShape::Beam, cx);
+            view.set_terminal_cursor_blink(false, cx);
+            view.set_terminal_scrollback(25_000, cx);
+            view.set_terminal_copy_on_select(true, cx);
+            view.set_terminal_right_click(crate::app::terminal::TerminalRightClick::Paste, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Verify live pane immediately received every setting.
+    cx.update(|_window, app| {
+        let pane = pane.read(app);
+        assert_eq!(
+            pane.style_config().scheme,
+            theme::TerminalScheme::TokyoNight
+        );
+        assert_eq!(
+            pane.shown_palette_for_test().background(),
+            shellune_terminal::Rgb {
+                r: 0x1a,
+                g: 0x1b,
+                b: 0x26,
+            }
+        );
+        assert_eq!(
+            pane.resolved_font().primary,
+            crate::app::terminal::monospace_family(),
+            "missing custom font gracefully falls back to platform monospace"
+        );
+        assert!(pane.resolved_font().primary_missing);
+        assert!(pane.resolved_font().cjk_missing);
+        assert!(
+            pane.cell_size().height > initial_cell_height,
+            "increasing line height increases live cell height"
+        );
+        assert_eq!(
+            pane.default_cursor_style(),
+            shellune_terminal::CursorStyle {
+                shape: shellune_terminal::CursorShape::Beam,
+                blinking: false,
+            }
+        );
+        assert_eq!(pane.scrollback_limit(), 25_000);
+        assert!(pane.style_config().copy_on_select);
+        assert_eq!(
+            pane.style_config().right_click,
+            crate::app::terminal::TerminalRightClick::Paste
+        );
+    });
+
+    // Open Settings -> Terminal and verify missing-font warnings are rendered.
+    click(cx, "nav.settings");
+    click(cx, "settings.category.terminal");
+    assert!(
+        cx.debug_bounds("settings.terminal.font.missing").is_some(),
+        "Settings displays missing primary font warning"
+    );
+    assert!(
+        cx.debug_bounds("settings.terminal.cjk_font.missing")
+            .is_some(),
+        "Settings displays missing CJK fallback font warning"
+    );
+
+    // Reload saved preferences from disk into a fresh view and confirm full round-trip.
+    let saved = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(saved.terminal_scheme.as_deref(), Some("tokyo_night"));
+    assert_eq!(
+        saved.terminal_font_family.as_deref(),
+        Some("DefinitelyNotInstalledFont")
+    );
+    assert_eq!(
+        saved.terminal_cjk_font_family.as_deref(),
+        Some("MissingCjkFont")
+    );
+    assert_eq!(saved.terminal_cursor_style.as_deref(), Some("beam"));
+    assert_eq!(saved.terminal_cursor_blink, Some(false));
+    assert_eq!(saved.terminal_scrollback, Some(25_000));
+    assert_eq!(saved.terminal_copy_on_select, Some(true));
+    assert_eq!(saved.terminal_right_click.as_deref(), Some("paste"));
+
+    let (reloaded, cx2) = sync_window(cx, &dir, &secrets, Destination::LocalShells);
+    cx2.update(|_window, app| {
+        reloaded.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&saved, cx);
+        });
+    });
+    cx2.run_until_parked();
+    cx2.update(|_window, app| {
+        let cfg = reloaded.read(app).terminal_style_config();
+        assert_eq!(cfg.scheme, theme::TerminalScheme::TokyoNight);
+        assert_eq!(cfg.cursor_shape, shellune_terminal::CursorShape::Beam);
+        assert!(!cfg.cursor_blink);
+        assert_eq!(cfg.scrollback, 25_000);
+        assert!(cfg.copy_on_select);
+        assert_eq!(
+            cfg.right_click,
+            crate::app::terminal::TerminalRightClick::Paste
+        );
+    });
+}
+
+#[gpui::test]
+async fn t5_terminal_right_click_paste_and_context_menu_policy(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("prompt$ ", cx);
+    cx.update(|_window, app| {
+        app.write_to_clipboard(ClipboardItem::new_string("ls -la".to_owned()));
+    });
+    let target = grid_point_at(cx, &pane, 0.5, 2.5);
+
+    // Default right-click opens context menu and sends nothing.
+    let before = sent_bytes(&pane, cx).len();
+    cx.simulate_mouse_down(target, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(target, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).context_menu_open()),
+        "default right-click opens the context menu"
+    );
+    assert_eq!(sent_bytes(&pane, cx).len(), before);
+
+    // Dismiss the context menu before testing right-click Paste mode.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| pane.read(app).context_menu_open()));
+
+    // Switching right-click policy to Paste pastes clipboard directly without opening menu.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let mut cfg = pane.style_config().clone();
+            cfg.right_click = crate::app::terminal::TerminalRightClick::Paste;
+            pane.apply_style_config(cfg, theme::Appearance::Dark, cx);
+        });
+    });
+    cx.simulate_mouse_down(target, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(target, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| pane.read(app).context_menu_open()),
+        "right-click Paste must not open the context menu"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sent_bytes(&pane, cx)[before..]),
+        "ls -la",
+        "right-click Paste writes clipboard text directly into the terminal"
+    );
+}
+
+#[gpui::test]
+async fn t5_tabs_overview_shortcut_toggles_tab_list(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"tab1\r\n", Some(window), cx);
+            view.attach_local_session_for_test(b"tab2\r\n", Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let overview_key = Keymap::defaults(Platform::current())
+        .keystroke("tabs.overview")
+        .expect("tabs.overview has default key")
+        .to_owned();
+    assert!(!cx.update(|_window, app| view.read(app).tab_list_open()));
+    cx.simulate_keystrokes(&overview_key);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).tab_list_open()),
+        "tabs.overview shortcut opens the All Tabs overlay"
+    );
+    cx.simulate_keystrokes(&overview_key);
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).tab_list_open()),
+        "pressing tabs.overview again closes the overlay"
+    );
+}
+
+#[gpui::test]
+async fn t5_text_field_and_text_area_undo_redo_and_masked_clear(cx: &mut TestAppContext) {
+    struct EditorHost {
+        field: Entity<crate::app::text_field::TextField>,
+        masked: Entity<crate::app::text_field::TextField>,
+        area: Entity<crate::app::text_area::TextArea>,
+        field_notifies: usize,
+        area_notifies: usize,
+    }
+    impl gpui::Render for EditorHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.field.clone())
+                .child(self.masked.clone())
+                .child(self.area.clone())
+        }
+    }
+
+    let (host, cx) = cx.add_window_view(|_window, cx| {
+        let field = cx.new(|cx| crate::app::text_field::TextField::new("host", cx));
+        let masked = cx.new(|cx| {
+            let mut f = crate::app::text_field::TextField::new("password", cx);
+            f.set_masked(true, cx);
+            f
+        });
+        let area = cx.new(|cx| crate::app::text_area::TextArea::new("", px(120.0), cx));
+        cx.observe(&field, |this: &mut EditorHost, _, _| {
+            this.field_notifies += 1;
+        })
+        .detach();
+        cx.observe(&area, |this: &mut EditorHost, _, _| {
+            this.area_notifies += 1;
+        })
+        .detach();
+        EditorHost {
+            field,
+            masked,
+            area,
+            field_notifies: 0,
+            area_notifies: 0,
+        }
+    });
+    cx.run_until_parked();
+
+    let cmd = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let redo_key = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-y"
+    };
+
+    // 1. TextField: type, paste, undo, redo, verify observer notification fires.
+    cx.update(|window, app| {
+        let focus = host.read(app).field.read(app).focus_handle().clone();
+        window.focus(&focus);
+        app.write_to_clipboard(ClipboardItem::new_string("-prod".to_owned()));
+    });
+    cx.simulate_input("web");
+    cx.simulate_keystrokes(&format!("{cmd}-v"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).field.read(app).text().to_owned()),
+        "web-prod"
+    );
+    let notifies_before = cx.update(|_, app| host.read(app).field_notifies);
+    cx.simulate_keystrokes(&format!("{cmd}-z"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).field.read(app).text().to_owned()),
+        "web"
+    );
+    assert!(
+        cx.update(|_, app| host.read(app).field_notifies) > notifies_before,
+        "undo notifies parent observers (driving dirty-state tracking)"
+    );
+    cx.simulate_keystrokes(redo_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).field.read(app).text().to_owned()),
+        "web-prod"
+    );
+
+    // 2. TextArea: multi-line edit + undo + redo.
+    cx.update(|window, app| {
+        let focus = host.read(app).area.read(app).focus_handle().clone();
+        window.focus(&focus);
+        app.write_to_clipboard(ClipboardItem::new_string("line2".to_owned()));
+    });
+    cx.simulate_input("line1");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&format!("{cmd}-v"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).area.read(app).text().to_owned()),
+        "line1\nline2"
+    );
+    let area_notifies_before = cx.update(|_, app| host.read(app).area_notifies);
+    cx.simulate_keystrokes(&format!("{cmd}-z"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).area.read(app).text().to_owned()),
+        "line1\n"
+    );
+    assert!(cx.update(|_, app| host.read(app).area_notifies) > area_notifies_before);
+    cx.simulate_keystrokes(&format!("{cmd}-shift-z"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).area.read(app).text().to_owned()),
+        "line1\nline2"
+    );
+
+    // 3. Masked password TextField wipes undo history once cleared so Ctrl/Cmd+Z cannot recover it.
+    cx.update(|window, app| {
+        let focus = host.read(app).masked.read(app).focus_handle().clone();
+        window.focus(&focus);
+        app.write_to_clipboard(ClipboardItem::new_string("top-secret".to_owned()));
+    });
+    cx.simulate_keystrokes(&format!("{cmd}-v"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).masked.read(app).text().to_owned()),
+        "top-secret"
+    );
+    // Select all + backspace clears the password and wipes its undo stack.
+    cx.simulate_keystrokes(&format!("{cmd}-a"));
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).masked.read(app).text().to_owned()),
+        ""
+    );
+    cx.simulate_keystrokes(&format!("{cmd}-z"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| host.read(app).masked.read(app).text().to_owned()),
+        "",
+        "cleared masked password field must never resurrect secret text via Undo"
+    );
+}
+
+#[gpui::test]
+async fn t5_settings_up_down_arrows_never_hijack_focused_inputs(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    click(cx, "nav.settings");
+
+    // 1. Connection keepalive interval input.
+    click(cx, "settings.category.connection");
+    let before_conn = cx.update(|_window, app| view.read(app).settings_page_id());
+    cx.update(|window, app| {
+        let handle = view.read(app).connection_interval_focus_for_test(app);
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down up down");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let v = view.read(app);
+        assert_eq!(
+            v.settings_page_id(),
+            before_conn,
+            "Up/Down inside keepalive input must not jump Settings categories"
+        );
+        assert!(!v.settings_nav_focused_for_test());
+        assert!(
+            v.connection_interval_focus_for_test(app).is_focused(window),
+            "focus must stay inside keepalive input"
+        );
+    });
+
+    // 2. Terminal custom font & scrollback inputs.
+    click(cx, "settings.category.terminal");
+    let before_term = cx.update(|_window, app| view.read(app).settings_page_id());
+    cx.update(|window, app| {
+        let handle = view.read(app).terminal_font_focus_for_test(app);
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up down");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let v = view.read(app);
+        assert_eq!(v.settings_page_id().0, before_term.0);
+        assert!(
+            v.terminal_font_focus_for_test(app).is_focused(window),
+            "focus must stay inside terminal font input"
+        );
+    });
+
+    // 3. Sync WebDAV URL input.
+    click(cx, "settings.category.sync");
+    let before_sync = cx.update(|_window, app| view.read(app).settings_page_id());
+    cx.update(|window, app| {
+        let handle = view.read(app).sync_url_focus_for_test(app);
+        window.focus(&handle);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down up");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let v = view.read(app);
+        assert_eq!(v.settings_page_id(), before_sync);
+        assert!(!v.settings_nav_focused_for_test());
+        assert!(
+            v.sync_url_focus_for_test(app).is_focused(window),
+            "focus must stay inside Sync URL input"
+        );
+    });
+
+    // 4. MCP port input (after expanding MCP Advanced section so the input is mounted).
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.item.mcp-server");
+    if cx.debug_bounds("settings.mcp.port").is_none()
+        && cx.debug_bounds("settings.mcp.advanced").is_some()
+    {
+        click(cx, "settings.mcp.advanced");
+    }
+    if cx.debug_bounds("settings.mcp.port").is_some() {
+        let before_mcp = cx.update(|_window, app| view.read(app).settings_page_id());
+        cx.update(|window, app| {
+            let handle = view.read(app).mcp_port_focus_for_test(app);
+            window.focus(&handle);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down up");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let v = view.read(app);
+            assert_eq!(v.settings_page_id(), before_mcp);
+            assert!(
+                v.mcp_port_focus_for_test(app).is_focused(window),
+                "focus must stay inside MCP port input"
+            );
+        });
+    }
 }

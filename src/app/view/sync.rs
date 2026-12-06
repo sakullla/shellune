@@ -602,6 +602,18 @@ fn touched_labels(touched: Touched) -> Vec<&'static str> {
 }
 
 impl SyncCenter {
+    /// Whether any WebDAV sync text input currently owns keyboard focus.
+    pub(super) fn any_field_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        [
+            &self.url,
+            &self.username,
+            &self.password,
+            &self.remote_dir,
+            &self.passphrase,
+        ]
+        .iter()
+        .any(|field| field.read(cx).focus_handle().is_focused(window))
+    }
     /// The sync of the data in `root`, with secrets in `secrets`. Reads the saved
     /// settings and state; sends nothing.
     pub(super) fn new(
