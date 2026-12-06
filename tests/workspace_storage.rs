@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use shellune_core::{
     Endpoint, ForwardBook, ForwardKind, ForwardRule, HostConfig, HostId, PaneId, PaneNode,
     PaneTarget, PanelConfig, PanelSection, PendingConnection, SplitAxis, TabAccent, TabId,
-    TerminalMode, WorkspaceSnapshot, WorkspaceTab,
+    TerminalMode, WORKSPACE_FORMAT_VERSION, WorkspaceSnapshot, WorkspaceTab,
 };
 use shellune_storage::{
     CONFIG_KEYS, FORWARD_FILE_NAME, ForwardStore, PersistError, WORKSPACE_FILE_NAME, WorkspaceStore,
@@ -499,7 +499,7 @@ fn a_newer_or_damaged_snapshot_is_an_error_and_the_file_stays() {
             error,
             PersistError::UnsupportedVersion {
                 found: 7,
-                supported: 1,
+                supported: WORKSPACE_FORMAT_VERSION,
                 ..
             }
         ),
@@ -531,13 +531,13 @@ fn a_duplicate_pane_is_refused_without_becoming_an_empty_workspace() {
     let tab = WorkspaceTab::new("One", pane).expect("tab");
     let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
     let mut value = serde_json::to_value(&snapshot).expect("value");
-    let pane = value["tabs"][0]["root"].clone();
-    value["tabs"][0]["root"] = serde_json::json!({
+    let pane = value["windows"][0]["tabs"][0]["root"].clone();
+    value["windows"][0]["tabs"][0]["root"] = serde_json::json!({
         "node": "split",
         "axis": "left_right",
         "ratio": 5000,
         "first": pane,
-        "second": value["tabs"][0]["root"].clone(),
+        "second": value["windows"][0]["tabs"][0]["root"].clone(),
     });
     // Both children are the same leaf, so the pane id repeats.
     let _ = id;
