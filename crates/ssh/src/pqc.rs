@@ -380,16 +380,13 @@ pub fn sign_composite_raw(
     let m_prime = build_prehash(alg, message);
     let context = alg.as_str().as_bytes();
     let mut rng = ssh_key::getrandom::SysRng;
-    let mut rnd = Zeroizing::new([0u8; 32]);
-    fill_random_bytes(&mut rng, rnd.as_mut())?;
-    let mut unwrap_rng = ssh_key::rand_core::UnwrapErr(rng);
 
     match alg {
         CompositeAlgorithm::MlDsa44Ed25519 => {
             let (mldsa_sk, ed_sk) = decode_mldsa44_ed25519_private(opaque.private.as_ref())?;
             let mldsa_sig = mldsa_sk
                 .expanded_key()
-                .sign_randomized(&m_prime, context, &mut unwrap_rng)
+                .sign_randomized(&m_prime, context, &mut rng)
                 .map_err(|_| {
                     CompositeKeyError::SigningFailed("ML-DSA-44 signing failed".to_owned())
                 })?;
@@ -403,7 +400,7 @@ pub fn sign_composite_raw(
             let (mldsa_sk, p384_sk) = decode_mldsa87_p384_private(opaque.private.as_ref())?;
             let mldsa_sig = mldsa_sk
                 .expanded_key()
-                .sign_randomized(&m_prime, context, &mut unwrap_rng)
+                .sign_randomized(&m_prime, context, &mut rng)
                 .map_err(|_| {
                     CompositeKeyError::SigningFailed("ML-DSA-87 signing failed".to_owned())
                 })?;

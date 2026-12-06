@@ -1168,7 +1168,7 @@ async fn upload_file(
                     None
                 };
                 job.report(TransferUpdate::Paused {
-                    transferred: written,
+                    transferred: hint.as_ref().map_or(0, |h| h.offset),
                     total,
                     resume: hint.clone(),
                 });
@@ -1204,6 +1204,10 @@ async fn upload_file(
                         Err(end) => return end,
                     }
                 } else {
+                    let current_identity = match local_identity(local).await {
+                        Some(current) => current,
+                        None => return End::Failed(TransferFailure::SourceUnreadable, None, None),
+                    };
                     let reopened_source = match tokio::fs::File::open(local).await {
                         Ok(file) => file,
                         Err(_) => {
@@ -1214,7 +1218,10 @@ async fn upload_file(
                         Ok(file) => file,
                         Err(error) => return End::Failed(failure_of(&error), None, None),
                     };
-                    (temporary, reopened_source, reopened_remote, ledger, 0)
+                    let _ = tokio::fs::remove_file(&ledger.record_path).await;
+                    let fresh_ledger =
+                        Ledger::fresh(job.id, request, current_identity, temporary.clone());
+                    (temporary, reopened_source, reopened_remote, fresh_ledger, 0)
                 };
                 temporary = reopened.0;
                 source = reopened.1;
@@ -1435,7 +1442,7 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
                     None
                 };
                 job.report(TransferUpdate::Paused {
-                    transferred: written,
+                    transferred: hint.as_ref().map_or(0, |h| h.offset),
                     total,
                     resume: hint.clone(),
                 });
@@ -1471,6 +1478,11 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
                         Err(end) => return end,
                     }
                 } else {
+                    let current_identity = match remote_identity(sftp.session(), &source_path).await
+                    {
+                        Ok(current) => current,
+                        Err(failure) => return End::Failed(failure, None, None),
+                    };
                     let reopened_dest = match tokio::fs::File::create(&temporary).await {
                         Ok(file) => file,
                         Err(_) => {
@@ -1484,7 +1496,14 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
                             return End::Failed(failure_of(&error), residue, None);
                         }
                     };
-                    (temporary, reopened_remote, reopened_dest, ledger, 0)
+                    let _ = tokio::fs::remove_file(&ledger.record_path).await;
+                    let fresh_ledger = Ledger::fresh(
+                        job.id,
+                        request,
+                        current_identity,
+                        temporary.display().to_string(),
+                    );
+                    (temporary, reopened_remote, reopened_dest, fresh_ledger, 0)
                 };
                 temporary = reopened.0;
                 remote = reopened.1;
@@ -4006,5 +4025,228 @@ mod tests {
         );
 
         ext.close();
+    }
+
+    #[tokio::test]
+    async fn pause_without_persisted_hint_resets_ledger_and_sha256_state() {
+        let sftp_bin = [
+            "/usr/lib/openssh/sftp-server",
+            "/usr/libexec/openssh/sftp-server",
+            "/usr/libexec/sftp-server",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists());
+        let Some(sftp_bin) = sftp_bin else {
+            return;
+        };
+
+        let work_dir = std::env::temp_dir().join(format!(
+            "shellune-transfer-hint-none-reset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // 16 MiB deterministic payload so PROGRESS_INTERVAL fires mid-stream before completion.
+        let payload: Vec<u8> = (0..(16 * 1024 * 1024))
+            .map(|i| ((i * 29 + 11) % 251) as u8)
+            .collect();
+
+        for direction in [TransferDirection::Upload, TransferDirection::Download] {
+            let mut child = tokio::process::Command::new(sftp_bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sftp-server");
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let session = SftpSession::new_with_config(
+                tokio::io::join(stdout, stdin),
+                Config {
+                    request_timeout_secs: REQUEST_TIMEOUT_SECS,
+                    ..Config::default()
+                },
+            )
+            .await
+            .expect("init sftp session");
+            let (commands_tx, _commands_rx) = unbounded_channel();
+            let mut sftp = TransferSftp {
+                session,
+                commands: commands_tx,
+                extensions: None,
+                extensions_probed: true,
+            };
+
+            let tag = match direction {
+                TransferDirection::Upload => "upload",
+                TransferDirection::Download => "download",
+            };
+            let src = work_dir.join(format!("{tag}-src.bin"));
+            let dst = work_dir.join(format!("{tag}-dst.bin"));
+            std::fs::write(&src, &payload).unwrap();
+
+            let id = TransferId::new();
+            let record_path = resume_record_path(id);
+            let record_tmp = record_path.with_extension("tmp");
+            let _ = std::fs::remove_file(&record_path);
+            let _ = std::fs::remove_dir_all(&record_path);
+            let _ = std::fs::remove_file(&record_tmp);
+            // Block write_record() with a directory at record_path so the first
+            // mid-transfer Pause has written > 0 (dirty Ledger) yet hint == None.
+            std::fs::create_dir_all(&record_path).unwrap();
+
+            let request = TransferRequest {
+                transfer: id,
+                direction,
+                source: src.to_string_lossy().into_owned(),
+                destination: dst.to_string_lossy().into_owned(),
+                resume: None,
+                protocol: TransferProtocol::Sftp,
+                recursive: false,
+            };
+            let (events_tx, mut events_rx) = unbounded_channel();
+            let (msg_tx, msg_rx) = unbounded_channel();
+
+            let transfer_task = tokio::spawn(async move {
+                let mut job = Job {
+                    id,
+                    events: events_tx,
+                    messages: msg_rx,
+                };
+                let end = match direction {
+                    TransferDirection::Upload => {
+                        upload_file(&mut sftp, &src, &request, &mut job).await
+                    }
+                    TransferDirection::Download => {
+                        download_file(&mut sftp, &request, &mut job).await
+                    }
+                };
+                sftp.close().await;
+                end
+            });
+
+            // 1. Wait until bytes are written (dirty Ledger), then pause while record_path is blocked.
+            let mut sent_first_pause = false;
+            let first_paused = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(event) = events_rx.recv().await {
+                    match event.update {
+                        TransferUpdate::Progress { transferred, .. }
+                            if transferred > 0 && !sent_first_pause =>
+                        {
+                            sent_first_pause = true;
+                            msg_tx.send(TaskMessage::Pause).unwrap();
+                        }
+                        TransferUpdate::Paused {
+                            transferred,
+                            resume,
+                            ..
+                        } => return (transferred, resume),
+                        TransferUpdate::Started | TransferUpdate::Progress { .. } => {}
+                        other => panic!("{tag}: unexpected update before first pause: {other:?}"),
+                    }
+                }
+                panic!("{tag}: transfer ended before first pause");
+            })
+            .await
+            .expect("first pause timed out");
+            assert_eq!(
+                first_paused,
+                (0, None),
+                "{tag}: Paused without persisted ResumeHint must report transferred=0 and resume=None"
+            );
+
+            // 2. Unblock record_path, resume from offset 0, and pause a second time after
+            //    progress to verify Ledger offset and SHA-256 anchors are completely clean.
+            std::fs::remove_dir_all(&record_path).unwrap();
+            let _ = std::fs::remove_file(&record_tmp);
+            msg_tx.send(TaskMessage::Resume).unwrap();
+
+            let mut saw_first_resumed = false;
+            let mut sent_second_pause = false;
+            let second_paused = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(event) = events_rx.recv().await {
+                    match event.update {
+                        TransferUpdate::Resumed => saw_first_resumed = true,
+                        TransferUpdate::Progress { transferred, .. }
+                            if saw_first_resumed && transferred > 0 && !sent_second_pause =>
+                        {
+                            sent_second_pause = true;
+                            msg_tx.send(TaskMessage::Pause).unwrap();
+                        }
+                        TransferUpdate::Paused {
+                            transferred,
+                            resume,
+                            ..
+                        } => return (transferred, resume),
+                        TransferUpdate::Checkpoint { .. } | TransferUpdate::Progress { .. } => {}
+                        other => panic!("{tag}: unexpected update before second pause: {other:?}"),
+                    }
+                }
+                panic!("{tag}: transfer ended before second pause");
+            })
+            .await
+            .expect("second pause timed out");
+            assert!(saw_first_resumed, "{tag}: expected TransferUpdate::Resumed");
+            let (paused_transferred, second_hint) = second_paused;
+            let hint = second_hint.expect("second pause must persist a verified ResumeHint");
+            assert_eq!(paused_transferred, hint.offset);
+            assert!(
+                hint.offset > 0 && hint.offset < payload.len() as u64,
+                "{tag}: expected mid-file offset after clean reset, got {hint:?}"
+            );
+
+            let partial_len = std::fs::metadata(&hint.partial)
+                .expect("partial file exists on disk")
+                .len();
+            assert_eq!(
+                hint.offset, partial_len,
+                "{tag}: fresh Ledger offset must equal actual partial file size (no stale pre-pause bytes)"
+            );
+            let persisted = read_record(Path::new(&hint.record))
+                .await
+                .expect("persisted PartialRecord must be readable");
+            assert_eq!(persisted.confirmed_offset, hint.offset);
+            let off = hint.offset as usize;
+            let anchor = hint.offset.min(ANCHOR_LEN) as usize;
+            assert_eq!(
+                persisted.prefix_sha256,
+                sha256_hex(&payload[..off]),
+                "{tag}: fresh Ledger prefix SHA-256 must match bytes 0..offset cleanly"
+            );
+            assert_eq!(
+                persisted.head_sha256.as_deref(),
+                Some(sha256_hex(&payload[..anchor]).as_str()),
+                "{tag}: fresh Ledger head SHA-256 must match leading anchor"
+            );
+            assert_eq!(
+                persisted.tail_sha256.as_deref(),
+                Some(sha256_hex(&payload[off - anchor..off]).as_str()),
+                "{tag}: fresh Ledger tail SHA-256 must match trailing anchor"
+            );
+
+            // 3. Resume from that verified checkpoint to completion (also proves prepare_* accepts it).
+            msg_tx.send(TaskMessage::Resume).unwrap();
+            let end = tokio::time::timeout(Duration::from_secs(20), transfer_task)
+                .await
+                .expect("transfer completion timed out")
+                .expect("transfer task did not panic");
+            match end {
+                End::Completed(bytes) => assert_eq!(bytes, payload.len() as u64),
+                End::Failed(failure, _, _) => {
+                    panic!("{tag}: expected Completed after verified resume, failed: {failure}");
+                }
+                End::Cancelled(_, _) => {
+                    panic!("{tag}: expected Completed after verified resume, got Cancelled");
+                }
+            }
+            assert_eq!(std::fs::read(&dst).unwrap(), payload);
+
+            let _ = child.kill().await;
+            let _ = std::fs::remove_file(&record_path);
+            let _ = std::fs::remove_file(&record_tmp);
+        }
+
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

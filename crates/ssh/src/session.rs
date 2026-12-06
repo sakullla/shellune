@@ -249,6 +249,7 @@ pub(crate) struct SharedTransportInner {
     next_shell_id: AtomicU64,
     active_extra_shells: Arc<AtomicUsize>,
     alive: Arc<AtomicBool>,
+    primary_released: Arc<AtomicBool>,
     shutdown_started: AtomicBool,
 }
 
@@ -264,6 +265,7 @@ impl SharedTransportInner {
         negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
         active_extra_shells: Arc<AtomicUsize>,
         alive: Arc<AtomicBool>,
+        primary_released: Arc<AtomicBool>,
     ) -> Self {
         Self {
             commands,
@@ -276,6 +278,7 @@ impl SharedTransportInner {
             next_shell_id: AtomicU64::new(1),
             active_extra_shells,
             alive,
+            primary_released,
             shutdown_started: AtomicBool::new(false),
         }
     }
@@ -341,6 +344,11 @@ impl SharedSshTransport {
 
     pub(crate) fn downgrade(&self) -> Weak<SharedTransportInner> {
         Arc::downgrade(&self.inner)
+    }
+
+    /// Marks the primary session holder as released before `self.transport.take()`.
+    pub(crate) fn mark_primary_released(&self) {
+        self.inner.primary_released.store(true, Ordering::SeqCst);
     }
 
     /// Fires the stop signal before releasing resources when `self` is the final strong
@@ -1186,6 +1194,8 @@ impl RemoteSession {
         let worker_extra_shells = Arc::clone(&active_extra_shells);
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
+        let primary_released = Arc::new(AtomicBool::new(false));
+        let worker_primary_released = Arc::clone(&primary_released);
         let (weak_tx, weak_rx) = oneshot::channel::<Weak<SharedTransportInner>>();
         let worker = thread::Builder::new()
             .name("shellune-ssh".to_owned())
@@ -1224,6 +1234,7 @@ impl RemoteSession {
                             negotiated: worker_negotiated,
                             active_extra_shells: worker_extra_shells,
                             alive: Arc::clone(&worker_alive),
+                            primary_released: worker_primary_released,
                             transport_weak,
                         },
                     );
@@ -1251,6 +1262,7 @@ impl RemoteSession {
             Arc::clone(&negotiated),
             active_extra_shells,
             alive,
+            primary_released,
         )));
         let _ = weak_tx.send(transport.downgrade());
 
@@ -1439,8 +1451,13 @@ impl RemoteSession {
         // give any more, and the failure it eventually reports is a timeout for a
         // server that answered at once.
         let _ = self.cancelled.send(());
-        // Close only the primary shell first; if sibling shells still hold a
-        // SharedSshTransport clone, the underlying SSH connection stays alive.
+        // Mark the primary transport released before taking/dropping it so the
+        // worker's holder check never suffers an off-by-one strong_count race.
+        if let Some(transport) = self.transport.as_ref() {
+            transport.mark_primary_released();
+        }
+        // Close only the primary shell first; if sibling shells or SharedSshTransport
+        // holders remain, the underlying SSH connection stays alive.
         let _ = self.commands.send(Command::ClosePrimaryShell);
         if let Some(transport) = self.transport.take() {
             self.close_notes.extend(transport.release());
@@ -1518,7 +1535,27 @@ struct Channels {
     negotiated: Arc<Mutex<Vec<NegotiatedSecurity>>>,
     active_extra_shells: Arc<AtomicUsize>,
     alive: Arc<AtomicBool>,
+    primary_released: Arc<AtomicBool>,
     transport_weak: Weak<SharedTransportInner>,
+}
+
+/// Returns `true` while at least one sibling shell or non-primary [`SharedSshTransport`]
+/// holder still owns this transport.
+///
+/// Reads `strong_count()` before `primary_released` to pair with `mark_primary_released()`
+/// (`SeqCst` store) preceding the primary handle's drop, avoiding any temporary `Weak::upgrade`
+/// on the worker thread that could race with `Arc::try_unwrap` or run `Drop` on the worker.
+pub(crate) fn has_remaining_transport_holders(
+    transport_weak: &Weak<SharedTransportInner>,
+    primary_released: &AtomicBool,
+    active_extra_shells: &AtomicUsize,
+) -> bool {
+    if active_extra_shells.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
+    let strong = transport_weak.strong_count();
+    let expected_primary = usize::from(!primary_released.load(Ordering::SeqCst));
+    strong > expected_primary
 }
 
 /// Runs one attempt to completion, reporting everything through the event channel.
@@ -1559,6 +1596,7 @@ async fn connect_and_shell(
         negotiated,
         active_extra_shells,
         alive,
+        primary_released,
         transport_weak,
     } = channels;
     let target = request.target();
@@ -1793,6 +1831,13 @@ async fn connect_and_shell(
         let mut exit_code: Option<u32> = None;
         let mut x11_open = true;
         let mut agent_open = true;
+        let has_other_holders = || {
+            has_remaining_transport_holders(
+                &transport_weak,
+                &primary_released,
+                &active_extra_shells,
+            )
+        };
         loop {
             tokio::select! {
                 biased;
@@ -1807,19 +1852,33 @@ async fn connect_and_shell(
                 }
                 result = &mut input_task => {
                     let reason = match result { Ok(Err(reason)) => reason, _ => "the SSH input worker stopped".to_owned() };
+                    let _ = write_half.eof().await;
+                    let _ = write_half.close().await;
+                    if let Some(num) = primary_channel_num.take() {
+                        shell_requests.finish_channel(num);
+                    }
+                    if carrier_lost.borrow().is_none() && has_other_holders() {
+                        let _ = events.send(RemoteEvent::Failed(ConnectError::Disconnected { reason }));
+                        break;
+                    }
                     alive.store(false, Ordering::SeqCst);
+                    forwards.shutdown(&handle).await;
                     return Err(ConnectError::Disconnected { reason });
                 }
                 status = agent_forward_events.recv(), if agent_open => {
                     match status {
                         Some(status) => {
                             if events.send(RemoteEvent::AgentForward(status)).is_err() {
-                                if active_extra_shells.load(Ordering::SeqCst) > 0 || transport_weak.strong_count() > 1 {
-                                    agent_open = false;
-                                } else {
-                                    forwards.shutdown(&handle).await;
-                                    return Ok(());
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    shell_requests.finish_channel(num);
                                 }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    break;
+                                }
+                                forwards.shutdown(&handle).await;
+                                return Ok(());
                             }
                         }
                         None => agent_open = false,
@@ -1829,12 +1888,16 @@ async fn connect_and_shell(
                     match notice {
                         Some(X11Notice::Status(status)) => {
                             if events.send(RemoteEvent::X11(status)).is_err() {
-                                if active_extra_shells.load(Ordering::SeqCst) > 0 || transport_weak.strong_count() > 1 {
-                                    x11_open = false;
-                                } else {
-                                    forwards.shutdown(&handle).await;
-                                    return Ok(());
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    shell_requests.finish_channel(num);
                                 }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    break;
+                                }
+                                forwards.shutdown(&handle).await;
+                                return Ok(());
                             }
                         }
                         // A refusal is answered with what the server says about its own
@@ -1844,12 +1907,16 @@ async fn connect_and_shell(
                         Some(X11Notice::Refused) => {
                             let status = x11::refusal_status(&handle).await;
                             if events.send(RemoteEvent::X11(status)).is_err() {
-                                if active_extra_shells.load(Ordering::SeqCst) > 0 || transport_weak.strong_count() > 1 {
-                                    x11_open = false;
-                                } else {
-                                    forwards.shutdown(&handle).await;
-                                    return Ok(());
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    shell_requests.finish_channel(num);
                                 }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    break;
+                                }
+                                forwards.shutdown(&handle).await;
+                                return Ok(());
                             }
                         }
                         None => x11_open = false,
@@ -1859,6 +1926,9 @@ async fn connect_and_shell(
                     let Some(command) = command else {
                         let _ = write_half.eof().await;
                         let _ = write_half.close().await;
+                        if let Some(num) = primary_channel_num.take() {
+                            shell_requests.finish_channel(num);
+                        }
                         forwards.shutdown(&handle).await;
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(());
@@ -1873,9 +1943,7 @@ async fn connect_and_shell(
                             if let Some(num) = primary_channel_num.take() {
                                 shell_requests.finish_channel(num);
                             }
-                            if active_extra_shells.load(Ordering::SeqCst) > 0
-                                || transport_weak.strong_count() > 0
-                            {
+                            if has_other_holders() {
                                 break;
                             }
                             forwards.shutdown(&handle).await;
@@ -1911,6 +1979,19 @@ async fn connect_and_shell(
                         }
                         Command::Write(bytes) => {
                             if let Err(error) = input.send(bytes) {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    let _ = events.send(RemoteEvent::Failed(
+                                        ConnectError::Disconnected {
+                                            reason: error.to_string(),
+                                        },
+                                    ));
+                                    break;
+                                }
                                 forwards.shutdown(&handle).await;
                                 return Err(ConnectError::Disconnected {
                                     reason: error.to_string(),
@@ -1935,6 +2016,19 @@ async fn connect_and_shell(
                                 )
                                 .await
                             {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    let _ = events.send(RemoteEvent::Failed(
+                                        ConnectError::Disconnected {
+                                            reason: error.to_string(),
+                                        },
+                                    ));
+                                    break;
+                                }
                                 forwards.shutdown(&handle).await;
                                 return Err(ConnectError::Disconnected {
                                     reason: error.to_string(),
@@ -1950,11 +2044,12 @@ async fn connect_and_shell(
                         // as output; the distinction the protocol makes is not one the
                         // pane can draw.
                         if events.data(&data, RemoteEvent::Data).await.is_err() {
-                            if active_extra_shells.load(Ordering::SeqCst) > 0
-                                || transport_weak.strong_count() > 1
-                            {
-                                let _ = write_half.eof().await;
-                                let _ = write_half.close().await;
+                            let _ = write_half.eof().await;
+                            let _ = write_half.close().await;
+                            if let Some(num) = primary_channel_num.take() {
+                                shell_requests.finish_channel(num);
+                            }
+                            if carrier_lost.borrow().is_none() && has_other_holders() {
                                 break;
                             }
                             forwards.shutdown(&handle).await;
@@ -1972,9 +2067,7 @@ async fn connect_and_shell(
                         if let Some(num) = primary_channel_num.take() {
                             shell_requests.finish_channel(num);
                         }
-                        if active_extra_shells.load(Ordering::SeqCst) > 0
-                            || transport_weak.strong_count() > 1
-                        {
+                        if carrier_lost.borrow().is_none() && has_other_holders() {
                             break;
                         }
                         forwards.shutdown(&handle).await;
@@ -4291,5 +4384,72 @@ mod tests {
             "every RSA agent sign request must negotiate SHA-2 (0x02 or 0x04), got {flags:?}"
         );
         server_task.abort();
+    }
+
+    #[test]
+    fn has_remaining_transport_holders_handles_primary_release_without_off_by_one() {
+        let (commands, _rx) = unbounded_channel();
+        let active_extra_shells = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let primary_released = Arc::new(AtomicBool::new(false));
+        let transport = SharedSshTransport::new(Arc::new(SharedTransportInner::new(
+            commands,
+            crate::transport::Cancel::new(),
+            None,
+            "alice@127.0.0.1:22".to_owned(),
+            CLOSE_ACK_TIMEOUT,
+            "connection",
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::clone(&active_extra_shells),
+            alive,
+            Arc::clone(&primary_released),
+        )));
+        let weak = transport.downgrade();
+
+        // Only primary holds transport (strong_count=1, primary_released=false).
+        assert!(!has_remaining_transport_holders(
+            &weak,
+            &primary_released,
+            &active_extra_shells
+        ));
+
+        // Cloning once yields an external holder (strong_count=2, primary_released=false).
+        let clone = transport.clone();
+        assert!(has_remaining_transport_holders(
+            &weak,
+            &primary_released,
+            &active_extra_shells
+        ));
+
+        // Releasing primary (primary_released=true, strong_count drops 2 -> 1) MUST still
+        // report true for the single remaining clone holder (no off-by-one bug).
+        transport.mark_primary_released();
+        assert!(has_remaining_transport_holders(
+            &weak,
+            &primary_released,
+            &active_extra_shells
+        ));
+        drop(transport);
+        assert!(has_remaining_transport_holders(
+            &weak,
+            &primary_released,
+            &active_extra_shells
+        ));
+
+        // Dropping the final clone yields false (strong_count=0, active_extra_shells=0).
+        drop(clone);
+        assert!(!has_remaining_transport_holders(
+            &weak,
+            &primary_released,
+            &active_extra_shells
+        ));
+
+        // Active extra shells still keep the helper true.
+        active_extra_shells.store(1, Ordering::SeqCst);
+        assert!(has_remaining_transport_holders(
+            &weak,
+            &primary_released,
+            &active_extra_shells
+        ));
     }
 }

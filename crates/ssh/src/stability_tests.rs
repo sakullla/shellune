@@ -1689,3 +1689,350 @@ fn sftp_file_ops_and_transfer_pause_resume_against_real_sftp_server() {
     task.abort();
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn shared_ssh_transport_survives_dropping_streaming_primary_with_clone_or_queued_shell() {
+    use crate::{FileOpRequest, FileOpResponse};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let sftp_bin = [
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        "/usr/libexec/sftp-server",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).exists());
+
+    struct StreamingMuxPeer {
+        sftp_bin: Option<&'static str>,
+        primary_started: Arc<AtomicBool>,
+        sftp_channels:
+            std::collections::HashMap<ChannelId, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        echo_channels: std::collections::HashSet<ChannelId>,
+        channels: Vec<Channel<server::Msg>>,
+    }
+
+    impl server::Handler for StreamingMuxPeer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            self.channels.push(channel);
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _: &str,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &[(russh::Pty, u32)],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            if !self.primary_started.swap(true, Ordering::SeqCst) {
+                // Continuously stream output on the primary shell so dropping the
+                // primary session races against in-flight events.data() sends.
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let chunk = vec![b'X'; 4096];
+                    for _ in 0..400 {
+                        if handle.data(channel, chunk.clone()).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                });
+            } else {
+                self.echo_channels.insert(channel);
+            }
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel: ChannelId,
+            name: &str,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            let Some(sftp_bin) = self.sftp_bin else {
+                return session.channel_failure(channel);
+            };
+            if name != "sftp" {
+                return session.channel_failure(channel);
+            }
+            let mut child = tokio::process::Command::new(sftp_bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(russh::Error::IO)?;
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            self.sftp_channels.insert(channel, in_tx);
+            let handle = session.handle();
+            tokio::spawn(async move {
+                while let Some(chunk) = in_rx.recv().await {
+                    if stdin.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = stdin.flush().await;
+                }
+                let _ = stdin.shutdown().await;
+            });
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    match stdout.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+                let _ = child.kill().await;
+            });
+            session.channel_success(channel)
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(tx) = self.sftp_channels.get(&channel) {
+                let _ = tx.send(data.to_vec());
+            } else if self.echo_channels.contains(&channel) {
+                session.data(channel, data.to_vec())?;
+            }
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            self.sftp_channels.remove(&channel);
+            self.echo_channels.remove(&channel);
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            self.sftp_channels.remove(&channel);
+            self.echo_channels.remove(&channel);
+            Ok(())
+        }
+    }
+
+    let wait_shell = |shell: &mut crate::ShellSession, pred: fn(&RemoteEvent) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for event in shell.drain() {
+                if pred(&event) {
+                    return event;
+                }
+                assert!(
+                    !matches!(event, RemoteEvent::Failed(_)),
+                    "sibling shell failed: {event:?}"
+                );
+            }
+            assert!(Instant::now() < deadline, "sibling shell event timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "shellune-streaming-primary-drop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    for use_chain in [false, true] {
+        for scenario in [
+            "clone_only_zero_extra_shells",
+            "immediate_queued_open_shell",
+        ] {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            let key =
+                ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[41; 32]));
+            let known = KnownHostKey::Trusted {
+                fingerprint: key
+                    .public_key()
+                    .fingerprint(ssh_key::HashAlg::Sha256)
+                    .to_string(),
+            };
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = runtime.spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let running = server::run_stream(
+                    config,
+                    socket,
+                    StreamingMuxPeer {
+                        sftp_bin,
+                        primary_started: Arc::new(AtomicBool::new(false)),
+                        sftp_channels: std::collections::HashMap::new(),
+                        echo_channels: std::collections::HashSet::new(),
+                        channels: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+                let _ = running.await;
+            });
+
+            let mut primary = if use_chain {
+                let host = HostConfig::new("stream-peer", "127.0.0.1", port, "test").unwrap();
+                let auth = HopAuth::new(host.id(), AuthMethod::password("test"), known);
+                Client::Chain(ChainSession::connect(ChainRequest::new(
+                    vec![host.clone()],
+                    host.id(),
+                    vec![auth],
+                    PtySize::default(),
+                )))
+            } else {
+                Client::Direct(RemoteSession::connect(ConnectRequest::new(
+                    "127.0.0.1",
+                    port,
+                    "test",
+                    AuthMethod::password("test"),
+                    PtySize::default(),
+                    known,
+                )))
+            };
+            primary.wait(|event| matches!(event, RemoteEvent::Connected));
+            // Wait until the primary shell is actively streaming output.
+            primary.wait(|event| matches!(event, RemoteEvent::Data(d) if !d.is_empty()));
+
+            if scenario == "clone_only_zero_extra_shells" {
+                let transport = match &primary {
+                    Client::Direct(s) => s.shared_transport(),
+                    Client::Chain(s) => s.shared_transport(),
+                }
+                .expect("shared transport");
+                let mut files = match &mut primary {
+                    Client::Direct(s) => s.take_file_link(),
+                    Client::Chain(s) => s.take_file_link(),
+                }
+                .expect("file link");
+                assert_eq!(transport.active_additional_shells(), 0);
+
+                // Drop the streaming primary session while holding only the SharedSshTransport
+                // clone (0 active extra shells).
+                drop(primary);
+                std::thread::sleep(Duration::from_millis(80));
+                assert!(
+                    transport.is_alive(),
+                    "use_chain={use_chain}: shared transport must stay alive with 1 clone holder"
+                );
+
+                // Verify SFTP still works over the surviving shared transport.
+                if sftp_bin.is_some() {
+                    let filename = format!("alive-chain-{use_chain}.txt");
+                    let dir_str = work_dir.to_string_lossy().into_owned();
+                    assert!(files.send_op(FileOpRequest::CreateEmptyFile {
+                        request: 1,
+                        directory: dir_str.clone(),
+                        name: filename.clone(),
+                    }));
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let resp = loop {
+                        if let Some(resp) = files.drain_ops().into_iter().next() {
+                            break resp;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "SFTP op timed out after primary drop"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    assert_eq!(
+                        resp,
+                        FileOpResponse::EmptyFileCreated {
+                            request: 1,
+                            path: format!("{dir_str}/{filename}"),
+                        }
+                    );
+                }
+
+                // Opening a new shell later over the surviving transport must also succeed.
+                let mut shell2 = transport
+                    .open_additional_shell(PtySize::new(90, 30), None)
+                    .expect("open shell after streaming primary drop");
+                wait_shell(&mut shell2, |e| matches!(e, RemoteEvent::Connected));
+                shell2.write(b"after-streaming-primary-drop").unwrap();
+                wait_shell(
+                    &mut shell2,
+                    |e| matches!(e, RemoteEvent::Data(d) if d == b"after-streaming-primary-drop"),
+                );
+                shell2.close();
+                drop(transport);
+            } else {
+                // Call open_additional_shell() and IMMEDIATELY drop the streaming primary
+                // before the queued Command::OpenShell has incremented active_extra_shells.
+                let mut shell2 = match &primary {
+                    Client::Direct(s) => s.open_additional_shell(PtySize::new(90, 30), None),
+                    Client::Chain(s) => s.open_additional_shell(PtySize::new(90, 30), None),
+                }
+                .expect("queue additional shell");
+                drop(primary);
+
+                wait_shell(&mut shell2, |e| matches!(e, RemoteEvent::Connected));
+                shell2.write(b"queued-shell-survived").unwrap();
+                wait_shell(
+                    &mut shell2,
+                    |e| matches!(e, RemoteEvent::Data(d) if d == b"queued-shell-survived"),
+                );
+                assert!(shell2.shared_transport().expect("transport").is_alive());
+                shell2.close();
+            }
+
+            task.abort();
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

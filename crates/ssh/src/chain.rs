@@ -40,7 +40,8 @@ use crate::session::{
     AUTH_CHALLENGE_TIMEOUT, AuthChallenge, ChallengeContext, ChallengeSlot, Command, DialFailure,
     HandshakeProgress, HandshakeStage, Material, PtySize, SharedSshTransport, SharedTransportInner,
     ShellRequest, ShellRequestQueue, ShellSession, TERM_VALUE, authenticate, disconnect_detail,
-    finish_dial, open_exec_channel, open_sftp_channel, spawn_additional_shell,
+    finish_dial, has_remaining_transport_holders, open_exec_channel, open_sftp_channel,
+    spawn_additional_shell,
 };
 use crate::sftp::{self, ChannelFailure, FileLink};
 use crate::transfer::{self, TransferLink};
@@ -360,6 +361,8 @@ impl ChainSession {
         let active_extra_shells = Arc::new(AtomicUsize::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
+        let primary_released = Arc::new(AtomicBool::new(false));
+        let attempt_primary_released = Arc::clone(&primary_released);
         let (weak_tx, weak_rx) = oneshot::channel::<Weak<SharedTransportInner>>();
         let attempt_negotiated = Arc::clone(&negotiated);
         let attempt_extra_shells = Arc::clone(&active_extra_shells);
@@ -397,6 +400,7 @@ impl ChainSession {
                     negotiated: attempt_negotiated,
                     active_extra_shells: attempt_extra_shells,
                     alive: Arc::clone(&worker_alive),
+                    primary_released: attempt_primary_released,
                     transport_weak,
                 };
                 let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -447,6 +451,7 @@ impl ChainSession {
             Arc::clone(&negotiated),
             active_extra_shells,
             alive,
+            primary_released,
         )));
         let _ = weak_tx.send(transport.downgrade());
 
@@ -630,22 +635,23 @@ impl ChainSession {
             return;
         }
         self.closed = true;
-        // Close any open handshake prompts; if no sibling shells exist,
-        // `transport.release()` fires `cancel` before dropping slots.
-        let _ = self.commands.send(Command::ClosePrimaryShell);
-        if let Some(transport) = self.transport.take() {
+        if let Some(transport) = self.transport.as_ref() {
             // Publish cancel BEFORE dropping open prompt slots when this is the
             // final holder so a waiting hop observes cancellation instead of an
-            // undecided identity.
+            // undecided identity. Also mark the primary transport released before
+            // taking/dropping it so the worker's holder check never suffers an
+            // off-by-one strong_count race.
             transport.fire_stop_if_unique();
-            self.trust.close();
-            self.proxy.close();
-            self.challenge.close();
+            transport.mark_primary_released();
+        }
+        // Close only the primary shell; if sibling shells or SharedSshTransport
+        // holders remain, the underlying chain stays alive.
+        let _ = self.commands.send(Command::ClosePrimaryShell);
+        self.trust.close();
+        self.proxy.close();
+        self.challenge.close();
+        if let Some(transport) = self.transport.take() {
             self.close_notes.extend(transport.release());
-        } else {
-            self.trust.close();
-            self.proxy.close();
-            self.challenge.close();
         }
     }
 
@@ -1029,6 +1035,8 @@ struct Attempt {
     active_extra_shells: Arc<AtomicUsize>,
     /// Whether the target transport is still accepting commands/channels.
     alive: Arc<AtomicBool>,
+    /// Set to `true` before the primary [`ChainSession`] releases its transport handle.
+    primary_released: Arc<AtomicBool>,
     /// Weak reference to [`SharedTransportInner`] for lifecycle reference counting.
     transport_weak: Weak<SharedTransportInner>,
 }
@@ -1874,16 +1882,33 @@ async fn drive_shell_inner(
         report_agent(AgentForwardStatus::Off);
         None
     };
+    let has_other_holders = || {
+        has_remaining_transport_holders(
+            &attempt.transport_weak,
+            &attempt.primary_released,
+            &attempt.active_extra_shells,
+        )
+    };
+    let mut shell = shell;
     if events
         .send(ChainEvent::Connected {
             hop: location.clone(),
         })
         .is_err()
     {
-        forwards.shutdown(handle).await;
-        return Err(ChainFailure::Cancelled {
-            hop: Some(Box::new(location)),
-        });
+        if let Some((_, write_half)) = shell.take() {
+            let _ = write_half.eof().await;
+            let _ = write_half.close().await;
+        }
+        if let Some(num) = primary_channel_num.take() {
+            attempt.shell_requests.finish_channel(num);
+        }
+        if !(carrier_lost.borrow().is_none() && has_other_holders()) {
+            forwards.shutdown(handle).await;
+            return Err(ChainFailure::Cancelled {
+                hop: Some(Box::new(location)),
+            });
+        }
     }
     // Which system the target runs, asked on a channel of its own once its shell is
     // up, so the question never reaches the terminal.
@@ -1935,16 +1960,43 @@ async fn drive_shell_inner(
                 }
                 result = &mut input_task => {
                     let reason = match result { Ok(Err(reason)) => reason, _ => "the SSH input worker stopped".to_owned() };
+                    let _ = write_half.eof().await;
+                    let _ = write_half.close().await;
+                    if let Some(num) = primary_channel_num.take() {
+                        attempt.shell_requests.finish_channel(num);
+                    }
+                    if carrier_lost.borrow().is_none() && has_other_holders() {
+                        let _ = events.send(ChainEvent::Failed(ChainFailure::Hop {
+                            hop: Box::new(location.clone()),
+                            error: Box::new(ConnectError::Disconnected { reason }),
+                        }));
+                        break;
+                    }
                     attempt.alive.store(false, Ordering::SeqCst);
+                    forwards.shutdown(handle).await;
                     return Err(ChainFailure::Hop { hop: Box::new(location.clone()), error: Box::new(ConnectError::Disconnected { reason }) });
                 }
                 status = agent_forward_events.recv(), if agent_open => {
                     match status {
                         Some(status) => {
-                            let _ = events.send(ChainEvent::AgentForward {
-                                hop: location.clone(),
-                                status,
-                            });
+                            if events
+                                .send(ChainEvent::AgentForward {
+                                    hop: location.clone(),
+                                    status,
+                                })
+                                .is_err()
+                            {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    attempt.shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    break;
+                                }
+                                forwards.shutdown(handle).await;
+                                return Ok(());
+                            }
                         }
                         None => agent_open = false,
                     }
@@ -1952,19 +2004,47 @@ async fn drive_shell_inner(
                 notice = x11_events.recv(), if x11_open => {
                     match notice {
                         Some(X11Notice::Status(status)) => {
-                            let _ = events.send(ChainEvent::X11 {
-                                hop: location.clone(),
-                                status,
-                            });
+                            if events
+                                .send(ChainEvent::X11 {
+                                    hop: location.clone(),
+                                    status,
+                                })
+                                .is_err()
+                            {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    attempt.shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    break;
+                                }
+                                forwards.shutdown(handle).await;
+                                return Ok(());
+                            }
                         }
                         // A refusal is answered with what the target says about its own
                         // xauth, so the two server-side causes can be told apart.
                         Some(X11Notice::Refused) => {
                             let status = x11::refusal_status(handle).await;
-                            let _ = events.send(ChainEvent::X11 {
-                                hop: location.clone(),
-                                status,
-                            });
+                            if events
+                                .send(ChainEvent::X11 {
+                                    hop: location.clone(),
+                                    status,
+                                })
+                                .is_err()
+                            {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    attempt.shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    break;
+                                }
+                                forwards.shutdown(handle).await;
+                                return Ok(());
+                            }
                         }
                         None => x11_open = false,
                     }
@@ -1990,9 +2070,7 @@ async fn drive_shell_inner(
                             if let Some(num) = primary_channel_num.take() {
                                 attempt.shell_requests.finish_channel(num);
                             }
-                            if attempt.active_extra_shells.load(Ordering::SeqCst) > 0
-                                || attempt.transport_weak.strong_count() > 0
-                            {
+                            if has_other_holders() {
                                 break;
                             }
                             forwards.shutdown(handle).await;
@@ -2028,6 +2106,20 @@ async fn drive_shell_inner(
                         }
                         Command::Write(bytes) => {
                             if let Err(error) = input.send(bytes) {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    attempt.shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    let _ = events.send(ChainEvent::Failed(ChainFailure::Hop {
+                                        hop: Box::new(location.clone()),
+                                        error: Box::new(ConnectError::Disconnected {
+                                            reason: error.to_string(),
+                                        }),
+                                    }));
+                                    break;
+                                }
                                 forwards.shutdown(handle).await;
                                 return Err(ChainFailure::Hop {
                                     hop: Box::new(location.clone()),
@@ -2051,6 +2143,20 @@ async fn drive_shell_inner(
                                 )
                                 .await
                             {
+                                let _ = write_half.eof().await;
+                                let _ = write_half.close().await;
+                                if let Some(num) = primary_channel_num.take() {
+                                    attempt.shell_requests.finish_channel(num);
+                                }
+                                if carrier_lost.borrow().is_none() && has_other_holders() {
+                                    let _ = events.send(ChainEvent::Failed(ChainFailure::Hop {
+                                        hop: Box::new(location.clone()),
+                                        error: Box::new(ConnectError::Disconnected {
+                                            reason: error.to_string(),
+                                        }),
+                                    }));
+                                    break;
+                                }
                                 forwards.shutdown(handle).await;
                                 return Err(ChainFailure::Hop {
                                     hop: Box::new(location.clone()),
@@ -2064,11 +2170,12 @@ async fn drive_shell_inner(
                 message = read_half.wait() => match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                         if events.data(&data, ChainEvent::Data).await.is_err() {
-                            if attempt.active_extra_shells.load(Ordering::SeqCst) > 0
-                                || attempt.transport_weak.strong_count() > 1
-                            {
-                                let _ = write_half.eof().await;
-                                let _ = write_half.close().await;
+                            let _ = write_half.eof().await;
+                            let _ = write_half.close().await;
+                            if let Some(num) = primary_channel_num.take() {
+                                attempt.shell_requests.finish_channel(num);
+                            }
+                            if carrier_lost.borrow().is_none() && has_other_holders() {
                                 break;
                             }
                             forwards.shutdown(handle).await;
@@ -2092,9 +2199,7 @@ async fn drive_shell_inner(
                         if let Some(num) = primary_channel_num.take() {
                             attempt.shell_requests.finish_channel(num);
                         }
-                        if attempt.active_extra_shells.load(Ordering::SeqCst) > 0
-                            || attempt.transport_weak.strong_count() > 1
-                        {
+                        if carrier_lost.borrow().is_none() && has_other_holders() {
                             break;
                         }
                         forwards.shutdown(handle).await;
