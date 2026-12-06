@@ -2305,6 +2305,8 @@ pub struct StoredRoutes {
     /// What the old entries answered this run, so a host used as a jump by
     /// several targets is read once.
     legacy_read: std::sync::Mutex<BTreeMap<HostId, Option<shellune_core::SecretString>>>,
+    /// Global SSH transport security profile fallback when a host has no per-host override (R2).
+    security_profile: shellune_core::SshSecurityProfile,
     /// The passwords read from old entries, for the window to migrate.
     migrations: BatchMigrations,
 }
@@ -2323,8 +2325,23 @@ impl StoredRoutes {
             pending: BTreeMap::new(),
             legacy: true,
             legacy_read: std::sync::Mutex::new(BTreeMap::new()),
+            security_profile: shellune_core::SshSecurityProfile::default(),
             migrations: Arc::default(),
         }
+    }
+
+    /// The same routes, with the global SSH transport security profile applied to every
+    /// hop that does not define its own per-host override (R2).
+    #[must_use]
+    pub fn with_security_profile(mut self, profile: shellune_core::SshSecurityProfile) -> Self {
+        self.security_profile = profile;
+        self
+    }
+
+    /// Resolves the effective SSH security profile for one hop (per-host override or global).
+    #[must_use]
+    pub fn effective_profile_for(&self, host: &HostConfig) -> shellune_core::SshSecurityProfile {
+        host.effective_security_profile(self.security_profile)
     }
 
     /// The same routes, with the vault the run may sign in from.
@@ -2434,19 +2451,11 @@ impl RouteSource for StoredRoutes {
     fn take_route(&self, target: &BatchTarget) -> Result<HostRoute, String> {
         let host = self.host(target.host_id())?;
         let jumps = target.jumps();
-        if jumps.is_empty() {
-            let auth = self.auth(&host)?;
-            let known = remote::known_host_key(&self.trust, &host);
-            return Ok(HostRoute::Direct {
-                host: Box::new(host),
-                auth,
-                known,
-            });
-        }
-        // A chain is dialled hop by hop, with one credential and one trust record per
-        // hop: the same path an interactive connection takes.
-        let mut hosts = Vec::new();
-        let mut auth = Vec::new();
+        // Both direct targets (1-hop chain) and jump chains are routed through
+        // `HostRoute::Chain` so every hop carries full multi-algorithm `KnownHostKeys`
+        // (R3) and its resolved `SshSecurityProfile` (R2), matching interactive dialing.
+        let mut hosts = Vec::with_capacity(jumps.len() + 1);
+        let mut auth = Vec::with_capacity(jumps.len() + 1);
         for id in jumps {
             let hop = self.host(*id)?;
             auth.push(
@@ -2455,7 +2464,8 @@ impl RouteSource for StoredRoutes {
                     self.auth(&hop)?,
                     remote::known_host_key(&self.trust, &hop),
                 )
-                .with_known_keys(remote::known_host_keys(&self.trust, &hop)),
+                .with_known_keys(remote::known_host_keys(&self.trust, &hop))
+                .with_security_profile(self.effective_profile_for(&hop)),
             );
             hosts.push(hop);
         }
@@ -2465,7 +2475,8 @@ impl RouteSource for StoredRoutes {
                 self.auth(&host)?,
                 remote::known_host_key(&self.trust, &host),
             )
-            .with_known_keys(remote::known_host_keys(&self.trust, &host)),
+            .with_known_keys(remote::known_host_keys(&self.trust, &host))
+            .with_security_profile(self.effective_profile_for(&host)),
         );
         hosts.push(host);
         Ok(HostRoute::Chain {
@@ -3068,5 +3079,126 @@ mod tests {
             None,
             "an index off the end moves nothing"
         );
+    }
+
+    #[test]
+    fn stored_routes_carries_multi_algorithm_trust_and_security_profile_for_direct_and_chained() {
+        use shellune_core::{AuthMethodKind, SshSecurityProfile};
+        use shellune_ssh::{HostKeyVerdict, PresentedKey};
+
+        let mut direct = HostConfig::new("direct-pq", "10.10.0.1", 22, "ops").expect("host");
+        direct.set_auth(Some(AuthMethodKind::Auto));
+        direct.set_security_profile(Some(SshSecurityProfile::StrictPostQuantum));
+
+        let mut bastion = HostConfig::new("bastion", "10.10.0.2", 22, "jump").expect("bastion");
+        bastion.set_auth(Some(AuthMethodKind::Auto));
+
+        let mut chained = HostConfig::new("app-behind", "10.10.0.3", 22, "ops").expect("chained");
+        chained.set_auth(Some(AuthMethodKind::Auto));
+        chained.set_jumps([bastion.id()]);
+
+        let book = HostBook::from_hosts(vec![direct.clone(), bastion.clone(), chained.clone()])
+            .expect("distinct hosts");
+
+        // Trust TWO algorithms (ssh-ed25519 + ecdsa-sha2-nistp256) on both direct and bastion.
+        let mut trust = HostTrust::new();
+        let ed_key = shellune_storage::HostKey::new(
+            "ssh-ed25519".to_owned(),
+            "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            "AAAAed25519".to_owned(),
+        )
+        .expect("ed25519 key");
+        let ecdsa_key = shellune_storage::HostKey::new(
+            "ecdsa-sha2-nistp256".to_owned(),
+            "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+            "AAAAecdsa".to_owned(),
+        )
+        .expect("ecdsa key");
+        trust
+            .accept("10.10.0.1", 22, &ed_key, 1_700_000_000)
+            .expect("accept direct ed25519");
+        trust
+            .accept("10.10.0.1", 22, &ecdsa_key, 1_700_000_001)
+            .expect("accept direct ecdsa");
+        trust
+            .accept("10.10.0.2", 22, &ed_key, 1_700_000_000)
+            .expect("accept bastion ed25519");
+        trust
+            .accept("10.10.0.2", 22, &ecdsa_key, 1_700_000_001)
+            .expect("accept bastion ecdsa");
+
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let routes = StoredRoutes::new(&book, &trust, secrets)
+            .with_security_profile(SshSecurityProfile::LegacyCompat);
+
+        assert_eq!(
+            routes.effective_profile_for(&direct),
+            SshSecurityProfile::StrictPostQuantum,
+            "per-host StrictPostQuantum override wins over global profile"
+        );
+        assert_eq!(
+            routes.effective_profile_for(&bastion),
+            SshSecurityProfile::LegacyCompat,
+            "host without override inherits global LegacyCompat profile"
+        );
+        assert_eq!(
+            routes.effective_profile_for(&chained),
+            SshSecurityProfile::LegacyCompat
+        );
+
+        let defaults = ConnectionDefaults::default();
+        let direct_target = BatchTarget::snapshot(&direct, defaults).expect("direct snapshot");
+        let direct_route = routes.take_route(&direct_target).expect("direct route");
+        match direct_route {
+            HostRoute::Chain {
+                hosts,
+                target,
+                auth,
+            } => {
+                assert_eq!(hosts.len(), 1);
+                assert_eq!(target, direct.id());
+                assert_eq!(auth.len(), 1);
+                let second_alg = PresentedKey {
+                    algorithm: "ecdsa-sha2-nistp256".to_owned(),
+                    fingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+                    public_key: "AAAAecdsa".to_owned(),
+                };
+                assert_eq!(
+                    auth[0].effective_known_keys().verdict(&second_alg),
+                    HostKeyVerdict::Trusted,
+                    "direct batch target carries all v2 multi-algorithm trusted keys"
+                );
+            }
+            HostRoute::Direct { .. } => {
+                panic!(
+                    "direct batch targets must route via 1-hop Chain to carry multi-algorithm KnownHostKeys and SshSecurityProfile"
+                )
+            }
+        }
+
+        let chain_target = BatchTarget::snapshot(&chained, defaults).expect("chain snapshot");
+        let chain_route = routes.take_route(&chain_target).expect("chain route");
+        match chain_route {
+            HostRoute::Chain {
+                hosts,
+                target,
+                auth,
+            } => {
+                assert_eq!(hosts.len(), 2);
+                assert_eq!(target, chained.id());
+                assert_eq!(auth.len(), 2);
+                let second_alg = PresentedKey {
+                    algorithm: "ecdsa-sha2-nistp256".to_owned(),
+                    fingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+                    public_key: "AAAAecdsa".to_owned(),
+                };
+                assert_eq!(
+                    auth[0].effective_known_keys().verdict(&second_alg),
+                    HostKeyVerdict::Trusted,
+                    "jump hop carries all v2 multi-algorithm trusted keys"
+                );
+            }
+            HostRoute::Direct { .. } => panic!("expected HostRoute::Chain for jump target"),
+        }
     }
 }

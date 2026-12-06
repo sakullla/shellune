@@ -283,6 +283,10 @@ pub(crate) struct SecurityPage {
     /// The held background vault open result and its epoch, until the test releases it.
     #[cfg(test)]
     held_open: Option<(u64, Result<Option<VaultContent>, String>)>,
+    /// Optional save path injected by tests so `security_prompt_export_path` can run
+    /// end-to-end without a native OS file picker dialog.
+    #[cfg(test)]
+    export_prompt_path: Option<PathBuf>,
     /// Remembered host passwords waiting for the next vault job (ADR-4): a form
     /// save, a migration and a deletion each add theirs, and one job writes
     /// them all, so a few hundred changes are one save of the vault.
@@ -437,7 +441,7 @@ pub(crate) struct VaultLock {
 }
 
 /// One step that waits for a system verification before it runs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) enum SecurityPending {
     /// Open the vault of this machine; what follows needs it open.
     Unlock,
@@ -455,8 +459,14 @@ pub(crate) enum SecurityPending {
     },
     /// Start one desktop session whose shared password the vault holds.
     Desktop(shellune_core::SessionId),
-    /// Write the private-key export the open dialog has chosen a path for.
-    ExportKey,
+    /// Write the private-key export with pre-validated parameters after verification (R1, R4).
+    ExportKey {
+        key: KeyId,
+        passphrase: Option<SecretString>,
+        options: keys_api::KeyExportOptions,
+    },
+    /// Open the local master passphrase setup dialog after fresh unlock/verification (R4).
+    SetupLocalMaster,
     /// Start the backup export whose vault checkbox is on, after its fresh
     /// verification (the whole vault would otherwise leave the machine).
     BackupVaultExport,
@@ -478,6 +488,51 @@ pub(crate) enum SecurityPending {
     Batch,
     /// Remove one or more trusted server identities after verification (R3).
     DeleteTrustEntries(Vec<(String, u16, String)>),
+}
+
+impl PartialEq for SecurityPending {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unlock, Self::Unlock)
+            | (Self::SetupLocalMaster, Self::SetupLocalMaster)
+            | (Self::BackupVaultExport, Self::BackupVaultExport)
+            | (Self::BackupSecretsExport, Self::BackupSecretsExport)
+            | (Self::EnableBiometric, Self::EnableBiometric)
+            | (Self::DisableBiometric, Self::DisableBiometric)
+            | (Self::HostSecrets, Self::HostSecrets)
+            | (Self::AiSecrets, Self::AiSecrets)
+            | (Self::Batch, Self::Batch) => true,
+            (Self::Reveal(a), Self::Reveal(b)) | (Self::Copy(a), Self::Copy(b)) => a == b,
+            (
+                Self::ResumeChain {
+                    session: sa,
+                    host: ha,
+                    take_panel: ta,
+                },
+                Self::ResumeChain {
+                    session: sb,
+                    host: hb,
+                    take_panel: tb,
+                },
+            ) => sa == sb && ha == hb && ta == tb,
+            (Self::Desktop(a), Self::Desktop(b)) => a == b,
+            (
+                Self::ExportKey {
+                    key: ka,
+                    passphrase: pa,
+                    options: oa,
+                },
+                Self::ExportKey {
+                    key: kb,
+                    passphrase: pb,
+                    options: ob,
+                },
+            ) => ka == kb && pa.is_some() == pb.is_some() && oa == ob,
+            (Self::OpenAction(a), Self::OpenAction(b)) => a == b,
+            (Self::DeleteTrustEntries(a), Self::DeleteTrustEntries(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl VaultLock {
@@ -991,6 +1046,8 @@ impl SecurityPage {
             hold_open: false,
             #[cfg(test)]
             held_open: None,
+            #[cfg(test)]
+            export_prompt_path: None,
             pending_host_secrets: BTreeMap::new(),
             pending_ai_secrets: BTreeMap::new(),
             ai_form_save: None,
@@ -4265,8 +4322,15 @@ impl ShelluneView {
             self.security.dialog,
             Some(SecurityDialog::UnlockLocalMaster { .. })
         );
+        let closing_export = matches!(self.security.dialog, Some(SecurityDialog::ExportKey { .. }));
         if let Some(dialog) = self.security.dialog.take() {
             dialog.zeroize_sensitive_inputs(cx);
+        }
+        if closing_export {
+            self.security
+                .lock
+                .pending
+                .retain(|step| !matches!(step, SecurityPending::ExportKey { .. }));
         }
         if closing_unlock && self.security.lock.verifying {
             let epoch = self.security.verify_epoch;
@@ -5134,7 +5198,6 @@ impl ShelluneView {
             self.security.trust_sync_dirty = false;
             return;
         }
-        self.security.trust_sync_dirty = false;
         let local_trust = self.trust_book.clone();
         self.security_run_quietly(
             Box::new(move |content, _, _| {
@@ -5222,27 +5285,63 @@ impl ShelluneView {
         .detach();
     }
 
-    /// Imports OpenSSH `known_hosts` text into local trust & queues Vault reconciliation (R3).
+    /// Imports OpenSSH `known_hosts` text against Vault-authoritative effective trust,
+    /// persisting only newly imported non-conflicting entries locally & queuing Vault
+    /// reconciliation so conflicting fingerprints can never poison `known_hosts.json` (R3).
     pub(crate) fn security_import_known_hosts_from_text(
         &mut self,
         text: &str,
         cx: &mut Context<Self>,
     ) -> shellune_storage::KnownHostsImportReport {
-        let report = self
-            .trust_book
-            .import_openssh_known_hosts(text, remote_now());
+        let mut effective = self.effective_trust();
+        let before_keys: std::collections::BTreeSet<(String, u16, String)> = effective
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.host().to_owned(),
+                    entry.port(),
+                    entry.algorithm().to_owned(),
+                )
+            })
+            .collect();
+        let report = effective.import_openssh_known_hosts(text, remote_now());
         if report.imported > 0 {
-            if let Err(error) = self.write_trust_file() {
-                self.security_set_notice(
-                    Tone::Danger,
-                    format!("{}: {error}", self.security_strings().vault_failed),
-                    cx,
+            let mut local_added = 0usize;
+            for entry in effective.entries() {
+                let key_tuple = (
+                    entry.host().to_owned(),
+                    entry.port(),
+                    entry.algorithm().to_owned(),
                 );
-                return report;
+                if before_keys.contains(&key_tuple) {
+                    continue;
+                }
+                if let Ok(host_key) = shellune_storage::HostKey::new(
+                    entry.algorithm().to_owned(),
+                    entry.fingerprint().to_owned(),
+                    entry.public_key().to_owned(),
+                ) && self
+                    .trust_book
+                    .accept(entry.host(), entry.port(), &host_key, entry.accepted_unix())
+                    .is_ok()
+                {
+                    local_added += 1;
+                }
             }
-            self.note_data_changed(cx);
-            self.security.trust_sync_dirty = true;
-            self.security_reconcile_trust(cx);
+            if local_added > 0 {
+                if let Err(error) = self.write_trust_file() {
+                    self.security_set_notice(
+                        Tone::Danger,
+                        format!("{}: {error}", self.security_strings().vault_failed),
+                        cx,
+                    );
+                    return report;
+                }
+                self.note_data_changed(cx);
+                self.security.trust_sync_dirty = true;
+                self.security_reconcile_trust(cx);
+            }
         }
         let strings = self.security_strings();
         let revoked = report.parsed.revoked_count;
@@ -5463,20 +5562,11 @@ impl ShelluneView {
         if choosing || self.security.busy() {
             return;
         }
-        // A private key leaving the vault is one of the operations that always
-        // verify anew, whatever the policy: the gate runs before the file
-        // chooser opens, so a cancelled verification leaves no file behind
-        // (R3). The grant is one passage - the resumed chooser does not ask
-        // for the pass it just got.
-        if !self.security.operation_granted
-            && self.security_begin_always(vec![SecurityPending::ExportKey], cx)
-        {
-            return;
-        }
-        self.security.operation_granted = false;
-        // The two refusals an export can make before a file is ever chosen: no
-        // passphrase typed twice, or a plain export without its second, explicit
-        // acceptance of the risk.
+        // Validate the export form BEFORE asking for fresh verification so:
+        // (1) invalid inputs show inline refusals immediately, and
+        // (2) validated parameters are carried inside `SecurityPending::ExportKey` so
+        //     local master passphrase verification (which replaces the ExportKey dialog
+        //     with UnlockLocalMaster) still completes the export cleanly (R1, R4).
         let refusal = if plain {
             (!plain_confirmed).then(|| strings.export_plain_risk.to_owned())
         } else if pass.trim().is_empty() {
@@ -5497,16 +5587,53 @@ impl ShelluneView {
             return;
         }
         let secret = (!plain).then(|| SecretString::new(pass));
+        let export_options = keys_api::KeyExportOptions {
+            bcrypt_rounds,
+            include_public_key,
+        };
+        // A private key leaving the vault is one of the operations that always
+        // verify anew, whatever the policy: the gate runs before the file
+        // chooser opens, so a cancelled verification leaves no file behind
+        // (R3). The grant is one passage - the resumed chooser does not ask
+        // for the pass it just got.
+        if !self.security.operation_granted
+            && self.security_begin_always(
+                vec![SecurityPending::ExportKey {
+                    key,
+                    passphrase: secret.clone(),
+                    options: export_options,
+                }],
+                cx,
+            )
+        {
+            return;
+        }
+        self.security.operation_granted = false;
+        self.security_prompt_export_path(key, secret, export_options, cx);
+    }
+
+    /// Opens the OS save chooser for a pre-validated & freshly-verified private key export.
+    fn security_prompt_export_path(
+        &mut self,
+        key: KeyId,
+        secret: Option<SecretString>,
+        export_options: keys_api::KeyExportOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if self.security.busy() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(path) = self.security.export_prompt_path.take() {
+            self.security_export_to_with_options(key, path, secret, export_options, cx);
+            return;
+        }
         if let Some(SecurityDialog::ExportKey { choosing, .. }) = self.security.dialog.as_mut() {
             *choosing = true;
         }
         let directory = default_ssh_directory();
         let name = format!("id_shellune_{}", remote_now());
         let answer = cx.prompt_for_new_path(&directory, Some(&name));
-        let export_options = keys_api::KeyExportOptions {
-            bcrypt_rounds,
-            include_public_key,
-        };
         cx.spawn(async move |this, cx| {
             let chosen = match answer.await {
                 Ok(Ok(Some(path))) => Some(path),
@@ -5887,9 +6014,22 @@ impl ShelluneView {
                         self.security.pending_rotation = None;
                         self.security.rotation_public_key = None;
                     }
+                    SecurityReport::TrustMirrored => {
+                        let still_missing = self.security.content.as_ref().is_some_and(|vault| {
+                            self.trust_book.entries().iter().any(|entry| {
+                                vault
+                                    .trust()
+                                    .entry_for(entry.host(), entry.port(), entry.algorithm())
+                                    .is_none()
+                            })
+                        });
+                        self.security.trust_sync_dirty = still_missing;
+                    }
                     _ => {}
                 }
                 self.security_set_notice(tone, text, cx);
+                self.security_job_idle_with(true, cx);
+                return;
             }
             SecurityResult::Refused(reason) => {
                 // A refusal keeps the dialog where it was, so the correction is
@@ -5920,8 +6060,10 @@ impl ShelluneView {
                 );
             }
         }
-        // Host passwords that waited for this job go next, as one more job.
-        self.security_job_idle(cx);
+        // Host passwords that waited for this job go next, as one more job;
+        // do not spin-retry a failed trust reconciliation immediately (it stays
+        // dirty and retries on the next unlock or successful Vault job).
+        self.security_job_idle_with(false, cx);
     }
 
     /// Rewrites the vault's reference mirror against the book as it now
@@ -6634,6 +6776,27 @@ impl ShelluneView {
     /// window's state. Nothing here asks the system anything: the callers
     /// either just verified, or are turning a dead setting off.
     fn security_set_biometric(&mut self, on: bool, cx: &mut Context<Self>) {
+        // On macOS, when disabling biometric lock, restore the local unseal secret back
+        // into the plain OS keychain BEFORE deleting `BiometryProtectedEntry` or saving
+        // `biometric_unlock = Some(false)` so a keychain write failure can never destroy
+        // the sole persisted copy of the local Vault unseal key (R4).
+        #[cfg(target_os = "macos")]
+        let mut macos_restored_plain = false;
+        #[cfg(target_os = "macos")]
+        if !on && !cfg!(test) && !self.security.lock.local_master_configured {
+            if let Some(secret) = self.security.local_unseal_secret.clone() {
+                if let Err(error) = self.secrets.save_app(AppSecret::VaultLocalUnseal, &secret) {
+                    self.security_set_notice(
+                        Tone::Danger,
+                        format!("{}: {error}", self.security_strings().vault_failed),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                macos_restored_plain = true;
+            }
+        }
         self.security.lock.settings.biometric_unlock = Some(on);
         let store = SecurityStore::at(self.store.root());
         if let Err(error) = store.save(&self.security.lock.settings) {
@@ -6661,11 +6824,17 @@ impl ShelluneView {
                     }
                 }
             } else {
-                if let Some(secret) = self.security.local_unseal_secret.clone() {
-                    let _ = self.secrets.save_app(AppSecret::VaultLocalUnseal, &secret);
+                let plain_present = macos_restored_plain
+                    || self
+                        .secrets
+                        .load_app(AppSecret::VaultLocalUnseal)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if plain_present || !VaultStore::at(self.store.root()).exists() {
+                    let _ = entry.delete();
+                    self.security.local_unseal_secret = None;
                 }
-                let _ = entry.delete();
-                self.security.local_unseal_secret = None;
             }
         }
         if !on && !self.security.lock.locked {
@@ -6688,8 +6857,21 @@ impl ShelluneView {
     // -----------------------------------------------------------------------
 
     /// Opens the dialog to set up a device-local Argon2id master passphrase.
+    ///
+    /// Gated behind [`Self::security_begin_always`] so a locked or biometric-protected
+    /// Vault must be unlocked & freshly verified first (preventing biometric lock bypass
+    /// and ensuring macOS `BiometryProtectedEntry` loads the existing `local_unseal_secret`) (R4).
     pub(crate) fn security_open_setup_local_master(&mut self, cx: &mut Context<Self>) {
         if self.security.busy() || self.security.dialog.is_some() {
+            return;
+        }
+        if !self.security.operation_granted
+            && self.security_begin_always(vec![SecurityPending::SetupLocalMaster], cx)
+        {
+            return;
+        }
+        self.security.operation_granted = false;
+        if self.security.lock.locked {
             return;
         }
         let passphrase = self.security_secret_field(cx);
@@ -6756,6 +6938,13 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let strings = self.security_strings();
+        if self.security.lock.locked {
+            if let Some(slot) = self.security_refusal_slot() {
+                *slot = Some(strings.lock_state_locked.to_owned());
+            }
+            cx.notify();
+            return;
+        }
         if passphrase.trim().is_empty() {
             if let Some(slot) = self.security_refusal_slot() {
                 *slot = Some(strings.master_passphrase_required.to_owned());
@@ -6851,7 +7040,9 @@ impl ShelluneView {
                 view.security.busy = false;
                 match result {
                     Ok(local_secret) => {
-                        view.security.local_unseal_secret = Some(local_secret);
+                        if view.security.verify_epoch == epoch && view.security.lock.verifying {
+                            view.security.local_unseal_secret = Some(local_secret);
+                        }
                         if let Some(dialog) = view.security.dialog.take() {
                             dialog.zeroize_sensitive_inputs(cx);
                         }
@@ -6923,7 +7114,9 @@ impl ShelluneView {
                 view.security.busy = false;
                 match result {
                     Ok(local_secret) => {
-                        view.security.local_unseal_secret = Some(local_secret);
+                        if !view.security.lock.locked {
+                            view.security.local_unseal_secret = Some(local_secret);
+                        }
                         if let Some(dialog) = view.security.dialog.take() {
                             dialog.zeroize_sensitive_inputs(cx);
                         }
@@ -7204,7 +7397,7 @@ impl ShelluneView {
                     | SecurityPending::Copy(_)
                     | SecurityPending::ResumeChain { .. }
                     | SecurityPending::Desktop(_)
-                    | SecurityPending::ExportKey
+                    | SecurityPending::ExportKey { .. }
                     | SecurityPending::OpenAction(_)
                     | SecurityPending::HostSecrets
                     | SecurityPending::AiSecrets
@@ -7284,12 +7477,23 @@ impl ShelluneView {
                     self.start_desktop_session(session, cx);
                     self.security.operation_granted = false;
                 }
-                SecurityPending::ExportKey => {
+                SecurityPending::ExportKey {
+                    key,
+                    passphrase,
+                    options,
+                } => {
                     // One passage of the export gate, already paid for: the
-                    // chooser opens without asking again (R3).
+                    // save chooser opens with the pre-validated parameters even when
+                    // UnlockLocalMaster replaced the ExportKey dialog (R1, R4).
                     self.security.operation_granted = true;
                     self.security_touch(cx);
-                    self.security_choose_export(cx);
+                    self.security_prompt_export_path(key, passphrase, options, cx);
+                    self.security.operation_granted = false;
+                }
+                SecurityPending::SetupLocalMaster => {
+                    self.security.operation_granted = true;
+                    self.security_touch(cx);
+                    self.security_open_setup_local_master(cx);
                     self.security.operation_granted = false;
                 }
                 SecurityPending::BackupVaultExport => {
@@ -9453,6 +9657,10 @@ impl ShelluneView {
     /// What runs once a vault job ended: a backup import that waited for it
     /// first, else the host passwords that waited, else a sync that waited.
     fn security_job_idle(&mut self, cx: &mut Context<Self>) {
+        self.security_job_idle_with(true, cx);
+    }
+
+    fn security_job_idle_with(&mut self, reconcile_trust: bool, cx: &mut Context<Self>) {
         self.settle_trust_replace_retry(cx);
         if !self.security.busy
             && let Some(task) = self.security.import_waiting.take()
@@ -9462,7 +9670,9 @@ impl ShelluneView {
         }
         self.host_secrets_flush(cx);
         self.ai_secrets_flush(cx);
-        self.security_reconcile_trust(cx);
+        if reconcile_trust {
+            self.security_reconcile_trust(cx);
+        }
         if !self.security.busy {
             self.resume_sync_after_vault_job(cx);
         }
@@ -9906,6 +10116,21 @@ impl ShelluneView {
             }
             _ => None,
         }
+    }
+
+    /// Injects a target path for the next `security_prompt_export_path` call in tests.
+    pub fn security_set_export_prompt_path_for_test(&mut self, path: PathBuf) {
+        self.security.export_prompt_path = Some(path);
+    }
+
+    /// Whether an in-memory local unseal secret is currently cached.
+    pub fn security_has_local_unseal_secret_for_test(&self) -> bool {
+        self.security.local_unseal_secret.is_some()
+    }
+
+    /// Whether `trust_sync_dirty` still marks local trust entries awaiting Vault reconciliation.
+    pub fn security_trust_sync_dirty_for_test(&self) -> bool {
+        self.security.trust_sync_dirty
     }
 
     /// Re-runs the start-up decision about the lock, as a relaunch would, so
@@ -11458,7 +11683,7 @@ fn restrict_windows_private_dacl(path: &std::path::Path) -> Result<(), String> {
             },
         };
         let mut new_dacl: *mut ACL = ptr::null_mut();
-        let acl_status = SetEntriesInAclW(1, &ea, ptr::null(), &mut new_dacl);
+        let acl_status = SetEntriesInAclW(1, &ea, ptr::null_mut(), &mut new_dacl);
         if acl_status != ERROR_SUCCESS || new_dacl.is_null() {
             return Err(format!("could not build private DACL (error {acl_status})"));
         }

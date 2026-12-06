@@ -281,7 +281,8 @@ impl ShelluneView {
         let (pending, legacy) = self.batch_remembered();
         let routes = crate::app::batch::StoredRoutes::new(&self.book, &trust, self.secrets.clone())
             .with_vault(self.security.content().cloned())
-            .with_remembered(pending, legacy);
+            .with_remembered(pending, legacy)
+            .with_security_profile(self.ssh_security_profile());
         let migrations = routes.migrations();
         let factory: std::sync::Arc<dyn shellune_ssh::batch::TransportFactory> =
             std::sync::Arc::new(shellune_ssh::batch::SshTransports::new(

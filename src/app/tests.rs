@@ -52383,7 +52383,7 @@ async fn vault_gate_never_leaks_operation_granted_and_resume_chain_tracks_parked
     click(cx, "security.detail.action.2");
     cx.run_until_parked();
     click(cx, "security.dialog.export.plain");
-    click(cx, "security.dialog.export.risk");
+    click(cx, "security.dialog.export.plain.confirm");
     cx.update(|_window, app| view.update(app, |v, _cx| v.security_hold_verify_for_test(true)));
     click(cx, "security.dialog.submit");
     cx.run_until_parked();
@@ -73200,4 +73200,319 @@ async fn t4_local_master_passphrase_cross_platform_lock_unlock_wrong_passphrase_
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).security_local_master_configured_for_test()));
     assert!(!shellune_storage::LocalMasterStore::at(dir.path()).is_configured());
+}
+
+#[gpui::test]
+async fn t4_a2_local_master_setup_gated_behind_unlock_and_change_never_caches_while_locked(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t4-a2-master-setup-gate");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_vault(&dir, &secrets);
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+
+    // Enable biometric lock (`BiometricCapability::Biometrics`) with Cancelled then Ok.
+    let auth = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Err(shellune_storage::BiometricError::Cancelled), Ok(())]),
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(auth);
+            view.security_lock_settings_for_test(shellune_storage::LockPolicy::UnlockVault, cx);
+            view.security_lock_now_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    // 1. Attempting SetupLocalMaster while locked MUST trigger verification; cancelling refuses setup.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_open_setup_local_master(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).security_locked_for_test()),
+        "cancelled biometric verification keeps Vault locked"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).security_dialog_open()),
+        "SetupLocalMaster dialog must NOT open when biometric verification is cancelled"
+    );
+    assert!(
+        !shellune_storage::LocalMasterStore::at(dir.path()).is_configured(),
+        "vault-local-master.json must NOT be created while locked"
+    );
+
+    // Direct submit while locked is also refused (defense-in-depth).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_setup_local_master(
+                "Bypass-Attempt-1!".to_owned(),
+                "Bypass-Attempt-1!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !shellune_storage::LocalMasterStore::at(dir.path()).is_configured(),
+        "direct setup submit while locked must never create vault-local-master.json"
+    );
+
+    // 2. When biometric verification succeeds (answer #2 Ok), Vault unlocks and SetupLocalMaster opens.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_open_setup_local_master(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).security_locked_for_test()),
+        "verified setup unlocked Vault first"
+    );
+    assert!(
+        cx.debug_bounds("security.dialog.master.passphrase")
+            .is_some(),
+        "SetupLocalMaster dialog opened after verification"
+    );
+
+    // Complete setup, lock Vault, then change master passphrase while locked:
+    // MUST NOT cache `local_unseal_secret` in memory while locked.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_setup_local_master(
+                "Master-Setup-2026!".to_owned(),
+                "Master-Setup-2026!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_local_master_configured_for_test()));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.security_lock_now_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).security_has_local_unseal_secret_for_test()));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_change_local_master(
+                "Master-Setup-2026!".to_owned(),
+                "Master-Changed-2027!".to_owned(),
+                "Master-Changed-2027!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).security_locked_for_test()),
+        "changing master passphrase while locked keeps Vault locked"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).security_has_local_unseal_secret_for_test()),
+        "changing master passphrase while locked must NOT cache local_unseal_secret in memory"
+    );
+}
+
+#[gpui::test]
+async fn t4_a2_export_key_completes_when_local_master_passphrase_enabled(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t4-a2-export-with-local-master");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+
+    click(cx, "nav.hosts");
+    cx.simulate_resize(size(px(1280.0), px(840.0)));
+    click(cx, "hosts.view.vault");
+    cx.run_until_parked();
+
+    // Generate a key and enable local master passphrase.
+    click(cx, "security.action.generate");
+    cx.simulate_input("Export Master Key");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_setup_local_master(
+                "Master-Export-2026!".to_owned(),
+                "Master-Export-2026!".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_local_master_configured_for_test()));
+
+    // Open ExportKey dialog on the key, enter matching export passphrase, inject save path, and submit.
+    let export_path = dir.path().join("id_exported_with_master");
+    let pub_path = dir.path().join("id_exported_with_master.pub");
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.security_set_export_prompt_path_for_test(export_path.clone());
+        });
+    });
+    click(cx, "security.key.0");
+    click(cx, "security.detail.action.2");
+    click(cx, "security.dialog.passphrase");
+    cx.simulate_input("Export-Passphrase-99!");
+    click(cx, "security.dialog.confirm");
+    cx.simulate_input("Export-Passphrase-99!");
+    click(cx, "security.dialog.submit");
+    cx.run_until_parked();
+
+    // Local master verification replaced ExportKey dialog with UnlockLocalMaster.
+    assert!(
+        cx.debug_bounds("security.dialog.master.unlock").is_some(),
+        "ExportKey verification raised UnlockLocalMaster dialog"
+    );
+
+    // Completing master passphrase verification MUST resume the carried ExportKey parameters and write files.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_submit_unlock_local_master("Master-Export-2026!".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let exported_pem = std::fs::read_to_string(&export_path)
+        .expect("private key export must complete after UnlockLocalMaster verification");
+    let export_pw = shellune_core::SecretString::new("Export-Passphrase-99!".to_owned());
+    let parsed = shellune_ssh::keys::parse_private_key(&exported_pem, Some(&export_pw))
+        .expect("exported private key decrypts with the validated export passphrase");
+    assert_eq!(parsed.algorithm().as_str(), "ssh-mldsa44-ed25519");
+    let exported_pub = std::fs::read_to_string(&pub_path).expect("companion .pub written");
+    assert!(
+        exported_pub.starts_with("ssh-mldsa44-ed25519 "),
+        "companion .pub carries exported public key: {exported_pub}"
+    );
+}
+
+#[gpui::test]
+async fn t4_a2_known_hosts_import_checks_vault_conflicts_and_trust_dirty_clears_only_on_mirror_done(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t4-a2-known-hosts-vault-conflict");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+
+    // Generate 4 distinct valid Ed25519 keys.
+    let make_pub = || {
+        let kp = shellune_ssh::keys::generate(shellune_ssh::keys::ManagedKeyKind::Ed25519)
+            .expect("gen ed25519");
+        let opens = kp.public_key().to_openssh().expect("openssh");
+        let parsed = shellune_storage::parse_openssh_known_hosts(&format!("probe.local {opens}"));
+        let host_key = parsed.entries[0].key.clone();
+        (opens, host_key)
+    };
+    let (_k1_pub, k1) = make_pub();
+    let (k2_pub, _k2) = make_pub();
+    let (ksame_pub, ks) = make_pub();
+    let (knew_pub, _knew) = make_pub();
+
+    // Seed vault.enc ONLY (local known_hosts.json stays empty!) with:
+    // - vault-only.example.com:22 -> K1
+    // - same.example.com:22 -> K_same
+    {
+        let mut vault = shellune_storage::VaultContent::new();
+        let mut trust = shellune_storage::HostTrust::new();
+        trust
+            .accept("vault-only.example.com", 22, &k1, 1_700_000_000)
+            .expect("accept k1");
+        trust
+            .accept("same.example.com", 22, &ks, 1_700_000_000)
+            .expect("accept ks");
+        vault.set_trust(trust);
+        shellune_storage::VaultStore::at(dir.path())
+            .save(
+                &vault,
+                &[],
+                &[shellune_storage::UnsealSource::LocalMachine],
+                shellune_storage::KdfParams::new(8 * 1024, 1, 1).expect("kdf"),
+                secrets.as_ref(),
+            )
+            .expect("seed vault");
+    }
+
+    let (view, cx) = vault_window(cx, &dir, &secrets);
+
+    // Hold finish of the background Vault reconciliation job so we can also assert P3
+    // (`trust_sync_dirty` stays true until `SecurityReport::TrustMirrored` actually finishes!).
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| view.security_hold_finish_for_test(true));
+    });
+
+    let import_text = format!(
+        "vault-only.example.com {k2_pub}\n\
+         same.example.com {ksame_pub}\n\
+         brand-new.example.com {knew_pub}\n"
+    );
+    let report = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_import_known_hosts_from_text(&import_text, cx)
+        })
+    });
+    cx.run_until_parked();
+
+    assert_eq!(report.imported, 1, "only brand-new.example.com is imported");
+    assert_eq!(
+        report.already_trusted, 1,
+        "same.example.com is recognized as already trusted from Vault"
+    );
+    assert_eq!(
+        report.conflicts.len(),
+        1,
+        "vault-only.example.com conflicting key K2 is flagged against Vault's K1"
+    );
+    assert_eq!(report.conflicts[0].host, "vault-only.example.com");
+
+    // Local known_hosts.json MUST NOT be poisoned with conflicting K2.
+    let local_disk = TrustStore::at(dir.path()).load().expect("read local trust");
+    assert!(
+        local_disk
+            .entry_for("vault-only.example.com", 22, "ssh-ed25519")
+            .is_none(),
+        "conflicting fingerprint K2 must NEVER be written into local known_hosts.json"
+    );
+    assert!(
+        local_disk
+            .entry_for("brand-new.example.com", 22, "ssh-ed25519")
+            .is_some(),
+        "non-conflicting brand-new.example.com is persisted locally"
+    );
+
+    // P3: While Vault reconciliation is still held in flight, trust_sync_dirty MUST stay true.
+    assert!(
+        cx.update(|_window, app| view.read(app).security_trust_sync_dirty_for_test()),
+        "trust_sync_dirty must remain true until TrustMirrored completes"
+    );
+
+    // Release the Vault save job -> TrustMirrored succeeds -> trust_sync_dirty clears to false!
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_hold_finish_for_test(false);
+            view.security_release_finish_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).security_trust_sync_dirty_for_test()),
+        "trust_sync_dirty clears once TrustMirrored succeeds"
+    );
+    let vault_trust = cx
+        .update(|_window, app| view.read(app).security_vault_trust_snapshot_for_test())
+        .expect("vault open");
+    assert!(
+        vault_trust
+            .entry_for("brand-new.example.com", 22, "ssh-ed25519")
+            .is_some(),
+        "brand-new.example.com was mirrored into Vault"
+    );
 }
