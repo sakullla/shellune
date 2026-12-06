@@ -74016,3 +74016,186 @@ async fn t5_settings_up_down_arrows_never_hijack_focused_inputs(cx: &mut TestApp
         });
     }
 }
+
+#[gpui::test]
+async fn t5_paste_confirmation_dialog_supports_undo_and_redo(cx: &mut TestAppContext) {
+    let dir = TempDir::new("t5-paste-undo-redo");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(session).cloned())
+        .expect("the session has a terminal");
+    let before = snippet_sent(cx, &view, session);
+
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.stage_paste("echo one\necho two", cx));
+    });
+    cx.run_until_parked();
+    click(cx, "terminal.paste.preview");
+    cx.run_until_parked();
+
+    let cmd = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let redo_key = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-y"
+    };
+
+    cx.simulate_input(" && echo three");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).paste_editor_text_for_test(app)),
+        Some("echo one\necho two && echo three".to_owned())
+    );
+
+    // Undo inside paste confirmation dialog must reach TextArea instead of being swallowed.
+    cx.simulate_keystrokes(&format!("{cmd}-z"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).paste_editor_text_for_test(app)),
+        Some("echo one\necho two".to_owned()),
+        "Cmd/Ctrl+Z inside paste confirmation editor undoes the edit"
+    );
+
+    // Redo restores the undone edit.
+    cx.simulate_keystrokes(redo_key);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).paste_editor_text_for_test(app)),
+        Some("echo one\necho two && echo three".to_owned()),
+        "Redo inside paste confirmation editor restores the edit"
+    );
+
+    // Undo again and confirm: the undone text is what gets sent to the terminal.
+    cx.simulate_keystrokes(&format!("{cmd}-z"));
+    cx.run_until_parked();
+    click(cx, "terminal.paste.confirm");
+    cx.run_until_parked();
+    assert_eq!(
+        snippet_sent(cx, &view, session),
+        [
+            before,
+            encode_paste("echo one\necho two", TermMode::empty()),
+        ]
+        .concat(),
+        "confirming after undo sends the reverted text"
+    );
+}
+
+#[gpui::test]
+async fn t5_manual_rebind_to_alt_arrow_shows_shell_conflict_warning_and_keeps_override(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+
+    click(cx, "nav.settings");
+    click(cx, "settings.category.keys");
+    type_into(cx, "settings.keys.search", "pane.focus-left");
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .keymap()
+            .terminal_conflict_warning("pane.focus-left")
+            .map(str::to_owned)),
+        None,
+        "default binding has no shell navigation conflict warning"
+    );
+
+    // Manually rebind pane.focus-left back to Alt+Left.
+    click(cx, "settings.keys.change.pane.focus-left");
+    cx.simulate_keystrokes("alt-left");
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .keymap()
+            .keystroke("pane.focus-left")
+            .map(str::to_owned)),
+        Some("alt-left".to_owned()),
+        "manual Alt+Left override takes precedence"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .keymap()
+            .terminal_conflict_warning("pane.focus-left")
+            .map(str::to_owned)),
+        Some("alt-left".to_owned())
+    );
+    assert!(
+        cx.debug_bounds("settings.keys.warning.pane.focus-left")
+            .is_some(),
+        "shortcut row displays inline warning for Shell-context Alt+Arrow binding"
+    );
+
+    // Restoring default clears the conflict warning.
+    click(cx, "settings.keys.reset.pane.focus-left");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .keymap()
+            .terminal_conflict_warning("pane.focus-left")
+            .map(str::to_owned)),
+        None
+    );
+}
+
+#[gpui::test]
+async fn t5_settings_nav_focus_clears_when_focusing_keys_search_and_steps_rows(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+
+    click(cx, "nav.settings");
+    click(cx, "settings.category.keys");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id()),
+        ("keys", "keys")
+    );
+
+    // Enter category-column keyboard navigation mode (nav_focus = true).
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).settings_nav_focused_for_test()),
+        "Escape activates category-column navigation"
+    );
+
+    // Click into keys_search, type a query, and press Down: must step into the filtered
+    // shortcut rows rather than jumping to the next category (Data).
+    type_into(cx, "settings.keys.search", "copy");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).settings_nav_focused_for_test()),
+        "clicking into keys_search exits category-column navigation"
+    );
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).settings_page_id()),
+        ("keys", "keys"),
+        "Down in keys_search stays on Keys category instead of jumping to Data"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).key_row_control(app)),
+        Some(KeyRowControl::Change),
+        "Down in keys_search steps onto the filtered shortcut row"
+    );
+}

@@ -866,6 +866,13 @@ fn is_function_key(key: &str) -> bool {
     )
 }
 
+/// Whether `keystroke` is a bare `Alt+Arrow` combination commonly used by terminals
+/// and shells (readline/zsh/fish) for word or history navigation (R6).
+#[must_use]
+pub fn is_shell_navigation_key(keystroke: &str) -> bool {
+    matches!(keystroke, "alt-left" | "alt-right" | "alt-up" | "alt-down")
+}
+
 /// Whether a combination may be bound to an action at all.
 ///
 /// A binding without Ctrl, Alt or ⌘ would take a key a program needs, which is the
@@ -1126,6 +1133,21 @@ impl Keymap {
     #[must_use]
     pub fn is_unbound(&self, id: &str) -> bool {
         self.keystrokes(id).is_empty()
+    }
+
+    /// Returns the first keystroke on `id` that may intercept terminal/shell word or
+    /// line navigation (`Alt+Arrow` on a [`Context::Shell`] action), without blocking
+    /// or overriding the user's custom binding (R6).
+    #[must_use]
+    pub fn terminal_conflict_warning(&self, id: &str) -> Option<&str> {
+        let spec = action(id)?;
+        if spec.context != Context::Shell {
+            return None;
+        }
+        self.keystrokes(id)
+            .iter()
+            .map(String::as_str)
+            .find(|keystroke| is_shell_navigation_key(keystroke))
     }
 
     /// Why `keystroke` cannot be given to `id`, or `None` when it can.
@@ -2182,5 +2204,39 @@ mod tests {
             Keymap::defaults(Platform::Windows).keystroke("nav.hosts")
         );
         assert_eq!(keymap.first_conflict(), None);
+    }
+
+    #[test]
+    fn t5_manual_rebind_to_alt_arrow_succeeds_and_reports_shell_conflict_warning() {
+        for platform in PLATFORMS {
+            let mut keymap = Keymap::defaults(platform);
+            assert_eq!(keymap.terminal_conflict_warning("pane.focus-left"), None);
+
+            // Rebinding a Shell-context action back to Alt+Left succeeds (user override wins)
+            // and surfaces a non-blocking terminal conflict warning.
+            keymap
+                .set("pane.focus-left", "alt-left")
+                .expect("manual Alt+Left override is permitted");
+            assert_eq!(keymap.keystroke("pane.focus-left"), Some("alt-left"));
+            assert_eq!(
+                keymap.terminal_conflict_warning("pane.focus-left"),
+                Some("alt-left"),
+                "Shell action bound to Alt+Arrow warns about terminal navigation conflict on {platform:?}"
+            );
+
+            // OutsideTerminal actions never intercept terminal input, so no warning.
+            keymap
+                .set("language.toggle", "alt-right")
+                .expect("OutsideTerminal Alt+Right is permitted");
+            assert_eq!(
+                keymap.terminal_conflict_warning("language.toggle"),
+                None,
+                "OutsideTerminal binding cannot conflict with terminal shell navigation"
+            );
+
+            // Resetting removes the warning.
+            keymap.reset("pane.focus-left");
+            assert_eq!(keymap.terminal_conflict_warning("pane.focus-left"), None);
+        }
     }
 }

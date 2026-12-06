@@ -3173,6 +3173,8 @@ pub struct UxStrings {
     pub keys_scope_all: &'static str,
     /// What to do about two actions that answer one combination
     pub keys_conflict_next: &'static str,
+    /// Non-blocking warning when a Shell-wide action is rebound to Alt+Arrow (R6)
+    pub keys_shell_conflict_warning: &'static str,
     /// Title of the shortcut-command manager
     pub snippet_manage_title: &'static str,
     /// What filling in and running do
@@ -4204,6 +4206,7 @@ impl UxStrings {
             self.keys_scope_label,
             self.keys_scope_all,
             self.keys_conflict_next,
+            self.keys_shell_conflict_warning,
             self.snippet_manage_title,
             self.snippet_manage_hint,
             self.snippet_storage_note,
@@ -4827,6 +4830,7 @@ included",
     keys_scope_label: "Scope",
     keys_scope_all: "Every scope",
     keys_conflict_next: "Change or unbind one of the two, so one combination answers one action.",
+    keys_shell_conflict_warning: "{key} may intercept shell word or line navigation inside terminals.",
     snippet_manage_title: "Shortcut commands",
     snippet_manage_hint: "Browsing and editing change nothing on screen. Fill in writes the command and runs nothing; Run writes it and submits it once, after a confirmation.",
     snippet_storage_note: "Saved as plain text in snippets.json on this computer. Keep passwords, keys and tokens out of shortcut commands.",
@@ -5445,6 +5449,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     keys_scope_label: "作用范围",
     keys_scope_all: "全部范围",
     keys_conflict_next: "改掉或解除其中一个，让每个组合键只对应一个动作。",
+    keys_shell_conflict_warning: "{key} 可能与终端内 Shell 按词移动或行编辑快捷键冲突。",
     snippet_manage_title: "快捷命令",
     snippet_manage_hint: "浏览和编辑不会改动终端。「填入」只把命令写进当前终端，不执行；「执行」写入后提交一次，且先要确认。",
     snippet_storage_note: "以明文保存在本机 snippets.json 中。不要在快捷命令里写密码、私钥或令牌。",

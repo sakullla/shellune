@@ -519,6 +519,12 @@ impl ShelluneView {
             .id("settings.scroll")
             .debug_selector(|| "settings.scroll".to_owned())
             .track_scroll(&self.settings_scroll)
+            .capture_any_mouse_down(cx.listener(|this, _event, _window, cx| {
+                if this.settings_nav.nav_focus {
+                    this.settings_nav.nav_focus = false;
+                    cx.notify();
+                }
+            }))
             .on_scroll_wheel(cx.listener(|this, _event, _window, cx| {
                 // GPUI's overflow_y_scroll already notifies the view whenever the offset
                 // actually moves; only force an extra notify when releasing a pending
@@ -2652,6 +2658,20 @@ impl ShelluneView {
                 .into_any_element()
         };
 
+        let shell_warning = self
+            .keymap
+            .terminal_conflict_warning(action)
+            .map(|keystroke| {
+                copy::fill(
+                    ux.keys_shell_conflict_warning,
+                    &[(
+                        "key",
+                        &keymap::keystroke_label(keystroke, self.keymap.platform()),
+                    )],
+                )
+            });
+        let warning_selector = format!("settings.keys.warning.{action}");
+
         div()
             .debug_selector(move || selector.clone())
             .flex()
@@ -2697,7 +2717,18 @@ impl ShelluneView {
                                 "{} - {state}",
                                 spec.context.label(locale)
                             ))),
-                    ),
+                    )
+                    .when_some(shell_warning, |column, warning| {
+                        column.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::Tone::Warning.text())
+                                .debug_selector(move || warning_selector.clone())
+                                .child(SharedString::from(warning)),
+                        )
+                    }),
             )
             .child({
                 // The keys and their controls wrap as a group of their own: when the name
@@ -3018,6 +3049,14 @@ impl ShelluneView {
         let modifiers = &event.keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
+        }
+        // If focus entered any Settings text input (e.g. clicking keys_search after
+        // walking categories with Escape/Up/Down), leave category-column mode so Up/Down
+        // never jump categories away from the focused input (R8).
+        let any_input_focused = self.settings_input_focused(false, window, cx);
+        if any_input_focused && self.settings_nav.nav_focus {
+            self.settings_nav.nav_focus = false;
+            cx.notify();
         }
         // The category column has its own mode: every page, including the shortcut list,
         // can hand the keyboard back to it with Escape, and the arrows then walk both

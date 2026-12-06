@@ -4127,6 +4127,14 @@ impl ShelluneView {
                 self.key_capture = None;
                 self.capture_watch = None;
                 self.keymap_changed(cx);
+                if let Some(keystroke) = self.keymap.terminal_conflict_warning(action) {
+                    let label = keymap::keystroke_label(keystroke, self.keymap.platform());
+                    let msg = copy::fill(
+                        copy::ux_for(self.workspace.locale()).keys_shell_conflict_warning,
+                        &[("key", &label)],
+                    );
+                    self.toast(theme::Tone::Warning, msg, None, cx);
+                }
             }
             Err(problem) => {
                 if let Some(capture) = self.key_capture.as_mut() {
@@ -6009,11 +6017,12 @@ impl ShelluneView {
                 "enter" if command => {
                     self.confirm_paste_prompt(cx);
                 }
-                // The editor's own keys go to it; any other combination with the
-                // command key is spent here, so no shortcut of the window runs behind
-                // the dialog while it is being typed into.
+                // The editor's own keys go to it (including Cmd/Ctrl+Z and
+                // Cmd+Shift+Z / Ctrl+Y for Undo/Redo, R8); any other combination with
+                // the command key is spent here, so no shortcut of the window runs
+                // behind the dialog while it is being typed into.
                 key if command
-                    && !matches!(
+                    && !(matches!(
                         key,
                         "a" | "c"
                             | "x"
@@ -6026,7 +6035,7 @@ impl ShelluneView {
                             | "end"
                             | "backspace"
                             | "delete"
-                    ) => {}
+                    ) || (matches!(key, "z" | "y") && !modifiers.alt)) => {}
                 _ => return false,
             }
             self.paste_key_spent = true;
