@@ -33,6 +33,7 @@ use crate::store::write_atomic_file;
 
 use super::content::{HostReference, VaultContent, VaultCredentialRecord};
 use super::crypto::{self, KeySource, PassphrasePurpose, VaultCipher};
+use super::local_master::LocalMasterStore;
 
 /// Name of the vault file inside the data directory.
 pub const VAULT_FILE_NAME: &str = "vault.json";
@@ -74,13 +75,22 @@ pub const VAULT_BASE_FORMAT_VERSION: u32 = 2;
 /// the portable data already keeps.
 const SNAPSHOT_REASON: &str = "vault-save";
 
-/// How the caller wants a vault to be openable — the four secrets of R2.
+/// How the caller wants a vault to be openable — local machine, local master
+/// passphrase, in-memory unlocked local secret, or travelling sync secret.
 #[derive(Clone, Debug)]
 pub enum UnsealSource {
     /// The random local secret only this machine's system credential store
     /// holds. Generated when this machine has none yet; never shown, copied
     /// or exported.
     LocalMachine,
+    /// An already-unsealed 32-byte local unseal secret (base64) held in memory
+    /// by an unlocked session (for example after unlocking with a local master
+    /// passphrase or macOS biometry-protected keychain item). Never written back
+    /// to the plain OS keyring.
+    LocalSecret(SecretString),
+    /// The user's device-local master passphrase, used to unwrap the local
+    /// unseal secret from `vault-local-master.json` via Argon2id + AES-256-GCM.
+    LocalMasterPassphrase(SecretString),
     /// The WebDAV account password, reused to seal the syncing vault so a
     /// configured WebDAV needs no second sync passphrase.
     WebDavPassword(SecretString),
@@ -93,6 +103,10 @@ impl UnsealSource {
     fn check_not_empty(&self) -> Result<(), VaultStoreError> {
         let (blank, which) = match self {
             Self::LocalMachine => (false, ""),
+            Self::LocalSecret(secret) => (secret.expose().trim().is_empty(), "local unseal secret"),
+            Self::LocalMasterPassphrase(secret) => {
+                (secret.expose().trim().is_empty(), "local master passphrase")
+            }
             Self::WebDavPassword(secret) => (secret.expose().trim().is_empty(), "WebDAV password"),
             Self::SyncPassphrase(secret) => (secret.expose().trim().is_empty(), "sync passphrase"),
         };
@@ -270,6 +284,19 @@ impl VaultStore {
         self.path().exists()
     }
 
+    /// The device-local master passphrase store beside this vault.
+    #[must_use]
+    pub fn local_master(&self) -> LocalMasterStore {
+        LocalMasterStore::at(&self.root)
+    }
+
+    /// Whether this device has configured a local master passphrase file
+    /// (`vault-local-master.json`).
+    #[must_use]
+    pub fn has_local_master_passphrase(&self) -> bool {
+        self.local_master().is_configured()
+    }
+
     /// The sealed vault as it stands, without any secret: `Ok(None)` when this
     /// machine has no vault file yet. Useful for asking what a vault can be
     /// opened with before asking the user for anything.
@@ -394,12 +421,25 @@ impl VaultStore {
         let mut key_sources = Vec::with_capacity(sources.len());
         for source in sources {
             match source {
-                UnsealSource::LocalMachine if local_source_seen => {}
+                UnsealSource::LocalMachine
+                | UnsealSource::LocalSecret(_)
+                | UnsealSource::LocalMasterPassphrase(_)
+                    if local_source_seen => {}
                 UnsealSource::LocalMachine => {
                     local_source_seen = true;
                     let (key_source, created) = self.local_key_source(secrets)?;
                     created_local_secret |= created;
                     key_sources.push(key_source);
+                }
+                UnsealSource::LocalSecret(secret) => {
+                    local_source_seen = true;
+                    let _ = crypto::decode_local_key(secret)?;
+                    key_sources.push(KeySource::LocalMachine(secret.clone()));
+                }
+                UnsealSource::LocalMasterPassphrase(passphrase) => {
+                    local_source_seen = true;
+                    let secret = self.local_master().unseal_local_secret(passphrase)?;
+                    key_sources.push(KeySource::LocalMachine(secret));
                 }
                 UnsealSource::WebDavPassword(secret) => {
                     key_sources.push(KeySource::Passphrase {
@@ -620,6 +660,14 @@ impl VaultStore {
                     reason: error.to_string(),
                 }),
             },
+            UnsealSource::LocalSecret(secret) => {
+                let _ = crypto::decode_local_key(secret)?;
+                Ok(KeySource::LocalMachine(secret.clone()))
+            }
+            UnsealSource::LocalMasterPassphrase(passphrase) => {
+                let secret = self.local_master().unseal_local_secret(passphrase)?;
+                Ok(KeySource::LocalMachine(secret))
+            }
             UnsealSource::WebDavPassword(secret) => Ok(KeySource::Passphrase {
                 purpose: PassphrasePurpose::WebDavPassword,
                 value: secret.clone(),
@@ -635,10 +683,18 @@ impl VaultStore {
     /// none. The entry is stored before the caller writes anything, and the
     /// second half of the pair says whether that happened, so a later failure
     /// can undo exactly this.
+    ///
+    /// When `vault-local-master.json` is configured on this device, refuses to
+    /// synthesize a new plaintext entry in the OS keyring and returns
+    /// [`VaultStoreError::NoLocalSecret`] so the master passphrase boundary is
+    /// never bypassed.
     fn local_key_source(
         &self,
         secrets: &dyn SecretStore,
     ) -> Result<(KeySource, bool), VaultStoreError> {
+        if self.has_local_master_passphrase() {
+            return Err(VaultStoreError::NoLocalSecret);
+        }
         match secrets.load_app(AppSecret::VaultLocalUnseal) {
             Ok(Some(secret)) => Ok((KeySource::LocalMachine(secret), false)),
             Ok(None) => {

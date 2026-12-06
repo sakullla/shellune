@@ -13,13 +13,26 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shellune_core::ConnectionDefaults;
+use shellune_core::{AutoReconnectConfig, ConnectionDefaults, SshSecurityProfile};
 
 use crate::error::PersistError;
 use crate::store::save_versioned;
 
 /// Name of the preferences file inside the data directory.
 pub const FILE_NAME: &str = "preferences.json";
+
+/// Default terminal line-height ratio (R7).
+pub const DEFAULT_TERMINAL_LINE_HEIGHT: f32 = 1.25;
+/// Minimum allowed terminal line-height ratio.
+pub const MIN_TERMINAL_LINE_HEIGHT: f32 = 1.0;
+/// Maximum allowed terminal line-height ratio.
+pub const MAX_TERMINAL_LINE_HEIGHT: f32 = 1.8;
+/// Default terminal scrollback history line limit (R7).
+pub const DEFAULT_TERMINAL_SCROLLBACK: u32 = 10_000;
+/// Minimum allowed terminal scrollback history line limit.
+pub const MIN_TERMINAL_SCROLLBACK: u32 = 1_000;
+/// Maximum allowed terminal scrollback history line limit.
+pub const MAX_TERMINAL_SCROLLBACK: u32 = 100_000;
 
 const LABEL: &str = "preferences";
 
@@ -213,6 +226,61 @@ pub struct Preferences {
     /// backups and WebDAV sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_sort: Option<String>,
+    /// Global default SSH transport security profile (R2). Absent means `Modern`.
+    /// Shared across devices in portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_security_profile: Option<SshSecurityProfile>,
+    /// Global default SSH automatic reconnect policy (R10). Absent means disabled.
+    /// Shared across devices in portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reconnect: Option<AutoReconnectConfig>,
+    /// Preferred monospace terminal font family (e.g. a Nerd Font) (R7).
+    /// Absent means the platform default monospace font. Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_font_family: Option<String>,
+    /// Optional CJK fallback font family for terminal rendering (R7).
+    /// Absent means the platform default fallback. Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_cjk_font_family: Option<String>,
+    /// Terminal line-height multiplier (`1.0..=1.8`, default `1.25`) (R7).
+    /// Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_line_height: Option<f32>,
+    /// Terminal cursor shape: `"block"` (default), `"beam"`, or `"underline"` (R7).
+    /// Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_cursor_style: Option<String>,
+    /// Whether the terminal cursor blinks (R7). Absent means `true`. Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_cursor_blink: Option<bool>,
+    /// Terminal scrollback buffer line limit (`1_000..=100_000`, default `10_000`) (R7).
+    /// Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_scrollback: Option<u32>,
+    /// Whether dragging a selection in the terminal automatically copies to the clipboard (R7).
+    /// Absent means `false`. Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_copy_on_select: Option<bool>,
+    /// Terminal right-click action: `"context_menu"` (default) or `"paste"` (R7).
+    /// Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_right_click: Option<String>,
+    /// Persisted SFTP docked panel width in logical pixels (R9).
+    /// Local to this computer: excluded from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_dock_width: Option<f32>,
+    /// Optional manual override for SFTP single/dual-pane mode (`None` = auto) (R9).
+    /// Local to this computer: excluded from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_dual_pane: Option<bool>,
+    /// Whether SFTP local pane displays hidden files (R9). Absent means `true`.
+    /// Local to this computer: excluded from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_show_hidden: Option<bool>,
+    /// Whether SFTP remote pane displays hidden files (R9). Absent means `true`.
+    /// Local to this computer: excluded from portable backups and WebDAV sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_show_hidden: Option<bool>,
 }
 
 impl Preferences {
@@ -238,6 +306,80 @@ impl Preferences {
     #[must_use]
     pub fn notes_sort(&self) -> &str {
         self.notes_sort.as_deref().unwrap_or("updated")
+    }
+
+    /// Effective global SSH transport security profile (defaults to `Modern`).
+    #[must_use]
+    pub fn ssh_security_profile(&self) -> SshSecurityProfile {
+        self.ssh_security_profile.unwrap_or_default()
+    }
+
+    /// Effective global SSH automatic reconnect policy (defaults to disabled, bounds normalized).
+    #[must_use]
+    pub fn auto_reconnect(&self) -> AutoReconnectConfig {
+        self.auto_reconnect.unwrap_or_default().normalized()
+    }
+
+    /// Effective terminal line-height ratio, clamped to `1.0..=1.8` (defaults to `1.25`).
+    #[must_use]
+    pub fn terminal_line_height(&self) -> f32 {
+        match self.terminal_line_height {
+            Some(value) if value.is_finite() => {
+                value.clamp(MIN_TERMINAL_LINE_HEIGHT, MAX_TERMINAL_LINE_HEIGHT)
+            }
+            _ => DEFAULT_TERMINAL_LINE_HEIGHT,
+        }
+    }
+
+    /// Effective terminal cursor style (defaults to `"block"`).
+    #[must_use]
+    pub fn terminal_cursor_style(&self) -> &str {
+        match self.terminal_cursor_style.as_deref() {
+            Some("beam") => "beam",
+            Some("underline") => "underline",
+            _ => "block",
+        }
+    }
+
+    /// Whether the terminal cursor blinks (defaults to `true`).
+    #[must_use]
+    pub fn terminal_cursor_blink(&self) -> bool {
+        self.terminal_cursor_blink.unwrap_or(true)
+    }
+
+    /// Effective terminal scrollback line limit, clamped to `1_000..=100_000` (defaults to `10_000`).
+    #[must_use]
+    pub fn terminal_scrollback(&self) -> u32 {
+        self.terminal_scrollback
+            .unwrap_or(DEFAULT_TERMINAL_SCROLLBACK)
+            .clamp(MIN_TERMINAL_SCROLLBACK, MAX_TERMINAL_SCROLLBACK)
+    }
+
+    /// Whether selecting text in the terminal automatically copies to clipboard (defaults to `false`).
+    #[must_use]
+    pub fn terminal_copy_on_select(&self) -> bool {
+        self.terminal_copy_on_select.unwrap_or(false)
+    }
+
+    /// Effective terminal right-click action (defaults to `"context_menu"`).
+    #[must_use]
+    pub fn terminal_right_click(&self) -> &str {
+        match self.terminal_right_click.as_deref() {
+            Some("paste") => "paste",
+            _ => "context_menu",
+        }
+    }
+
+    /// Whether SFTP local listing shows hidden files (defaults to `true`).
+    #[must_use]
+    pub fn local_show_hidden(&self) -> bool {
+        self.local_show_hidden.unwrap_or(true)
+    }
+
+    /// Whether SFTP remote listing shows hidden files (defaults to `true`).
+    #[must_use]
+    pub fn remote_show_hidden(&self) -> bool {
+        self.remote_show_hidden.unwrap_or(true)
     }
 }
 
@@ -359,6 +501,25 @@ mod tests {
             side_panel_width: Some(420.0),
             ai_send_on_enter: Some(true),
             notes_sort: Some("title".to_owned()),
+            ssh_security_profile: Some(SshSecurityProfile::StrictPostQuantum),
+            auto_reconnect: Some(AutoReconnectConfig {
+                enabled: true,
+                max_attempts: 4,
+                initial_delay_secs: 3,
+                max_delay_secs: 25,
+            }),
+            terminal_font_family: Some("JetBrains Mono".to_owned()),
+            terminal_cjk_font_family: Some("Noto Sans CJK SC".to_owned()),
+            terminal_line_height: Some(1.35),
+            terminal_cursor_style: Some("beam".to_owned()),
+            terminal_cursor_blink: Some(false),
+            terminal_scrollback: Some(25_000),
+            terminal_copy_on_select: Some(true),
+            terminal_right_click: Some("paste".to_owned()),
+            files_dock_width: Some(380.0),
+            files_dual_pane: Some(false),
+            local_show_hidden: Some(false),
+            remote_show_hidden: Some(false),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);
@@ -648,5 +809,85 @@ mod tests {
         assert_eq!(defaults.keepalive_max_misses(), 3);
         assert_eq!(defaults.connect_timeout_secs(), 20);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn terminal_security_and_auto_reconnect_preferences_sync_while_sftp_layout_stays_local() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.ssh_security_profile(), SshSecurityProfile::Modern);
+        assert!(!defaults.auto_reconnect().enabled);
+        assert!((defaults.terminal_line_height() - DEFAULT_TERMINAL_LINE_HEIGHT).abs() < 1e-6);
+        assert_eq!(defaults.terminal_cursor_style(), "block");
+        assert!(defaults.terminal_cursor_blink());
+        assert_eq!(defaults.terminal_scrollback(), DEFAULT_TERMINAL_SCROLLBACK);
+        assert!(!defaults.terminal_copy_on_select());
+        assert_eq!(defaults.terminal_right_click(), "context_menu");
+        assert!(defaults.local_show_hidden());
+        assert!(defaults.remote_show_hidden());
+
+        let local = Preferences {
+            files_dock_width: Some(460.0),
+            files_dual_pane: Some(true),
+            local_show_hidden: Some(false),
+            remote_show_hidden: Some(false),
+            ..Preferences::default()
+        };
+        let remote = Preferences {
+            ssh_security_profile: Some(SshSecurityProfile::StrictPostQuantum),
+            auto_reconnect: Some(AutoReconnectConfig {
+                enabled: true,
+                max_attempts: 6,
+                initial_delay_secs: 2,
+                max_delay_secs: 30,
+            }),
+            terminal_font_family: Some("Fira Code".to_owned()),
+            terminal_cjk_font_family: Some("PingFang SC".to_owned()),
+            terminal_line_height: Some(1.4),
+            terminal_cursor_style: Some("underline".to_owned()),
+            terminal_cursor_blink: Some(false),
+            terminal_scrollback: Some(50_000),
+            terminal_copy_on_select: Some(true),
+            terminal_right_click: Some("paste".to_owned()),
+            files_dock_width: Some(300.0),
+            files_dual_pane: Some(false),
+            local_show_hidden: Some(true),
+            remote_show_hidden: Some(true),
+            ..Preferences::default()
+        };
+
+        let shared = crate::portable::SharedPreferences::from_preferences(&remote);
+        let shared_json = serde_json::to_string(&shared).expect("encodes shared");
+        assert!(
+            shared_json.contains("ssh_security_profile"),
+            "{shared_json}"
+        );
+        assert!(shared_json.contains("auto_reconnect"), "{shared_json}");
+        assert!(
+            shared_json.contains("terminal_font_family"),
+            "{shared_json}"
+        );
+        assert!(
+            shared_json.contains("terminal_copy_on_select"),
+            "{shared_json}"
+        );
+        assert!(!shared_json.contains("files_dock_width"), "{shared_json}");
+        assert!(!shared_json.contains("files_dual_pane"), "{shared_json}");
+        assert!(!shared_json.contains("local_show_hidden"), "{shared_json}");
+        assert!(!shared_json.contains("remote_show_hidden"), "{shared_json}");
+
+        for only_set in [true, false] {
+            let mut applied = local.clone();
+            shared.apply_to(&mut applied, only_set);
+            assert_eq!(
+                applied.ssh_security_profile,
+                Some(SshSecurityProfile::StrictPostQuantum)
+            );
+            assert_eq!(applied.terminal_font_family.as_deref(), Some("Fira Code"));
+            assert_eq!(applied.terminal_copy_on_select, Some(true));
+            assert_eq!(applied.files_dock_width, Some(460.0));
+            assert_eq!(applied.files_dual_pane, Some(true));
+            assert_eq!(applied.local_show_hidden, Some(false));
+            assert_eq!(applied.remote_show_hidden, Some(false));
+        }
     }
 }

@@ -93,7 +93,7 @@ use shellune_storage::{
 
 use crate::config::{
     ConfigError, LastResult, SyncConfig, SyncConfigStore, SyncState, SyncStateStore, VaultBaseline,
-    VaultRecordBase,
+    VaultRecordBase, trust_baseline_key,
 };
 use crate::webdav::{Precondition, REMOTE_FILE_NAME, WebDavClient, WebDavError, is_strong_etag};
 
@@ -357,14 +357,16 @@ pub enum VaultConflict {
         /// What the cloud holds.
         remote: VaultRecordSide,
     },
-    /// Both sides trust a different identity for one server (ADR-8): the full
-    /// old and new fingerprints, where the remote one came from, and which side
-    /// deleted the trust (an identity of `None`).
+    /// Both sides trust a different identity for one server and algorithm (ADR-8):
+    /// the full old and new fingerprints, where the remote one came from, and which
+    /// side deleted the trust (an identity of `None`).
     Trust {
         /// The server name or address.
         host: String,
         /// The server port.
         port: u16,
+        /// The key algorithm that conflicted.
+        algorithm: String,
         /// What this machine trusts, when it trusts one.
         local: Option<TrustIdentity>,
         /// What the cloud trusts, when it trusts one.
@@ -394,6 +396,8 @@ pub enum VaultChoiceKey {
         host: String,
         /// The server port.
         port: u16,
+        /// The key algorithm that conflicted.
+        algorithm: String,
     },
 }
 
@@ -548,6 +552,9 @@ pub struct SyncService {
     platform: Platform,
     secrets: Arc<dyn SecretStore>,
     kdf: KdfParams,
+    /// Optional already-unsealed local secret (e.g. from local master passphrase
+    /// or macOS biometry-protected keychain) used in place of plain OS keyring.
+    local_unseal: Option<SecretString>,
 }
 
 impl std::fmt::Debug for SyncService {
@@ -569,7 +576,16 @@ impl SyncService {
             platform,
             secrets,
             kdf: KdfParams::default(),
+            local_unseal: None,
         }
+    }
+
+    /// Supplies an in-memory unlocked local unseal secret (for devices protected by
+    /// a local master passphrase or biometry-protected keychain item).
+    #[must_use]
+    pub fn with_local_unseal(mut self, secret: Option<SecretString>) -> Self {
+        self.local_unseal = secret;
+        self
     }
 
     /// The same service sealing passwords at another key-derivation cost (tests
@@ -1407,7 +1423,7 @@ impl SyncService {
             return Ok(None);
         };
         let vault_id = cipher.vault_id().to_owned();
-        let mut sources = vec![UnsealSource::LocalMachine];
+        let mut sources = vec![self.local_unseal_source()];
         if let Ok(Some(password)) = self.secrets.load_app(AppSecret::WebDavPassword)
             && !password.expose().trim().is_empty()
         {
@@ -1707,6 +1723,13 @@ impl SyncService {
         }))
     }
 
+    fn local_unseal_source(&self) -> UnsealSource {
+        match &self.local_unseal {
+            Some(secret) => UnsealSource::LocalSecret(secret.clone()),
+            None => UnsealSource::LocalMachine,
+        }
+    }
+
     /// Saves `content` as this machine's vault, beside the connection book of
     /// `state`: under the local unseal secret and the travelling one, so this
     /// machine opens it without asking and the next sync opens it either way.
@@ -1720,7 +1743,7 @@ impl SyncService {
             .save_records(
                 content,
                 &connection_book(state),
-                &[UnsealSource::LocalMachine, unseal.clone()],
+                &[self.local_unseal_source(), unseal.clone()],
                 self.kdf,
                 &*self.secrets,
             )
@@ -3158,7 +3181,7 @@ fn baseline_of(content: &VaultContent, vault_id: &str) -> VaultBaseline {
             .iter()
             .map(|entry| {
                 (
-                    format!("{}:{}", entry.host(), entry.port()),
+                    trust_baseline_key(entry.host(), entry.port(), entry.algorithm()),
                     entry.fingerprint().to_owned(),
                 )
             })
@@ -3755,24 +3778,30 @@ fn merged_trust(
     use shellune_storage::{HostKey, HostTrust, TrustEntry};
     let invalid = |reason: String| SyncError::Vault(VaultStoreError::Invalid { reason });
     let mut trust = HostTrust::new();
-    let mut keys: Vec<(String, u16)> = local
+    let mut keys: Vec<(String, u16, String)> = local
         .map(|content| {
             content
                 .trust()
                 .entries()
                 .iter()
-                .map(|entry| (entry.host().to_owned(), entry.port()))
+                .map(|entry| {
+                    (
+                        entry.host().to_owned(),
+                        entry.port(),
+                        entry.algorithm().to_owned(),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
     if let Some(content) = remote {
-        keys.extend(
-            content
-                .trust()
-                .entries()
-                .iter()
-                .map(|entry| (entry.host().to_owned(), entry.port())),
-        );
+        keys.extend(content.trust().entries().iter().map(|entry| {
+            (
+                entry.host().to_owned(),
+                entry.port(),
+                entry.algorithm().to_owned(),
+            )
+        }));
     }
     make_unique(&mut keys);
     let accept = |trust: &mut HostTrust, entry: &TrustEntry| -> Result<(), SyncError> {
@@ -3790,21 +3819,21 @@ fn merged_trust(
             )
             .map_err(|error| invalid(error.to_string()))
     };
-    for (host, port) in keys {
+    for (host, port, algorithm) in &keys {
         fn entry_of<'a>(
             content: &Option<&'a VaultContent>,
             host: &str,
             port: u16,
+            algorithm: &str,
         ) -> Option<&'a shellune_storage::TrustEntry> {
-            content.and_then(|content| content.trust().entry(host, port))
+            content.and_then(|content| content.trust().entry_for(host, port, algorithm))
         }
-        let local_entry = entry_of(&local, &host, port);
-        let remote_entry = entry_of(&remote, &host, port);
+        let local_entry = entry_of(&local, host, *port, algorithm);
+        let remote_entry = entry_of(&remote, host, *port, algorithm);
         let fingerprint_of =
             |entry: Option<&TrustEntry>| entry.map(|entry| entry.fingerprint().to_owned());
-        let base_fp = baseline
-            .and_then(|base| base.trust.get(&format!("{host}:{port}")))
-            .cloned();
+        let base_fp =
+            baseline_trust_fingerprint(baseline, host, *port, algorithm, &keys, local, remote);
         let local_fp = fingerprint_of(local_entry);
         let remote_fp = fingerprint_of(remote_entry);
         match three_way(
@@ -3826,7 +3855,8 @@ fn merged_trust(
             None => {
                 let key = VaultChoiceKey::Trust {
                     host: host.clone(),
-                    port,
+                    port: *port,
+                    algorithm: algorithm.clone(),
                 };
                 match choices.iter().find(|choice| choice.key == key) {
                     Some(choice) => {
@@ -3850,7 +3880,8 @@ fn merged_trust(
                         };
                         conflicts.push(VaultConflict::Trust {
                             host: host.clone(),
-                            port,
+                            port: *port,
+                            algorithm: algorithm.clone(),
                             local: identity(local_entry),
                             remote: identity(remote_entry),
                             remote_source_platform: document.source_platform().to_owned(),
@@ -3863,6 +3894,43 @@ fn merged_trust(
         }
     }
     Ok(trust)
+}
+
+/// Resolves the baseline fingerprint for `(host, port, algorithm)`.
+///
+/// Prefers the v2 `host:port|algorithm` key. When only a legacy v1 `host:port` key
+/// is present in the baseline, attributes it strictly to the matching algorithm
+/// (either the algorithm still holding that fingerprint on either side, or the sole
+/// algorithm present for that `(host, port)`), so adding a second algorithm on one
+/// side never triggers a spurious conflict against a legacy baseline.
+fn baseline_trust_fingerprint(
+    baseline: Option<&VaultBaseline>,
+    host: &str,
+    port: u16,
+    algorithm: &str,
+    all_keys: &[(String, u16, String)],
+    local: Option<&VaultContent>,
+    remote: Option<&VaultContent>,
+) -> Option<String> {
+    let base = baseline?;
+    if let Some(fp) = base.trust.get(&trust_baseline_key(host, port, algorithm)) {
+        return Some(fp.clone());
+    }
+    let legacy_fp = base.trust.get(&format!("{host}:{port}"))?;
+    let matching_alg = [local, remote]
+        .into_iter()
+        .flatten()
+        .flat_map(|content| content.trust().entries_for(host, port))
+        .find(|entry| entry.fingerprint() == legacy_fp)
+        .map(|entry| entry.algorithm().to_owned());
+    if let Some(owner_alg) = matching_alg {
+        return (owner_alg == algorithm).then(|| legacy_fp.clone());
+    }
+    let alg_count = all_keys
+        .iter()
+        .filter(|(h, p, _)| h == host && *p == port)
+        .count();
+    (alg_count == 1).then(|| legacy_fp.clone())
 }
 
 /// Which record a write stamps its global version onto.

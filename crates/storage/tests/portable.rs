@@ -876,6 +876,7 @@ fn merging_keeps_local_records_and_replacing_does_not() {
         &[TrustConflict {
             host: "10.0.0.5".to_owned(),
             port: 22,
+            algorithm: "ssh-ed25519".to_owned(),
             local_fingerprint: trust_key(2).fingerprint,
             document_fingerprint: trust_key(1).fingerprint,
         }]

@@ -44,9 +44,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shellune_core::{
-    AI_PROVIDERS_FORMAT_VERSION, AiProviderBook, ConnectionDefaults, ConnectionRecord, ForwardBook,
-    GROUPS_FORMAT_VERSION, GroupBook, HostId, NOTES_FORMAT_VERSION, NoteBook, SecretString,
-    SnippetBook,
+    AI_PROVIDERS_FORMAT_VERSION, AiProviderBook, AutoReconnectConfig, ConnectionDefaults,
+    ConnectionRecord, ForwardBook, GROUPS_FORMAT_VERSION, GroupBook, HostId, NOTES_FORMAT_VERSION,
+    NoteBook, SecretString, SnippetBook, SshSecurityProfile,
 };
 
 use crate::ai_providers::AiProviderStore;
@@ -418,6 +418,36 @@ pub struct SharedPreferences {
     /// The keepalive and connect timeout every host inherits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<ConnectionDefaults>,
+    /// Global default SSH transport security profile (R2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_security_profile: Option<SshSecurityProfile>,
+    /// Global default SSH automatic reconnect policy (R10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reconnect: Option<AutoReconnectConfig>,
+    /// Preferred monospace terminal font family (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_font_family: Option<String>,
+    /// Optional CJK fallback font family for terminal rendering (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_cjk_font_family: Option<String>,
+    /// Terminal line-height multiplier (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_line_height: Option<f32>,
+    /// Terminal cursor shape (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_cursor_style: Option<String>,
+    /// Whether the terminal cursor blinks (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_cursor_blink: Option<bool>,
+    /// Terminal scrollback line limit (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_scrollback: Option<u32>,
+    /// Whether dragging a selection in the terminal auto-copies (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_copy_on_select: Option<bool>,
+    /// Terminal right-click action (R7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_right_click: Option<String>,
 }
 
 impl SharedPreferences {
@@ -433,6 +463,16 @@ impl SharedPreferences {
             bell_notice: preferences.bell_notice,
             command_notice: preferences.command_notice,
             connection: preferences.connection,
+            ssh_security_profile: preferences.ssh_security_profile,
+            auto_reconnect: preferences.auto_reconnect,
+            terminal_font_family: preferences.terminal_font_family.clone(),
+            terminal_cjk_font_family: preferences.terminal_cjk_font_family.clone(),
+            terminal_line_height: preferences.terminal_line_height,
+            terminal_cursor_style: preferences.terminal_cursor_style.clone(),
+            terminal_cursor_blink: preferences.terminal_cursor_blink,
+            terminal_scrollback: preferences.terminal_scrollback,
+            terminal_copy_on_select: preferences.terminal_copy_on_select,
+            terminal_right_click: preferences.terminal_right_click.clone(),
         }
     }
 
@@ -466,6 +506,56 @@ impl SharedPreferences {
             only_set,
         );
         put(&mut preferences.connection, &self.connection, only_set);
+        put(
+            &mut preferences.ssh_security_profile,
+            &self.ssh_security_profile,
+            only_set,
+        );
+        put(
+            &mut preferences.auto_reconnect,
+            &self.auto_reconnect,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_font_family,
+            &self.terminal_font_family,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_cjk_font_family,
+            &self.terminal_cjk_font_family,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_line_height,
+            &self.terminal_line_height,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_cursor_style,
+            &self.terminal_cursor_style,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_cursor_blink,
+            &self.terminal_cursor_blink,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_scrollback,
+            &self.terminal_scrollback,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_copy_on_select,
+            &self.terminal_copy_on_select,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_right_click,
+            &self.terminal_right_click,
+            only_set,
+        );
     }
 }
 

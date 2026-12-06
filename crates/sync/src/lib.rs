@@ -35,6 +35,7 @@ mod tests;
 pub use config::{
     BASE_FILE_NAME, CONFIG_FILE_NAME, ConfigError, DEFAULT_REMOTE_DIR, LastResult, STATE_FILE_NAME,
     SyncConfig, SyncConfigStore, SyncState, SyncStateStore, VaultBaseline, VaultRecordBase,
+    trust_baseline_key,
 };
 pub use engine::{
     ConflictReport, PullReport, Resolution, SyncError, SyncOutcome, SyncService, TrustIdentity,

@@ -70,12 +70,15 @@ pub use group::{
     MAX_GROUP_DEPTH, MAX_GROUP_SEGMENT_CHARS,
 };
 pub use host::{
-    ConnectionRecord, ConnectionValidationError, DEFAULT_RDP_PORT, DEFAULT_SERIAL_BAUD,
-    DEFAULT_SSH_PORT, DEFAULT_VNC_PORT, HostConfig, HostValidationError, JumpFault,
-    MAX_SERIAL_BAUD, MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD, MIN_SERIAL_DATA_BITS, Port,
-    ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialNewline,
-    SerialParity, SerialStopBits, VncConfig, VncSecurity, X11Forwarding, connection_jump_fault,
-    jump_faults,
+    AutoReconnectConfig, ConnectionRecord, ConnectionValidationError,
+    DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_SECS, DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
+    DEFAULT_AUTO_RECONNECT_MAX_DELAY_SECS, DEFAULT_RDP_PORT, DEFAULT_SERIAL_BAUD, DEFAULT_SSH_PORT,
+    DEFAULT_VNC_PORT, HostConfig, HostValidationError, JumpFault,
+    MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS, MAX_AUTO_RECONNECT_MAX_ATTEMPTS,
+    MAX_AUTO_RECONNECT_MAX_DELAY_SECS, MAX_SERIAL_BAUD, MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD,
+    MIN_SERIAL_DATA_BITS, Port, ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig,
+    SerialFlow, SerialNewline, SerialParity, SerialStopBits, SshSecurityProfile, VncConfig,
+    VncSecurity, X11Forwarding, connection_jump_fault, jump_faults,
 };
 pub use ids::{
     AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
@@ -112,7 +115,8 @@ pub use vault::{
 };
 pub use workspace::{
     MAX_TAB_NAME_CHARS, PaneNode, PaneTarget, PanelConfig, PanelSection, PendingConnection,
-    PendingPane, RestoredNode, RestoredTab, RestoredWorkspace, SplitAxis, SplitRatio, TabAccent,
-    TerminalMode, WORKSPACE_FORMAT_VERSION, WorkspaceBuildError, WorkspaceIssue, WorkspaceSnapshot,
-    WorkspaceTab, tab_name_in_limits,
+    PendingPane, RestoredNode, RestoredTab, RestoredWindow, RestoredWorkspace, SavedWindowBounds,
+    SplitAxis, SplitRatio, TabAccent, TerminalMode, WORKSPACE_FORMAT_VERSION,
+    WORKSPACE_V1_FORMAT_VERSION, WindowWorkspace, WorkspaceBuildError, WorkspaceIssue,
+    WorkspaceSnapshot, WorkspaceTab, tab_name_in_limits,
 };

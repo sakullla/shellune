@@ -368,8 +368,15 @@ pub struct VaultBaseline {
     /// an older build wrote has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ai_secrets: BTreeMap<AiProviderId, VaultRecordBase>,
-    /// Every accepted server identity, as `host:port` to fingerprint.
+    /// Every accepted server identity, written as `host:port|algorithm` to fingerprint
+    /// (and backward-compatibly reading legacy `host:port` baselines from earlier builds).
     pub trust: BTreeMap<String, String>,
+}
+
+/// Canonical baseline map key for a trusted host identity: `host:port|algorithm`.
+#[must_use]
+pub fn trust_baseline_key(host: &str, port: u16, algorithm: &str) -> String {
+    format!("{host}:{port}|{algorithm}")
 }
 
 /// `sync-state.json` in one data directory.

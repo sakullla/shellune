@@ -46,11 +46,25 @@ pub const CONFIG_KEYS: &[&str] = &[
     "kind",
     "listen",
     "target",
-    // Workspace snapshot: tabs, pane tree and panel arrangement.
+    // Workspace snapshot: tabs, pane tree, panel arrangement, and v2 multi-window bounds.
+    "windows",
+    "bounds",
+    "x",
+    "y",
+    "width",
+    "height",
+    "maximized",
     "tabs",
     "active_tab",
     "panel",
     "title",
+    // Per-host SSH security profile and automatic reconnect policy (R2, R10).
+    "security_profile",
+    "auto_reconnect",
+    "enabled",
+    "max_attempts",
+    "initial_delay_secs",
+    "max_delay_secs",
     // A tab's own name and distinguishing colour: what the user called it, not a
     // secret. Both are optional, so a file written before they existed still loads.
     "custom_title",

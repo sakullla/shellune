@@ -41,6 +41,7 @@
 
 mod content;
 mod crypto;
+mod local_master;
 mod store;
 
 pub use content::{
@@ -48,6 +49,10 @@ pub use content::{
     VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord,
 };
 pub use crypto::{KeySource, PassphrasePurpose, VaultCipher, WrapRecord};
+pub use local_master::{
+    LOCAL_MASTER_FILE_NAME, LOCAL_MASTER_FORMAT, LOCAL_MASTER_FORMAT_VERSION, LocalMasterStore,
+    default_local_master_kdf,
+};
 pub use store::{
     MigrationReport, UnsealSource, VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT,
     VAULT_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION, VaultStore, VaultStoreError,

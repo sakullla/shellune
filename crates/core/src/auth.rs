@@ -71,6 +71,16 @@ impl AuthMethodKind {
     pub fn needs_password(self) -> bool {
         matches!(self, Self::Password)
     }
+
+    /// Whether the kind can save and reuse a remembered password or passphrase.
+    ///
+    /// Automatic sign-in tries keys and agent first and falls back to a remembered
+    /// password when one was saved, so it supports remembering a secret alongside
+    /// password and encrypted-key sign-in.
+    #[must_use]
+    pub fn supports_remembered_secret(self) -> bool {
+        matches!(self, Self::Password | Self::EncryptedKeyFile | Self::Auto)
+    }
 }
 
 /// The credentials of one connection attempt.
@@ -101,14 +111,19 @@ pub enum AuthMethod {
         /// OpenSSH private key contents. They are never persisted in this model.
         private_key: SecretString,
     },
-    /// Everything this computer can offer, tried in order until one is accepted: the
-    /// agent's keys, then each key file that opens without a passphrase, then the
+    /// Everything this computer can offer, tried in order until one is accepted:
+    /// host-configured managed keys, host-configured key file paths, the agent's
+    /// keys, then each default key file that opens without a passphrase, then the
     /// password when one was given. Nothing missing is an error by itself; only a
     /// server that refuses all of it is.
     Auto {
+        /// Managed private key contents to try first (in memory only).
+        managed_keys: Vec<SecretString>,
+        /// Host-configured key file paths to try before the agent and default keys.
+        preferred_keys: Vec<String>,
         /// The agent to ask, when there is one.
         agent: Option<AgentKind>,
-        /// Key file paths to try, in order. Only paths are kept.
+        /// Default key file paths to try, in order. Only paths are kept.
         keys: Vec<String>,
         /// A password to fall back on.
         password: Option<SecretString>,
@@ -116,6 +131,39 @@ pub enum AuthMethod {
 }
 
 impl AuthMethod {
+    /// An automatic attempt using the agent, default key files, and an optional fallback password.
+    #[must_use]
+    pub fn auto(
+        agent: Option<AgentKind>,
+        keys: Vec<String>,
+        password: Option<SecretString>,
+    ) -> Self {
+        Self::Auto {
+            managed_keys: Vec::new(),
+            preferred_keys: Vec::new(),
+            agent,
+            keys,
+            password,
+        }
+    }
+
+    /// Attaches host-configured managed private keys to an [`Self::Auto`] attempt.
+    #[must_use]
+    pub fn with_managed_keys(mut self, keys: Vec<SecretString>) -> Self {
+        if let Self::Auto { managed_keys, .. } = &mut self {
+            *managed_keys = keys;
+        }
+        self
+    }
+
+    /// Attaches host-configured key file paths to an [`Self::Auto`] attempt.
+    #[must_use]
+    pub fn with_preferred_keys(mut self, keys: Vec<String>) -> Self {
+        if let Self::Auto { preferred_keys, .. } = &mut self {
+            *preferred_keys = keys;
+        }
+        self
+    }
     /// A password attempt.
     #[must_use]
     pub fn password(password: impl Into<String>) -> Self {
@@ -265,5 +313,31 @@ mod tests {
             "the vault is asked at connect time, not typed here"
         );
         assert!(!format!("{key:?}").contains("OPENSSH PRIVATE KEY"));
+    }
+
+    #[test]
+    fn auto_supports_remembered_secret_and_redacts_managed_keys_in_debug() {
+        assert!(AuthMethodKind::Auto.supports_remembered_secret());
+        assert!(AuthMethodKind::Password.supports_remembered_secret());
+        assert!(AuthMethodKind::EncryptedKeyFile.supports_remembered_secret());
+        assert!(!AuthMethodKind::KeyFile.supports_remembered_secret());
+        assert!(!AuthMethodKind::Agent.supports_remembered_secret());
+        assert!(!AuthMethodKind::ManagedKey.supports_remembered_secret());
+
+        let method = AuthMethod::auto(
+            Some(AgentKind::UnixSocket),
+            vec!["/home/deploy/.ssh/id_ed25519".to_owned()],
+            Some(SecretString::new("fallback-secret")),
+        )
+        .with_managed_keys(vec![SecretString::new(
+            "-----BEGIN OPENSSH PRIVATE KEY-----super-secret",
+        )])
+        .with_preferred_keys(vec!["/home/deploy/.ssh/custom_key".to_owned()]);
+        assert_eq!(method.kind(), AuthMethodKind::Auto);
+        assert_eq!(method.agent_kind(), Some(AgentKind::UnixSocket));
+        let rendered = format!("{method:?}");
+        assert!(!rendered.contains("fallback-secret"), "{rendered}");
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(rendered.contains("redacted"), "{rendered}");
     }
 }

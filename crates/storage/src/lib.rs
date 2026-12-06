@@ -130,8 +130,10 @@ pub use portable::{
     TrustConflict, merge_documents, merge_recent_connections, rebase_state,
 };
 pub use preferences::{
-    FILE_NAME as PREFERENCES_FILE_NAME, KeymapEntry, KeymapPreferences, Preferences,
-    PreferencesProblem, PreferencesStore,
+    DEFAULT_TERMINAL_LINE_HEIGHT, DEFAULT_TERMINAL_SCROLLBACK, FILE_NAME as PREFERENCES_FILE_NAME,
+    KeymapEntry, KeymapPreferences, MAX_TERMINAL_LINE_HEIGHT, MAX_TERMINAL_SCROLLBACK,
+    MIN_TERMINAL_LINE_HEIGHT, MIN_TERMINAL_SCROLLBACK, Preferences, PreferencesProblem,
+    PreferencesStore,
 };
 pub use security::{
     DEFAULT_IDLE_LOCK_MINUTES, FILE_NAME as SECURITY_FILE_NAME, LockPolicy, SecurityProblem,
@@ -145,14 +147,17 @@ pub use ssh_config::{
 };
 pub use store::{FILE_NAME, HostStore, StorageLock, write_atomic_file};
 pub use trust::{
-    HostKey, HostTrust, TRUST_FILE_NAME, TRUST_FORMAT_VERSION, TrustEntry, TrustError, TrustStore,
-    TrustVerdict, is_sha256_fingerprint,
+    HostKey, HostTrust, KnownHostImportConflict, KnownHostSkip, KnownHostSkipKind,
+    KnownHostsImportReport, KnownHostsParseReport, ParsedKnownHost, TRUST_BASE_FORMAT_VERSION,
+    TRUST_FILE_NAME, TRUST_FORMAT_VERSION, TrustEntry, TrustError, TrustStore, TrustVerdict,
+    format_openssh_known_hosts, is_sha256_fingerprint, parse_openssh_known_hosts,
 };
 pub use vault::{
-    AiSecretState, HostReference, HostSecretState, KeySource, MigrationReport, PassphrasePurpose,
-    UnsealSource, VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT, VAULT_FORMAT_VERSION,
-    VAULT_HOST_SECRET_FORMAT_VERSION, VaultAiSecretRecord, VaultCipher, VaultContent,
-    VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore, VaultStoreError,
-    WrapRecord,
+    AiSecretState, HostReference, HostSecretState, KeySource, LOCAL_MASTER_FILE_NAME,
+    LOCAL_MASTER_FORMAT, LOCAL_MASTER_FORMAT_VERSION, LocalMasterStore, MigrationReport,
+    PassphrasePurpose, UnsealSource, VAULT_BASE_FORMAT_VERSION, VAULT_FILE_NAME, VAULT_FORMAT,
+    VAULT_FORMAT_VERSION, VAULT_HOST_SECRET_FORMAT_VERSION, VaultAiSecretRecord, VaultCipher,
+    VaultContent, VaultCredentialRecord, VaultHostSecretRecord, VaultKeyRecord, VaultStore,
+    VaultStoreError, WrapRecord, default_local_master_kdf,
 };
 pub use workspace::{FILE_NAME as WORKSPACE_FILE_NAME, WorkspaceStore};

@@ -73,6 +73,131 @@ impl std::fmt::Display for X11Forwarding {
     }
 }
 
+/// Transport-layer SSH security profile controlling preferred KEX, ciphers, MACs,
+/// and host key algorithms (R2).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SshSecurityProfile {
+    /// Modern security (default): prefers post-quantum hybrid KEX
+    /// (`mlkem768x25519-sha256`) and modern AEAD ciphers while staying compatible
+    /// with mainstream servers.
+    #[default]
+    Modern,
+    /// Strict post-quantum: requires post-quantum hybrid KEX and modern AEAD ciphers,
+    /// refusing downgrade to classical-only KEX or SHA-1 signatures.
+    StrictPostQuantum,
+    /// Legacy compatibility: appends classical DH/CBC/HMAC algorithms for older devices.
+    LegacyCompat,
+}
+
+impl SshSecurityProfile {
+    /// Every profile, in the order a selector presents them.
+    pub const ALL: [Self; 3] = [Self::Modern, Self::StrictPostQuantum, Self::LegacyCompat];
+
+    /// Stable wire/config identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Modern => "modern",
+            Self::StrictPostQuantum => "strict_post_quantum",
+            Self::LegacyCompat => "legacy_compat",
+        }
+    }
+
+    /// Parses a wire/config identifier.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "modern" => Some(Self::Modern),
+            "strict_post_quantum" => Some(Self::StrictPostQuantum),
+            "legacy_compat" => Some(Self::LegacyCompat),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SshSecurityProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Default maximum automatic reconnect attempts.
+pub const DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS: u8 = 5;
+/// Maximum allowed automatic reconnect attempts.
+pub const MAX_AUTO_RECONNECT_MAX_ATTEMPTS: u8 = 20;
+/// Default initial backoff delay in seconds.
+pub const DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_SECS: u16 = 2;
+/// Maximum allowed initial backoff delay in seconds.
+pub const MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS: u16 = 60;
+/// Default maximum backoff delay in seconds.
+pub const DEFAULT_AUTO_RECONNECT_MAX_DELAY_SECS: u16 = 30;
+/// Maximum allowed cap for exponential backoff delay in seconds.
+pub const MAX_AUTO_RECONNECT_MAX_DELAY_SECS: u16 = 300;
+
+/// Optional exponential-backoff automatic reconnect policy for SSH sessions (R10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoReconnectConfig {
+    /// Whether automatic reconnect is enabled. Defaults to `false`.
+    pub enabled: bool,
+    /// Maximum number of consecutive automatic retries (`1..=20`).
+    pub max_attempts: u8,
+    /// Initial backoff delay before the first retry, in seconds (`1..=60`).
+    pub initial_delay_secs: u16,
+    /// Cap on exponential backoff delay, in seconds (`initial_delay_secs..=300`).
+    pub max_delay_secs: u16,
+}
+
+impl Default for AutoReconnectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts: DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
+            initial_delay_secs: DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_SECS,
+            max_delay_secs: DEFAULT_AUTO_RECONNECT_MAX_DELAY_SECS,
+        }
+    }
+}
+
+impl AutoReconnectConfig {
+    /// Returns a copy with all numeric bounds clamped to valid ranges.
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        let max_attempts = self.max_attempts.clamp(1, MAX_AUTO_RECONNECT_MAX_ATTEMPTS);
+        let initial_delay_secs = self
+            .initial_delay_secs
+            .clamp(1, MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS);
+        let max_delay_secs = self
+            .max_delay_secs
+            .clamp(initial_delay_secs, MAX_AUTO_RECONNECT_MAX_DELAY_SECS);
+        Self {
+            enabled: self.enabled,
+            max_attempts,
+            initial_delay_secs,
+            max_delay_secs,
+        }
+    }
+
+    /// Computes the backoff delay in seconds for 1-based `attempt`.
+    #[must_use]
+    pub fn delay_for_attempt(self, attempt: u8) -> u16 {
+        let cfg = self.normalized();
+        let shift = u32::from(attempt.saturating_sub(1)).min(15);
+        let factor = 1_u32 << shift;
+        let scaled = u32::from(cfg.initial_delay_secs).saturating_mul(factor);
+        u16::try_from(scaled.min(u32::from(cfg.max_delay_secs))).unwrap_or(cfg.max_delay_secs)
+    }
+
+    /// Whether this configuration equals the documented default.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// A TCP port that is known to be usable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -247,6 +372,18 @@ pub struct HostConfig {
     /// off" or "these numbers" as one decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connection: Option<HostConnection>,
+    /// Per-host SSH transport security profile override (R2).
+    ///
+    /// Absent means the host inherits the global security profile preference, keeping
+    /// older host records byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security_profile: Option<SshSecurityProfile>,
+    /// Per-host automatic reconnect override (R10).
+    ///
+    /// Absent means the host inherits the global automatic reconnect preference,
+    /// keeping older host records byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_reconnect: Option<AutoReconnectConfig>,
 }
 
 /// The stored shape of a host.
@@ -301,6 +438,12 @@ struct HostConfigWire {
     /// Absent in files written before connection overrides were stored.
     #[serde(default)]
     connection: Option<HostConnection>,
+    /// Absent in files written before per-host SSH security profiles were stored.
+    #[serde(default)]
+    security_profile: Option<SshSecurityProfile>,
+    /// Absent in files written before per-host auto-reconnect overrides were stored.
+    #[serde(default)]
+    auto_reconnect: Option<AutoReconnectConfig>,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -351,6 +494,8 @@ impl TryFrom<HostConfigWire> for HostConfig {
             // A record that states nothing is inheritance, and inheritance is stored
             // as no field at all, so an untouched host keeps the shape it had.
             connection: wire.connection.filter(|connection| !connection.is_empty()),
+            security_profile: wire.security_profile,
+            auto_reconnect: wire.auto_reconnect.map(AutoReconnectConfig::normalized),
         })
     }
 }
@@ -415,6 +560,8 @@ impl HostConfig {
             x11: None,
             forward_agent: false,
             connection: None,
+            security_profile: None,
+            auto_reconnect: None,
         })
     }
 
@@ -613,6 +760,30 @@ impl HostConfig {
         defaults.policy_for(self.connection)
     }
 
+    /// Per-host SSH transport security profile override, or `None` to inherit global.
+    #[must_use]
+    pub fn security_profile(&self) -> Option<SshSecurityProfile> {
+        self.security_profile
+    }
+
+    /// Effective SSH transport security profile combining host override with `global`.
+    #[must_use]
+    pub fn effective_security_profile(&self, global: SshSecurityProfile) -> SshSecurityProfile {
+        self.security_profile.unwrap_or(global)
+    }
+
+    /// Per-host automatic reconnect override, or `None` to inherit global.
+    #[must_use]
+    pub fn auto_reconnect(&self) -> Option<AutoReconnectConfig> {
+        self.auto_reconnect
+    }
+
+    /// Effective automatic reconnect configuration combining host override with `global`.
+    #[must_use]
+    pub fn effective_auto_reconnect(&self, global: AutoReconnectConfig) -> AutoReconnectConfig {
+        self.auto_reconnect.unwrap_or(global).normalized()
+    }
+
     /// `user@address:port`, the form used in confirmation prompts.
     #[must_use]
     pub fn target(&self) -> String {
@@ -705,7 +876,7 @@ impl HostConfig {
     pub fn set_auth(&mut self, auth: Option<AuthMethodKind>) {
         self.auth = auth;
         // A method that reads no secret has nothing to remember.
-        if !auth.is_some_and(|kind| kind.needs_password() || kind.needs_passphrase()) {
+        if !auth.is_some_and(AuthMethodKind::supports_remembered_secret) {
             self.remember_secret = false;
         }
         // A vault reference only means something to the method that reads it: an
@@ -742,7 +913,7 @@ impl HostConfig {
         self.remember_secret = remember
             && self
                 .auth
-                .is_some_and(|kind| kind.needs_password() || kind.needs_passphrase());
+                .is_some_and(AuthMethodKind::supports_remembered_secret);
     }
 
     /// Sets or clears the command run after connecting. A blank command clears it.
@@ -796,6 +967,16 @@ impl HostConfig {
     /// because a second spelling of the same thing would make an edit look changed.
     pub fn set_connection(&mut self, connection: Option<HostConnection>) {
         self.connection = connection.filter(|connection| !connection.is_empty());
+    }
+
+    /// Sets or clears this host's SSH transport security profile override (R2).
+    pub fn set_security_profile(&mut self, profile: Option<SshSecurityProfile>) {
+        self.security_profile = profile;
+    }
+
+    /// Sets or clears this host's automatic reconnect override (R10).
+    pub fn set_auto_reconnect(&mut self, config: Option<AutoReconnectConfig>) {
+        self.auto_reconnect = config.map(AutoReconnectConfig::normalized);
     }
 }
 
@@ -4109,5 +4290,95 @@ mod connection_tests {
             host_error(HostValidationError::PortOutOfRange { value: 0 }),
             ConnectionValidationError::PortOutOfRange { value: 0 }
         );
+    }
+
+    #[test]
+    fn auto_auth_preserves_remembered_secret_while_agent_and_keyfile_drop_it() {
+        let mut host = HostConfig::new("web", "10.0.0.1", 22, "deploy").expect("valid host");
+        host.set_auth(Some(AuthMethodKind::Auto));
+        host.set_remember_secret(true);
+        assert!(
+            host.remembers_secret(),
+            "Auto auth must keep remembered secret flag"
+        );
+        let json = serde_json::to_string(&host).expect("serializes");
+        let back: HostConfig = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back.auth(), Some(AuthMethodKind::Auto));
+        assert!(back.remembers_secret());
+
+        host.set_auth(Some(AuthMethodKind::EncryptedKeyFile));
+        assert!(host.remembers_secret());
+        host.set_auth(Some(AuthMethodKind::Password));
+        assert!(host.remembers_secret());
+        host.set_auth(Some(AuthMethodKind::Auto));
+        assert!(host.remembers_secret());
+        host.set_auth(Some(AuthMethodKind::KeyFile));
+        assert!(!host.remembers_secret());
+        host.set_auth(Some(AuthMethodKind::ManagedKey));
+        host.set_remember_secret(true);
+        assert!(!host.remembers_secret());
+    }
+
+    #[test]
+    fn security_profile_and_auto_reconnect_omit_when_absent_and_round_trip() {
+        let mut host = HostConfig::new("web", "10.0.0.1", 22, "deploy").expect("valid host");
+        let default_json = serde_json::to_string(&host).expect("serializes");
+        assert!(!default_json.contains("security_profile"), "{default_json}");
+        assert!(!default_json.contains("auto_reconnect"), "{default_json}");
+        assert_eq!(host.security_profile(), None);
+        assert_eq!(
+            host.effective_security_profile(SshSecurityProfile::StrictPostQuantum),
+            SshSecurityProfile::StrictPostQuantum
+        );
+        assert_eq!(host.auto_reconnect(), None);
+        assert_eq!(
+            host.effective_auto_reconnect(AutoReconnectConfig {
+                enabled: true,
+                max_attempts: 4,
+                initial_delay_secs: 3,
+                max_delay_secs: 20,
+            }),
+            AutoReconnectConfig {
+                enabled: true,
+                max_attempts: 4,
+                initial_delay_secs: 3,
+                max_delay_secs: 20,
+            }
+        );
+
+        host.set_security_profile(Some(SshSecurityProfile::StrictPostQuantum));
+        host.set_auto_reconnect(Some(AutoReconnectConfig {
+            enabled: true,
+            max_attempts: 99,
+            initial_delay_secs: 0,
+            max_delay_secs: 1,
+        }));
+        let cfg = host.auto_reconnect().expect("set");
+        assert_eq!(cfg.max_attempts, MAX_AUTO_RECONNECT_MAX_ATTEMPTS);
+        assert_eq!(cfg.initial_delay_secs, 1);
+        assert_eq!(cfg.max_delay_secs, 1);
+        assert_eq!(cfg.delay_for_attempt(1), 1);
+
+        let backoff = AutoReconnectConfig {
+            enabled: true,
+            max_attempts: 5,
+            initial_delay_secs: 2,
+            max_delay_secs: 10,
+        };
+        assert_eq!(backoff.delay_for_attempt(1), 2);
+        assert_eq!(backoff.delay_for_attempt(2), 4);
+        assert_eq!(backoff.delay_for_attempt(3), 8);
+        assert_eq!(backoff.delay_for_attempt(4), 10);
+        assert_eq!(backoff.delay_for_attempt(5), 10);
+
+        host.set_auto_reconnect(Some(backoff));
+        let json = serde_json::to_string(&host).expect("serializes");
+        assert!(
+            json.contains("\"security_profile\":\"strict_post_quantum\""),
+            "{json}"
+        );
+        assert!(json.contains("\"auto_reconnect\""), "{json}");
+        let back: HostConfig = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, host);
     }
 }

@@ -564,7 +564,7 @@ fn random_vault_id() -> Result<String, VaultStoreError> {
     Ok(raw.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn random(len: usize) -> Result<Zeroizing<Vec<u8>>, VaultStoreError> {
+pub(super) fn random(len: usize) -> Result<Zeroizing<Vec<u8>>, VaultStoreError> {
     let mut bytes = Zeroizing::new(vec![0_u8; len]);
     getrandom::fill(bytes.as_mut()).map_err(|error| VaultStoreError::RandomSource {
         reason: error.to_string(),
@@ -572,7 +572,7 @@ fn random(len: usize) -> Result<Zeroizing<Vec<u8>>, VaultStoreError> {
     Ok(bytes)
 }
 
-fn checked_kdf(kdf: KdfParams) -> Result<KdfParams, VaultStoreError> {
+pub(super) fn checked_kdf(kdf: KdfParams) -> Result<KdfParams, VaultStoreError> {
     KdfParams::new(kdf.memory_kib(), kdf.iterations(), kdf.parallelism()).ok_or_else(|| {
         VaultStoreError::Encrypt {
             reason: "the key derivation cost is outside what this build will spend".to_owned(),
@@ -580,7 +580,7 @@ fn checked_kdf(kdf: KdfParams) -> Result<KdfParams, VaultStoreError> {
     })
 }
 
-fn derive_kek(
+pub(super) fn derive_kek(
     passphrase: &SecretString,
     salt: &[u8],
     params: KdfParams,
@@ -600,7 +600,7 @@ fn derive_kek(
     Ok(key)
 }
 
-fn seal_bytes(
+pub(super) fn seal_bytes(
     key: &[u8],
     nonce: &[u8],
     plaintext: &[u8],
@@ -620,7 +620,7 @@ fn seal_bytes(
         .map_err(|_| "the bytes could not be sealed".to_owned())
 }
 
-fn open_bytes(
+pub(super) fn open_bytes(
     key: &[u8],
     nonce: &[u8],
     ciphertext: &[u8],
@@ -642,7 +642,9 @@ fn open_bytes(
 
 /// The local unseal secret as key bytes. A stored secret of another shape is a
 /// machine problem, not a wrong secret: it is named instead of guessed at.
-fn decode_local_key(secret: &SecretString) -> Result<Zeroizing<Vec<u8>>, VaultStoreError> {
+pub(super) fn decode_local_key(
+    secret: &SecretString,
+) -> Result<Zeroizing<Vec<u8>>, VaultStoreError> {
     let raw =
         Zeroizing::new(
             STANDARD

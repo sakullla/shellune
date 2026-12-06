@@ -28,7 +28,7 @@ use super::{
 use crate::book::{FORMAT_VERSION, HostBook, RecentConnection, UnreadableConnection};
 use crate::preferences::Preferences;
 use crate::store::write_atomic_file;
-use crate::trust::{HostTrust, TRUST_FORMAT_VERSION, TrustEntry};
+use crate::trust::{HostTrust, TrustEntry};
 use crate::vault::VaultContent;
 
 /// Every data file a document covers, in the order they are written: the host
@@ -145,6 +145,8 @@ pub struct TrustConflict {
     pub host: String,
     /// The server port.
     pub port: u16,
+    /// The key algorithm that conflicted.
+    pub algorithm: String,
     /// The fingerprint this machine trusts.
     pub local_fingerprint: String,
     /// The fingerprint the document trusts.
@@ -1234,10 +1236,11 @@ fn plan_ai_providers(
 
 /// The combined server identities.
 ///
-/// A merge is a union keyed by server: an identity only one side has is kept,
-/// one both sides agree on takes the document's entry, and when the two differ
-/// this machine's stays, because a stored identity is never replaced by a
-/// different one. Every such difference is reported, in both modes.
+/// A merge is a union keyed by `(host, port, algorithm)`: an identity only one
+/// side has (including a second algorithm for an already-trusted server) is kept,
+/// one both sides agree on takes the document's entry, and when the two differ for
+/// the same algorithm this machine's stays, because a stored identity is never
+/// replaced by a different one. Every such difference is reported, in both modes.
 fn plan_trust(
     incoming: &HostTrust,
     local: &HostTrust,
@@ -1245,12 +1248,13 @@ fn plan_trust(
     conflicts: &mut Vec<TrustConflict>,
 ) -> Result<HostTrust, PortableError> {
     for entry in incoming.entries() {
-        if let Some(mine) = local.entry(entry.host(), entry.port())
+        if let Some(mine) = local.entry_for(entry.host(), entry.port(), entry.algorithm())
             && !same_identity(mine, entry)
         {
             conflicts.push(TrustConflict {
                 host: entry.host().to_owned(),
                 port: entry.port(),
+                algorithm: entry.algorithm().to_owned(),
                 local_fingerprint: mine.fingerprint().to_owned(),
                 document_fingerprint: entry.fingerprint().to_owned(),
             });
@@ -1264,25 +1268,21 @@ fn plan_trust(
         .iter()
         .filter(|entry| {
             local
-                .entry(entry.host(), entry.port())
+                .entry_for(entry.host(), entry.port(), entry.algorithm())
                 .is_none_or(|mine| same_identity(mine, entry))
         })
         .cloned()
         .collect();
     let merged = merge_by(local.entries(), &agreed, |entry| {
-        (entry.host().to_owned(), entry.port())
+        (
+            entry.host().to_owned(),
+            entry.port(),
+            entry.algorithm().to_owned(),
+        )
     });
-    let trust: HostTrust = serde_json::from_value(serde_json::json!({
-        "version": TRUST_FORMAT_VERSION,
-        "entries": merged,
-    }))
-    .map_err(|error| PortableError::Corrupt {
-        reason: format!("the combined server identities cannot be stored: {error}"),
-    })?;
-    trust
-        .validate()
-        .map_err(|reason| PortableError::Corrupt { reason })?;
-    Ok(trust)
+    HostTrust::from_entries(merged).map_err(|reason| PortableError::Corrupt {
+        reason: format!("the combined server identities cannot be stored: {reason}"),
+    })
 }
 
 /// Whether two entries name the same key for their server.
@@ -1361,8 +1361,15 @@ fn diff<K: Eq + Hash, T: PartialEq>(
     change
 }
 
-fn trust_key(entry: &TrustEntry) -> ((String, u16), &TrustEntry) {
-    ((entry.host().to_owned(), entry.port()), entry)
+fn trust_key(entry: &TrustEntry) -> ((String, u16, String), &TrustEntry) {
+    (
+        (
+            entry.host().to_owned(),
+            entry.port(),
+            entry.algorithm().to_owned(),
+        ),
+        entry,
+    )
 }
 
 /// The data files whose content differs, with the bytes to write.

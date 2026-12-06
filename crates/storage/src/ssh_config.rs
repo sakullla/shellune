@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use shellune_core::{
     DEFAULT_SSH_PORT, Endpoint, ForwardBuildError, ForwardKind, ForwardRule, HostConfig,
-    HostConnection, HostId, X11Forwarding,
+    HostConnection, HostId, SshSecurityProfile, X11Forwarding,
 };
 
 use crate::book::{HostBook, HostEdit};
@@ -387,6 +387,24 @@ pub struct ImportedHost {
     alive_count: Option<u32>,
     /// The line of that count.
     alive_count_line: usize,
+    /// The first `ConnectTimeout` the file set, in seconds (R2).
+    connect_timeout: Option<u32>,
+    /// The line of that timeout.
+    connect_timeout_line: usize,
+    /// The first `ForwardAgent` boolean the file set (R2).
+    forward_agent: Option<bool>,
+    /// The line of that ForwardAgent directive.
+    forward_agent_line: usize,
+    /// The first `KexAlgorithms` value seen for this host, if any.
+    kex_algorithms: Option<String>,
+    /// The first `Ciphers` value seen for this host, if any.
+    ciphers: Option<String>,
+    /// The first `MACs` value seen for this host, if any.
+    macs: Option<String>,
+    /// The first `HostKeyAlgorithms` value seen for this host, if any.
+    host_key_algorithms: Option<String>,
+    /// The resolved SSH transport security profile mapped from crypto directives, if any (R2).
+    security_profile: Option<SshSecurityProfile>,
     /// The network fields must be shown and must not be written.
     withhold: bool,
     outcome: ImportOutcome,
@@ -455,16 +473,28 @@ impl ImportedHost {
         self.x11
     }
 
-    /// The keepalive this host's lines add up to, when the file sets one (R20).
+    /// The keepalive and connect timeout this host's lines add up to, when the file sets any.
     ///
-    /// `None` means the file says nothing about keepalive, which is inheritance: the
-    /// global default applies, exactly as it does for a host saved before the choice
-    /// existed. An interval of `0` is an explicit disable and is kept.
+    /// `None` means the file says nothing about keepalive or connect timeout, which is
+    /// inheritance: the global default applies, exactly as it does for a host saved before
+    /// the choice existed. An interval of `0` is an explicit disable and is kept.
     #[must_use]
     pub fn connection(&self) -> Option<HostConnection> {
-        HostConnection::new(self.alive_interval, self.alive_count, None)
+        HostConnection::new(self.alive_interval, self.alive_count, self.connect_timeout)
             .ok()
             .filter(|connection| !connection.is_empty())
+    }
+
+    /// Whether `ForwardAgent` was set on this host, when the file specified `yes` or `no`.
+    #[must_use]
+    pub fn forward_agent(&self) -> Option<bool> {
+        self.forward_agent
+    }
+
+    /// The SSH transport security profile mapped from crypto directives, when any were present.
+    #[must_use]
+    pub fn security_profile(&self) -> Option<SshSecurityProfile> {
+        self.security_profile
     }
 
     /// How this host would be imported.
@@ -530,6 +560,17 @@ impl ImportedHost {
             Some(X11Forwarding::Restricted) => summary.push_str(" · X11"),
             Some(X11Forwarding::Trusted) => summary.push_str(" · X11 trusted"),
             None => {}
+        }
+        if let Some(forward_agent) = self.forward_agent {
+            summary.push_str(if forward_agent {
+                " · ForwardAgent"
+            } else {
+                " · ForwardAgent off"
+            });
+        }
+        if let Some(profile) = self.security_profile {
+            summary.push_str(" · profile ");
+            summary.push_str(profile.as_str());
         }
         summary
     }
@@ -866,8 +907,14 @@ impl ImportPreview {
             if let Some(mode) = host.x11() {
                 record.set_x11(mode);
             }
-            // The keepalive the file asked for is the keepalive the record is saved
-            // with, so the preview, the saved host and the next connection agree.
+            if let Some(forward_agent) = host.forward_agent() {
+                record.set_forward_agent(forward_agent);
+            }
+            if let Some(profile) = host.security_profile() {
+                record.set_security_profile(Some(profile));
+            }
+            // The keepalive and connect timeout the file asked for are saved on the record,
+            // so the preview, the saved host and the next connection agree.
             if let Some(connection) = host.connection() {
                 record.set_connection(Some(connection));
             }
@@ -1356,8 +1403,14 @@ enum Directive {
     Forwarding,
     /// ForwardX11 and ForwardX11Trusted (R11).
     X11,
+    /// ForwardAgent yes/no (R2).
+    ForwardAgent,
     /// ServerAliveInterval and ServerAliveCountMax (R20).
     Keepalive,
+    /// ConnectTimeout in seconds (R2).
+    ConnectTimeout,
+    /// KexAlgorithms, Ciphers, MACs, HostKeyAlgorithms (R2).
+    Crypto,
     Include,
     Ignored,
 }
@@ -1375,7 +1428,10 @@ fn classify(keyword: &str) -> Directive {
         "proxyjump" | "proxycommand" => Directive::Proxy,
         "localforward" | "remoteforward" | "dynamicforward" => Directive::Forwarding,
         "forwardx11" | "forwardx11trusted" => Directive::X11,
+        "forwardagent" => Directive::ForwardAgent,
         "serveraliveinterval" | "serveralivecountmax" => Directive::Keepalive,
+        "connecttimeout" => Directive::ConnectTimeout,
+        "kexalgorithms" | "ciphers" | "macs" | "hostkeyalgorithms" => Directive::Crypto,
         "include" => Directive::Include,
         _ => Directive::Ignored,
     }
@@ -1424,6 +1480,15 @@ fn resolve_host(blocks: &[Block], alias: &str, alias_line: usize) -> ImportedHos
         alive_interval_line: 0,
         alive_count: None,
         alive_count_line: 0,
+        connect_timeout: None,
+        connect_timeout_line: 0,
+        forward_agent: None,
+        forward_agent_line: 0,
+        kex_algorithms: None,
+        ciphers: None,
+        macs: None,
+        host_key_algorithms: None,
+        security_profile: None,
         withhold: false,
         outcome: ImportOutcome::Ready,
         notes: Vec::new(),
@@ -1466,10 +1531,13 @@ fn resolve_host(blocks: &[Block], alias: &str, alias_line: usize) -> ImportedHos
                         );
                     }
                     Directive::Include | Directive::Ignored => {}
-                    // Whether a Match block applies is not evaluated, so its X11
-                    // preference is unknown: applying it could turn forwarding on
-                    // behind the user's back.
-                    Directive::X11 | Directive::Keepalive => unknown.push(&setting.keyword),
+                    // Whether a Match block applies is not evaluated, so its X11,
+                    // keepalive, timeout, agent-forwarding, and crypto directives are unknown.
+                    Directive::X11
+                    | Directive::ForwardAgent
+                    | Directive::Keepalive
+                    | Directive::ConnectTimeout
+                    | Directive::Crypto => unknown.push(&setting.keyword),
                     Directive::HostName
                     | Directive::User
                     | Directive::Port
@@ -1537,8 +1605,17 @@ fn resolve_host(blocks: &[Block], alias: &str, alias_line: usize) -> ImportedHos
                 Directive::X11 => {
                     apply_x11(&mut host, setting, &mut review, &mut reported);
                 }
+                Directive::ForwardAgent => {
+                    apply_forward_agent(&mut host, setting, &mut review, &mut reported);
+                }
                 Directive::Keepalive => {
                     apply_alive(&mut host, setting, &mut review, &mut reported);
+                }
+                Directive::ConnectTimeout => {
+                    apply_connect_timeout(&mut host, setting, &mut review, &mut reported);
+                }
+                Directive::Crypto => {
+                    apply_crypto(&mut host, setting, &mut review, &mut reported);
                 }
                 Directive::Include => {
                     review = true;
@@ -1595,6 +1672,7 @@ fn resolve_host(blocks: &[Block], alias: &str, alias_line: usize) -> ImportedHos
         );
     }
     host.x11 = settle_x11(&host);
+    host.security_profile = settle_security_profile(&mut host, &mut review, &mut reported);
     if host.user.is_none() {
         review = true;
         host.notes.push(ImportNote::new(
@@ -1933,18 +2011,366 @@ fn apply_alive(
     }
 }
 
-/// How a preview row describes the keepalive the file asked for (R20).
+/// How a preview row describes the keepalive and connect timeout the file asked for.
 fn describe_connection(connection: HostConnection) -> String {
+    let mut parts = Vec::new();
     match (
         connection.keepalive_interval_secs(),
         connection.keepalive_max_misses(),
     ) {
-        (Some(0), _) => "keepalive off".to_owned(),
-        (Some(interval), Some(misses)) => format!("keepalive {interval}s x {misses}"),
-        (Some(interval), None) => format!("keepalive {interval}s"),
-        (None, Some(misses)) => format!("keepalive after {misses} unanswered"),
-        (None, None) => "keepalive inherited".to_owned(),
+        (Some(0), _) => parts.push("keepalive off".to_owned()),
+        (Some(interval), Some(misses)) => parts.push(format!("keepalive {interval}s x {misses}")),
+        (Some(interval), None) => parts.push(format!("keepalive {interval}s")),
+        (None, Some(misses)) => parts.push(format!("keepalive after {misses} unanswered")),
+        (None, None) => {}
     }
+    if let Some(timeout) = connection.connect_timeout_secs() {
+        parts.push(format!("timeout {timeout}s"));
+    }
+    if parts.is_empty() {
+        "keepalive inherited".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Applies one `ConnectTimeout` directive, keeping the first obtained value (R2).
+fn apply_connect_timeout(
+    host: &mut ImportedHost,
+    setting: &Setting,
+    review: &mut bool,
+    reported: &mut HashSet<(NoteKind, String)>,
+) {
+    if let Some(existing) = host.connect_timeout {
+        if setting.value.parse::<u32>().ok() != Some(existing) {
+            push_once(
+                &mut host.notes,
+                reported,
+                ImportNote::new(
+                    setting.line,
+                    &setting.keyword,
+                    NoteKind::Superseded,
+                    format!(
+                        "line {}: {} {} was ignored because an earlier line already set it to {existing}",
+                        setting.line, setting.keyword, setting.value
+                    ),
+                ),
+            );
+        }
+        return;
+    }
+
+    let Ok(value) = setting.value.parse::<u32>() else {
+        *review = true;
+        push_once(
+            &mut host.notes,
+            reported,
+            ImportNote::new(
+                setting.line,
+                &setting.keyword,
+                NoteKind::InvalidValue,
+                format!(
+                    "line {}: {} {} is not a whole number, so no connect timeout was taken from it",
+                    setting.line, setting.keyword, setting.value
+                ),
+            ),
+        );
+        return;
+    };
+
+    if let Err(error) = HostConnection::new(None, None, Some(value)) {
+        *review = true;
+        push_once(
+            &mut host.notes,
+            reported,
+            ImportNote::new(
+                setting.line,
+                &setting.keyword,
+                NoteKind::InvalidValue,
+                format!(
+                    "line {}: {} {} was not applied: {error}",
+                    setting.line, setting.keyword, setting.value
+                ),
+            ),
+        );
+        return;
+    }
+
+    host.connect_timeout = Some(value);
+    host.connect_timeout_line = setting.line;
+}
+
+/// Applies one `ForwardAgent` directive, keeping the first obtained boolean value (R2).
+fn apply_forward_agent(
+    host: &mut ImportedHost,
+    setting: &Setting,
+    review: &mut bool,
+    reported: &mut HashSet<(NoteKind, String)>,
+) {
+    let parsed = match setting.value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    };
+    let Some(value) = parsed else {
+        *review = true;
+        push_once(
+            &mut host.notes,
+            reported,
+            ImportNote::new(
+                setting.line,
+                &setting.keyword,
+                NoteKind::Unsupported,
+                format!(
+                    "line {}: {} \"{}\" specifies a custom agent socket/variable that Shellune does not map; only yes/no is applied",
+                    setting.line, setting.keyword, setting.value
+                ),
+            ),
+        );
+        return;
+    };
+    if let Some(existing) = host.forward_agent {
+        if existing != value {
+            push_once(
+                &mut host.notes,
+                reported,
+                ImportNote::new(
+                    setting.line,
+                    &setting.keyword,
+                    NoteKind::Superseded,
+                    format!(
+                        "line {}: {} {} was ignored because an earlier line already set it to {}",
+                        setting.line,
+                        setting.keyword,
+                        setting.value,
+                        if existing { "yes" } else { "no" }
+                    ),
+                ),
+            );
+        }
+        return;
+    }
+    host.forward_agent = Some(value);
+    host.forward_agent_line = setting.line;
+}
+
+/// Captures first-obtained crypto directive values (`KexAlgorithms`, `Ciphers`, `MACs`,
+/// `HostKeyAlgorithms`) for mapping onto [`SshSecurityProfile`].
+fn apply_crypto(
+    host: &mut ImportedHost,
+    setting: &Setting,
+    _review: &mut bool,
+    reported: &mut HashSet<(NoteKind, String)>,
+) {
+    let slot = match setting.lower.as_str() {
+        "kexalgorithms" => &mut host.kex_algorithms,
+        "ciphers" => &mut host.ciphers,
+        "macs" => &mut host.macs,
+        _ => &mut host.host_key_algorithms,
+    };
+    if let Some(existing) = slot.as_deref() {
+        if !existing.eq_ignore_ascii_case(&setting.value) {
+            push_once(
+                &mut host.notes,
+                reported,
+                ImportNote::new(
+                    setting.line,
+                    &setting.keyword,
+                    NoteKind::Superseded,
+                    format!(
+                        "line {}: {} {} was ignored because an earlier line already set it to {}",
+                        setting.line, setting.keyword, setting.value, existing
+                    ),
+                ),
+            );
+        }
+        return;
+    }
+    *slot = Some(setting.value.clone());
+}
+
+fn is_legacy_crypto_algorithm(directive: &str, alg: &str) -> bool {
+    match directive {
+        "kexalgorithms" => matches!(
+            alg,
+            "diffie-hellman-group1-sha1"
+                | "diffie-hellman-group14-sha1"
+                | "diffie-hellman-group-exchange-sha1"
+        ),
+        "ciphers" => {
+            alg.ends_with("-cbc")
+                || alg.starts_with("arcfour")
+                || matches!(alg, "3des-cbc" | "blowfish-cbc" | "cast128-cbc")
+        }
+        "macs" => {
+            matches!(
+                alg,
+                "hmac-sha1" | "hmac-sha1-96" | "hmac-sha1-etm@openssh.com"
+            ) || alg.starts_with("hmac-md5")
+        }
+        "hostkeyalgorithms" => matches!(alg, "ssh-rsa" | "ssh-dss"),
+        _ => false,
+    }
+}
+
+fn is_modern_crypto_algorithm(directive: &str, alg: &str) -> bool {
+    match directive {
+        "kexalgorithms" => matches!(
+            alg,
+            "mlkem768x25519-sha256"
+                | "curve25519-sha256"
+                | "curve25519-sha256@libssh.org"
+                | "ecdh-sha2-nistp256"
+                | "ecdh-sha2-nistp384"
+                | "ecdh-sha2-nistp521"
+                | "diffie-hellman-group14-sha256"
+                | "diffie-hellman-group16-sha512"
+                | "diffie-hellman-group18-sha512"
+                | "diffie-hellman-group-exchange-sha256"
+        ),
+        "ciphers" => matches!(
+            alg,
+            "chacha20-poly1305@openssh.com"
+                | "aes256-gcm@openssh.com"
+                | "aes128-gcm@openssh.com"
+                | "aes256-ctr"
+                | "aes192-ctr"
+                | "aes128-ctr"
+        ),
+        "macs" => matches!(
+            alg,
+            "hmac-sha2-256-etm@openssh.com"
+                | "hmac-sha2-512-etm@openssh.com"
+                | "hmac-sha2-256"
+                | "hmac-sha2-512"
+                | "umac-128-etm@openssh.com"
+                | "umac-128@openssh.com"
+        ),
+        "hostkeyalgorithms" => matches!(
+            alg,
+            "ssh-ed25519"
+                | "ecdsa-sha2-nistp256"
+                | "ecdsa-sha2-nistp384"
+                | "ecdsa-sha2-nistp521"
+                | "rsa-sha2-256"
+                | "rsa-sha2-512"
+                | "ssh-mldsa44-ed25519"
+                | "ssh-mldsa87-p384"
+        ),
+        _ => false,
+    }
+}
+
+fn is_pq_kex(alg: &str) -> bool {
+    alg == "mlkem768x25519-sha256"
+}
+
+fn settle_security_profile(
+    host: &mut ImportedHost,
+    review: &mut bool,
+    reported: &mut HashSet<(NoteKind, String)>,
+) -> Option<SshSecurityProfile> {
+    let directives = [
+        (
+            "KexAlgorithms",
+            "kexalgorithms",
+            host.kex_algorithms.clone(),
+        ),
+        ("Ciphers", "ciphers", host.ciphers.clone()),
+        ("MACs", "macs", host.macs.clone()),
+        (
+            "HostKeyAlgorithms",
+            "hostkeyalgorithms",
+            host.host_key_algorithms.clone(),
+        ),
+    ];
+    if directives.iter().all(|(_, _, value)| value.is_none()) {
+        return None;
+    }
+
+    let mut wants_legacy = false;
+    let mut wants_strict_pq = false;
+    let mut custom_directives: Vec<&str> = Vec::new();
+
+    for (label, lower, value) in directives {
+        let Some(raw) = value else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        let (modifier, list) = match trimmed.chars().next() {
+            Some(ch @ ('+' | '-' | '^')) => (Some(ch), &trimmed[1..]),
+            _ => (None, trimmed),
+        };
+        let algs: Vec<String> = list
+            .split(',')
+            .map(|token| token.trim().to_ascii_lowercase())
+            .filter(|token| !token.is_empty())
+            .collect();
+        if algs.is_empty() {
+            custom_directives.push(label);
+            continue;
+        }
+        // Removing algorithms (`-`) never asks for legacy compatibility.
+        if modifier == Some('-') {
+            custom_directives.push(label);
+            continue;
+        }
+        if lower == "kexalgorithms" && modifier.is_none() && algs.iter().all(|alg| is_pq_kex(alg)) {
+            wants_strict_pq = true;
+            continue;
+        }
+        let mut saw_unknown = false;
+        for alg in &algs {
+            if is_legacy_crypto_algorithm(lower, alg) {
+                wants_legacy = true;
+            } else if !is_modern_crypto_algorithm(lower, alg) {
+                saw_unknown = true;
+            }
+        }
+        if saw_unknown || modifier.is_some() {
+            custom_directives.push(label);
+        }
+    }
+
+    let profile = if wants_legacy {
+        SshSecurityProfile::LegacyCompat
+    } else if wants_strict_pq {
+        SshSecurityProfile::StrictPostQuantum
+    } else {
+        SshSecurityProfile::Modern
+    };
+
+    if wants_legacy && wants_strict_pq {
+        *review = true;
+        push_once(
+            &mut host.notes,
+            reported,
+            ImportNote::new(
+                0,
+                "KexAlgorithms",
+                NoteKind::Unsupported,
+                "conflicting post-quantum KEX and legacy cipher/MAC/host-key directives were mapped to legacy_compat; review the host security profile".to_owned(),
+            ),
+        );
+    } else if !custom_directives.is_empty() {
+        *review = true;
+        push_once(
+            &mut host.notes,
+            reported,
+            ImportNote::new(
+                0,
+                custom_directives.join(", "),
+                NoteKind::Unsupported,
+                format!(
+                    "{} was mapped to the '{}' security profile; custom per-algorithm lists are not enforced individually",
+                    custom_directives.join(", "),
+                    profile.as_str()
+                ),
+            ),
+        );
+    }
+
+    Some(profile)
 }
 
 /// Applies one ProxyJump or ProxyCommand, keeping the first obtained value.
@@ -2816,7 +3242,7 @@ Host web
     HostName web.example.org
     User deploy
     Compression yes
-    HostKeyAlgorithms ssh-ed25519
+    TCPKeepAlive yes
 ",
         );
         let web = host(&preview, "web");
@@ -3609,6 +4035,98 @@ Host web
         assert_eq!(
             resolve_path("relative/config"),
             PathBuf::from("relative/config")
+        );
+    }
+
+    #[test]
+    fn connect_timeout_forward_agent_and_crypto_directives_import_cleanly() {
+        let preview = parse_preview(
+            "\
+Host modern
+    HostName modern.example.org
+    User deploy
+    ConnectTimeout 15
+    ForwardAgent yes
+    KexAlgorithms mlkem768x25519-sha256,curve25519-sha256
+    Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+
+Host strictpq
+    HostName pq.example.org
+    User deploy
+    KexAlgorithms mlkem768x25519-sha256
+
+Host legacy
+    HostName switch.example.org
+    User admin
+    ConnectTimeout 30
+    ForwardAgent no
+    Ciphers +aes128-cbc
+    HostKeyAlgorithms +ssh-rsa
+",
+        );
+        let modern = host(&preview, "modern");
+        assert_eq!(
+            modern.outcome(),
+            ImportOutcome::Ready,
+            "{:?}",
+            modern.notes()
+        );
+        assert_eq!(
+            modern.connection().and_then(|c| c.connect_timeout_secs()),
+            Some(15)
+        );
+        assert_eq!(modern.forward_agent(), Some(true));
+        assert_eq!(modern.security_profile(), Some(SshSecurityProfile::Modern));
+
+        let strict = host(&preview, "strictpq");
+        assert_eq!(
+            strict.outcome(),
+            ImportOutcome::Ready,
+            "{:?}",
+            strict.notes()
+        );
+        assert_eq!(
+            strict.security_profile(),
+            Some(SshSecurityProfile::StrictPostQuantum)
+        );
+
+        let legacy = host(&preview, "legacy");
+        assert_eq!(legacy.outcome(), ImportOutcome::NeedsReview);
+        assert_eq!(
+            legacy.connection().and_then(|c| c.connect_timeout_secs()),
+            Some(30)
+        );
+        assert_eq!(legacy.forward_agent(), Some(false));
+        assert_eq!(
+            legacy.security_profile(),
+            Some(SshSecurityProfile::LegacyCompat)
+        );
+
+        let plan = preview.plan(&HostBook::new());
+        let records: HashMap<String, &HostConfig> = plan
+            .edits()
+            .iter()
+            .map(|edit| (edit.host().name().to_owned(), edit.host()))
+            .collect();
+        assert!(records["modern"].forward_agent());
+        assert_eq!(
+            records["modern"]
+                .connection()
+                .and_then(|c| c.connect_timeout_secs()),
+            Some(15)
+        );
+        assert_eq!(
+            records["modern"].security_profile(),
+            Some(SshSecurityProfile::Modern)
+        );
+        assert_eq!(
+            records["strictpq"].security_profile(),
+            Some(SshSecurityProfile::StrictPostQuantum)
+        );
+        assert!(!records["legacy"].forward_agent());
+        assert_eq!(
+            records["legacy"].security_profile(),
+            Some(SshSecurityProfile::LegacyCompat)
         );
     }
 }

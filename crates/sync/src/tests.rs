@@ -2566,12 +2566,16 @@ fn trust_travels_in_ciphertext_and_changed_identities_conflict_with_full_fingerp
         VaultConflict::Trust {
             host,
             port,
+            algorithm,
             local,
             remote,
             remote_source_platform,
             ..
         } => {
-            assert_eq!((host.as_str(), *port), ("web.example", 22));
+            assert_eq!(
+                (host.as_str(), *port, algorithm.as_str()),
+                ("web.example", 22, "ssh-ed25519")
+            );
             assert_eq!(
                 local.as_ref().map(|identity| identity.fingerprint.as_str()),
                 Some(new_key_on_b.fingerprint.as_str()),
@@ -2604,6 +2608,7 @@ fn trust_travels_in_ciphertext_and_changed_identities_conflict_with_full_fingerp
         key: VaultChoiceKey::Trust {
             host: "web.example".to_owned(),
             port: 22,
+            algorithm: "ssh-ed25519".to_owned(),
         },
         side: VaultChoiceSide::Remote,
     }]));
@@ -3649,4 +3654,236 @@ fn webdav_v2_three_way_merges_note_pinned_and_task_checkbox_edits_cleanly() {
     let a_note = a.load().notes.get(note_id).expect("note").clone();
     assert!(a_note.pinned());
     assert_eq!(a_note.body(), "- [x] Check disk\n- [ ] Reload nginx");
+}
+
+fn identity_key_for(algorithm: &str, seed: u8) -> shellune_storage::HostKey {
+    shellune_storage::HostKey::new(
+        algorithm,
+        shellune_core::sha256_fingerprint(&[seed; 32]).expect("fingerprint"),
+        format!("{algorithm} AAAAidentity-{seed}"),
+    )
+    .expect("identity")
+}
+
+#[test]
+fn webdav_v2_three_way_merges_multi_algorithm_trust_and_respects_legacy_host_port_baselines() {
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let rsa_key = identity_key_for("ssh-rsa", 1);
+    let ed_key = identity_key_for("ssh-ed25519", 2);
+    let ecdsa_key = identity_key_for("ecdsa-sha2-nistp256", 3);
+
+    let (a, b) = synced_vault_pair("multi-alg-trust", &server, |content| {
+        let mut trust = shellune_storage::HostTrust::new();
+        trust
+            .accept("web.example", 22, &rsa_key, 100)
+            .expect("accept rsa");
+        content.set_trust(trust);
+    });
+
+    // Simulate a legacy v0.4.60 baseline on B that stored "web.example:22" without "|algorithm".
+    let state_store_b = crate::SyncStateStore::at(&b.root);
+    let mut legacy_state = state_store_b.load();
+    let base = legacy_state.vault.as_mut().expect("vault baseline");
+    base.trust.clear();
+    base.trust
+        .insert("web.example:22".to_owned(), rsa_key.fingerprint.clone());
+    state_store_b
+        .save(&legacy_state)
+        .expect("save legacy baseline");
+
+    // Machine A adds ssh-ed25519 for web.example:22 and uploads.
+    let mut a_vault = open_vault(&a);
+    let mut a_trust = a_vault.trust().clone();
+    a_trust
+        .accept("web.example", 22, &ed_key, 200)
+        .expect("accept ed25519");
+    a_vault.set_trust(a_trust);
+    save_vault(&a, &a_vault);
+    expect_uploaded(a.service.sync());
+
+    // Machine B concurrently adds ecdsa-sha2-nistp256 for the SAME web.example:22.
+    let mut b_vault = open_vault(&b);
+    let mut b_trust = b_vault.trust().clone();
+    b_trust
+        .accept("web.example", 22, &ecdsa_key, 201)
+        .expect("accept ecdsa");
+    b_vault.set_trust(b_trust);
+    save_vault(&b, &b_vault);
+
+    // Three-way merge must succeed cleanly with zero conflicts, preserving all 3 algorithms!
+    match b.service.sync().expect("syncs") {
+        SyncOutcome::Merged(_) => {}
+        other => panic!("expected clean multi-algorithm merge, got {other:?}"),
+    }
+    let merged_b = open_vault(&b);
+    assert_eq!(merged_b.trust().entries_for("web.example", 22).len(), 3);
+    assert_eq!(
+        merged_b
+            .trust()
+            .entry_for("web.example", 22, "ssh-rsa")
+            .map(|e| e.fingerprint()),
+        Some(rsa_key.fingerprint.as_str())
+    );
+    assert_eq!(
+        merged_b
+            .trust()
+            .entry_for("web.example", 22, "ssh-ed25519")
+            .map(|e| e.fingerprint()),
+        Some(ed_key.fingerprint.as_str())
+    );
+    assert_eq!(
+        merged_b
+            .trust()
+            .entry_for("web.example", 22, "ecdsa-sha2-nistp256")
+            .map(|e| e.fingerprint()),
+        Some(ecdsa_key.fingerprint.as_str())
+    );
+    // The updated baseline on B now writes v2 host:port|algorithm keys.
+    let updated_base = state_store_b.load().vault.expect("baseline");
+    assert_eq!(
+        updated_base
+            .trust
+            .get(&crate::trust_baseline_key("web.example", 22, "ssh-ed25519"))
+            .map(String::as_str),
+        Some(ed_key.fingerprint.as_str())
+    );
+
+    // Machine A pulls and also gets all 3 algorithms.
+    expect_pulled(a.service.sync());
+    assert_eq!(
+        open_vault(&a).trust().entries_for("web.example", 22).len(),
+        3
+    );
+}
+
+#[test]
+fn auto_remembered_secret_syncs_and_local_master_and_window_bounds_never_leak() {
+    use shellune_core::{
+        AuthMethodKind, AutoReconnectConfig, PaneNode, PaneTarget, PanelConfig, SavedWindowBounds,
+        SshSecurityProfile, TerminalMode, WindowWorkspace, WorkspaceSnapshot, WorkspaceTab,
+    };
+    use shellune_storage::{LocalMasterStore, WorkspaceStore};
+
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("auto-secret-a", Platform::Linux);
+    let b = Machine::new("auto-secret-b", Platform::Macos);
+    a.connect(&server);
+    b.connect(&server);
+
+    let mut host = HostConfig::new("auto-box", "10.20.0.5", 22, "deploy").expect("host");
+    let host_id = host.id();
+    host.set_auth(Some(AuthMethodKind::Auto));
+    host.set_remember_secret(true);
+    host.set_security_profile(Some(SshSecurityProfile::StrictPostQuantum));
+    host.set_auto_reconnect(Some(AutoReconnectConfig {
+        enabled: true,
+        max_attempts: 4,
+        initial_delay_secs: 3,
+        max_delay_secs: 20,
+    }));
+    assert!(host.remembers_secret());
+    a.edit(|state| {
+        state.hosts.insert(host.clone()).expect("insert");
+        state.preferences.ssh_security_profile = Some(SshSecurityProfile::StrictPostQuantum);
+        state.preferences.terminal_font_family = Some("JetBrains Mono".to_owned());
+        state.preferences.terminal_copy_on_select = Some(false);
+        state.preferences.files_dock_width = Some(412.0);
+    });
+
+    // Write device-local v2 multi-window workspace bounds on machine A.
+    let tab = WorkspaceTab::new(
+        "Ops",
+        PaneNode::leaf(PaneTarget::remote(host_id), TerminalMode::Classic),
+    )
+    .expect("tab");
+    let win = WindowWorkspace::new(vec![tab], PanelConfig::default())
+        .expect("win")
+        .with_bounds(Some(
+            SavedWindowBounds::new(100, 120, 1440, 900, false).expect("bounds"),
+        ))
+        .expect("bounds");
+    WorkspaceStore::at(&a.root)
+        .save(&WorkspaceSnapshot::from_windows(vec![win]).expect("snap"))
+        .expect("save workspace");
+
+    // Create a vault on machine A protected by a device-local master passphrase!
+    let mut vault = VaultContent::new();
+    vault.set_host_secret(host_id, SecretString::new("auto-secret-pw"), "dev-a");
+    let master = LocalMasterStore::at(&a.root);
+    let unlocked_local = master
+        .enable(
+            &SecretString::new("machine-a-master-pass"),
+            KdfParams::new(64, 1, 1).expect("kdf"),
+            &*a.secrets,
+        )
+        .expect("enable master");
+    VaultStore::at(&a.root)
+        .save(
+            &vault,
+            &[host],
+            &[UnsealSource::LocalSecret(unlocked_local.clone())],
+            KdfParams::new(64, 1, 1).expect("kdf"),
+            &*a.secrets,
+        )
+        .expect("save vault");
+
+    // Machine A syncs using its unlocked local secret; OS keyring must stay clean of VaultLocalUnseal!
+    let a_service = a.service.clone().with_local_unseal(Some(unlocked_local));
+    expect_uploaded(a_service.sync());
+    assert!(
+        a.secrets
+            .load_app(AppSecret::VaultLocalUnseal)
+            .unwrap()
+            .is_none(),
+        "sync must never leak local secret back to plain OS keyring when master passphrase is active"
+    );
+
+    // Inspect uploaded cloud document: neither window bounds nor master passphrase nor files_dock_width leaked!
+    let cloud_bytes = server
+        .file(&format!("{}/shellune-data.json", crate::DEFAULT_REMOTE_DIR))
+        .expect("cloud bytes");
+    let cloud_text = String::from_utf8(cloud_bytes).expect("utf8");
+    assert!(!cloud_text.contains("1440"), "window bounds must not leak");
+    assert!(
+        !cloud_text.contains("shellune-local-master"),
+        "local master file must not leak"
+    );
+    assert!(
+        !cloud_text.contains("machine-a-master-pass"),
+        "master passphrase must not leak"
+    );
+    assert!(
+        !cloud_text.contains("files_dock_width"),
+        "device-local SFTP dock width must not leak"
+    );
+
+    // Machine B pulls and receives Auto host + remembered password + security profile + terminal prefs!
+    expect_pulled(b.service.sync());
+    let b_state = b.load();
+    let b_host = b_state.hosts.host(host_id).expect("host arrived");
+    assert_eq!(b_host.auth(), Some(AuthMethodKind::Auto));
+    assert!(
+        b_host.remembers_secret(),
+        "Auto host must retain remembers_secret after WebDAV v2 pull"
+    );
+    assert_eq!(
+        b_host.security_profile(),
+        Some(SshSecurityProfile::StrictPostQuantum)
+    );
+    assert!(b_host.auto_reconnect().expect("auto_reconnect").enabled);
+    assert_eq!(
+        b_state.preferences.ssh_security_profile,
+        Some(SshSecurityProfile::StrictPostQuantum)
+    );
+    assert_eq!(
+        b_state.preferences.terminal_font_family.as_deref(),
+        Some("JetBrains Mono")
+    );
+    assert_eq!(b_state.preferences.files_dock_width, None);
+    let b_vault = open_vault(&b);
+    assert_eq!(
+        b_vault.host_secret(host_id).map(|s| s.expose()),
+        Some("auto-secret-pw")
+    );
+    assert!(!LocalMasterStore::at(&b.root).is_configured());
 }

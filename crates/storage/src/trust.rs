@@ -12,9 +12,13 @@
 //!   refuses the change instead of overwriting, so a server that starts presenting
 //!   another key cannot inherit a trust decision the user made for the old one.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::error::StorageError;
 use crate::store::write_atomic_file;
@@ -22,8 +26,11 @@ use crate::store::write_atomic_file;
 /// Name of the trust file inside the data directory.
 pub const TRUST_FILE_NAME: &str = "known_hosts.json";
 
-/// The format this build writes.
-pub const TRUST_FORMAT_VERSION: u32 = 1;
+/// The legacy v1 format written when every `(host, port)` has at most one algorithm.
+pub const TRUST_BASE_FORMAT_VERSION: u32 = 1;
+
+/// The newest format this build reads and writes (multi-algorithm trust per host/port).
+pub const TRUST_FORMAT_VERSION: u32 = 2;
 
 /// Prefix every fingerprint carries, so a value from another hash is not mistaken
 /// for one this file compares.
@@ -147,16 +154,20 @@ pub fn is_sha256_fingerprint(value: &str) -> bool {
 /// What the stored records say about a presented identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustVerdict {
-    /// The same identity was accepted before.
+    /// The same host, port, algorithm, and fingerprint were accepted before.
     Trusted,
     /// Nothing is stored for this host and port.
     Unknown,
-    /// Another identity is stored, and it is not the one that answered.
+    /// One or more other algorithms are already trusted for this host and port,
+    /// but this presented algorithm has not been accepted yet.
+    AdditionalAlgorithm {
+        /// All currently trusted entries for this host and port.
+        existing: Vec<TrustEntry>,
+    },
+    /// A different fingerprint is already trusted for this exact host, port, and algorithm.
     Changed {
-        /// Algorithm of the identity that was accepted earlier.
-        algorithm: String,
-        /// Fingerprint of the identity that was accepted earlier.
-        fingerprint: String,
+        /// The identity that was accepted earlier for this algorithm.
+        expected: TrustEntry,
     },
 }
 
@@ -165,6 +176,18 @@ impl TrustVerdict {
     #[must_use]
     pub fn is_trusted(&self) -> bool {
         matches!(self, Self::Trusted)
+    }
+
+    /// Whether the verdict is a strict same-algorithm key mismatch.
+    #[must_use]
+    pub fn is_changed(&self) -> bool {
+        matches!(self, Self::Changed { .. })
+    }
+
+    /// Whether the server presented an additional algorithm for an already-trusted host.
+    #[must_use]
+    pub fn is_additional_algorithm(&self) -> bool {
+        matches!(self, Self::AdditionalAlgorithm { .. })
     }
 }
 
@@ -189,18 +212,40 @@ pub enum TrustError {
     },
 }
 
-/// The accepted server identities.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The accepted server identities, keyed by `(host, port, algorithm)`.
+///
+/// Serialization uses dynamic minimum versioning: when every `(host, port)` has at
+/// most one accepted algorithm, version 1 is written so older builds remain readable;
+/// when any `(host, port)` holds two or more algorithms, version 2 is written.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostTrust {
     version: u32,
     entries: Vec<TrustEntry>,
 }
 
+impl Serialize for HostTrust {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct HostTrustRef<'a> {
+            version: u32,
+            entries: &'a [TrustEntry],
+        }
+        HostTrustRef {
+            version: self.effective_version(),
+            entries: &self.entries,
+        }
+        .serialize(serializer)
+    }
+}
+
 impl Default for HostTrust {
     fn default() -> Self {
         Self {
-            version: TRUST_FORMAT_VERSION,
+            version: TRUST_BASE_FORMAT_VERSION,
             entries: Vec::new(),
         }
     }
@@ -213,10 +258,49 @@ impl HostTrust {
         Self::default()
     }
 
-    /// The format version the records were read from.
+    /// Builds a validated trust library from pre-constructed entries with dynamic versioning.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation error if any entry is invalid or duplicates `(host, port, algorithm)`.
+    pub fn from_entries(entries: Vec<TrustEntry>) -> Result<Self, String> {
+        let mut trust = Self {
+            version: TRUST_BASE_FORMAT_VERSION,
+            entries,
+        };
+        trust.version = trust.effective_version();
+        trust.validate()?;
+        Ok(trust)
+    }
+
+    /// The format version the records were read from or currently require.
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// Whether any `(host, port)` holds two or more distinct algorithms.
+    #[must_use]
+    pub fn has_multi_algorithm_host(&self) -> bool {
+        let mut counts: HashMap<(&str, u16), usize> = HashMap::new();
+        for entry in &self.entries {
+            let count = counts.entry((entry.host.as_str(), entry.port)).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Dynamic minimum format version needed to represent the current entries.
+    #[must_use]
+    pub fn effective_version(&self) -> u32 {
+        if self.has_multi_algorithm_host() {
+            TRUST_FORMAT_VERSION
+        } else {
+            TRUST_BASE_FORMAT_VERSION
+        }
     }
 
     /// Every accepted identity, in the order it was accepted.
@@ -231,10 +315,10 @@ impl HostTrust {
         self.entries.is_empty()
     }
 
-    /// The record for one host and port, when there is one.
+    /// The first record for one host and port, when there is one.
     ///
-    /// The pair is the identity: two hosts on one machine are two trust decisions,
-    /// which is why a record cannot be found by name alone.
+    /// Kept for single-entry callers; prefer [`Self::entries_for`] or [`Self::entry_for`]
+    /// when a host may trust multiple key algorithms.
     #[must_use]
     pub fn entry(&self, host: &str, port: u16) -> Option<&TrustEntry> {
         let host = normalize_host(host);
@@ -243,32 +327,59 @@ impl HostTrust {
             .find(|entry| entry.host == host && entry.port == port)
     }
 
+    /// Every accepted record for one host and port across all algorithms.
+    #[must_use]
+    pub fn entries_for(&self, host: &str, port: u16) -> Vec<&TrustEntry> {
+        let host = normalize_host(host);
+        self.entries
+            .iter()
+            .filter(|entry| entry.host == host && entry.port == port)
+            .collect()
+    }
+
+    /// The record for one `(host, port, algorithm)` triple, when there is one.
+    #[must_use]
+    pub fn entry_for(&self, host: &str, port: u16, algorithm: &str) -> Option<&TrustEntry> {
+        let host = normalize_host(host);
+        let algorithm = normalize_algorithm(algorithm);
+        self.entries
+            .iter()
+            .find(|entry| entry.host == host && entry.port == port && entry.algorithm == algorithm)
+    }
+
     /// What the records say about a presented identity.
     #[must_use]
     pub fn verdict(&self, host: &str, port: u16, key: &HostKey) -> TrustVerdict {
-        match self.entry(host, port) {
-            None => TrustVerdict::Unknown,
-            Some(entry) if entry.fingerprint == key.fingerprint => TrustVerdict::Trusted,
-            Some(entry) => TrustVerdict::Changed {
-                algorithm: entry.algorithm.clone(),
-                fingerprint: entry.fingerprint.clone(),
-            },
+        let existing = self.entries_for(host, port);
+        if existing.is_empty() {
+            return TrustVerdict::Unknown;
+        }
+        let algorithm = normalize_algorithm(&key.algorithm);
+        if let Some(matched) = existing.iter().find(|entry| entry.algorithm == algorithm) {
+            if matched.fingerprint == key.fingerprint {
+                return TrustVerdict::Trusted;
+            }
+            return TrustVerdict::Changed {
+                expected: (*matched).clone(),
+            };
+        }
+        TrustVerdict::AdditionalAlgorithm {
+            existing: existing.into_iter().cloned().collect(),
         }
     }
 
-    /// Stores an identity the user accepted.
+    /// Stores an identity the user accepted for `(host, port, key.algorithm)`.
     ///
-    /// Accepting the same identity twice is not an error — the first decision stands
-    /// and its timestamp is kept — while accepting a different identity for a host
-    /// that already has one is refused: replacing a trust record is a separate act
-    /// that this build does not offer, and silently doing it here would defeat the
-    /// point of having recorded the old one.
+    /// Accepting the same `(host, port, algorithm, fingerprint)` twice is idempotent and
+    /// keeps the original timestamp. Accepting a different algorithm for an already-trusted
+    /// `(host, port)` adds it alongside the existing algorithm(s). Accepting a different
+    /// fingerprint for an already-trusted `(host, port, algorithm)` is refused.
     ///
     /// # Errors
     ///
-    /// Returns [TrustError::IdentityChanged] when another identity is stored for the
-    /// same host and port, and [TrustError::Invalid] for a host that cannot be an
-    /// identity of its own.
+    /// Returns [`TrustError::IdentityChanged`] when another fingerprint is already stored
+    /// for the same `(host, port, algorithm)`, and [`TrustError::Invalid`] for an invalid
+    /// host, port, algorithm, key, or fingerprint.
     pub fn accept(
         &mut self,
         host: &str,
@@ -287,17 +398,26 @@ impl HostTrust {
                 reason: "port 0 is not a usable SSH port".to_owned(),
             });
         }
+        let algorithm = normalize_algorithm(&key.algorithm);
+        if algorithm.is_empty() {
+            return Err(TrustError::Invalid {
+                reason: "the key algorithm is empty".to_owned(),
+            });
+        }
         if !is_sha256_fingerprint(&key.fingerprint) {
             return Err(TrustError::Invalid {
                 reason: format!("'{}' is not a SHA256 fingerprint", key.fingerprint),
             });
         }
+        if key.public_key.trim().is_empty() {
+            return Err(TrustError::Invalid {
+                reason: "the public key is empty".to_owned(),
+            });
+        }
 
-        match self
-            .entries
-            .iter()
-            .position(|entry| entry.host == host && entry.port == port)
-        {
+        match self.entries.iter().position(|entry| {
+            entry.host == host && entry.port == port && entry.algorithm == algorithm
+        }) {
             Some(index) => {
                 let stored = &self.entries[index];
                 if stored.fingerprint == key.fingerprint {
@@ -312,41 +432,151 @@ impl HostTrust {
                 self.entries.push(TrustEntry {
                     host,
                     port,
-                    algorithm: key.algorithm.clone(),
+                    algorithm,
                     fingerprint: key.fingerprint.clone(),
-                    public_key: key.public_key.clone(),
+                    public_key: key.public_key.trim().to_owned(),
                     accepted_unix: at_unix,
                 });
+                self.version = self.effective_version();
                 Ok(())
             }
         }
     }
 
-    /// Removes the record for one host and port, returning whether there was one.
-    ///
-    /// Forgetting is the only way a changed identity can be trusted again, and it
-    /// discards the old fingerprint, so the next connection asks the user afresh.
+    /// Removes all records for one host and port across all algorithms, returning whether any existed.
     pub fn forget(&mut self, host: &str, port: u16) -> bool {
         let host = normalize_host(host);
         let before = self.entries.len();
         self.entries
             .retain(|entry| !(entry.host == host && entry.port == port));
-        self.entries.len() != before
+        let removed = self.entries.len() != before;
+        if removed {
+            self.version = self.effective_version();
+        }
+        removed
+    }
+
+    /// Removes only the record for one `(host, port, algorithm)`, leaving other algorithms intact.
+    pub fn forget_algorithm(&mut self, host: &str, port: u16, algorithm: &str) -> bool {
+        let host = normalize_host(host);
+        let algorithm = normalize_algorithm(algorithm);
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !(entry.host == host && entry.port == port && entry.algorithm == algorithm)
+        });
+        let removed = self.entries.len() != before;
+        if removed {
+            self.version = self.effective_version();
+        }
+        removed
+    }
+
+    /// Removes an exact `(host, port, algorithm, fingerprint)` record, returning whether it existed.
+    pub fn forget_entry(
+        &mut self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> bool {
+        let host = normalize_host(host);
+        let algorithm = normalize_algorithm(algorithm);
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !(entry.host == host
+                && entry.port == port
+                && entry.algorithm == algorithm
+                && entry.fingerprint == fingerprint)
+        });
+        let removed = self.entries.len() != before;
+        if removed {
+            self.version = self.effective_version();
+        }
+        removed
+    }
+
+    /// Copies entries from `other` whose `(host, port, algorithm)` is absent from `self`.
+    /// Existing entries (including differing fingerprints) are never overwritten.
+    /// Returns the number of newly added entries.
+    pub fn merge_missing_from(&mut self, other: &Self) -> usize {
+        let mut added = 0;
+        for entry in &other.entries {
+            if self
+                .entry_for(&entry.host, entry.port, &entry.algorithm)
+                .is_none()
+                && let Ok(key) = HostKey::new(
+                    entry.algorithm.clone(),
+                    entry.fingerprint.clone(),
+                    entry.public_key.clone(),
+                )
+                && self
+                    .accept(&entry.host, entry.port, &key, entry.accepted_unix)
+                    .is_ok()
+            {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Parses an OpenSSH `known_hosts` file and imports non-conflicting entries without
+    /// ever overwriting an already-trusted `(host, port, algorithm)` with a different key.
+    pub fn import_openssh_known_hosts(
+        &mut self,
+        text: &str,
+        at_unix: u64,
+    ) -> KnownHostsImportReport {
+        let parsed = parse_openssh_known_hosts(text);
+        let mut imported = 0;
+        let mut already_trusted = 0;
+        let mut conflicts = Vec::new();
+        for item in &parsed.entries {
+            match self.verdict(&item.host, item.port, &item.key) {
+                TrustVerdict::Trusted => already_trusted += 1,
+                TrustVerdict::Unknown | TrustVerdict::AdditionalAlgorithm { .. } => {
+                    if self
+                        .accept(&item.host, item.port, &item.key, at_unix)
+                        .is_ok()
+                    {
+                        imported += 1;
+                    }
+                }
+                TrustVerdict::Changed { expected } => {
+                    conflicts.push(KnownHostImportConflict {
+                        line: item.line,
+                        host: item.host.clone(),
+                        port: item.port,
+                        algorithm: item.key.algorithm.clone(),
+                        existing_fingerprint: expected.fingerprint,
+                        presented_fingerprint: item.key.fingerprint.clone(),
+                    });
+                }
+            }
+        }
+        KnownHostsImportReport {
+            parsed,
+            imported,
+            already_trusted,
+            conflicts,
+        }
     }
 
     /// Checks the invariants a stored document must satisfy.
     ///
     /// # Errors
     ///
-    /// Returns the reason a document cannot be used: an empty host, port 0, a
-    /// fingerprint that is not SHA-256, or two records for one identity.
+    /// Returns the reason a document cannot be used: an unsupported version, an empty
+    /// host, port 0, a fingerprint that is not SHA-256, duplicate `(host, port, algorithm)`,
+    /// or multiple algorithms stored under format version 1.
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != TRUST_FORMAT_VERSION {
+        if self.version != TRUST_BASE_FORMAT_VERSION && self.version != TRUST_FORMAT_VERSION {
             return Err(format!(
-                "format version {} is not the version this build writes",
+                "format version {} is not supported by this build (supports {TRUST_BASE_FORMAT_VERSION}..={TRUST_FORMAT_VERSION})",
                 self.version
             ));
         }
+        let mut seen_host_port: HashSet<(&str, u16)> = HashSet::new();
+        let mut seen_triple: HashSet<(&str, u16, &str)> = HashSet::new();
         for entry in &self.entries {
             if entry.host != normalize_host(&entry.host) || entry.host.is_empty() {
                 return Err(format!(
@@ -363,20 +593,27 @@ impl HostTrust {
                     entry.host
                 ));
             }
-            if entry.algorithm.trim().is_empty() || entry.public_key.trim().is_empty() {
+            let algorithm = normalize_algorithm(&entry.algorithm);
+            if algorithm.is_empty()
+                || entry.algorithm != algorithm
+                || entry.public_key.trim().is_empty()
+            {
                 return Err(format!(
                     "the trust record for {} is missing its key material",
                     entry.host
                 ));
             }
-            let duplicates = self
-                .entries
-                .iter()
-                .filter(|other| other.host == entry.host && other.port == entry.port)
-                .count();
-            if duplicates > 1 {
+            if !seen_triple.insert((entry.host.as_str(), entry.port, entry.algorithm.as_str())) {
                 return Err(format!(
-                    "the host {} and port {} have two trust records",
+                    "the host {} port {} algorithm {} has two trust records",
+                    entry.host, entry.port, entry.algorithm
+                ));
+            }
+            if self.version == TRUST_BASE_FORMAT_VERSION
+                && !seen_host_port.insert((entry.host.as_str(), entry.port))
+            {
+                return Err(format!(
+                    "version 1 trust file has two records for host {} port {}",
                     entry.host, entry.port
                 ));
             }
@@ -388,6 +625,336 @@ impl HostTrust {
 /// Lower-cases a host so example.COM and example.com are one identity.
 fn normalize_host(host: &str) -> String {
     host.trim().to_lowercase()
+}
+
+/// Trims an algorithm name.
+fn normalize_algorithm(algorithm: &str) -> String {
+    algorithm.trim().to_owned()
+}
+
+/// One valid host identity parsed from an OpenSSH `known_hosts` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedKnownHost {
+    /// Normalized host name or IP address.
+    pub host: String,
+    /// SSH port (default 22 unless `[host]:port` was written).
+    pub port: u16,
+    /// Validated public key and computed SHA-256 fingerprint.
+    pub key: HostKey,
+    /// One-based line number in the source text.
+    pub line: usize,
+}
+
+/// Why a line or host entry in an OpenSSH `known_hosts` file was skipped or isolated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownHostSkipKind {
+    /// `@revoked` marker — isolated and never trusted.
+    Revoked,
+    /// `@cert-authority` marker — CA pins are not imported as host keys.
+    CertAuthority,
+    /// Hashed hostname (`|1|...`) — cannot be matched to a plain host name.
+    HashedHostname,
+    /// Wildcard or negated pattern (`*`, `?`, `!`) — not a concrete host pin.
+    PatternHostname,
+    /// Malformed syntax, invalid port, bad base64, or key blob mismatch.
+    Malformed,
+}
+
+/// One skipped or isolated item from an OpenSSH `known_hosts` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostSkip {
+    /// One-based line number.
+    pub line: usize,
+    /// Classification of why the line was isolated/skipped.
+    pub kind: KnownHostSkipKind,
+    /// Safe diagnostic reason.
+    pub reason: String,
+}
+
+/// Structured result of parsing an OpenSSH `known_hosts` text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownHostsParseReport {
+    /// Valid entries ready to import (never including any key marked `@revoked`).
+    pub entries: Vec<ParsedKnownHost>,
+    /// Detailed skipped/isolated records.
+    pub skipped: Vec<KnownHostSkip>,
+    /// Count of `@revoked` lines or revoked-key entries isolated.
+    pub revoked_count: usize,
+    /// Count of `@cert-authority` lines skipped.
+    pub cert_authority_count: usize,
+    /// Count of hashed (`|1|...`) hostnames skipped.
+    pub hashed_count: usize,
+    /// Count of wildcard/negated host patterns skipped.
+    pub pattern_count: usize,
+    /// Count of malformed lines/entries skipped.
+    pub malformed_count: usize,
+}
+
+/// One entry in an OpenSSH `known_hosts` file that conflicted with an already-trusted key
+/// for the same `(host, port, algorithm)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostImportConflict {
+    /// One-based source line.
+    pub line: usize,
+    /// Host name or IP address.
+    pub host: String,
+    /// SSH port.
+    pub port: u16,
+    /// Key algorithm.
+    pub algorithm: String,
+    /// Fingerprint already trusted locally.
+    pub existing_fingerprint: String,
+    /// Different fingerprint presented in the imported file.
+    pub presented_fingerprint: String,
+}
+
+/// Result of importing an OpenSSH `known_hosts` file into a [`HostTrust`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownHostsImportReport {
+    /// Underlying parse report (including revoked/hashed/malformed counts).
+    pub parsed: KnownHostsParseReport,
+    /// Newly added trust entries.
+    pub imported: usize,
+    /// Entries already trusted with the same fingerprint.
+    pub already_trusted: usize,
+    /// Entries refused because a different fingerprint is already trusted for the same algorithm.
+    pub conflicts: Vec<KnownHostImportConflict>,
+}
+
+/// Parses an OpenSSH `known_hosts` text, computing SHA-256 fingerprints and safely isolating
+/// `@revoked`, `@cert-authority`, hashed (`|1|...`), wildcard, and malformed entries.
+#[must_use]
+pub fn parse_openssh_known_hosts(text: &str) -> KnownHostsParseReport {
+    let mut report = KnownHostsParseReport::default();
+    let mut revoked_fingerprints: HashSet<String> = HashSet::new();
+
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = index + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        let Some(first) = tokens.first().copied() else {
+            continue;
+        };
+        if first.starts_with('@') {
+            if first.eq_ignore_ascii_case("@revoked") {
+                report.revoked_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::Revoked,
+                    reason: format!(
+                        "line {line}: @revoked host key entry was isolated and not trusted"
+                    ),
+                });
+                // Record the revoked key fingerprint when parseable so an earlier or later
+                // non-marker line in the same file cannot sneak the revoked key through.
+                if let (Some(alg), Some(b64)) = (tokens.get(2), tokens.get(3))
+                    && let Ok(key) = parse_openssh_host_key(alg, b64)
+                {
+                    revoked_fingerprints.insert(key.fingerprint);
+                }
+            } else if first.eq_ignore_ascii_case("@cert-authority") {
+                report.cert_authority_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::CertAuthority,
+                    reason: format!(
+                        "line {line}: @cert-authority entry is not imported as a host key"
+                    ),
+                });
+            } else {
+                report.malformed_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::Malformed,
+                    reason: format!("line {line}: unrecognized known_hosts marker '{first}'"),
+                });
+            }
+            continue;
+        }
+        if tokens.len() < 3 {
+            report.malformed_count += 1;
+            report.skipped.push(KnownHostSkip {
+                line,
+                kind: KnownHostSkipKind::Malformed,
+                reason: format!("line {line}: expected '<hosts> <algorithm> <base64-key>'"),
+            });
+            continue;
+        }
+        let hosts_field = tokens[0];
+        let algorithm = tokens[1];
+        let key_b64 = tokens[2];
+        let key = match parse_openssh_host_key(algorithm, key_b64) {
+            Ok(key) => key,
+            Err(reason) => {
+                report.malformed_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::Malformed,
+                    reason: format!("line {line}: {reason}"),
+                });
+                continue;
+            }
+        };
+
+        for pattern in hosts_field.split(',') {
+            if pattern.is_empty() {
+                report.malformed_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::Malformed,
+                    reason: format!("line {line}: empty host token in host list"),
+                });
+                continue;
+            }
+            if pattern.starts_with('|') {
+                report.hashed_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::HashedHostname,
+                    reason: format!(
+                        "line {line}: hashed hostname entry cannot be mapped to a plain host"
+                    ),
+                });
+                continue;
+            }
+            if pattern.starts_with('!') || pattern.contains('*') || pattern.contains('?') {
+                report.pattern_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line,
+                    kind: KnownHostSkipKind::PatternHostname,
+                    reason: format!(
+                        "line {line}: wildcard or negated host pattern '{pattern}' was skipped"
+                    ),
+                });
+                continue;
+            }
+            match parse_known_host_pattern(pattern) {
+                Ok((host, port)) => {
+                    report.entries.push(ParsedKnownHost {
+                        host,
+                        port,
+                        key: key.clone(),
+                        line,
+                    });
+                }
+                Err(reason) => {
+                    report.malformed_count += 1;
+                    report.skipped.push(KnownHostSkip {
+                        line,
+                        kind: KnownHostSkipKind::Malformed,
+                        reason: format!("line {line}: {reason}"),
+                    });
+                }
+            }
+        }
+    }
+
+    if !revoked_fingerprints.is_empty() {
+        let mut kept = Vec::with_capacity(report.entries.len());
+        for entry in report.entries {
+            if revoked_fingerprints.contains(&entry.key.fingerprint) {
+                report.revoked_count += 1;
+                report.skipped.push(KnownHostSkip {
+                    line: entry.line,
+                    kind: KnownHostSkipKind::Revoked,
+                    reason: format!(
+                        "line {}: host {}:{} key {} was also marked @revoked and was isolated",
+                        entry.line, entry.host, entry.port, entry.key.fingerprint
+                    ),
+                });
+            } else {
+                kept.push(entry);
+            }
+        }
+        report.entries = kept;
+    }
+
+    report
+}
+
+/// Formats a [`HostTrust`] into standard OpenSSH `known_hosts` text.
+#[must_use]
+pub fn format_openssh_known_hosts(trust: &HostTrust) -> String {
+    let mut out = String::new();
+    for entry in trust.entries() {
+        if entry.port() == 22 {
+            out.push_str(entry.host());
+        } else {
+            out.push('[');
+            out.push_str(entry.host());
+            out.push_str("]:");
+            out.push_str(&entry.port().to_string());
+        }
+        out.push(' ');
+        out.push_str(entry.algorithm());
+        out.push(' ');
+        out.push_str(entry.public_key());
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_openssh_host_key(algorithm: &str, key_b64: &str) -> Result<HostKey, String> {
+    let algorithm = algorithm.trim();
+    if algorithm.is_empty()
+        || !algorithm
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '@' | '_'))
+    {
+        return Err(format!("invalid SSH key algorithm '{algorithm}'"));
+    }
+    let blob = STANDARD
+        .decode(key_b64.trim())
+        .map_err(|_| "public key is not valid base64".to_owned())?;
+    if blob.len() < 4 {
+        return Err("public key blob is truncated".to_owned());
+    }
+    let alg_len = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    if alg_len == 0 || blob.len() <= 4 + alg_len {
+        return Err("public key blob has invalid wire framing".to_owned());
+    }
+    let wire_alg = std::str::from_utf8(&blob[4..4 + alg_len])
+        .map_err(|_| "public key blob algorithm header is not UTF-8".to_owned())?;
+    if wire_alg != algorithm {
+        return Err(format!(
+            "public key algorithm header '{wire_alg}' does not match declared algorithm '{algorithm}'"
+        ));
+    }
+    let digest = Sha256::digest(&blob);
+    let fingerprint = shellune_core::sha256_fingerprint(&digest)
+        .ok_or_else(|| "could not compute SHA-256 fingerprint".to_owned())?;
+    HostKey::new(algorithm.to_owned(), fingerprint, key_b64.trim().to_owned())
+        .map_err(|error| error.to_string())
+}
+
+fn parse_known_host_pattern(pattern: &str) -> Result<(String, u16), String> {
+    if let Some(rest) = pattern.strip_prefix('[') {
+        let Some((host_raw, port_raw)) = rest.rsplit_once("]:") else {
+            return Err(format!("invalid bracketed host:port '{pattern}'"));
+        };
+        let host = normalize_host(host_raw);
+        if host.is_empty() || host.contains(['[', ']']) || host.chars().any(char::is_whitespace) {
+            return Err(format!("invalid host name in '{pattern}'"));
+        }
+        let port = port_raw
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| format!("invalid port '{port_raw}' in '{pattern}'"))?;
+        Ok((host, port))
+    } else {
+        if pattern.contains(['[', ']']) || pattern.chars().any(char::is_whitespace) {
+            return Err(format!("invalid host name '{pattern}'"));
+        }
+        let host = normalize_host(pattern);
+        if host.is_empty() {
+            return Err("empty host name".to_owned());
+        }
+        Ok((host, 22))
+    }
 }
 
 /// A trust file at a known location.
@@ -634,13 +1201,12 @@ mod tests {
             .accept("web.example.org", 22, &accepted, 1)
             .expect("accepted");
 
-        assert_eq!(
+        assert!(matches!(
             trust.verdict("web.example.org", 22, &presented),
-            TrustVerdict::Changed {
-                algorithm: "ssh-ed25519".to_owned(),
-                fingerprint: accepted.fingerprint.clone(),
-            }
-        );
+            TrustVerdict::Changed { ref expected }
+                if expected.algorithm() == "ssh-ed25519"
+                    && expected.fingerprint() == accepted.fingerprint
+        ));
         let error = trust
             .accept("web.example.org", 22, &presented, 2)
             .expect_err("a different identity must not be stored over the accepted one");
@@ -770,7 +1336,7 @@ mod tests {
             .load()
             .expect("a missing file is a first run");
         assert!(trust.is_empty());
-        assert_eq!(trust.version(), TRUST_FORMAT_VERSION);
+        assert_eq!(trust.version(), TRUST_BASE_FORMAT_VERSION);
     }
 
     #[test]
@@ -814,5 +1380,192 @@ mod tests {
         std::fs::write(store.path(), document).expect("write");
         assert!(matches!(store.load(), Err(StorageError::Corrupt { .. })));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn wire_public_key(algorithm: &str, payload: &[u8]) -> (String, String) {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(algorithm.len() as u32).to_be_bytes());
+        blob.extend_from_slice(algorithm.as_bytes());
+        blob.extend_from_slice(payload);
+        let b64 = STANDARD.encode(&blob);
+        let digest = Sha256::digest(&blob);
+        let fp = shellune_core::sha256_fingerprint(&digest).expect("sha256");
+        (b64, fp)
+    }
+
+    #[test]
+    fn multi_algorithm_trust_uses_dynamic_v1_v2_and_four_state_verdict() {
+        let root = scratch_root();
+        let store = TrustStore::at(&root);
+        let rsa = key("ssh-rsa", 10);
+        let ed = key("ssh-ed25519", 11);
+        let ed_tampered = key("ssh-ed25519", 12);
+
+        let mut trust = HostTrust::new();
+        trust.accept("web.example.org", 22, &rsa, 100).expect("rsa");
+        assert_eq!(trust.effective_version(), TRUST_BASE_FORMAT_VERSION);
+        store.save(&trust).expect("saves v1");
+        let saved_v1 = std::fs::read_to_string(store.path()).expect("read");
+        assert!(saved_v1.contains("\"version\": 1"), "{saved_v1}");
+
+        // Presenting a new algorithm for the same host/port yields AdditionalAlgorithm, not Changed.
+        match trust.verdict("web.example.org", 22, &ed) {
+            TrustVerdict::AdditionalAlgorithm { existing } => {
+                assert_eq!(existing.len(), 1);
+                assert_eq!(existing[0].algorithm(), "ssh-rsa");
+            }
+            other => panic!("expected AdditionalAlgorithm, got {other:?}"),
+        }
+
+        // Accepting the second algorithm upgrades serialization dynamically to v2.
+        trust.accept("web.example.org", 22, &ed, 200).expect("ed");
+        assert_eq!(trust.effective_version(), TRUST_FORMAT_VERSION);
+        assert_eq!(trust.entries_for("web.example.org", 22).len(), 2);
+        assert_eq!(
+            trust.verdict("web.example.org", 22, &rsa),
+            TrustVerdict::Trusted
+        );
+        assert_eq!(
+            trust.verdict("web.example.org", 22, &ed),
+            TrustVerdict::Trusted
+        );
+        // Same-algorithm tamper is still strictly Changed.
+        assert!(matches!(
+            trust.verdict("web.example.org", 22, &ed_tampered),
+            TrustVerdict::Changed { ref expected } if expected.fingerprint() == ed.fingerprint
+        ));
+        assert!(matches!(
+            trust.accept("web.example.org", 22, &ed_tampered, 300),
+            Err(TrustError::IdentityChanged { .. })
+        ));
+
+        store.save(&trust).expect("saves v2");
+        let saved_v2 = std::fs::read_to_string(store.path()).expect("read");
+        assert!(saved_v2.contains("\"version\": 2"), "{saved_v2}");
+        let reloaded = store.load().expect("reloads v2");
+        assert_eq!(reloaded, trust);
+
+        // Removing one algorithm drops back to dynamic v1 cleanly.
+        assert!(trust.forget_algorithm("web.example.org", 22, "ssh-rsa"));
+        assert_eq!(trust.effective_version(), TRUST_BASE_FORMAT_VERSION);
+        assert_eq!(trust.entries_for("web.example.org", 22).len(), 1);
+        store.save(&trust).expect("saves v1 again");
+        let saved_back_v1 = std::fs::read_to_string(store.path()).expect("read");
+        assert!(saved_back_v1.contains("\"version\": 1"), "{saved_back_v1}");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn openssh_known_hosts_round_trips_and_isolates_revoked_hashed_and_malformed() {
+        let (ed_b64, ed_fp) = wire_public_key("ssh-ed25519", &[1_u8; 32]);
+        let (rsa_b64, rsa_fp) = wire_public_key("ssh-rsa", &[2_u8; 64]);
+        let (revoked_b64, _) = wire_public_key("ssh-ed25519", &[9_u8; 32]);
+
+        let text = format!(
+            "\
+# comment line
+
+web.example.org,192.0.2.10 ssh-ed25519 {ed_b64} prod@host
+[web.example.org]:2222 ssh-rsa {rsa_b64}
+[2001:db8::1]:2200 ssh-ed25519 {ed_b64}
+@revoked bad.example.org ssh-ed25519 {revoked_b64}
+sneaky.example.org ssh-ed25519 {revoked_b64}
+@cert-authority *.corp.example ssh-ed25519 {ed_b64}
+|1|abc123=|def456= ssh-ed25519 {ed_b64}
+*.wildcard.example ssh-ed25519 {ed_b64}
+broken-line-only-two-tokens ssh-ed25519
+badhost ssh-ed25519 not-valid-base64!!!
+[badport]:0 ssh-ed25519 {ed_b64}
+mismatch.example ssh-rsa {ed_b64}
+"
+        );
+
+        let report = parse_openssh_known_hosts(&text);
+        assert_eq!(report.entries.len(), 4);
+        assert_eq!(
+            report.revoked_count, 2,
+            "both @revoked and sneaky reuse are isolated"
+        );
+        assert_eq!(report.cert_authority_count, 1);
+        assert_eq!(report.hashed_count, 1);
+        assert_eq!(report.pattern_count, 1);
+        assert_eq!(report.malformed_count, 4);
+        assert!(
+            !report
+                .entries
+                .iter()
+                .any(|entry| entry.host == "sneaky.example.org" || entry.host == "bad.example.org"),
+            "revoked keys must never be imported"
+        );
+
+        let mut trust = HostTrust::new();
+        let imported = trust.import_openssh_known_hosts(&text, 1_700_000_000);
+        assert_eq!(imported.imported, 4);
+        assert_eq!(imported.already_trusted, 0);
+        assert!(imported.conflicts.is_empty());
+
+        assert_eq!(
+            trust
+                .entry_for("web.example.org", 22, "ssh-ed25519")
+                .expect("web 22")
+                .fingerprint(),
+            ed_fp
+        );
+        assert_eq!(
+            trust
+                .entry_for("192.0.2.10", 22, "ssh-ed25519")
+                .expect("ip 22")
+                .fingerprint(),
+            ed_fp
+        );
+        assert_eq!(
+            trust
+                .entry_for("web.example.org", 2222, "ssh-rsa")
+                .expect("web 2222")
+                .fingerprint(),
+            rsa_fp
+        );
+        assert_eq!(
+            trust
+                .entry_for("2001:db8::1", 2200, "ssh-ed25519")
+                .expect("ipv6 2200")
+                .fingerprint(),
+            ed_fp
+        );
+
+        // Export and re-parse round-trips every entry cleanly.
+        let exported = format_openssh_known_hosts(&trust);
+        assert!(
+            exported.contains("[web.example.org]:2222 ssh-rsa "),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("[2001:db8::1]:2200 ssh-ed25519 "),
+            "{exported}"
+        );
+        let reparsed = parse_openssh_known_hosts(&exported);
+        assert_eq!(reparsed.entries.len(), 4);
+        assert_eq!(reparsed.malformed_count, 0);
+        assert_eq!(reparsed.revoked_count, 0);
+
+        // Importing a conflicting key for the same (host, port, algorithm) never overwrites.
+        let (other_ed_b64, other_ed_fp) = wire_public_key("ssh-ed25519", &[7_u8; 32]);
+        let conflict_line = format!("web.example.org ssh-ed25519 {other_ed_b64}\n");
+        let conflict_report = trust.import_openssh_known_hosts(&conflict_line, 1_700_000_001);
+        assert_eq!(conflict_report.imported, 0);
+        assert_eq!(conflict_report.conflicts.len(), 1);
+        assert_eq!(conflict_report.conflicts[0].existing_fingerprint, ed_fp);
+        assert_eq!(
+            conflict_report.conflicts[0].presented_fingerprint,
+            other_ed_fp
+        );
+        assert_eq!(
+            trust
+                .entry_for("web.example.org", 22, "ssh-ed25519")
+                .expect("unchanged")
+                .fingerprint(),
+            ed_fp
+        );
     }
 }

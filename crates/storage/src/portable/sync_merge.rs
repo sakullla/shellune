@@ -211,6 +211,9 @@ pub fn merge_documents(
         .collect();
         repair_ai_providers(ai_providers, &sources);
     }
+    if let Some(known_hosts) = merged.pointer_mut("/shared/known_hosts") {
+        repair_known_hosts_version(known_hosts);
+    }
     let bytes = serde_json::to_vec(&merged).map_err(|error| PortableError::Encode {
         reason: error.to_string(),
     })?;
@@ -316,6 +319,14 @@ impl Merger<'_> {
         {
             return Some(Value::from(l.max(r)));
         }
+        // HostTrust dynamically chooses format version 1 or 2 from its entries;
+        // take max here and let repair_known_hosts_version settle the final value.
+        if is_known_hosts_version(path)
+            && let (Some(Value::Number(l)), Some(Value::Number(r))) = (local, remote)
+            && let (Some(l), Some(r)) = (l.as_u64(), r.as_u64())
+        {
+            return Some(Value::from(l.max(r)));
+        }
         match (local, remote) {
             (Some(Value::Object(local_map)), Some(Value::Object(remote_map))) => {
                 if is_tagged_enum_mismatch(local_map, remote_map) {
@@ -356,9 +367,9 @@ impl Merger<'_> {
                     _ => &[],
                 };
                 if let (Some(base_ids), Some(local_ids), Some(remote_ids)) = (
-                    record_ids(base_items),
-                    record_ids(local_items),
-                    record_ids(remote_items),
+                    record_ids_for_path(path, base_items),
+                    record_ids_for_path(path, local_items),
+                    record_ids_for_path(path, remote_items),
                 ) {
                     return Some(Value::Array(self.merge_records(
                         path,
@@ -472,6 +483,82 @@ fn is_note_updated_unix(path: &[Segment]) -> bool {
     )
 }
 
+/// Whether `path` points at `/shared/known_hosts/version`.
+fn is_known_hosts_version(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(known_hosts),
+            Segment::Key(version),
+        ] if shared == "shared" && known_hosts == "known_hosts" && version == "version"
+    )
+}
+
+/// Whether `path` points at `/shared/known_hosts/entries`.
+fn is_known_hosts_entries(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(known_hosts),
+            Segment::Key(entries),
+        ] if shared == "shared" && known_hosts == "known_hosts" && entries == "entries"
+    )
+}
+
+/// Sets `/shared/known_hosts/version` to the dynamic minimum version (2 if any
+/// `(host, port)` has multiple algorithms, else 1).
+fn repair_known_hosts_version(known_hosts: &mut Value) {
+    let Some(map) = known_hosts.as_object_mut() else {
+        return;
+    };
+    let multi = map
+        .get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            let mut seen: HashSet<(String, u64)> = HashSet::new();
+            entries.iter().any(|entry| {
+                let Some(obj) = entry.as_object() else {
+                    return false;
+                };
+                let Some(host) = obj.get("host").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some(port) = obj.get("port").and_then(Value::as_u64) else {
+                    return false;
+                };
+                !seen.insert((host.to_owned(), port))
+            })
+        });
+    let version = if multi {
+        crate::trust::TRUST_FORMAT_VERSION
+    } else {
+        crate::trust::TRUST_BASE_FORMAT_VERSION
+    };
+    map.insert("version".to_owned(), Value::from(version));
+}
+
+/// The composite key of a `known_hosts` entry: `host:port|algorithm`.
+fn trust_entry_id(value: &Value) -> Option<String> {
+    let obj = value.as_object()?;
+    let host = obj.get("host")?.as_str()?;
+    let port = obj.get("port")?.as_u64()?;
+    let alg = obj.get("algorithm")?.as_str()?;
+    Some(format!("{host}:{port}|{alg}"))
+}
+
+/// The ids of a list of records, handling composite `(host, port, algorithm)` keys
+/// for `/shared/known_hosts/entries` and plain `id` fields elsewhere.
+fn record_ids_for_path(path: &[Segment], list: &[Value]) -> Option<Vec<String>> {
+    if is_known_hosts_entries(path) {
+        let ids: Vec<String> = list.iter().map(trust_entry_id).collect::<Option<_>>()?;
+        let unique: HashSet<&String> = ids.iter().collect();
+        return (unique.len() == ids.len()).then_some(ids);
+    }
+    record_ids(list)
+}
+
 /// Whether a list item merges as a set member: a value without an `id`.
 fn is_plain(value: &Value) -> bool {
     !value.is_object() || value.get("id").is_none()
@@ -519,10 +606,16 @@ fn record_label(value: &Value) -> Option<String> {
     }
     // A forwarding rule or an identity: where it points.
     let host = object.get("host").and_then(Value::as_str)?;
-    Some(match object.get("port").and_then(Value::as_u64) {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
+    Some(
+        match (
+            object.get("port").and_then(Value::as_u64),
+            object.get("algorithm").and_then(Value::as_str),
+        ) {
+            (Some(port), Some(alg)) => format!("{host}:{port} ({alg})"),
+            (Some(port), None) => format!("{host}:{port}"),
+            (None, _) => host.to_owned(),
+        },
+    )
 }
 
 /// The stable key of a place: object keys and record ids, joined.
@@ -1124,5 +1217,85 @@ mod tests {
         assert!(!note2.pinned());
         assert_eq!(note2.title(), "Checklist v2");
         assert_eq!(note2.updated_unix(), 210);
+    }
+
+    #[test]
+    fn known_hosts_three_way_merges_distinct_algorithms_and_conflicts_on_same_algorithm() {
+        use crate::trust::{HostKey, HostTrust, TRUST_FORMAT_VERSION};
+
+        let make_key = |alg: &str, seed: u8| {
+            let fp = shellune_core::sha256_fingerprint(&[seed; 32]).expect("fp");
+            HostKey::new(alg, fp, format!("{alg} AAAA-{seed}")).expect("key")
+        };
+        let rsa = make_key("ssh-rsa", 1);
+        let ed = make_key("ssh-ed25519", 2);
+        let ed_other = make_key("ssh-ed25519", 3);
+
+        // Both sides start empty (v1); local adds ssh-rsa (v1), remote adds ssh-ed25519 (v1).
+        // Merged known_hosts must cleanly hold both algorithms and bump version dynamically to v2!
+        let base = document_from_state(LocalState::default());
+        let mut local_trust = HostTrust::new();
+        local_trust
+            .accept("web.example", 22, &rsa, 10)
+            .expect("rsa");
+        let mut remote_trust = HostTrust::new();
+        remote_trust.accept("web.example", 22, &ed, 20).expect("ed");
+
+        let merge = merge_documents(
+            &base,
+            &document_from_state(LocalState {
+                known_hosts: local_trust,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                known_hosts: remote_trust.clone(),
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("merges distinct algorithms");
+        assert!(merge.conflicts.is_empty(), "{:?}", merge.conflicts);
+        let merged = merge.document.expect("merged");
+        assert_eq!(
+            merged.shared().known_hosts().version(),
+            TRUST_FORMAT_VERSION
+        );
+        assert_eq!(
+            merged
+                .shared()
+                .known_hosts()
+                .entries_for("web.example", 22)
+                .len(),
+            2
+        );
+
+        // Same algorithm with differing fingerprints on local vs remote raises a clean KnownHost conflict.
+        let mut local_conflict = HostTrust::new();
+        local_conflict
+            .accept("web.example", 22, &ed_other, 30)
+            .expect("ed_other");
+        let conflict_merge = merge_documents(
+            &base,
+            &document_from_state(LocalState {
+                known_hosts: local_conflict,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                known_hosts: remote_trust,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("conflict detection");
+        assert!(conflict_merge.document.is_none());
+        assert!(
+            conflict_merge
+                .conflicts
+                .iter()
+                .all(|c| c.section == ConflictSection::KnownHost)
+        );
+        assert!(!conflict_merge.conflicts.is_empty());
     }
 }

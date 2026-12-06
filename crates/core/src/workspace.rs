@@ -14,8 +14,11 @@ use serde::{Deserialize, Serialize};
 use crate::host::ProtocolKind;
 use crate::ids::{HostId, PaneId, TabId};
 
-/// The format this build writes for a workspace snapshot.
-pub const WORKSPACE_FORMAT_VERSION: u32 = 1;
+/// The v1 format written by earlier builds (single-window layout without bounds).
+pub const WORKSPACE_V1_FORMAT_VERSION: u32 = 1;
+
+/// The format this build writes for a workspace snapshot (multi-window with bounds).
+pub const WORKSPACE_FORMAT_VERSION: u32 = 2;
 
 /// The longest name a user can give one tab, in characters.
 ///
@@ -582,54 +585,144 @@ pub enum WorkspaceBuildError {
         /// The id that collided.
         id: PaneId,
     },
+    /// Saved window bounds have zero width or height.
+    #[error(
+        "saved window size {width}x{height} is invalid; width and height must be positive. Nothing was connected."
+    )]
+    InvalidBounds {
+        /// Rejected width.
+        width: u32,
+        /// Rejected height.
+        height: u32,
+    },
 }
 
-/// A versioned workspace snapshot.
-///
-/// The snapshot is the layout and the references. It is not a set of processes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted screen geometry for one window (device-local only, never synced).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkspaceSnapshot {
-    version: u32,
+pub struct SavedWindowBounds {
+    /// Left edge in logical pixels (may be negative on multi-monitor setups).
+    pub x: i32,
+    /// Top edge in logical pixels (may be negative on multi-monitor setups).
+    pub y: i32,
+    /// Width in logical pixels (must be positive).
+    pub width: u32,
+    /// Height in logical pixels (must be positive).
+    pub height: u32,
+    /// Whether the window was maximized.
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl SavedWindowBounds {
+    /// Builds validated window bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError::InvalidBounds`] when width or height is zero.
+    pub const fn new(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        maximized: bool,
+    ) -> Result<Self, WorkspaceBuildError> {
+        if width == 0 || height == 0 {
+            return Err(WorkspaceBuildError::InvalidBounds { width, height });
+        }
+        Ok(Self {
+            x,
+            y,
+            width,
+            height,
+            maximized,
+        })
+    }
+
+    /// Validates that width and height are non-zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError::InvalidBounds`] when width or height is zero.
+    pub const fn validate(self) -> Result<(), WorkspaceBuildError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(WorkspaceBuildError::InvalidBounds {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Saved layout and optional screen geometry for a single window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowWorkspace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounds: Option<SavedWindowBounds>,
     tabs: Vec<WorkspaceTab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_tab: Option<TabId>,
     panel: PanelConfig,
 }
 
-impl Default for WorkspaceSnapshot {
-    fn default() -> Self {
-        Self {
-            version: WORKSPACE_FORMAT_VERSION,
-            tabs: Vec::new(),
-            active_tab: None,
-            panel: PanelConfig::default(),
-        }
-    }
-}
-
-impl WorkspaceSnapshot {
-    /// A snapshot at the current format version.
+impl WindowWorkspace {
+    /// Builds a validated window layout.
     ///
     /// # Errors
     ///
     /// Returns [`WorkspaceBuildError`] when two tabs or two panes share an id, or a
     /// title is blank.
     pub fn new(tabs: Vec<WorkspaceTab>, panel: PanelConfig) -> Result<Self, WorkspaceBuildError> {
-        let snapshot = Self {
-            version: WORKSPACE_FORMAT_VERSION,
+        let window = Self {
+            bounds: None,
             tabs,
             active_tab: None,
             panel,
         };
-        snapshot.validate_shape()?;
-        Ok(snapshot)
+        let mut seen_tabs = HashSet::new();
+        let mut seen_panes = HashSet::new();
+        window.validate_into(&mut seen_tabs, &mut seen_panes)?;
+        Ok(window)
     }
 
-    /// Format version.
+    /// Attaches persisted window bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError::InvalidBounds`] when `bounds` has zero width or height.
+    pub fn with_bounds(
+        mut self,
+        bounds: Option<SavedWindowBounds>,
+    ) -> Result<Self, WorkspaceBuildError> {
+        if let Some(bounds) = bounds {
+            bounds.validate()?;
+        }
+        self.bounds = bounds;
+        Ok(self)
+    }
+
+    /// Saved screen bounds for this window, when recorded.
     #[must_use]
-    pub fn version(&self) -> u32 {
-        self.version
+    pub fn bounds(&self) -> Option<SavedWindowBounds> {
+        self.bounds
+    }
+
+    /// Updates saved screen bounds for this window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError::InvalidBounds`] when `bounds` has zero width or height.
+    pub fn set_bounds(
+        &mut self,
+        bounds: Option<SavedWindowBounds>,
+    ) -> Result<(), WorkspaceBuildError> {
+        if let Some(bounds) = bounds {
+            bounds.validate()?;
+        }
+        self.bounds = bounds;
+        Ok(())
     }
 
     /// Tabs in saved order.
@@ -638,7 +731,7 @@ impl WorkspaceSnapshot {
         &self.tabs
     }
 
-    /// The tab that was active, when one was.
+    /// The tab that was active in this window, when one was.
     #[must_use]
     pub fn active_tab(&self) -> Option<TabId> {
         self.active_tab
@@ -649,35 +742,20 @@ impl WorkspaceSnapshot {
         self.active_tab = tab;
     }
 
-    /// Context panel arrangement.
+    /// Context panel arrangement for this window.
     #[must_use]
     pub fn panel(&self) -> &PanelConfig {
         &self.panel
     }
 
-    /// Checks the document structure.
-    ///
-    /// A missing host, or an active tab or pane that is not in the tree, is not
-    /// structural damage. Those are reported by [`Self::restore`] so the rest of
-    /// the snapshot stays usable.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the document cannot be read: a version this build does
-    /// not write, an empty title, or a repeated tab or pane id.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.version != WORKSPACE_FORMAT_VERSION {
-            return Err(format!(
-                "format version {} is not the version this build writes ({WORKSPACE_FORMAT_VERSION}). The snapshot was not restored and nothing was connected.",
-                self.version
-            ));
+    fn validate_into(
+        &self,
+        tabs: &mut HashSet<TabId>,
+        panes: &mut HashSet<PaneId>,
+    ) -> Result<(), WorkspaceBuildError> {
+        if let Some(bounds) = self.bounds {
+            bounds.validate()?;
         }
-        self.validate_shape().map_err(|error| error.to_string())
-    }
-
-    fn validate_shape(&self) -> Result<(), WorkspaceBuildError> {
-        let mut tabs = HashSet::new();
-        let mut panes = HashSet::new();
         for tab in &self.tabs {
             if tab.title.trim().is_empty() {
                 return Err(WorkspaceBuildError::EmptyTitle);
@@ -685,18 +763,12 @@ impl WorkspaceSnapshot {
             if !tabs.insert(tab.id) {
                 return Err(WorkspaceBuildError::DuplicateTab { id: tab.id });
             }
-            collect_panes(&tab.root, &mut panes)?;
+            collect_panes(&tab.root, panes)?;
         }
         Ok(())
     }
 
-    /// Builds the pending workspace described by this snapshot.
-    ///
-    /// `host_exists` is only asked whether a host id is still saved. The function
-    /// does not receive credentials, commands or a network, and every pane it
-    /// returns is waiting rather than connected.
-    #[must_use]
-    pub fn restore(&self, mut host_exists: impl FnMut(HostId) -> bool) -> RestoredWorkspace {
+    fn restore_with(&self, host_exists: &mut impl FnMut(HostId) -> bool) -> RestoredWindow {
         let mut issues = Vec::new();
         let active_tab = match self.active_tab {
             Some(id) if self.tabs.iter().any(|tab| tab.id == id) => Some(id),
@@ -714,14 +786,268 @@ impl WorkspaceSnapshot {
         let tabs = self
             .tabs
             .iter()
-            .map(|tab| restore_tab(tab, &mut host_exists, &mut issues))
+            .map(|tab| restore_tab(tab, host_exists, &mut issues))
             .collect();
-        RestoredWorkspace {
+        RestoredWindow {
+            bounds: self.bounds,
             tabs,
             active_tab,
             panel: self.panel.clone(),
             issues,
         }
+    }
+}
+
+static EMPTY_PANEL: PanelConfig = PanelConfig {
+    visible: false,
+    section: PanelSection::None,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceV2Wire {
+    version: u32,
+    windows: Vec<WindowWorkspace>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceV1Wire {
+    version: u32,
+    tabs: Vec<WorkspaceTab>,
+    #[serde(default)]
+    active_tab: Option<TabId>,
+    panel: PanelConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkspaceWire {
+    V2(WorkspaceV2Wire),
+    V1(WorkspaceV1Wire),
+}
+
+/// A versioned workspace snapshot (v2 multi-window; losslessly loads v1 single-window).
+///
+/// The snapshot is the layout, optional device-local window bounds, and references.
+/// It is not a set of processes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "WorkspaceWire")]
+pub struct WorkspaceSnapshot {
+    version: u32,
+    windows: Vec<WindowWorkspace>,
+}
+
+impl Serialize for WorkspaceSnapshot {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct WorkspaceV2Ref<'a> {
+            version: u32,
+            windows: &'a [WindowWorkspace],
+        }
+        WorkspaceV2Ref {
+            version: WORKSPACE_FORMAT_VERSION,
+            windows: &self.windows,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<WorkspaceWire> for WorkspaceSnapshot {
+    type Error = String;
+
+    fn try_from(wire: WorkspaceWire) -> Result<Self, Self::Error> {
+        match wire {
+            WorkspaceWire::V2(v2) => {
+                if v2.version == WORKSPACE_V1_FORMAT_VERSION {
+                    return Err(
+                        "version 1 workspace snapshots do not use the multi-window format"
+                            .to_owned(),
+                    );
+                }
+                Ok(Self {
+                    version: v2.version,
+                    windows: v2.windows,
+                })
+            }
+            WorkspaceWire::V1(v1) => {
+                if v1.version == WORKSPACE_FORMAT_VERSION {
+                    return Err(
+                        "version 2 workspace snapshots must store windows under the \"windows\" field"
+                            .to_owned(),
+                    );
+                }
+                Ok(Self {
+                    version: v1.version,
+                    windows: vec![WindowWorkspace {
+                        bounds: None,
+                        tabs: v1.tabs,
+                        active_tab: v1.active_tab,
+                        panel: v1.panel,
+                    }],
+                })
+            }
+        }
+    }
+}
+
+impl Default for WorkspaceSnapshot {
+    fn default() -> Self {
+        Self {
+            version: WORKSPACE_FORMAT_VERSION,
+            windows: Vec::new(),
+        }
+    }
+}
+
+impl WorkspaceSnapshot {
+    /// A single-window snapshot at the current format version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError`] when two tabs or two panes share an id, or a
+    /// title is blank.
+    pub fn new(tabs: Vec<WorkspaceTab>, panel: PanelConfig) -> Result<Self, WorkspaceBuildError> {
+        let window = WindowWorkspace::new(tabs, panel)?;
+        Self::from_windows(vec![window])
+    }
+
+    /// A multi-window snapshot at the current format version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError`] when any two tabs or two panes across all windows
+    /// share an id, a title is blank, or any window bounds are invalid.
+    pub fn from_windows(windows: Vec<WindowWorkspace>) -> Result<Self, WorkspaceBuildError> {
+        let snapshot = Self {
+            version: WORKSPACE_FORMAT_VERSION,
+            windows,
+        };
+        snapshot.validate_shape()?;
+        Ok(snapshot)
+    }
+
+    /// Format version this snapshot was built with or loaded from.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// All windows in saved order.
+    #[must_use]
+    pub fn windows(&self) -> &[WindowWorkspace] {
+        &self.windows
+    }
+
+    /// Primary window's saved bounds, when present.
+    #[must_use]
+    pub fn bounds(&self) -> Option<SavedWindowBounds> {
+        self.windows.first().and_then(WindowWorkspace::bounds)
+    }
+
+    /// Sets the primary window's saved bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceBuildError::InvalidBounds`] when `bounds` has zero width or height.
+    pub fn set_bounds(
+        &mut self,
+        bounds: Option<SavedWindowBounds>,
+    ) -> Result<(), WorkspaceBuildError> {
+        if let Some(bounds) = bounds {
+            bounds.validate()?;
+        }
+        if self.windows.is_empty() && bounds.is_some() {
+            self.windows.push(WindowWorkspace::default());
+        }
+        if let Some(window) = self.windows.first_mut() {
+            window.bounds = bounds;
+        }
+        Ok(())
+    }
+
+    /// Primary window's tabs in saved order.
+    #[must_use]
+    pub fn tabs(&self) -> &[WorkspaceTab] {
+        self.windows
+            .first()
+            .map_or(&[], |window| window.tabs.as_slice())
+    }
+
+    /// Primary window's active tab, when one was saved.
+    #[must_use]
+    pub fn active_tab(&self) -> Option<TabId> {
+        self.windows.first().and_then(WindowWorkspace::active_tab)
+    }
+
+    /// Records the primary window's active tab. An unknown id is kept and reported on restore.
+    pub fn set_active_tab(&mut self, tab: Option<TabId>) {
+        if self.windows.is_empty() && tab.is_some() {
+            self.windows.push(WindowWorkspace::default());
+        }
+        if let Some(window) = self.windows.first_mut() {
+            window.active_tab = tab;
+        }
+    }
+
+    /// Primary window's context panel arrangement.
+    #[must_use]
+    pub fn panel(&self) -> &PanelConfig {
+        self.windows
+            .first()
+            .map_or(&EMPTY_PANEL, |window| &window.panel)
+    }
+
+    /// Checks the document structure.
+    ///
+    /// Accepts both v1 (single-window) and v2 (multi-window) snapshots. A missing
+    /// host, or an active tab or pane that is not in the tree, is not structural
+    /// damage; those are reported by [`Self::restore`] so the rest of the workspace
+    /// stays usable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the document cannot be read: an unsupported version, an
+    /// empty title, invalid bounds, or a repeated tab or pane id across windows.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != WORKSPACE_V1_FORMAT_VERSION && self.version != WORKSPACE_FORMAT_VERSION {
+            return Err(format!(
+                "format version {} is not supported by this build (supports {WORKSPACE_V1_FORMAT_VERSION}..={WORKSPACE_FORMAT_VERSION}). The snapshot was not restored and nothing was connected.",
+                self.version
+            ));
+        }
+        self.validate_shape().map_err(|error| error.to_string())
+    }
+
+    fn validate_shape(&self) -> Result<(), WorkspaceBuildError> {
+        let mut tabs = HashSet::new();
+        let mut panes = HashSet::new();
+        for window in &self.windows {
+            window.validate_into(&mut tabs, &mut panes)?;
+        }
+        Ok(())
+    }
+
+    /// Builds the pending workspace described by this snapshot.
+    ///
+    /// `host_exists` is only asked whether a host id is still saved. The function
+    /// does not receive credentials, commands or a network, and every pane it
+    /// returns is waiting rather than connected.
+    #[must_use]
+    pub fn restore(&self, mut host_exists: impl FnMut(HostId) -> bool) -> RestoredWorkspace {
+        let windows: Vec<RestoredWindow> = self
+            .windows
+            .iter()
+            .map(|window| window.restore_with(&mut host_exists))
+            .collect();
+        let issues: Vec<WorkspaceIssue> = windows
+            .iter()
+            .flat_map(|window| window.issues.iter().cloned())
+            .collect();
+        RestoredWorkspace { windows, issues }
     }
 }
 
@@ -894,46 +1220,114 @@ impl WorkspaceIssue {
     }
 }
 
-/// The workspace restore produced. Every connection is still waiting.
+/// One restored window. Every connection is still waiting.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestoredWorkspace {
+pub struct RestoredWindow {
+    bounds: Option<SavedWindowBounds>,
     tabs: Vec<RestoredTab>,
     active_tab: Option<TabId>,
     panel: PanelConfig,
     issues: Vec<WorkspaceIssue>,
 }
 
-impl RestoredWorkspace {
-    /// Restored tabs.
+impl RestoredWindow {
+    /// Saved window geometry, when recorded.
+    #[must_use]
+    pub fn bounds(&self) -> Option<SavedWindowBounds> {
+        self.bounds
+    }
+
+    /// Restored tabs in this window.
     #[must_use]
     pub fn tabs(&self) -> &[RestoredTab] {
         &self.tabs
     }
 
-    /// Active tab, or `None` when none was saved or the saved id is gone.
+    /// Active tab in this window, or `None` when none was saved or the saved id is gone.
     #[must_use]
     pub fn active_tab(&self) -> Option<TabId> {
         self.active_tab
     }
 
-    /// Panel arrangement. Showing it does not start a task.
+    /// Panel arrangement for this window. Showing it does not start a task.
     #[must_use]
     pub fn panel(&self) -> &PanelConfig {
         &self.panel
     }
 
-    /// Local problems. Empty when every reference resolved.
+    /// Local problems in this window. Empty when every reference resolved.
     #[must_use]
     pub fn issues(&self) -> &[WorkspaceIssue] {
         &self.issues
     }
 
-    /// Every pane, so a caller can see that none of them has been started.
+    /// Every pane in this window.
     #[must_use]
     pub fn panes(&self) -> Vec<&PendingPane> {
         let mut out = Vec::new();
         for tab in &self.tabs {
             collect_pending(&tab.root, &mut out);
+        }
+        out
+    }
+}
+
+/// The workspace restore produced across one or more windows. Every connection is still waiting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredWorkspace {
+    windows: Vec<RestoredWindow>,
+    issues: Vec<WorkspaceIssue>,
+}
+
+impl RestoredWorkspace {
+    /// All restored windows in saved order.
+    #[must_use]
+    pub fn windows(&self) -> &[RestoredWindow] {
+        &self.windows
+    }
+
+    /// Primary window's saved bounds, when present.
+    #[must_use]
+    pub fn bounds(&self) -> Option<SavedWindowBounds> {
+        self.windows.first().and_then(RestoredWindow::bounds)
+    }
+
+    /// Primary window's restored tabs.
+    #[must_use]
+    pub fn tabs(&self) -> &[RestoredTab] {
+        self.windows
+            .first()
+            .map_or(&[], |window| window.tabs.as_slice())
+    }
+
+    /// Primary window's active tab, or `None` when none was saved or the saved id is gone.
+    #[must_use]
+    pub fn active_tab(&self) -> Option<TabId> {
+        self.windows.first().and_then(RestoredWindow::active_tab)
+    }
+
+    /// Primary window's panel arrangement. Showing it does not start a task.
+    #[must_use]
+    pub fn panel(&self) -> &PanelConfig {
+        self.windows
+            .first()
+            .map_or(&EMPTY_PANEL, |window| &window.panel)
+    }
+
+    /// Local problems across all windows. Empty when every reference resolved.
+    #[must_use]
+    pub fn issues(&self) -> &[WorkspaceIssue] {
+        &self.issues
+    }
+
+    /// Every pane across all windows, so a caller can see that none of them has been started.
+    #[must_use]
+    pub fn panes(&self) -> Vec<&PendingPane> {
+        let mut out = Vec::new();
+        for window in &self.windows {
+            for tab in &window.tabs {
+                collect_pending(&tab.root, &mut out);
+            }
         }
         out
     }
@@ -1349,9 +1743,9 @@ mod tests {
         assert_eq!(restored.tabs()[0].custom_title(), Some("production"));
         assert_eq!(restored.tabs()[0].accent(), Some(TabAccent::Orchid));
 
-        // A file written before the two fields existed still loads and restores.
+        // A v1 file written before multi-window and before custom_title/accent still loads losslessly.
         let older = serde_json::json!({
-            "version": WORKSPACE_FORMAT_VERSION,
+            "version": WORKSPACE_V1_FORMAT_VERSION,
             "tabs": [{
                 "id": TabId::new().to_string(),
                 "title": "Work",
@@ -1367,12 +1761,83 @@ mod tests {
             "panel": {"visible": false, "section": "none"},
         });
         let loaded: WorkspaceSnapshot = serde_json::from_value(older).expect("old file");
+        assert_eq!(loaded.version(), WORKSPACE_V1_FORMAT_VERSION);
+        assert!(loaded.validate().is_ok());
+        assert_eq!(loaded.windows().len(), 1);
+        assert_eq!(loaded.bounds(), None);
         assert_eq!(loaded.tabs()[0].custom_title(), None);
         assert_eq!(loaded.tabs()[0].accent(), None);
         assert_eq!(loaded.tabs()[0].title(), "Work");
         let restored = loaded.restore(|_| true);
+        assert_eq!(restored.windows().len(), 1);
         assert_eq!(restored.tabs()[0].title(), "Work");
         assert_eq!(restored.tabs()[0].custom_title(), None);
         assert!(!restored.panes()[0].connection().is_started());
+    }
+
+    #[test]
+    fn v2_multi_window_snapshot_persists_bounds_and_rejects_cross_window_duplicates() {
+        let host = HostId::new();
+        let tab1 = WorkspaceTab::new("Primary", leaf()).expect("title");
+        let tab1_id = tab1.id();
+        let tab2 = WorkspaceTab::new(
+            "Secondary",
+            PaneNode::leaf(PaneTarget::remote(host), TerminalMode::Integrated),
+        )
+        .expect("title");
+        let tab2_id = tab2.id();
+
+        let mut w1 = WindowWorkspace::new(vec![tab1.clone()], PanelConfig::default())
+            .expect("w1")
+            .with_bounds(Some(
+                SavedWindowBounds::new(-120, 40, 1280, 800, false).expect("bounds"),
+            ))
+            .expect("bounds");
+        w1.set_active_tab(Some(tab1_id));
+
+        let mut w2 = WindowWorkspace::new(vec![tab2], PanelConfig::new(true, PanelSection::Files))
+            .expect("w2")
+            .with_bounds(Some(
+                SavedWindowBounds::new(1440, 0, 1920, 1080, true).expect("bounds"),
+            ))
+            .expect("bounds");
+        w2.set_active_tab(Some(tab2_id));
+
+        let snapshot = WorkspaceSnapshot::from_windows(vec![w1.clone(), w2.clone()]).expect("v2");
+        assert_eq!(snapshot.version(), WORKSPACE_FORMAT_VERSION);
+        assert!(snapshot.validate().is_ok());
+        assert_eq!(snapshot.windows().len(), 2);
+
+        let json = serde_json::to_string(&snapshot).expect("json");
+        assert!(json.contains("\"version\":2"), "{json}");
+        assert!(json.contains("\"windows\""), "{json}");
+        assert!(json.contains("\"maximized\":true"), "{json}");
+
+        let reloaded: WorkspaceSnapshot = serde_json::from_str(&json).expect("reload");
+        assert_eq!(reloaded, snapshot);
+
+        let restored = reloaded.restore(|id| id == host);
+        assert_eq!(restored.windows().len(), 2);
+        assert_eq!(restored.windows()[0].bounds().expect("b1").x, -120);
+        assert!(restored.windows()[1].bounds().expect("b2").maximized);
+        assert_eq!(restored.windows()[1].panel().section(), PanelSection::Files);
+        assert_eq!(restored.panes().len(), 2);
+        assert!(restored.issues().is_empty());
+
+        // Duplicate tab across two windows is refused.
+        let dup_w2 = WindowWorkspace::new(vec![tab1], PanelConfig::default()).expect("w");
+        assert!(matches!(
+            WorkspaceSnapshot::from_windows(vec![w1, dup_w2]),
+            Err(WorkspaceBuildError::DuplicateTab { id }) if id == tab1_id
+        ));
+
+        // Zero-dimension bounds are refused.
+        assert!(matches!(
+            SavedWindowBounds::new(0, 0, 0, 480, false),
+            Err(WorkspaceBuildError::InvalidBounds {
+                width: 0,
+                height: 480,
+            })
+        ));
     }
 }

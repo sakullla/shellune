@@ -346,6 +346,16 @@ pub enum TransferState {
         /// Full size, when known.
         total: Option<u64>,
     },
+    /// Paused by the user; may be resumed from the recorded checkpoint or cancelled.
+    Paused {
+        /// Bytes written so far.
+        transferred: u64,
+        /// Full size, when known.
+        total: Option<u64>,
+        /// A checkpoint that may be resumed from, when one was recorded.
+        #[serde(default)]
+        resume: Option<ResumeHint>,
+    },
     /// Finished: the target exists with the transferred content.
     Completed {
         /// Final byte count.
@@ -394,6 +404,12 @@ impl TransferState {
         matches!(self, Self::AwaitingOverwrite { .. })
     }
 
+    /// Whether the transfer is paused by the user.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused { .. })
+    }
+
     /// The failure behind this state, when it failed.
     #[must_use]
     pub fn failure(&self) -> Option<&TransferFailure> {
@@ -422,7 +438,9 @@ impl TransferState {
     #[must_use]
     pub fn resume(&self) -> Option<&ResumeHint> {
         match self {
-            Self::Failed { resume, .. } | Self::Cancelled { resume, .. } => resume.as_ref(),
+            Self::Paused { resume, .. }
+            | Self::Failed { resume, .. }
+            | Self::Cancelled { resume, .. } => resume.as_ref(),
             _ => None,
         }
     }
@@ -431,7 +449,9 @@ impl TransferState {
     #[must_use]
     pub fn transferred(&self) -> Option<u64> {
         match self {
-            Self::Running { transferred, .. } => Some(*transferred),
+            Self::Running { transferred, .. } | Self::Paused { transferred, .. } => {
+                Some(*transferred)
+            }
             _ => None,
         }
     }
@@ -440,7 +460,9 @@ impl TransferState {
     #[must_use]
     pub fn total(&self) -> Option<u64> {
         match self {
-            Self::AwaitingOverwrite { total } | Self::Running { total, .. } => *total,
+            Self::AwaitingOverwrite { total }
+            | Self::Running { total, .. }
+            | Self::Paused { total, .. } => *total,
             Self::Completed { bytes } => Some(*bytes),
             Self::Queued | Self::Failed { .. } | Self::Cancelled { .. } => None,
         }
@@ -452,13 +474,15 @@ impl TransferState {
     /// transfer of unknown size reports `None` and the view prints bytes instead.
     #[must_use]
     pub fn permille(&self) -> Option<u16> {
-        let Self::Running { transferred, total } = self else {
-            return match self {
-                Self::Completed { .. } => Some(1000),
-                _ => None,
-            };
+        let (transferred, total) = match self {
+            Self::Running { transferred, total }
+            | Self::Paused {
+                transferred, total, ..
+            } => (*transferred, *total),
+            Self::Completed { .. } => return Some(1000),
+            _ => return None,
         };
-        let total = (*total)?;
+        let total = total?;
         if total == 0 {
             return Some(1000);
         }
@@ -486,6 +510,18 @@ pub enum TransferUpdate {
         /// Full size, when known.
         total: Option<u64>,
     },
+    /// The transfer was paused by the user.
+    Paused {
+        /// Bytes written so far.
+        transferred: u64,
+        /// Full size, when known.
+        total: Option<u64>,
+        /// A checkpoint that may be resumed from, when one was flushed.
+        #[serde(default)]
+        resume: Option<ResumeHint>,
+    },
+    /// A paused transfer resumed moving bytes.
+    Resumed,
     /// The target was finalized.
     Completed {
         /// Final byte count.
@@ -549,6 +585,33 @@ impl TransferEvent {
             update: TransferUpdate::TargetExists { total },
         }
     }
+
+    /// A paused event for one task.
+    #[must_use]
+    pub fn paused(
+        transfer: TransferId,
+        transferred: u64,
+        total: Option<u64>,
+        resume: Option<ResumeHint>,
+    ) -> Self {
+        Self {
+            transfer,
+            update: TransferUpdate::Paused {
+                transferred,
+                total,
+                resume,
+            },
+        }
+    }
+
+    /// A resumed event for one task.
+    #[must_use]
+    pub fn resumed(transfer: TransferId) -> Self {
+        Self {
+            transfer,
+            update: TransferUpdate::Resumed,
+        }
+    }
 }
 
 /// Why a transfer update was refused.
@@ -581,6 +644,7 @@ impl TransferState {
             Self::Queued => "queued",
             Self::AwaitingOverwrite { .. } => "awaiting the overwrite decision",
             Self::Running { .. } => "running",
+            Self::Paused { .. } => "paused",
             Self::Completed { .. } => "completed",
             Self::Failed { .. } => "failed",
             Self::Cancelled { .. } => "cancelled",
@@ -595,6 +659,8 @@ impl TransferUpdate {
             Self::TargetExists { .. } => "an existing target",
             Self::OverwriteConfirmed => "the overwrite confirmation",
             Self::Progress { .. } => "progress",
+            Self::Paused { .. } => "pause",
+            Self::Resumed => "resume",
             Self::Completed { .. } => "completion",
             Self::Failed { .. } => "failure",
             Self::Cancelled { .. } => "cancellation",
@@ -767,10 +833,12 @@ impl Transfer {
     #[must_use]
     pub fn residue_on_loss(&self) -> Option<String> {
         match self.state {
-            TransferState::Running { .. } => Some(match (self.protocol, self.direction) {
-                (TransferProtocol::Scp, TransferDirection::Upload) => self.destination.clone(),
-                _ => self.writing_partial(),
-            }),
+            TransferState::Running { .. } | TransferState::Paused { .. } => {
+                Some(match (self.protocol, self.direction) {
+                    (TransferProtocol::Scp, TransferDirection::Upload) => self.destination.clone(),
+                    _ => self.writing_partial(),
+                })
+            }
             _ => None,
         }
     }
@@ -872,6 +940,46 @@ impl Transfer {
         resume: Option<ResumeHint>,
     ) -> Result<(), TransferUpdateError> {
         self.apply_update(TransferUpdate::Cancelled { residue, resume })
+    }
+
+    /// Pauses an active transfer, keeping its latest progress and checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferUpdateError`] when the transfer is finished or cannot be paused.
+    pub fn pause(&mut self) -> Result<(), TransferUpdateError> {
+        let (transferred, total) = match self.state {
+            TransferState::Running { transferred, total } => (transferred, total),
+            TransferState::Queued => (0, None),
+            TransferState::Paused {
+                transferred, total, ..
+            } => (transferred, total),
+            _ => {
+                return Err(if self.state.is_finished() {
+                    TransferUpdateError::Finished
+                } else {
+                    TransferUpdateError::Illegal {
+                        state: self.state.label(),
+                        update: "pause",
+                    }
+                });
+            }
+        };
+        let resume = self.checkpoint.clone();
+        self.apply_update(TransferUpdate::Paused {
+            transferred,
+            total,
+            resume,
+        })
+    }
+
+    /// Resumes a paused transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferUpdateError`] when the transfer is not paused.
+    pub fn resume(&mut self) -> Result<(), TransferUpdateError> {
+        self.apply_update(TransferUpdate::Resumed)
     }
 
     /// Applies a worker update if it belongs to this task.
@@ -1013,6 +1121,110 @@ impl Transfer {
             (TransferState::Running { .. }, TransferUpdate::Completed { bytes }) => {
                 self.state = TransferState::Completed { bytes: *bytes };
             }
+            (
+                TransferState::Queued,
+                TransferUpdate::Paused {
+                    transferred,
+                    total,
+                    resume,
+                },
+            ) => {
+                if let Some(hint) = resume
+                    && hint.offset > 0
+                {
+                    self.checkpoint = Some(hint.clone());
+                }
+                let effective_resume = resume.clone().or_else(|| self.checkpoint.clone());
+                self.state = TransferState::Paused {
+                    transferred: *transferred,
+                    total: *total,
+                    resume: effective_resume,
+                };
+            }
+            (
+                TransferState::Running {
+                    transferred: current,
+                    total: current_total,
+                },
+                TransferUpdate::Paused {
+                    transferred,
+                    total,
+                    resume,
+                },
+            ) => {
+                if let Some(hint) = resume
+                    && hint.offset > 0
+                {
+                    self.checkpoint = Some(hint.clone());
+                }
+                let effective_resume = resume.clone().or_else(|| self.checkpoint.clone());
+                self.state = TransferState::Paused {
+                    transferred: (*transferred).max(*current),
+                    total: (*total).or(*current_total),
+                    resume: effective_resume,
+                };
+            }
+            (
+                TransferState::Paused {
+                    transferred: current,
+                    total: current_total,
+                    resume: current_resume,
+                },
+                TransferUpdate::Paused {
+                    transferred,
+                    total,
+                    resume,
+                },
+            ) => {
+                if let Some(hint) = resume
+                    && Self::further_checkpoint(self.checkpoint.as_ref(), hint)
+                {
+                    self.checkpoint = Some(hint.clone());
+                }
+                let next_resume = resume
+                    .clone()
+                    .filter(|hint| Self::further_checkpoint(current_resume.as_ref(), hint))
+                    .or_else(|| current_resume.clone())
+                    .or_else(|| self.checkpoint.clone());
+                self.state = TransferState::Paused {
+                    transferred: (*transferred).max(*current),
+                    total: (*total).or(*current_total),
+                    resume: next_resume,
+                };
+            }
+            (
+                TransferState::Paused {
+                    transferred, total, ..
+                },
+                TransferUpdate::Resumed | TransferUpdate::Started,
+            ) => {
+                self.state = TransferState::Running {
+                    transferred: *transferred,
+                    total: *total,
+                };
+            }
+            (
+                TransferState::Paused {
+                    transferred: current,
+                    total: current_total,
+                    ..
+                },
+                TransferUpdate::Progress {
+                    transferred: reported,
+                    total,
+                },
+            ) => {
+                if reported < current {
+                    return Err(TransferUpdateError::NonMonotonic {
+                        current: *current,
+                        reported: *reported,
+                    });
+                }
+                self.state = TransferState::Running {
+                    transferred: *reported,
+                    total: (*total).or(*current_total),
+                };
+            }
             (TransferState::Running { .. }, TransferUpdate::Checkpoint(hint)) => {
                 // A checkpoint names bytes already flushed. It does not move the
                 // progress number; the next progress report does that.
@@ -1021,9 +1233,32 @@ impl Transfer {
                 }
             }
             (
+                TransferState::Paused {
+                    transferred,
+                    total,
+                    resume,
+                },
+                TransferUpdate::Checkpoint(hint),
+            ) => {
+                if Self::further_checkpoint(self.checkpoint.as_ref(), hint) {
+                    self.checkpoint = Some(hint.clone());
+                }
+                let next_resume = if Self::further_checkpoint(resume.as_ref(), hint) {
+                    Some(hint.clone())
+                } else {
+                    resume.clone().or_else(|| self.checkpoint.clone())
+                };
+                self.state = TransferState::Paused {
+                    transferred: *transferred,
+                    total: *total,
+                    resume: next_resume,
+                };
+            }
+            (
                 TransferState::Queued
                 | TransferState::AwaitingOverwrite { .. }
-                | TransferState::Running { .. },
+                | TransferState::Running { .. }
+                | TransferState::Paused { .. },
                 TransferUpdate::Failed {
                     failure,
                     residue,
@@ -1042,7 +1277,8 @@ impl Transfer {
             (
                 TransferState::Queued
                 | TransferState::AwaitingOverwrite { .. }
-                | TransferState::Running { .. },
+                | TransferState::Running { .. }
+                | TransferState::Paused { .. },
                 TransferUpdate::Cancelled { residue, resume },
             ) => {
                 if let Some(hint) = resume {
@@ -1188,6 +1424,28 @@ impl TransferQueue {
             return false;
         }
         transfer.cancel().is_ok()
+    }
+
+    /// Pauses one active task, returning whether it transitioned to paused.
+    pub fn pause(&mut self, id: TransferId) -> bool {
+        let Some(transfer) = self.transfers.iter_mut().find(|task| task.id() == id) else {
+            return false;
+        };
+        if !transfer.protocol().resumes() {
+            return false;
+        }
+        transfer.pause().is_ok()
+    }
+
+    /// Resumes one paused task, returning whether it transitioned back to running.
+    pub fn resume(&mut self, id: TransferId) -> bool {
+        let Some(transfer) = self.transfers.iter_mut().find(|task| task.id() == id) else {
+            return false;
+        };
+        if !transfer.state().is_paused() {
+            return false;
+        }
+        transfer.resume().is_ok()
     }
 
     /// Cancels every active task of one session, returning the identifiers to tell.
@@ -2392,5 +2650,90 @@ mod tests {
                 .residue(),
             Some(expected.as_str())
         );
+    }
+
+    #[test]
+    fn a_running_sftp_transfer_can_pause_resume_and_report_residue_on_session_loss() {
+        let mut queue = TransferQueue::new();
+        let transfer = upload();
+        let id = transfer.id();
+        let session = transfer.session();
+        let partial = transfer.partial_path();
+        queue.add(transfer);
+
+        assert!(queue.apply(&TransferEvent::started(id)).is_some());
+        assert!(
+            queue
+                .apply(&TransferEvent::progress(id, 500, Some(1000)))
+                .is_some()
+        );
+        let hint = ResumeHint {
+            partial: partial.clone(),
+            record: format!("{partial}.checkpoint"),
+            offset: 500,
+            generation: 1,
+        };
+        assert!(
+            queue
+                .apply(&TransferEvent {
+                    transfer: id,
+                    update: TransferUpdate::Checkpoint(hint.clone()),
+                })
+                .is_some()
+        );
+
+        assert!(queue.pause(id));
+        let paused = queue.get(id).expect("listed");
+        assert!(paused.state().is_paused());
+        assert!(!paused.state().is_finished());
+        assert!(paused.is_active());
+        assert_eq!(paused.state().transferred(), Some(500));
+        assert_eq!(paused.state().total(), Some(1000));
+        assert_eq!(paused.state().permille(), Some(500));
+        assert_eq!(paused.resume_hint(), Some(&hint));
+        assert_eq!(paused.residue_on_loss().as_deref(), Some(partial.as_str()));
+
+        // Resume transitions back to running and accepts further progress.
+        assert!(queue.resume(id));
+        assert!(matches!(
+            queue.get(id).expect("listed").state(),
+            TransferState::Running {
+                transferred: 500,
+                total: Some(1000),
+            }
+        ));
+        assert!(
+            queue
+                .apply(&TransferEvent::progress(id, 750, Some(1000)))
+                .is_some()
+        );
+
+        // Pausing again and then losing the session fails with residue & checkpoint preserved.
+        let later_hint = ResumeHint {
+            partial: partial.clone(),
+            record: format!("{partial}.checkpoint"),
+            offset: 750,
+            generation: 2,
+        };
+        assert!(
+            queue
+                .apply(&TransferEvent::paused(
+                    id,
+                    750,
+                    Some(1000),
+                    Some(later_hint.clone()),
+                ))
+                .is_some()
+        );
+        let failed = queue.fail_session(session, TransferFailure::ConnectionLost);
+        assert_eq!(failed, vec![id]);
+        let task = queue.get(id).expect("listed");
+        assert_eq!(task.state().residue(), Some(partial.as_str()));
+        assert_eq!(task.resume_hint(), Some(&later_hint));
+
+        // SCP cannot be paused via queue.pause because it does not support resume.
+        let scp_id = queue.add(scp_upload(false));
+        queue.apply(&TransferEvent::started(scp_id));
+        assert!(!queue.pause(scp_id));
     }
 }
