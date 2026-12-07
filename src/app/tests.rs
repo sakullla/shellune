@@ -36693,6 +36693,7 @@ async fn host_dialog_tab_and_shift_tab_walk_fields_in_visual_order(cx: &mut Test
 /// types a marker after every Tab and reads it back from the field it should have
 /// reached, then checks the ring closes in both directions.
 fn assert_tab_follows_drawn_order(
+    view: &Entity<ShelluneView>,
     cx: &mut VisualTestContext,
     what: &str,
     selectors: &[&'static str],
@@ -36714,6 +36715,18 @@ fn assert_tab_follows_drawn_order(
     let mark = |cx: &mut VisualTestContext, keys: &str, target: &'static str, label: &str| {
         cx.simulate_keystrokes(keys);
         cx.run_until_parked();
+        // The proxy type choice and the vault password list are stops that take no
+        // text (R5): reaching one is read from the window's focus instead.
+        if let Some(stop) = proxy_stop_of(target) {
+            let focused =
+                cx.update(|window, app| view.read(app).focused_proxy_stop_for_test(window));
+            assert_eq!(
+                focused,
+                Some(stop),
+                "{what}: {keys} ({label}) should reach {target}; drawn order {drawn:?}"
+            );
+            return;
+        }
         let marker = format!("~{label}");
         cx.simulate_input(&marker);
         cx.run_until_parked();
@@ -36740,6 +36753,15 @@ fn assert_tab_follows_drawn_order(
     // The ring closes: Tab from the last field returns to the first, Shift+Tab goes back.
     mark(cx, "tab", drawn[0], "wrap");
     mark(cx, "shift-tab", drawn[drawn.len() - 1], "back");
+}
+
+/// The keyboard stop of the proxy sub-form a selector names, when it names one.
+fn proxy_stop_of(selector: &str) -> Option<&'static str> {
+    match selector {
+        "hosts.proxy.kind" | "connection.proxy.kind" => Some("kind"),
+        "hosts.proxy.credential.list" | "connection.proxy.credential.list" => Some("credential"),
+        _ => None,
+    }
 }
 
 /// The SSH host dialog: the basics group (address, port, user, name, group), then the
@@ -36793,7 +36815,10 @@ async fn ssh_host_dialog_tab_follows_the_drawn_order(cx: &mut TestAppContext) {
             .map(|field| connection_selector(*field)),
     );
 
-    assert_tab_follows_drawn_order(cx, "ssh", &selectors, |cx, selector| {
+    // The proxy type choice is a stop of its own, above the ProxyCommand (R5).
+    selectors.push("hosts.proxy.kind");
+
+    assert_tab_follows_drawn_order(&view, cx, "ssh", &selectors, |cx, selector| {
         let draft = cx
             .update(|_window, app| view.read(app).hosts_state().draft().cloned())
             .expect("the host form is open");
@@ -36837,8 +36862,23 @@ fn assert_connection_tab_follows_drawn_order(
             })
             .expect("the connection form is open")
     });
-    let selectors: Vec<&'static str> = fields.iter().map(|field| field.debug_selector()).collect();
-    assert_tab_follows_drawn_order(cx, protocol, &selectors, |cx, selector| {
+    let mut selectors: Vec<&'static str> =
+        fields.iter().map(|field| field.debug_selector()).collect();
+    // A desktop form's proxy type choice is a stop of its own, in the proxy group (R5);
+    // a serial line has no proxy.
+    let desktop = matches!(
+        protocol,
+        "connection.protocol.rdp" | "connection.protocol.vnc"
+    );
+    assert_eq!(
+        cx.debug_bounds("connection.proxy.kind").is_some(),
+        desktop,
+        "{protocol}: the proxy type choice is drawn exactly for a desktop form"
+    );
+    if desktop {
+        selectors.push("connection.proxy.kind");
+    }
+    assert_tab_follows_drawn_order(view, cx, protocol, &selectors, |cx, selector| {
         let field = *fields
             .iter()
             .find(|field| field.debug_selector() == selector)
@@ -79104,6 +79144,90 @@ async fn a_proxy_command_keeps_the_proxy_type_from_being_chosen(cx: &mut TestApp
         .expect("the host was saved");
     assert_eq!(host.proxy_command(), Some("nc %h %p"));
     assert!(host.proxy().is_none());
+}
+
+#[gpui::test]
+async fn the_proxy_type_and_vault_password_are_chosen_with_the_keyboard_alone(
+    cx: &mut TestAppContext,
+) {
+    // R5 asks for keyboard-only use: Tab reaches the proxy type choice and the vault
+    // password list, the arrows point, Enter or Space chooses, Enter saves.
+    let dir = TempDir::new("proxy-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_proxy_credential(&dir, &secrets);
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).focused_proxy_stop_for_test(window))
+    };
+    let keys = |cx: &mut VisualTestContext, keys: &str| {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    };
+
+    click(cx, "hosts.new");
+    // The form opens with the keyboard in the address.
+    cx.simulate_input("10.0.0.7");
+    keys(cx, "tab tab");
+    cx.simulate_input("deploy");
+    cx.run_until_parked();
+    click(cx, "hosts.advanced");
+    // From the ProxyCommand, Shift+Tab goes back to the proxy type choice above it.
+    click(cx, "hosts.field.proxy");
+    keys(cx, "shift-tab");
+    assert_eq!(
+        focused(cx),
+        Some("kind"),
+        "the type choice takes the keyboard"
+    );
+    keys(cx, "right space");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).proxy_kind_for_test(true)),
+        Some(shellune_core::ProxyKind::Socks5),
+        "the arrow pointed at SOCKS5 and Space chose it"
+    );
+    assert_eq!(
+        focused(cx),
+        Some("kind"),
+        "choosing keeps the keyboard there"
+    );
+
+    // Tab walks the proxy's address, port and user, then the vault password list.
+    keys(cx, "tab");
+    cx.simulate_input("socks.corp");
+    cx.run_until_parked();
+    keys(cx, "tab tab tab");
+    assert_eq!(
+        focused(cx),
+        Some("credential"),
+        "the password list takes the keyboard"
+    );
+    keys(cx, "down enter");
+    let chosen = cx.update(|_window, app| {
+        view.read(app)
+            .hosts_state()
+            .draft()
+            .and_then(|draft| draft.proxy().credential_id())
+    });
+    assert_eq!(
+        chosen,
+        Some(credential),
+        "Down pointed at the credential, Enter chose it"
+    );
+    // Shift+Tab goes back to the proxy user, which the credential filled; Enter saves.
+    keys(cx, "shift-tab");
+    assert_eq!(focused(cx), None, "the keyboard is back in a field");
+    keys(cx, "enter");
+
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("the host was saved");
+    let proxy = host.proxy().expect("the proxy was saved");
+    assert_eq!(proxy.kind(), shellune_core::ProxyKind::Socks5);
+    assert_eq!(proxy.endpoint(), "socks.corp:1080");
+    assert_eq!(proxy.user(), Some("alice"));
+    assert_eq!(proxy.credential_id(), Some(credential));
 }
 
 #[gpui::test]

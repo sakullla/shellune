@@ -8,7 +8,7 @@
 //! dialog says why.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, SharedString, div, px};
+use gpui::{Context, Div, KeyDownEvent, SharedString, Window, div, px};
 use shellune_core::{CredentialId, ProxyKind};
 
 use super::ShelluneView;
@@ -16,6 +16,7 @@ use crate::app::components;
 use crate::app::copy;
 use crate::app::hosts::{ProxyDraft, ProxyField};
 use crate::app::icons::{self, Icon};
+use crate::app::text_field::TabStop;
 use crate::app::theme::{self, Tone, palette, radius, spacing};
 
 /// Which dialog a proxy sub-form belongs to.
@@ -43,6 +44,62 @@ fn kind_id(kind: Option<ProxyKind>) -> &'static str {
         None => "none",
         Some(ProxyKind::Socks5) => "socks5",
         Some(ProxyKind::HttpConnect) => "http_connect",
+    }
+}
+
+/// The proxy types in the order the choice draws them: none first.
+fn kind_choices() -> Vec<Option<ProxyKind>> {
+    std::iter::once(None)
+        .chain(ProxyKind::ALL.into_iter().map(Some))
+        .collect()
+}
+
+/// What a key pressed on one of the proxy form's keyboard stops asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopKey {
+    /// Point at the previous choice.
+    Previous,
+    /// Point at the next choice.
+    Next,
+    /// Point at the first choice.
+    First,
+    /// Point at the last choice.
+    Last,
+    /// Choose what is pointed at.
+    Choose,
+    /// Leave for the next stop of the dialog, or the previous one with Shift.
+    Tab { back: bool },
+}
+
+impl StopKey {
+    fn of(event: &KeyDownEvent) -> Option<Self> {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return None;
+        }
+        Some(match event.keystroke.key.as_str() {
+            "left" | "up" => Self::Previous,
+            "right" | "down" => Self::Next,
+            "home" => Self::First,
+            "end" => Self::Last,
+            "enter" | "space" => Self::Choose,
+            "tab" => Self::Tab {
+                back: modifiers.shift,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Where the pointer goes from `at` among `count` choices, for a moving key.
+    fn moved(self, at: usize, count: usize) -> usize {
+        let last = count.saturating_sub(1);
+        match self {
+            Self::Previous => at.saturating_sub(1),
+            Self::Next => (at + 1).min(last),
+            Self::First => 0,
+            Self::Last => last,
+            Self::Choose | Self::Tab { .. } => at.min(last),
+        }
     }
 }
 
@@ -157,6 +214,140 @@ impl ShelluneView {
         }
     }
 
+    /// The live shared credentials of the vault a proxy can sign in with, by name.
+    fn proxy_credential_choices(&self) -> Vec<shellune_core::CredentialMeta> {
+        let mut shared = self
+            .security
+            .content()
+            .map(|vault| {
+                vault
+                    .credentials()
+                    .filter(|record| record.meta().is_live())
+                    .map(|record| record.meta().clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        shared.sort_by(|a, b| a.name().cmp(b.name()));
+        shared
+    }
+
+    /// The Tab stops of the dialog `form` belongs to.
+    fn proxy_form_tab_stops(&self, form: ProxyForm) -> Vec<TabStop> {
+        match form {
+            ProxyForm::Host => self.host_dialog_tab_stops(),
+            ProxyForm::Connection => self.protocol_dialog_tab_stops(),
+        }
+    }
+
+    /// Moves the keyboard from a proxy control to the dialog's next or previous stop.
+    fn leave_proxy_stop(
+        &mut self,
+        form: ProxyForm,
+        credential: bool,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = if credential {
+            self.proxy_credential_focus.clone()
+        } else {
+            self.proxy_kind_focus.clone()
+        };
+        let stops = self.proxy_form_tab_stops(form);
+        if let Some(index) = stops.iter().position(|stop| stop.is_control(&handle)) {
+            TabStop::step(&stops, index, back, window, cx);
+        }
+        self.proxy_kind_cursor = None;
+        self.proxy_credential_cursor = None;
+        cx.notify();
+    }
+
+    /// The proxy type the arrow keys point at: the one they moved to, or the chosen one.
+    fn proxy_kind_pointed(&self, form: ProxyForm) -> usize {
+        self.proxy_kind_cursor.unwrap_or_else(|| {
+            let current = self.proxy_draft(form).and_then(ProxyDraft::kind);
+            kind_choices()
+                .iter()
+                .position(|kind| *kind == current)
+                .unwrap_or(0)
+        })
+    }
+
+    /// The vault password row the arrow keys point at: none is row 0.
+    fn proxy_credential_pointed(&self, form: ProxyForm) -> usize {
+        self.proxy_credential_cursor.unwrap_or_else(|| {
+            let chosen = self.proxy_draft(form).and_then(ProxyDraft::credential_id);
+            chosen
+                .and_then(|id| {
+                    self.proxy_credential_choices()
+                        .iter()
+                        .position(|meta| meta.id() == id)
+                })
+                .map_or(0, |index| index + 1)
+        })
+    }
+
+    /// A key on the proxy type choice: arrows point, Enter or Space chooses, Tab leaves.
+    fn proxy_kind_key(
+        &mut self,
+        form: ProxyForm,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let kinds = kind_choices();
+        let at = self.proxy_kind_pointed(form);
+        match key {
+            StopKey::Tab { back } => self.leave_proxy_stop(form, false, back, window, cx),
+            StopKey::Choose => {
+                self.proxy_kind_cursor = None;
+                self.set_proxy_kind(form, kinds[at.min(kinds.len() - 1)], cx);
+            }
+            moving => {
+                self.proxy_kind_cursor = Some(moving.moved(at, kinds.len()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// A key on the vault password list: arrows point, Enter or Space chooses, Tab
+    /// leaves.
+    fn proxy_credential_key(
+        &mut self,
+        form: ProxyForm,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let shared = self.proxy_credential_choices();
+        let at = self.proxy_credential_pointed(form);
+        match key {
+            StopKey::Tab { back } => self.leave_proxy_stop(form, true, back, window, cx),
+            StopKey::Choose => {
+                self.proxy_credential_cursor = None;
+                match at.checked_sub(1).and_then(|index| shared.get(index)) {
+                    Some(meta) => {
+                        let user = meta.user().map(str::to_owned);
+                        self.pick_proxy_credential(form, Some(meta.id()), user, cx);
+                    }
+                    None => self.pick_proxy_credential(form, None, None, cx),
+                }
+            }
+            moving => {
+                self.proxy_credential_cursor = Some(moving.moved(at, shared.len() + 1));
+                cx.notify();
+            }
+        }
+    }
+
     /// The proxy sub-form: its type, then - while a type is chosen - the address,
     /// port and user fields in `fields` and the vault password.
     ///
@@ -167,6 +358,7 @@ impl ShelluneView {
         form: ProxyForm,
         off: bool,
         fields: [Div; 3],
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -175,9 +367,21 @@ impl ShelluneView {
         let proxy = self.proxy_draft(form).cloned().unwrap_or_default();
         let current = proxy.kind();
 
+        // The choice is one keyboard stop, as a group of radio buttons is: the arrows
+        // point at a type and Enter or Space chooses it (R5). While a ProxyCommand is
+        // set nothing can be chosen, so the choice takes no keys then.
+        let keyed = !off && self.proxy_kind_focus.is_focused(window);
+        let pointed = self.proxy_kind_pointed(form);
         let mut choices =
             components::segmented(metrics).debug_selector(move || format!("{prefix}.kind"));
-        for kind in std::iter::once(None).chain(ProxyKind::ALL.into_iter().map(Some)) {
+        if !off {
+            choices = choices
+                .track_focus(&self.proxy_kind_focus)
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    this.proxy_kind_key(form, event, window, cx);
+                }));
+        }
+        for (index, kind) in kind_choices().into_iter().enumerate() {
             let label = kind.map_or(strings.kind_none, ProxyKind::label);
             let selector = format!("{prefix}.kind.{}", kind_id(kind));
             let segment = components::segment(label, current == kind, metrics)
@@ -185,11 +389,18 @@ impl ShelluneView {
                     let selector = selector.clone();
                     move || selector
                 })
+                .when(keyed && index == pointed, |segment| {
+                    segment.border_color(theme::swatch(palette::ACCENT))
+                })
                 .id(SharedString::from(selector));
             choices = choices.child(if off && kind.is_some() {
                 segment.opacity(0.5).cursor_default()
             } else {
-                segment.on_click(cx.listener(move |this, _event, _window, cx| {
+                segment.on_click(cx.listener(move |this, _event, window, cx| {
+                    this.proxy_kind_cursor = None;
+                    if !off {
+                        window.focus(&this.proxy_kind_focus);
+                    }
                     this.set_proxy_kind(form, kind, cx);
                 }))
             });
@@ -220,7 +431,7 @@ impl ShelluneView {
         column = column
             .child(components::form_row(metrics).child(host).child(port))
             .child(user)
-            .child(self.proxy_credential_picker(form, &proxy, cx));
+            .child(self.proxy_credential_picker(form, &proxy, window, cx));
         if form == ProxyForm::Connection {
             column = column.child(components::form_hint(strings.desktop_note, metrics));
         }
@@ -232,6 +443,7 @@ impl ShelluneView {
         &self,
         form: ProxyForm,
         proxy: &ProxyDraft,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -293,76 +505,77 @@ impl ShelluneView {
                     .child(strings.credential_missing),
             );
         }
-        let mut shared = self
-            .security
-            .content()
-            .map(|vault| {
-                vault
-                    .credentials()
-                    .filter(|record| record.meta().is_live())
-                    .map(|record| record.meta().clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        shared.sort_by(|a, b| a.name().cmp(b.name()));
+        let shared = self.proxy_credential_choices();
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        let row = |selector: String, selected: bool, name: String, user: Option<String>| {
-            div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .min_h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
-                .cursor_pointer()
-                .when(selected, |row| {
-                    row.bg(theme::swatch(palette::SURFACE_SELECTED))
-                })
-                .when(!selected, |row| row.hover(move |style| style.bg(hover)))
-                .child(icons::icon(
-                    Icon::Lock,
-                    metrics.small_icon_size(),
-                    theme::swatch(if selected {
-                        palette::ACCENT
+        // The list is one keyboard stop: the arrows point at a row, which is ringed,
+        // and Enter or Space chooses it (R5).
+        let keyed = self.proxy_credential_focus.is_focused(window);
+        let pointed = self.proxy_credential_pointed(form);
+        let row =
+            |selector: String, index: usize, selected: bool, name: String, user: Option<String>| {
+                let ringed = keyed && index == pointed;
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .min_h(metrics.compact_control_height())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .border_1()
+                    .border_color(if ringed {
+                        theme::swatch(palette::ACCENT)
                     } else {
-                        palette::TEXT_MUTED
-                    }),
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(metrics.label_size())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(name)),
-                        )
-                        .when_some(user, |col, user| {
-                            col.child(
+                        theme::clear()
+                    })
+                    .cursor_pointer()
+                    .when(selected, |row| {
+                        row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                    })
+                    .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+                    .child(icons::icon(
+                        Icon::Lock,
+                        metrics.small_icon_size(),
+                        theme::swatch(if selected {
+                            palette::ACCENT
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
                                 div()
                                     .truncate()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from(user)),
+                                    .text_size(metrics.label_size())
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(name)),
                             )
-                        }),
-                )
-                .when(selected, |row| {
-                    row.child(icons::icon(
-                        Icon::Check,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::ACCENT),
-                    ))
-                })
-        };
+                            .when_some(user, |col, user| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                                        .child(SharedString::from(user)),
+                                )
+                            }),
+                    )
+                    .when(selected, |row| {
+                        row.child(icons::icon(
+                            Icon::Check,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::ACCENT),
+                        ))
+                    })
+            };
         let mut list = div()
             .flex()
             .flex_col()
@@ -374,14 +587,21 @@ impl ShelluneView {
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("{prefix}.credential.list"))
+            .track_focus(&self.proxy_credential_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.proxy_credential_key(form, event, window, cx);
+            }))
             .child(
                 row(
                     format!("{prefix}.credential.none"),
+                    0,
                     chosen.is_none(),
                     strings.credential_none.to_owned(),
                     None,
                 )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.proxy_credential_cursor = None;
+                    window.focus(&this.proxy_credential_focus);
                     this.pick_proxy_credential(form, None, None, cx);
                 })),
             );
@@ -392,11 +612,14 @@ impl ShelluneView {
             list = list.child(
                 row(
                     format!("{prefix}.credential.{index}"),
+                    index + 1,
                     chosen == Some(id),
                     meta.name().to_owned(),
                     user,
                 )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.proxy_credential_cursor = None;
+                    window.focus(&this.proxy_credential_focus);
                     this.pick_proxy_credential(form, Some(id), fill.clone(), cx);
                 })),
             );
@@ -440,6 +663,19 @@ impl ShelluneView {
             .map(|fields| fields.get(field).clone())
         {
             entity.update(cx, |text_field, cx| text_field.set_text(text, cx));
+        }
+    }
+
+    /// Which keyboard stop of the proxy form holds the keyboard - `kind` or
+    /// `credential` - for the tests.
+    #[cfg(test)]
+    pub(crate) fn focused_proxy_stop_for_test(&self, window: &Window) -> Option<&'static str> {
+        if self.proxy_kind_focus.is_focused(window) {
+            Some("kind")
+        } else if self.proxy_credential_focus.is_focused(window) {
+            Some("credential")
+        } else {
+            None
         }
     }
 

@@ -82,7 +82,7 @@ use crate::app::remote::{
 use crate::app::snippets::{SnippetLibrary, SnippetsPanel};
 use crate::app::terminal::{self, PaneState, SourceEvent, TerminalAttention, TerminalPane};
 use crate::app::text_area::TextArea;
-use crate::app::text_field::{Browse, TextField};
+use crate::app::text_field::{Browse, TabStop, TextField};
 use crate::app::theme::{self, Elevated, Metrics, Tone, palette, spacing};
 #[cfg(test)]
 use crate::app::transfers::TransferChannel;
@@ -890,6 +890,15 @@ pub struct ShelluneView {
     /// The connections already told that some of their hosts' proxies are not used,
     /// so the notice is shown once per target in this window (R5).
     proxy_ignored_told: BTreeSet<HostId>,
+    /// The keyboard stop of the proxy type choice in the open host or connection
+    /// form (R5).
+    proxy_kind_focus: gpui::FocusHandle,
+    /// The keyboard stop of the proxy's vault password list (R5).
+    proxy_credential_focus: gpui::FocusHandle,
+    /// The proxy type or vault password row the arrow keys point at while its
+    /// stop holds the keyboard; `None` points at the chosen one (R5).
+    proxy_kind_cursor: Option<usize>,
+    proxy_credential_cursor: Option<usize>,
     /// The typed fields of the form for a connection whose protocol is not SSH,
     /// present only while that form is open (R2, R18).
     protocol_fields: Option<ProtocolFields>,
@@ -3951,6 +3960,10 @@ impl ShelluneView {
             remote_opened_from_workspace: false,
             host_connection_fields: None,
             proxy_ignored_told: BTreeSet::new(),
+            proxy_kind_focus: cx.focus_handle().tab_stop(true),
+            proxy_credential_focus: cx.focus_handle().tab_stop(true),
+            proxy_kind_cursor: None,
+            proxy_credential_cursor: None,
             protocol_fields: None,
             desktop_secrets: std::collections::HashMap::new(),
             ephemeral_ssh_secrets: std::collections::HashMap::new(),
@@ -11200,6 +11213,9 @@ impl ShelluneView {
                 cx,
             )
         });
+        // A fresh form points the proxy choices at what it holds (R5).
+        self.proxy_kind_cursor = None;
+        self.proxy_credential_cursor = None;
         self.host_fields = Some(HostFields {
             name,
             address,
@@ -11266,56 +11282,106 @@ impl ShelluneView {
             conn_fields.timeout.clone(),
         ];
         let view = cx.entity().downgrade();
-        TextField::wire_dynamic_tab_ring(
+        TextField::wire_dynamic_tab_stops(
             &candidates,
             move |app| {
-                let Some(view) = view.upgrade() else {
-                    return Vec::new();
-                };
-                let view = view.read(app);
-                let (Some(fields), Some(draft)) = (view.host_fields.as_ref(), view.hosts.draft())
-                else {
-                    return Vec::new();
-                };
-                let mut visible = vec![
-                    fields.address.clone(),
-                    fields.port.clone(),
-                    fields.user.clone(),
-                    fields.name.clone(),
-                    fields.group.clone(),
-                ];
-                if draft.auth().needs_key_path() {
-                    visible.push(fields.identity.clone());
-                }
-                if draft.needs_secret() {
-                    visible.push(fields.secret.clone());
-                }
-                if view.host_advanced {
-                    if draft.proxy().is_set() {
-                        visible.push(fields.proxy_host.clone());
-                        visible.push(fields.proxy_port.clone());
-                        visible.push(fields.proxy_user.clone());
-                    }
-                    // A chosen proxy turns the ProxyCommand field off unless it
-                    // already holds a command that must be cleared (R5).
-                    let command_off = draft.proxy().is_set()
-                        && draft.text(HostField::ProxyCommand).trim().is_empty();
-                    if !command_off {
-                        visible.push(fields.proxy.clone());
-                    }
-                    visible.push(fields.startup.clone());
-                    if draft.connection().choice() == ConnectionChoice::Override
-                        && let Some(conn) = view.host_connection_fields.as_ref()
-                    {
-                        visible.push(conn.interval.clone());
-                        visible.push(conn.misses.clone());
-                        visible.push(conn.timeout.clone());
-                    }
-                }
-                visible
+                view.upgrade()
+                    .map(|view| view.read(app).host_dialog_tab_stops())
+                    .unwrap_or_default()
             },
             cx,
         );
+    }
+
+    /// The Tab stops of the SSH host dialog that are on screen now, in drawn order.
+    ///
+    /// The proxy type choice sits above the proxy fields and the vault password list
+    /// below them, and both take the keyboard like the fields do (R5); the type cannot
+    /// be chosen while a ProxyCommand holds the way out, so it is no stop then.
+    pub(super) fn host_dialog_tab_stops(&self) -> Vec<TabStop> {
+        let (Some(fields), Some(draft)) = (self.host_fields.as_ref(), self.hosts.draft()) else {
+            return Vec::new();
+        };
+        let mut visible = vec![
+            TabStop::Field(fields.address.clone()),
+            TabStop::Field(fields.port.clone()),
+            TabStop::Field(fields.user.clone()),
+            TabStop::Field(fields.name.clone()),
+            TabStop::Field(fields.group.clone()),
+        ];
+        if draft.auth().needs_key_path() {
+            visible.push(TabStop::Field(fields.identity.clone()));
+        }
+        if draft.needs_secret() {
+            visible.push(TabStop::Field(fields.secret.clone()));
+        }
+        if self.host_advanced {
+            let proxy_set = draft.proxy().is_set();
+            let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
+            if proxy_set || !command_set {
+                visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
+            }
+            if proxy_set {
+                visible.push(TabStop::Field(fields.proxy_host.clone()));
+                visible.push(TabStop::Field(fields.proxy_port.clone()));
+                visible.push(TabStop::Field(fields.proxy_user.clone()));
+                if !self.vault_locked() {
+                    visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+                }
+            }
+            // A chosen proxy turns the ProxyCommand field off unless it already holds
+            // a command that must be cleared (R5).
+            if !(proxy_set && !command_set) {
+                visible.push(TabStop::Field(fields.proxy.clone()));
+            }
+            visible.push(TabStop::Field(fields.startup.clone()));
+            if draft.connection().choice() == ConnectionChoice::Override
+                && let Some(conn) = self.host_connection_fields.as_ref()
+            {
+                visible.push(TabStop::Field(conn.interval.clone()));
+                visible.push(TabStop::Field(conn.misses.clone()));
+                visible.push(TabStop::Field(conn.timeout.clone()));
+            }
+        }
+        visible
+    }
+
+    /// The Tab stops of the open form of a connection that is not SSH, in drawn order:
+    /// the basics, the options, then - for a desktop - the proxy group with its type
+    /// choice, its fields while a type is chosen, and its vault password list (R5).
+    pub(super) fn protocol_dialog_tab_stops(&self) -> Vec<TabStop> {
+        let (Some(fields), Some(draft)) =
+            (self.protocol_fields.as_ref(), self.hosts.protocol_draft())
+        else {
+            return Vec::new();
+        };
+        let mut typed: Vec<ConnectionFormField> = draft
+            .fields()
+            .iter()
+            .copied()
+            .filter(|field| field.is_text())
+            .collect();
+        typed.sort_by_key(|field| !field.is_basic());
+        let mut visible: Vec<TabStop> = typed
+            .iter()
+            .filter(|field| field.proxy_field().is_none())
+            .filter_map(|field| fields.get(*field).cloned().map(TabStop::Field))
+            .collect();
+        if draft.fields().contains(&ConnectionFormField::ProxyHost) {
+            visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
+            if draft.proxy().is_set() {
+                visible.extend(
+                    typed
+                        .iter()
+                        .filter(|field| field.proxy_field().is_some())
+                        .filter_map(|field| fields.get(*field).cloned().map(TabStop::Field)),
+                );
+                if !self.vault_locked() {
+                    visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+                }
+            }
+        }
+        visible
     }
 
     /// Asks for confirmation when the host form has unsaved edits; otherwise closes immediately.
@@ -11520,6 +11586,9 @@ impl ShelluneView {
                 cx,
             )
         });
+        // A fresh form points the proxy choices at what it holds (R5).
+        self.proxy_kind_cursor = None;
+        self.proxy_credential_cursor = None;
         self.protocol_fields = Some(ProtocolFields {
             name,
             group,
@@ -11560,23 +11629,12 @@ impl ShelluneView {
         // The proxy fields are drawn only while a proxy type is chosen (R5), so Tab
         // skips them otherwise; every other field of the protocol is always drawn.
         let view = cx.entity().downgrade();
-        TextField::wire_dynamic_tab_ring(
+        TextField::wire_dynamic_tab_stops(
             &ring,
             move |app| {
-                let Some(view) = view.upgrade() else {
-                    return Vec::new();
-                };
-                let view = view.read(app);
-                let (Some(fields), Some(draft)) =
-                    (view.protocol_fields.as_ref(), view.hosts.protocol_draft())
-                else {
-                    return Vec::new();
-                };
-                typed
-                    .iter()
-                    .filter(|field| field.proxy_field().is_none() || draft.proxy().is_set())
-                    .filter_map(|field| fields.get(*field).cloned())
-                    .collect()
+                view.upgrade()
+                    .map(|view| view.read(app).protocol_dialog_tab_stops())
+                    .unwrap_or_default()
             },
             cx,
         );

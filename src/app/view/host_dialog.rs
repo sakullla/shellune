@@ -266,7 +266,13 @@ impl ShelluneView {
     }
 
     /// The ordered jump list and the ProxyCommand. Neither is executed from here.
-    fn jump_section(&self, fields: &HostFields, draft: &HostDraft, cx: &mut Context<Self>) -> Div {
+    fn jump_section(
+        &self,
+        fields: &HostFields,
+        draft: &HostDraft,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let mut column = div()
@@ -374,6 +380,7 @@ impl ShelluneView {
                         self.dialog_field(fields, HostField::ProxyPort, None, 0.28),
                         self.dialog_field(fields, HostField::ProxyUser, None, 1.0),
                     ],
+                    window,
                     cx,
                 )),
         );
@@ -2512,7 +2519,7 @@ impl ShelluneView {
                     .child(
                         group(Icon::Forward, ux.host_group_route)
                             .debug_selector(|| "hosts.group.route".to_owned())
-                            .child(self.jump_section(fields, &draft, cx)),
+                            .child(self.jump_section(fields, &draft, window, cx)),
                     )
                     .child(
                         group(Icon::Terminal, strings.host_startup_label)
@@ -3568,6 +3575,7 @@ impl ShelluneView {
                                     None,
                                 ),
                             ],
+                            window,
                             cx,
                         )),
                     );

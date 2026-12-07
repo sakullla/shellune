@@ -694,6 +694,59 @@ fn text_offset_in_drawn(text: &str, keeps_line_breaks: bool, drawn: usize) -> us
 // The view
 // ---------------------------------------------------------------------------
 
+/// One stop of a form's Tab ring: a text field, or another control that takes the
+/// keyboard through its own focus handle (a choice of segments, a list of rows).
+#[derive(Clone)]
+pub enum TabStop {
+    /// A text field of the form.
+    Field(Entity<TextField>),
+    /// Any other control, by the handle it tracks focus with.
+    Control(FocusHandle),
+}
+
+impl TabStop {
+    /// Whether this stop is `field`.
+    #[must_use]
+    pub fn is_field(&self, field: &Entity<TextField>) -> bool {
+        matches!(self, Self::Field(entry) if entry == field)
+    }
+
+    /// Whether this stop is the control tracked by `handle`.
+    #[must_use]
+    pub fn is_control(&self, handle: &FocusHandle) -> bool {
+        matches!(self, Self::Control(entry) if entry == handle)
+    }
+
+    fn handle(&self, app: &App) -> FocusHandle {
+        match self {
+            Self::Field(field) => field.read(app).focus_handle().clone(),
+            Self::Control(handle) => handle.clone(),
+        }
+    }
+
+    /// Moves the keyboard from the stop at `index` of `ring` to the next one, or the
+    /// previous one for Shift+Tab, wrapping at both ends. Returns whether it moved.
+    pub fn step(
+        ring: &[TabStop],
+        index: usize,
+        shift: bool,
+        window: &mut Window,
+        app: &App,
+    ) -> bool {
+        let len = ring.len();
+        if len < 2 || index >= len {
+            return false;
+        }
+        let next = if shift {
+            (index + len - 1) % len
+        } else {
+            (index + 1) % len
+        };
+        window.focus(&ring[next].handle(app));
+        true
+    }
+}
+
 /// A one-line text input.
 pub struct TextField {
     /// Element id, unique per field, so interactivity and click handling work.
@@ -1076,6 +1129,23 @@ impl TextField {
         visible: impl Fn(&App) -> Vec<Entity<Self>> + Clone + 'static,
         cx: &mut App,
     ) {
+        Self::wire_dynamic_tab_stops(
+            candidates,
+            move |app| visible(app).into_iter().map(TabStop::Field).collect(),
+            cx,
+        );
+    }
+
+    /// Wires `Tab` and `Shift+Tab` across a form whose visible stops change
+    /// dynamically, where some stops are controls other than text fields.
+    ///
+    /// A control in the ring answers its own Tab with [`TabStop::step`] over the same
+    /// list, so the walk is one ring whichever stop holds the keyboard.
+    pub fn wire_dynamic_tab_stops(
+        candidates: &[Entity<Self>],
+        visible: impl Fn(&App) -> Vec<TabStop> + Clone + 'static,
+        cx: &mut App,
+    ) {
         for field in candidates {
             let current = field.downgrade();
             let visible = visible.clone();
@@ -1085,20 +1155,10 @@ impl TextField {
                         return false;
                     };
                     let active = visible(app);
-                    if active.len() < 2 {
-                        return false;
-                    }
-                    let Some(index) = active.iter().position(|entry| *entry == me) else {
+                    let Some(index) = active.iter().position(|stop| stop.is_field(&me)) else {
                         return false;
                     };
-                    let next = if shift {
-                        (index + active.len() - 1) % active.len()
-                    } else {
-                        (index + 1) % active.len()
-                    };
-                    let handle = active[next].read(app).focus_handle().clone();
-                    window.focus(&handle);
-                    true
+                    TabStop::step(&active, index, shift, window, app)
                 });
             });
         }
