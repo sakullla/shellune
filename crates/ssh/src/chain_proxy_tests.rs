@@ -532,13 +532,13 @@ fn the_target_proxy_wins_over_the_first_jump_proxy_and_signs_in_with_the_target_
         ConnectionProxy {
             owner: Some(web.id()),
             first_hop: Some(bastion.id()),
-            unused: vec![bastion.id()],
+            ignored: vec![bastion.id()],
         }
     );
 }
 
 #[test]
-fn a_proxy_further_along_the_first_jump_path_carries_the_first_hop() {
+fn a_proxy_on_a_middle_jump_is_ignored_and_the_first_hop_is_dialled_directly() {
     let edge = host("edge", 22);
     let mut bastion = host("bastion", 22);
     bastion.set_jumps([edge.id()]);
@@ -562,7 +562,7 @@ fn a_proxy_further_along_the_first_jump_path_carries_the_first_hop() {
         ],
         SshSecurityProfile::Modern,
     )
-    .expect("the chain resolves");
+    .expect("an ignored proxy does not stop the connection");
     assert_eq!(
         planned
             .iter()
@@ -570,19 +570,123 @@ fn a_proxy_further_along_the_first_jump_path_carries_the_first_hop() {
             .collect::<Vec<_>>(),
         vec![edge.id(), bastion.id(), web.id()]
     );
+    assert!(planned.iter().all(|hop| hop.proxy.is_none()));
+    assert_eq!(
+        connection_proxy(&hosts, web.id()),
+        ConnectionProxy {
+            owner: None,
+            first_hop: Some(edge.id()),
+            ignored: vec![bastion.id()],
+        }
+    );
+}
+
+#[test]
+fn the_same_proxy_on_the_target_and_its_first_jump_is_used_once_and_not_reported() {
+    let mut bastion = host("bastion", 22);
+    bastion
+        .set_proxy(Some(proxy_config(ProxyKind::Socks5, 1080, Some("alice"))))
+        .expect("no ProxyCommand is set");
+    let mut web = host("web", 22);
+    web.set_jumps([bastion.id()]);
+    web.set_proxy(Some(proxy_config(ProxyKind::Socks5, 1080, Some("alice"))))
+        .expect("no ProxyCommand is set");
+    let hosts = [bastion.clone(), web.clone()];
+    let planned = plan_chain(
+        &hosts,
+        web.id(),
+        vec![
+            HopAuth::new(
+                bastion.id(),
+                AuthMethod::password("p"),
+                KnownHostKey::Unknown,
+            ),
+            HopAuth::new(web.id(), AuthMethod::password("p"), KnownHostKey::Unknown)
+                .with_proxy_secret(SecretString::new(PROXY_PASSWORD)),
+        ],
+        SshSecurityProfile::Modern,
+    )
+    .expect("the chain resolves");
     assert_eq!(
         planned[0].proxy.as_ref().map(ProxyConfig::endpoint),
         Some("127.0.0.1:1080".to_owned())
     );
+    assert_eq!(
+        planned[0].proxy_secret.as_ref().map(SecretString::expose),
+        Some(PROXY_PASSWORD)
+    );
     assert!(planned[1].proxy.is_none());
-    assert!(planned[2].proxy.is_none());
-    let route = connection_proxy(&hosts, web.id());
-    assert_eq!(route.owner, Some(bastion.id()));
-    assert!(route.unused.is_empty(), "{route:?}");
+    assert_eq!(
+        connection_proxy(&hosts, web.id()),
+        ConnectionProxy {
+            owner: Some(web.id()),
+            first_hop: Some(bastion.id()),
+            ignored: Vec::new(),
+        }
+    );
 }
 
 #[test]
-fn a_proxy_on_a_later_jump_is_reported_unused_and_never_dialled() {
+fn the_target_proxy_wins_end_to_end_when_the_first_jump_names_another() {
+    let runtime = runtime();
+    let bastion_server = runtime.block_on(start_server(79));
+    let target_server = runtime.block_on(start_server(81));
+    let target_proxy = runtime.block_on(TestProxy::start(Kind::Http, None));
+    let bastion_proxy = runtime.block_on(TestProxy::start(Kind::Socks5, None));
+    let mut bastion = host("bastion", bastion_server.port);
+    bastion
+        .set_proxy(Some(proxy_config(
+            ProxyKind::Socks5,
+            bastion_proxy.port,
+            None,
+        )))
+        .expect("no ProxyCommand is set");
+    let mut web = host("web", target_server.port);
+    web.set_jumps([bastion.id()]);
+    web.set_proxy(Some(proxy_config(
+        ProxyKind::HttpConnect,
+        target_proxy.port,
+        None,
+    )))
+    .expect("no ProxyCommand is set");
+    let request = ChainRequest::new(
+        vec![bastion.clone(), web.clone()],
+        web.id(),
+        vec![
+            HopAuth::new(
+                bastion.id(),
+                AuthMethod::password("p1"),
+                bastion_server.known.clone(),
+            ),
+            HopAuth::new(
+                web.id(),
+                AuthMethod::password("p2"),
+                target_server.known.clone(),
+            ),
+        ],
+        PtySize::default(),
+    );
+    let mut session = ChainSession::connect(request);
+    match wait(&mut session) {
+        End::Connected => {}
+        End::Failed(failure) => panic!("{failure}"),
+    }
+    session.close();
+    let requested = target_proxy.requested.lock().expect("record").clone();
+    assert_eq!(requested.len(), 1, "{requested:?}");
+    assert!(
+        requested[0].ends_with(&format!("127.0.0.1:{}", bastion_server.port)),
+        "the target's proxy was asked for the first jump: {requested:?}"
+    );
+    let other = bastion_proxy.requested.lock().expect("record").clone();
+    assert!(
+        other.is_empty(),
+        "the bastion's own proxy is not used: {other:?}"
+    );
+}
+
+#[test]
+fn a_proxy_on_a_later_jump_is_reported_ignored_and_never_dialled() {
     let first = host("first", 22);
     let mut second = host("second", 22);
     second
@@ -612,7 +716,7 @@ fn a_proxy_on_a_later_jump_is_reported_unused_and_never_dialled() {
         ConnectionProxy {
             owner: None,
             first_hop: Some(first.id()),
-            unused: vec![second.id()],
+            ignored: vec![second.id()],
         }
     );
 }

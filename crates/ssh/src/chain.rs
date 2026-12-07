@@ -5,9 +5,9 @@
 //! jump list and a ProxyCommand stops the attempt with a message and leaves no
 //! socket and no process behind. Every other hop is opened in order. Its stream
 //! is a direct TCP connection, a direct-tcpip channel through the previous hop,
-//! or a ProxyCommand the user has just confirmed. When the target, or the host its
-//! first jump path leads through, names a SOCKS5 or HTTP CONNECT proxy, the first
-//! hop is dialled through that proxy, so a chain runs "proxy, then each jump, then
+//! or a ProxyCommand the user has just confirmed. When the target, or else the first
+//! hop itself, names a SOCKS5 or HTTP CONNECT proxy, the first hop is dialled
+//! through that proxy, so a chain runs "proxy, then each jump, then
 //! the target" (R5, see [`ConnectionProxy`]). Trust and authentication
 //! belong to that hop's host id, address and port, not to the final target.
 //!
@@ -1216,6 +1216,22 @@ fn plan_chain(
         }
     })?;
 
+    // One host never has two ways out. HostConfig already refuses this on the way in;
+    // the plan refuses it again so no dial ever has to choose between them.
+    if let Some(host) = order
+        .iter()
+        .filter_map(|id| by_id.get(id))
+        .find(|host| host.proxy().is_some() && host.proxy_command().is_some())
+    {
+        return Err(ChainFailure::NotDialed {
+            host_id: host.id(),
+            message: format!(
+                "\"{}\" has both a proxy and a ProxyCommand. Keep one way to reach it and remove the other before connecting. Nothing was connected and no command was run.",
+                host.name()
+            ),
+        });
+    }
+    // The target's proxy, or else the first hop's own, carries the first dial (R5).
     let route = resolve_connection_proxy(target, &by_id, &order);
     if let (Some(owner), Some(first)) = (route.owner, order.first().copied())
         && let (Some(owner_host), Some(first_host)) = (by_id.get(&owner), by_id.get(&first))
