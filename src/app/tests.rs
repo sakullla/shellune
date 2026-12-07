@@ -36715,8 +36715,9 @@ fn assert_tab_follows_drawn_order(
     let mark = |cx: &mut VisualTestContext, keys: &str, target: &'static str, label: &str| {
         cx.simulate_keystrokes(keys);
         cx.run_until_parked();
-        // The proxy type choice and the vault password list are stops that take no
-        // text (R5): reaching one is read from the window's focus instead.
+        // The advanced section's head, the proxy type choice and the vault password
+        // list are stops that take no text (R5): reaching one is read from the
+        // window's focus instead.
         if let Some(stop) = proxy_stop_of(target) {
             let focused =
                 cx.update(|window, app| view.read(app).focused_proxy_stop_for_test(window));
@@ -36755,9 +36756,11 @@ fn assert_tab_follows_drawn_order(
     mark(cx, "shift-tab", drawn[drawn.len() - 1], "back");
 }
 
-/// The keyboard stop of the proxy sub-form a selector names, when it names one.
+/// The keyboard stop that takes no text a selector names - the host dialog's advanced
+/// section head or a stop of the proxy sub-form - when it names one.
 fn proxy_stop_of(selector: &str) -> Option<&'static str> {
     match selector {
+        "hosts.advanced" => Some("advanced"),
         "hosts.proxy.kind" | "connection.proxy.kind" => Some("kind"),
         "hosts.proxy.credential.list" | "connection.proxy.credential.list" => Some("credential"),
         _ => None,
@@ -36815,7 +36818,9 @@ async fn ssh_host_dialog_tab_follows_the_drawn_order(cx: &mut TestAppContext) {
             .map(|field| connection_selector(*field)),
     );
 
-    // The proxy type choice is a stop of its own, above the ProxyCommand (R5).
+    // The advanced section's head is a stop of its own below the sign-in fields, and
+    // the proxy type choice one above the ProxyCommand (R5).
+    selectors.push("hosts.advanced");
     selectors.push("hosts.proxy.kind");
 
     assert_tab_follows_drawn_order(&view, cx, "ssh", &selectors, |cx, selector| {
@@ -79150,8 +79155,10 @@ async fn a_proxy_command_keeps_the_proxy_type_from_being_chosen(cx: &mut TestApp
 async fn the_proxy_type_and_vault_password_are_chosen_with_the_keyboard_alone(
     cx: &mut TestAppContext,
 ) {
-    // R5 asks for keyboard-only use: Tab reaches the proxy type choice and the vault
-    // password list, the arrows point, Enter or Space chooses, Enter saves.
+    // R5 asks for keyboard-only use: from the form's first field, Tab reaches the
+    // folded advanced section's head and Enter unfolds it, Tab reaches the proxy type
+    // choice and the vault password list, the arrows point, Enter or Space chooses,
+    // Enter saves. Nothing here is clicked after the form is opened.
     let dir = TempDir::new("proxy-keyboard");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let credential = seed_proxy_credential(&dir, &secrets);
@@ -79172,15 +79179,45 @@ async fn the_proxy_type_and_vault_password_are_chosen_with_the_keyboard_alone(
     keys(cx, "tab tab");
     cx.simulate_input("deploy");
     cx.run_until_parked();
-    click(cx, "hosts.advanced");
-    // From the ProxyCommand, Shift+Tab goes back to the proxy type choice above it.
-    click(cx, "hosts.field.proxy");
-    keys(cx, "shift-tab");
+    assert!(
+        cx.debug_bounds("hosts.advanced.body").is_none(),
+        "a new host's advanced section starts folded"
+    );
+    // Tab walks the rest of the basics and the sign-in fields, then reaches the
+    // folded section's head.
+    let mut tabs = 0;
+    while focused(cx) != Some("advanced") {
+        assert!(tabs < 8, "Tab reaches the advanced section's head");
+        keys(cx, "tab");
+        tabs += 1;
+    }
+    keys(cx, "enter");
+    assert!(
+        cx.debug_bounds("hosts.advanced.body").is_some(),
+        "Enter unfolds the advanced section"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().is_editing()),
+        "Enter on the head unfolds and does not save"
+    );
+    assert_eq!(focused(cx), Some("advanced"), "the head keeps the keyboard");
+    // Space folds it again and unfolds it once more.
+    keys(cx, "space");
+    assert!(cx.debug_bounds("hosts.advanced.body").is_none());
+    keys(cx, "space");
+    assert!(cx.debug_bounds("hosts.advanced.body").is_some());
+
+    // The proxy type choice is the first stop inside, and Shift+Tab goes back.
+    keys(cx, "tab");
     assert_eq!(
         focused(cx),
         Some("kind"),
         "the type choice takes the keyboard"
     );
+    keys(cx, "shift-tab");
+    assert_eq!(focused(cx), Some("advanced"));
+    keys(cx, "tab");
+    assert_eq!(focused(cx), Some("kind"));
     keys(cx, "right space");
     assert_eq!(
         cx.update(|_window, app| view.read(app).proxy_kind_for_test(true)),

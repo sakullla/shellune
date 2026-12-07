@@ -30,7 +30,7 @@ use crate::app::hosts::{
 };
 use crate::app::icons::{self, Icon};
 use crate::app::remote::MethodChoice;
-use crate::app::text_field::TextField;
+use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
 
 // A checkbox with its label is the shared component.
@@ -1500,12 +1500,69 @@ impl ShelluneView {
         column
     }
 
+    /// Folds or unfolds the host dialog's advanced section.
+    fn toggle_host_advanced(&mut self, cx: &mut Context<Self>) {
+        self.host_advanced = !self.host_advanced;
+        // The jump picker is inside the section; folding it away closes it.
+        if !self.host_advanced {
+            self.jump_picker = None;
+        }
+        cx.notify();
+    }
+
+    /// A key on the advanced section's head: Enter or Space folds or unfolds it, Tab
+    /// and Shift+Tab go on to the dialog's next or previous stop (R5).
+    fn host_advanced_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" | "space" => {
+                cx.stop_propagation();
+                self.toggle_host_advanced(cx);
+            }
+            "tab" => {
+                cx.stop_propagation();
+                let stops = self.host_dialog_tab_stops();
+                if let Some(index) = stops
+                    .iter()
+                    .position(|stop| stop.is_control(&self.host_advanced_focus))
+                {
+                    TabStop::step(&stops, index, modifiers.shift, window, cx);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     /// The folded section's head: what is inside it, and whether anything there is in use.
-    fn advanced_toggle(&self, draft: &HostDraft, cx: &mut Context<Self>) -> Stateful<Div> {
+    ///
+    /// It is a keyboard stop of the dialog, ringed while it holds the keyboard (R5).
+    fn advanced_toggle(
+        &self,
+        draft: &HostDraft,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let metrics = self.metrics();
         let ux = copy::ux();
         let open = self.host_advanced;
+        let keyed = self.host_advanced_focus.is_focused(window);
         components::disclosure(open, ux.host_advanced_title, ux.host_advanced_hint, metrics)
+            .when(keyed, |row| {
+                row.border_color(theme::swatch(palette::ACCENT))
+            })
+            .track_focus(&self.host_advanced_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.host_advanced_key(event, window, cx);
+            }))
             .id("hosts.advanced")
             .debug_selector(|| "hosts.advanced".to_owned())
             .when(draft.has_advanced(), |row| {
@@ -1515,13 +1572,9 @@ impl ShelluneView {
                     metrics,
                 ))
             })
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.host_advanced = !this.host_advanced;
-                // The jump picker is inside the section; folding it away closes it.
-                if !this.host_advanced {
-                    this.jump_picker = None;
-                }
-                cx.notify();
+            .on_click(cx.listener(|this, _event, window, cx| {
+                window.focus(&this.host_advanced_focus);
+                this.toggle_host_advanced(cx);
             }))
     }
 
@@ -2507,7 +2560,7 @@ impl ShelluneView {
                     .debug_selector(|| "hosts.group.auth".to_owned())
                     .child(self.sign_in_fields(fields, &draft, cx)),
             )
-            .child(self.advanced_toggle(&draft, cx));
+            .child(self.advanced_toggle(&draft, window, cx));
 
         if self.host_advanced {
             body = body.child(

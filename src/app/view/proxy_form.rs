@@ -103,6 +103,17 @@ impl StopKey {
     }
 }
 
+/// The vault password row that `at` points at among `count` shared credentials: row 0
+/// is "none" (`Some(None)`), row `n` is credential `n - 1`. A row past the end - the
+/// list shrank while the pointer was on it - points at nothing (`None`).
+fn credential_row(at: usize, count: usize) -> Option<Option<usize>> {
+    match at {
+        0 => Some(None),
+        row if row <= count => Some(Some(row - 1)),
+        _ => None,
+    }
+}
+
 impl ShelluneView {
     /// The proxy the open form of `form` holds.
     fn proxy_draft(&self, form: ProxyForm) -> Option<&ProxyDraft> {
@@ -333,12 +344,16 @@ impl ShelluneView {
             StopKey::Tab { back } => self.leave_proxy_stop(form, true, back, window, cx),
             StopKey::Choose => {
                 self.proxy_credential_cursor = None;
-                match at.checked_sub(1).and_then(|index| shared.get(index)) {
-                    Some(meta) => {
+                // A pointer left past the end of a list that shrank chooses nothing:
+                // it must not clear the credential already chosen.
+                match credential_row(at, shared.len()) {
+                    Some(Some(index)) => {
+                        let meta = &shared[index];
                         let user = meta.user().map(str::to_owned);
                         self.pick_proxy_credential(form, Some(meta.id()), user, cx);
                     }
-                    None => self.pick_proxy_credential(form, None, None, cx),
+                    Some(None) => self.pick_proxy_credential(form, None, None, cx),
+                    None => cx.notify(),
                 }
             }
             moving => {
@@ -666,11 +681,14 @@ impl ShelluneView {
         }
     }
 
-    /// Which keyboard stop of the proxy form holds the keyboard - `kind` or
-    /// `credential` - for the tests.
+    /// Which keyboard stop of the host or connection form that takes no text holds
+    /// the keyboard - the advanced section's head `advanced`, the proxy type `kind`
+    /// or the vault password list `credential` - for the tests.
     #[cfg(test)]
     pub(crate) fn focused_proxy_stop_for_test(&self, window: &Window) -> Option<&'static str> {
-        if self.proxy_kind_focus.is_focused(window) {
+        if self.host_advanced_focus.is_focused(window) {
+            Some("advanced")
+        } else if self.proxy_kind_focus.is_focused(window) {
             Some("kind")
         } else if self.proxy_credential_focus.is_focused(window) {
             Some("credential")
@@ -688,5 +706,24 @@ impl ShelluneView {
             ProxyForm::Connection
         };
         self.proxy_draft(form).and_then(ProxyDraft::kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::credential_row;
+
+    #[test]
+    fn row_zero_is_no_credential_and_the_rest_are_the_credentials_in_order() {
+        assert_eq!(credential_row(0, 2), Some(None));
+        assert_eq!(credential_row(1, 2), Some(Some(0)));
+        assert_eq!(credential_row(2, 2), Some(Some(1)));
+        assert_eq!(credential_row(0, 0), Some(None));
+    }
+
+    #[test]
+    fn a_pointer_past_a_shrunken_list_chooses_nothing() {
+        assert_eq!(credential_row(3, 2), None);
+        assert_eq!(credential_row(1, 0), None);
     }
 }

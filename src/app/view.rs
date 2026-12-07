@@ -1112,6 +1112,10 @@ pub struct ShelluneView {
     active_forward_dial: Option<(HostId, Vec<ForwardId>)>,
     /// Whether the host dialog shows its advanced settings.
     host_advanced: bool,
+    /// The keyboard stop of the host dialog's advanced section head, which Enter or
+    /// Space folds and unfolds, so the settings inside it are reached without a
+    /// pointer (R5).
+    host_advanced_focus: gpui::FocusHandle,
     /// The host dialog's jump host picker, while it is open (R3).
     jump_picker: Option<host_dialog::JumpPicker>,
     /// The one drop-down picker that is open, wherever it is drawn (ADR-2).
@@ -3834,6 +3838,7 @@ impl ShelluneView {
             forwards_polling: false,
             active_forward_dial: None,
             host_advanced: false,
+            host_advanced_focus: cx.focus_handle().tab_stop(true),
             jump_picker: None,
             open_picker: None,
             #[cfg(test)]
@@ -11295,6 +11300,9 @@ impl ShelluneView {
 
     /// The Tab stops of the SSH host dialog that are on screen now, in drawn order.
     ///
+    /// The head of the advanced section is a stop below the sign-in fields, so the
+    /// keyboard can unfold what is inside it (R5).
+    ///
     /// The proxy type choice sits above the proxy fields and the vault password list
     /// below them, and both take the keyboard like the fields do (R5); the type cannot
     /// be chosen while a ProxyCommand holds the way out, so it is no stop then.
@@ -11315,6 +11323,7 @@ impl ShelluneView {
         if draft.needs_secret() {
             visible.push(TabStop::Field(fields.secret.clone()));
         }
+        visible.push(TabStop::Control(self.host_advanced_focus.clone()));
         if self.host_advanced {
             let proxy_set = draft.proxy().is_set();
             let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
