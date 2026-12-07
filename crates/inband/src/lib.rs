@@ -34,7 +34,9 @@
 //! itself (`sz -v` prints the name of the file it is about to send). Only when no header
 //! follows within two seconds does the session take the remote `sz` to be gone (or the
 //! line to have damaged its frame): it sends the cancel sequence and stops as above,
-//! so the text reaches the terminal and no protocol byte does.
+//! so the text reaches the terminal and no protocol byte does. An answer to the offer
+//! given during that wait writes nothing: the sender's next `ZFILE` gets it, and a
+//! cancel drops it.
 
 mod crc;
 pub mod detect;

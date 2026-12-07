@@ -106,6 +106,11 @@ pub(super) struct Receiver {
     pending_progress: Option<(usize, u64, Option<u64>)>,
     drain: Option<Drain>,
     stray: Stray,
+    /// The user's answer to the shown offer, given while held text waited for a header
+    /// (see [`Stray`]): the remote program may be gone, so nothing is written yet. The
+    /// sender's next `ZFILE` gets the answer; with no header in time the session ends
+    /// with a cancel and the answer is dropped.
+    decided: Option<IncomingDecision>,
 }
 
 fn our_zrinit() -> Vec<u8> {
@@ -133,6 +138,7 @@ impl Receiver {
             pending_progress: None,
             drain: None,
             stray: Stray::default(),
+            decided: None,
         };
         let mut events = vec![InbandEvent::ChooseSaveLocation];
         // The handshake itself is a ZRQINIT, which the first pass answers with ZRINIT.
@@ -186,13 +192,34 @@ impl Receiver {
         if self.is_finished() || self.is_stopping() || !self.offer_shown {
             return events;
         }
-        let Some(offer) = self.offered.take() else {
+        if self.offered.is_none() {
             return events;
-        };
+        }
         self.offer_shown = false;
+        if self.stray.armed {
+            // Text arrived and no header after it yet: answering a sender that may be
+            // gone would put a frame on the shell's line. Hold the answer.
+            self.decided = Some(decision);
+            return events;
+        }
+        if let Some(offer) = self.offered.take() {
+            Self::answer(&mut self.current, offer, decision, &mut events);
+        }
+        // Bytes that arrived while the user decided (a repeated ZFILE) are handled now.
+        self.process(&mut events);
+        events
+    }
+
+    /// Tells the sender what becomes of `offer`.
+    fn answer(
+        current: &mut Option<Current>,
+        offer: IncomingFile,
+        decision: IncomingDecision,
+        events: &mut Vec<InbandEvent>,
+    ) {
         match decision {
             IncomingDecision::Accept { .. } => {
-                self.current = Some(Current {
+                *current = Some(Current {
                     index: offer.index,
                     received: 0,
                     size: offer.size,
@@ -208,9 +235,6 @@ impl Receiver {
                 events.push(InbandEvent::FileSkipped { index: offer.index });
             }
         }
-        // Bytes that arrived while the user decided (a repeated ZFILE) are handled now.
-        self.process(&mut events);
-        events
     }
 
     pub(super) fn cancel(&mut self) -> Vec<InbandEvent> {
@@ -301,6 +325,7 @@ impl Receiver {
         self.reading = Reading::Done;
         self.buf.clear();
         self.stray = Stray::default();
+        self.decided = None;
         events.push(InbandEvent::Finished { outcome, leftover });
     }
 
@@ -316,6 +341,8 @@ impl Receiver {
     /// frames it still sends (held stray text and the unconsumed buffer first) until it
     /// lets go of the terminal.
     fn stop(&mut self, outcome: Outcome, send_cancel: bool, events: &mut Vec<InbandEvent>) {
+        // An answer held for a header is moot.
+        self.decided = None;
         if send_cancel {
             events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
         }
@@ -409,7 +436,7 @@ impl Receiver {
                 }
                 Reading::Headers => match scan_header(rest) {
                     HeaderScan::Incomplete { noise } => {
-                        if self.stray.armed || self.waiting_on_user() {
+                        if self.stray.armed || self.waiting_on_user() || self.decided.is_some() {
                             // Held until a header shows the remote program still
                             // runs, or `tick` finds it gone (see `Stray`).
                             self.stray.hold(&rest[..noise]);
@@ -614,6 +641,18 @@ impl Receiver {
         // A single file: only the last component of the sender's name counts (`sz -f`
         // sends full paths), so nothing lands outside the save location's top level.
         let path: Vec<String> = clean_path([name.as_str()]).pop().into_iter().collect();
+        if let Some(decision) = self.decided.take()
+            && let Some(offer) = self.offered.take()
+        {
+            // The sender repeated the ZFILE the user answered while the line was in
+            // doubt: this is the one answer to it.
+            if offer.path == path {
+                Self::answer(&mut self.current, offer, decision, events);
+                return;
+            }
+            // The sender went on to another file: the one answered was not sent.
+            events.push(InbandEvent::FileSkipped { index: offer.index });
+        }
         if let Some(current) = &self.current {
             // The sender repeated ZFILE for the file being received.
             if current.path == path {
@@ -641,5 +680,109 @@ impl Receiver {
         });
         self.next_index += 1;
         self.show_offer(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::frame::{Escaper, bin_header, subpacket};
+    use super::*;
+    use crate::ZMODEM_CANCEL;
+
+    const PROMPT: &[u8] = b"\r\nuser@host:~$ ";
+
+    fn zfile(name: &str) -> Vec<u8> {
+        let mut escaper = Escaper::new(false);
+        let mut out = bin_header(Header::new(kind::ZFILE), Format::Bin32, &mut escaper);
+        let info = format!("{name}\x003 0 0\x00");
+        subpacket(&mut out, info.as_bytes(), ZCRCW, true, &mut escaper);
+        out
+    }
+
+    fn writes(events: &[InbandEvent]) -> Vec<&[u8]> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                InbandEvent::Write(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A receiver that showed the offer of `a.txt`, then got shell text, then the
+    /// user's `decision`.
+    fn holding(decision: IncomingDecision) -> Receiver {
+        let (mut receiver, _) = Receiver::start(&hex_header(Header::new(kind::ZRQINIT)));
+        assert!(receiver.confirm_save_location().is_empty());
+        let events = receiver.feed(&zfile("a.txt"));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, InbandEvent::IncomingFile(_)))
+        );
+        assert!(receiver.feed(PROMPT).is_empty());
+        assert!(receiver.decide_incoming(decision).is_empty());
+        assert!(receiver.decided.is_some());
+        receiver
+    }
+
+    #[test]
+    fn a_cancel_drops_the_held_answer() {
+        let mut receiver = holding(IncomingDecision::ACCEPT);
+        let events = receiver.cancel();
+        assert_eq!(writes(&events), [ZMODEM_CANCEL]);
+        assert!(receiver.decided.is_none());
+    }
+
+    #[test]
+    fn a_local_failure_drops_the_held_answer() {
+        let mut receiver = holding(IncomingDecision::Skip);
+        let events =
+            receiver.end_with_cancel(Outcome::Failed(InbandError::Local("disk full".into())));
+        assert_eq!(writes(&events), [ZMODEM_CANCEL]);
+        assert!(receiver.decided.is_none());
+    }
+
+    #[test]
+    fn a_finished_session_drops_the_held_answer() {
+        let mut receiver = holding(IncomingDecision::ACCEPT);
+        // The sender ends the batch instead.
+        let mut end = hex_header(Header::new(kind::ZFIN));
+        end.extend_from_slice(b"OO");
+        let events = receiver.feed(&end);
+        assert_eq!(writes(&events), [hex_header(Header::new(kind::ZFIN))]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InbandEvent::Finished {
+                outcome: Outcome::Completed { files: 0 },
+                ..
+            }
+        )));
+        assert!(receiver.decided.is_none());
+    }
+
+    #[test]
+    fn the_held_answer_goes_to_the_repeated_zfile_once() {
+        let mut receiver = holding(IncomingDecision::ACCEPT);
+        let events = receiver.feed(&zfile("a.txt"));
+        assert_eq!(
+            writes(&events),
+            [hex_header(Header::with_position(kind::ZRPOS, 0))]
+        );
+        assert!(receiver.decided.is_none());
+        assert!(receiver.current.is_some());
+    }
+
+    #[test]
+    fn a_held_answer_to_a_file_the_sender_moved_past_is_dropped() {
+        let mut receiver = holding(IncomingDecision::ACCEPT);
+        let events = receiver.feed(&zfile("b.txt"));
+        assert!(writes(&events).is_empty());
+        assert!(events.contains(&InbandEvent::FileSkipped { index: 0 }));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InbandEvent::IncomingFile(file) if file.index == 1 && file.path == ["b.txt"]
+        )));
+        assert!(receiver.current.is_none());
     }
 }

@@ -817,6 +817,146 @@ fn a_zfile_damaged_while_the_user_chooses_ends_with_a_cancel_and_no_protocol_byt
     }
 }
 
+/// A download whose offer is shown but not yet answered when `text` arrives; returns
+/// the panes and the remote `sz`'s ZFILE frame (as it would send it again).
+fn offer_shown_then_text(link: &mut Link, text: &[u8]) -> (Pane, Pane, Vec<u8>) {
+    let (mut local, remote, zfile) = download_waiting_on_the_user(link);
+    local.hold_decision = true;
+    assert!(deliver(&mut local, &zfile, link).is_empty());
+    assert!(local.confirm_location().is_empty());
+    assert!(local.decision_pending, "the offer is shown");
+    assert!(deliver(&mut local, text, link).is_empty());
+    (local, remote, zfile)
+}
+
+#[test]
+fn an_answer_while_text_waits_for_a_header_writes_nothing_but_the_cancel() {
+    for decision in [IncomingDecision::ACCEPT, IncomingDecision::Skip] {
+        for (max_piece, mut link) in split_links() {
+            let context = format!("{decision:?}, pieces of {max_piece}");
+            let (mut local, _, _) = offer_shown_then_text(&mut link, PROMPT);
+            let written = local.written.len();
+            let at = Instant::now();
+            assert!(local.tick(at).is_empty(), "{context}");
+            assert!(
+                local.tick(at + Duration::from_secs(1)).is_empty(),
+                "{context}"
+            );
+            // The user answers within the wait: the remote `sz` may be gone, so the
+            // answer is held and nothing reaches the shell's line.
+            assert!(local.decide(decision.clone()).is_empty(), "{context}");
+            assert!(
+                local.tick(at + Duration::from_millis(1900)).is_empty(),
+                "{context}"
+            );
+            assert_eq!(local.written.len(), written, "{context}");
+            // No header came: the answer is dropped and the remote end cancelled.
+            assert_eq!(
+                local.tick(at + Duration::from_secs(2)),
+                ZMODEM_CANCEL,
+                "{context}"
+            );
+            assert!(
+                local.tick(at + Duration::from_secs(3)).is_empty(),
+                "{context}"
+            );
+            assert_eq!(
+                local.outcome,
+                Some(Outcome::Failed(InbandError::RemoteAborted)),
+                "{context}"
+            );
+            assert_eq!(
+                local.written[written..],
+                [ZMODEM_CANCEL.to_vec()],
+                "{context}"
+            );
+            assert!(
+                !local
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, InbandEvent::FileSkipped { .. })),
+                "{context}"
+            );
+            assert_clean(&local.terminal, &context);
+            assert_terminal_after_sz(&local.terminal, &context);
+        }
+    }
+}
+
+#[test]
+fn an_answer_held_for_a_header_answers_the_repeated_zfile_once() {
+    let answers = [
+        (
+            IncomingDecision::ACCEPT,
+            Header::with_position(kind::ZRPOS, 0),
+        ),
+        (IncomingDecision::Skip, Header::new(kind::ZSKIP)),
+    ];
+    for (decision, answer) in answers {
+        for (max_piece, mut link) in split_links() {
+            let context = format!("{decision:?}, pieces of {max_piece}");
+            let (mut local, mut remote, zfile) =
+                offer_shown_then_text(&mut link, b"Sending: empty.txt\r\n");
+            let written = local.written.len();
+            let at = Instant::now();
+            assert!(local.tick(at).is_empty(), "{context}");
+            assert!(local.decide(decision.clone()).is_empty(), "{context}");
+            assert!(
+                local.tick(at + Duration::from_secs(1)).is_empty(),
+                "{context}"
+            );
+            assert_eq!(local.written.len(), written, "{context}");
+            // `sz` heard nothing and sends its ZFILE again: the held answer goes out,
+            // once.
+            let reply = deliver(&mut local, &zfile, &mut link);
+            assert_eq!(reply, hex_header(answer), "{context}");
+            // A header came: the wait for one is over.
+            assert!(
+                local.tick(at + Duration::from_secs(5)).is_empty(),
+                "{context}"
+            );
+            run(&mut local, &mut remote, Side::Remote, reply, &mut link);
+            let sent = files();
+            let expected = if decision == IncomingDecision::Skip {
+                assert!(
+                    local
+                        .events
+                        .contains(&InbandEvent::FileSkipped { index: 0 }),
+                    "{context}"
+                );
+                &sent[1..]
+            } else {
+                &sent[..]
+            };
+            let files_done = expected.len();
+            assert_eq!(
+                local.outcome,
+                Some(Outcome::Completed { files: files_done }),
+                "{context}"
+            );
+            assert_eq!(
+                remote.outcome,
+                Some(Outcome::Completed { files: files_done }),
+                "{context}"
+            );
+            let skipped = sent.len() - files_done;
+            assert_same_files(
+                expected,
+                &local
+                    .downloads
+                    .range(skipped..)
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect(),
+            );
+            assert!(
+                !local.written.iter().any(|bytes| bytes == ZMODEM_CANCEL),
+                "{context}"
+            );
+            assert_terminal_after_sz(&local.terminal, &context);
+        }
+    }
+}
+
 #[test]
 fn a_receiver_with_a_small_buffer_gets_acknowledged_blocks_with_crc16() {
     let mut local = Pane::sending(&files());

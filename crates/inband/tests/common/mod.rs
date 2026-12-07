@@ -23,6 +23,10 @@ pub struct Pane {
     /// until [`Self::confirm_location`].
     pub hold_location: bool,
     pub location_pending: bool,
+    /// Leaves [`InbandEvent::IncomingFile`] unanswered (the user still decides) until
+    /// [`Self::decide`].
+    pub hold_decision: bool,
+    pub decision_pending: bool,
     /// Cancels once this many bytes were received (downloads) or are to be read
     /// (uploads).
     pub cancel_after: Option<u64>,
@@ -81,6 +85,20 @@ impl Pane {
         out
     }
 
+    /// The user answers the offer shown earlier; returns what this end writes back.
+    pub fn decide(&mut self, decision: IncomingDecision) -> Vec<u8> {
+        assert!(self.decision_pending, "an offer was shown");
+        self.decision_pending = false;
+        self.hold_decision = false;
+        let Some(session) = self.session.as_mut() else {
+            return Vec::new();
+        };
+        let events = session.decide_incoming(decision);
+        let mut out = Vec::new();
+        self.handle(events, &mut out);
+        out
+    }
+
     /// The session's clock; returns what this end writes back.
     pub fn tick(&mut self, now: Instant) -> Vec<u8> {
         let Some(session) = self.session.as_mut() else {
@@ -126,6 +144,12 @@ impl Pane {
                     Vec::new()
                 }
                 InbandEvent::ChooseSaveLocation => session.confirm_save_location(),
+                InbandEvent::IncomingFile(file) if self.hold_decision => {
+                    self.downloads
+                        .insert(file.index, (file.path.clone(), Vec::new()));
+                    self.decision_pending = true;
+                    Vec::new()
+                }
                 InbandEvent::IncomingFile(file) => {
                     self.downloads
                         .insert(file.index, (file.path.clone(), Vec::new()));
