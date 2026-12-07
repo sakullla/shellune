@@ -6821,14 +6821,16 @@ proxy_strings! {
     command_off_for_proxy: "A proxy is chosen, so the ProxyCommand is off. Set the proxy type to None to use a ProxyCommand.",
         "已选择代理，ProxyCommand 不可用。将代理类型设为“不使用”后才能填写 ProxyCommand。";
     /// How a remote desktop reaches its proxy
-    desktop_note: "The remote desktop is carried through a one-time bridge on this computer to the proxy; the certificate is still checked against the host's own name.",
-        "远程桌面经本机一次性回环桥接连接到代理；证书仍按主机自己的名称校验。";
+    desktop_note: "The remote desktop reaches the proxy through a bridge on this computer that carries only this session's own connections and closes with it; the certificate is still checked against the host's own name.",
+        "远程桌面经本机回环桥接连接到代理，桥接只承载本次会话自己的连接并随会话关闭；证书仍按主机自己的名称校验。";
     /// Failure card title: the proxy could not be reached or would not open the tunnel
     phase_proxy: "Proxy stage failed", "代理阶段失败";
     /// Failure card title: the proxy refused the sign-in
     phase_proxy_auth: "Proxy authentication failed", "代理认证失败";
     /// Failure card title: the proxy worked and the host itself failed
     phase_target: "Target host failed", "目标主机失败";
+    /// Failure card title: the proxy worked and a jump host behind it failed
+    phase_jump: "Jump host behind the proxy failed", "代理后的跳板主机失败";
     /// The proxy password could not be read when connecting
     credential_unavailable: "The proxy password could not be read from the vault. Unlock the vault, or choose the proxy password again in the host's form.",
         "无法从保险库读取代理密码。请解锁保险库，或在主机表单中重新选择代理密码。";

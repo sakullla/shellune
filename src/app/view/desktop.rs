@@ -304,6 +304,40 @@ impl DesktopNotice {
     }
 }
 
+/// The reason a proxied desktop session ended with, led by the side that failed
+/// (R5), or `None` when the reason is shown as it is.
+///
+/// * When the proxy could not carry the connection, its own error leads, whatever
+///   the session reported after its socket closed: the proxy is what to fix.
+/// * Otherwise the proxy did its part, and a connection, transport or protocol
+///   failure with a reason of its own happened at the host behind it.
+/// * An ending that is not a failure of the host - the user cancelled, refused the
+///   certificate, a session closing without a reason, a local limit - names no side:
+///   blaming the host for a user's own choice would send them to the wrong place.
+fn proxied_failure_reason(
+    locale: Locale,
+    failure: LinkFailure,
+    reason: &str,
+    proxy_failure: Option<shellune_ssh::ConnectError>,
+) -> Option<String> {
+    use crate::app::remote::FailurePhase;
+    if let Some(error) = proxy_failure {
+        let phase = FailurePhase::of(&error).unwrap_or(FailurePhase::Proxy);
+        return Some(format!("{}: {error}", phase.title(locale)));
+    }
+    let at_host = matches!(
+        failure,
+        LinkFailure::Connect
+            | LinkFailure::Tls
+            | LinkFailure::Io
+            | LinkFailure::Protocol
+            | LinkFailure::RemoteClosed
+    );
+    let reason = reason.trim();
+    (at_host && !reason.is_empty())
+        .then(|| format!("{}: {reason}", FailurePhase::Target.title(locale)))
+}
+
 /// The sentence a notice is shown with.
 fn notice_text(notice: Notice, strings: &Strings) -> String {
     match notice {
@@ -1365,28 +1399,18 @@ impl DesktopPane {
         self.proxy_secret = secret;
     }
 
-    /// The reason of a failure of a proxied connection, led by the side that failed:
-    /// the proxy's own reason when the proxy failed, otherwise the host's (R5).
-    fn proxied_reason(&self, reason: &str) -> Option<String> {
+    /// The reason of a failure of a proxied connection, led by the side that failed
+    /// (R5), or `None` when the reason stays as it is.
+    fn proxied_reason(&self, failure: LinkFailure, reason: &str) -> Option<String> {
         self.target.proxy()?;
         // Without a link nothing was dialled yet: the reason is the window's own.
         let proxy_failure = self.link.as_ref()?.proxy_failure();
-        Some(match proxy_failure {
-            Some(error) => {
-                let phase = crate::app::remote::FailurePhase::of(&error)
-                    .unwrap_or(crate::app::remote::FailurePhase::Proxy);
-                format!("{}: {error}", phase.title(self.locale))
-            }
-            None => format!(
-                "{}: {reason}",
-                crate::app::remote::FailurePhase::Target.title(self.locale)
-            ),
-        })
+        proxied_failure_reason(self.locale, failure, reason, proxy_failure)
     }
 
     /// Ends the session with a reason, and stops polling.
     fn fail(&mut self, failure: LinkFailure, reason: &str, cx: &mut Context<Self>) {
-        let proxied = self.proxied_reason(reason);
+        let proxied = self.proxied_reason(failure, reason);
         let reason = proxied.as_deref().unwrap_or(reason);
         if !reason.trim().is_empty() {
             self.layer_reason = Some(reason.to_owned());
@@ -4333,6 +4357,154 @@ mod tile_tests {
         let config =
             shellune_core::RdpConfig::new("desk", "rdp.example.com", Some("alice")).unwrap();
         DesktopTarget::of_record(&shellune_core::ConnectionRecord::Rdp(config)).unwrap()
+    }
+
+    /// An RDP target dialled through a SOCKS5 proxy (R5).
+    fn proxied_target() -> DesktopTarget {
+        let mut config =
+            shellune_core::RdpConfig::new("desk", "rdp.example.com", Some("alice")).unwrap();
+        config.set_proxy(Some(
+            shellune_core::ProxyConfig::new(
+                shellune_core::ProxyKind::Socks5,
+                "socks.corp".to_owned(),
+                1080,
+            )
+            .unwrap(),
+        ));
+        DesktopTarget::of_record(&shellune_core::ConnectionRecord::Rdp(config)).unwrap()
+    }
+
+    fn proxy_refusal() -> shellune_ssh::ConnectError {
+        shellune_ssh::ConnectError::Proxy {
+            proxy: "socks.corp:1080".to_owned(),
+            stage: shellune_ssh::ProxyStage::Auth,
+        }
+    }
+
+    #[test]
+    fn a_proxied_ending_names_the_side_that_failed_and_none_for_the_users_own() {
+        for locale in [Locale::English, Locale::Chinese] {
+            let strings = crate::app::copy::proxy_for(locale);
+            // The proxy's own error leads, whatever the session reported after.
+            for failure in [
+                LinkFailure::Connect,
+                LinkFailure::Io,
+                LinkFailure::Cancelled,
+            ] {
+                let reason =
+                    proxied_failure_reason(locale, failure, "socket closed", Some(proxy_refusal()))
+                        .expect("the proxy failed");
+                assert!(reason.starts_with(strings.phase_proxy_auth), "{reason}");
+            }
+            // A connection failure behind a working proxy is the host's.
+            assert_eq!(
+                proxied_failure_reason(locale, LinkFailure::Connect, "connection reset", None),
+                Some(format!("{}: connection reset", strings.phase_target))
+            );
+            // The user's own ending, or one without a reason, names no side.
+            for failure in [
+                LinkFailure::Cancelled,
+                LinkFailure::CertificateRejected,
+                LinkFailure::RemoteClosed,
+                LinkFailure::Io,
+            ] {
+                assert_eq!(proxied_failure_reason(locale, failure, "", None), None);
+                assert_eq!(proxied_failure_reason(locale, failure, "  ", None), None);
+            }
+            for failure in [
+                LinkFailure::Cancelled,
+                LinkFailure::CertificateRejected,
+                LinkFailure::Limit,
+                LinkFailure::Internal,
+            ] {
+                assert_eq!(
+                    proxied_failure_reason(locale, failure, "the layer's words", None),
+                    None,
+                    "{failure:?}"
+                );
+            }
+        }
+    }
+
+    /// A proxied pane on a scripted link, in a window of its own.
+    fn open_proxied(
+        cx: &mut gpui::TestAppContext,
+        link: crate::app::desktop::scripted::ScriptedLink,
+    ) -> (gpui::Entity<DesktopPane>, &mut gpui::VisualTestContext) {
+        cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                proxied_target(),
+                Box::new(link),
+                Locale::English,
+                test_trust_store(),
+                cx,
+            )
+        })
+    }
+
+    #[gpui::test]
+    async fn a_proxied_pane_blames_neither_side_for_a_cancel_and_names_the_failed_side(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let phase_target = crate::app::copy::proxy_for(Locale::English).phase_target;
+        let phase_proxy = crate::app::copy::proxy_for(Locale::English).phase_proxy_auth;
+        // Cancelling while connecting: no side is blamed.
+        let (link, _) = crate::app::desktop::scripted::ScriptedLink::new(Vec::new());
+        let (pane, window) = open_proxied(cx, link);
+        window.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.cancel_connect(cx));
+            let pane = pane.read(app);
+            assert!(matches!(pane.phase(), DesktopPhase::Ended(_)));
+            assert_eq!(pane.layer_reason(), None, "a cancel names no side");
+        });
+
+        // A session closing without a reason names no side either.
+        let (link, _) = crate::app::desktop::scripted::ScriptedLink::new(vec![LinkEvent::State {
+            state: LinkState::Closed,
+            failure: LinkFailure::None,
+            detail: 0,
+            reason: String::new(),
+        }]);
+        let (pane, window) = open_proxied(cx, link);
+        window.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.pump_once(cx));
+            let pane = pane.read(app);
+            assert!(matches!(pane.phase(), DesktopPhase::Ended(_)));
+            assert_eq!(pane.layer_reason(), None);
+        });
+
+        // The host failing behind a working proxy is the host's failure.
+        let (link, _) = crate::app::desktop::scripted::ScriptedLink::new(vec![LinkEvent::State {
+            state: LinkState::Failed(LinkFailure::Connect),
+            failure: LinkFailure::Connect,
+            detail: 0,
+            reason: "connection reset by peer".to_owned(),
+        }]);
+        let (pane, window) = open_proxied(cx, link);
+        window.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.pump_once(cx));
+            assert_eq!(
+                pane.read(app).layer_reason(),
+                Some(format!("{phase_target}: connection reset by peer").as_str())
+            );
+        });
+
+        // The proxy refusing the sign-in is the proxy's failure, and its password is
+        // nowhere in the card.
+        let (link, _) = crate::app::desktop::scripted::ScriptedLink::new(vec![LinkEvent::State {
+            state: LinkState::Failed(LinkFailure::Io),
+            failure: LinkFailure::Io,
+            detail: 0,
+            reason: "the connection closed".to_owned(),
+        }]);
+        let (pane, window) = open_proxied(cx, link.with_proxy_failure(proxy_refusal()));
+        window.update(|_window, app| {
+            pane.update(app, |pane, cx| pane.pump_once(cx));
+            let reason = pane.read(app).layer_reason().expect("a reason").to_owned();
+            assert!(reason.starts_with(phase_proxy), "{reason}");
+            assert!(reason.contains("socks.corp:1080"), "{reason}");
+            assert!(!reason.contains(phase_target), "{reason}");
+        });
     }
 
     fn test_trust_store() -> shellune_storage::TrustStore {

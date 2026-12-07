@@ -79212,6 +79212,144 @@ async fn a_proxy_password_in_a_locked_vault_unlocks_first_and_a_cancel_dials_not
     assert!(dialling, "the unlock let the connection go on");
 }
 
+/// An RDP record dialled through a proxy on this computer's loopback, so nothing in
+/// the test resolves a name; the proxy signs in with `credential` when one is given.
+fn proxied_desktop_record(
+    name: &str,
+    credential: Option<shellune_core::CredentialId>,
+) -> shellune_core::ConnectionRecord {
+    let mut config = shellune_core::RdpConfig::new(name, "rdp.example.com", Some("desk"))
+        .expect("a valid RDP record");
+    let proxy = shellune_core::ProxyConfig::new(shellune_core::ProxyKind::Socks5, "127.0.0.1", 1)
+        .expect("a valid proxy");
+    config.set_proxy(Some(match credential {
+        Some(id) => proxy.with_sign_in("alice", Some(id)).expect("a valid user"),
+        None => proxy,
+    }));
+    shellune_core::ConnectionRecord::Rdp(config)
+}
+
+/// Connects the first saved desktop record the way its Connect button does, and
+/// returns the session it opened.
+fn connect_first_desktop(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> SessionId {
+    let id = cx
+        .update(|_window, app| {
+            view.read(app)
+                .book()
+                .connections()
+                .first()
+                .map(shellune_core::ConnectionRecord::id)
+        })
+        .expect("the record was loaded");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| view.read(app).open_tabs().last().copied())
+        .expect("the attempt was recorded")
+}
+
+#[gpui::test]
+async fn a_desktop_proxy_password_in_a_locked_vault_unlocks_first_and_a_cancel_starts_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("desktop-proxy-locked-vault");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_proxy_credential(&dir, &secrets);
+    // The desktop keeps no password of its own: only the proxy's is in the vault.
+    seed_connections(
+        &dir.store(),
+        vec![proxied_desktop_record("behind-proxy", Some(credential))],
+    );
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Err(shellune_storage::BiometricError::Cancelled), Ok(())]),
+    );
+    let verifier = authenticator.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(authenticator);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    let session = connect_first_desktop(&view, cx);
+    assert_eq!(
+        verifier.verify_calls(),
+        1,
+        "the locked vault asked for an unlock"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).desktop_start_count_for_test()),
+        0,
+        "a cancelled unlock starts no desktop connection"
+    );
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+    let state = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .session(session)
+            .map(|session| session.state().clone())
+    });
+    assert!(
+        matches!(state, Some(shellune_core::SessionState::Failed(_))),
+        "the session says why nothing happened: {state:?}"
+    );
+
+    // Unlocking lets the same connection go on, with the proxy's password read.
+    connect_first_desktop(&view, cx);
+    assert_eq!(verifier.verify_calls(), 2);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).desktop_start_count_for_test()),
+        1,
+        "the unlock let the desktop connection start"
+    );
+}
+
+#[gpui::test]
+async fn a_desktop_proxy_password_the_vault_does_not_hold_refuses_the_start(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("desktop-proxy-missing-credential");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_proxy_credential(&dir, &secrets);
+    // The record names a credential the vault no longer has.
+    seed_connections(
+        &dir.store(),
+        vec![proxied_desktop_record(
+            "behind-proxy",
+            Some(shellune_core::CredentialId::new()),
+        )],
+    );
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    let session = connect_first_desktop(&view, cx);
+    let state = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .session(session)
+            .map(|session| session.state().clone())
+    });
+    let expected = cx.update(|_window, app| {
+        copy::proxy_for(view.read(app).workspace().locale()).credential_unavailable
+    });
+    match state {
+        Some(shellune_core::SessionState::Failed(
+            shellune_core::SessionFailure::ReconnectUnavailable { reason },
+        )) => assert_eq!(reason, expected, "the refusal names the proxy password"),
+        other => panic!("the start was refused where the user can read it: {other:?}"),
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).desktop_start_count_for_test()),
+        0,
+        "nothing was dialled without the proxy's password"
+    );
+}
+
 #[gpui::test]
 async fn a_proxied_failure_names_the_proxy_its_sign_in_or_the_host(cx: &mut TestAppContext) {
     use crate::app::remote::FailurePhase;
@@ -79289,6 +79427,110 @@ async fn a_proxied_failure_names_the_proxy_its_sign_in_or_the_host(cx: &mut Test
     assert!(cx.debug_bounds("remote.failure").is_some());
 }
 
+#[gpui::test]
+async fn a_jump_host_failing_behind_the_targets_proxy_is_not_called_the_target(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::remote::FailurePhase;
+    let dir = TempDir::new("proxy-jump-failure-card");
+    let bastion = stored_host("bastion", "10.0.0.4", 22, "jump", None);
+    let mut target = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    target
+        .set_proxy(Some(test_proxy(None)))
+        .expect("no ProxyCommand");
+    target.set_jumps([bastion.id()]);
+    seed(&dir.store(), vec![bastion, target]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let hosts = cx.update(|_window, app| view.read(app).book().hosts().to_vec());
+    let target = hosts
+        .iter()
+        .find(|host| host.name() == "web")
+        .expect("target")
+        .clone();
+    let bastion = hosts
+        .iter()
+        .find(|host| host.name() == "bastion")
+        .expect("bastion")
+        .clone();
+
+    // Fails one fresh attempt to the target at `hop` and returns the side named.
+    let fail_at = |cx: &mut VisualTestContext, hop: &HostConfig, index: usize| {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.open_remote(&target, cx);
+                view.fail_chain_for_test(
+                    shellune_ssh::ChainFailure::Hop {
+                        hop: Box::new(shellune_ssh::HopLocation {
+                            host_id: hop.id(),
+                            index,
+                            name: hop.name().to_owned(),
+                            address: hop.address().to_owned(),
+                            port: hop.port().get(),
+                            user: hop.user().to_owned(),
+                        }),
+                        error: Box::new(shellune_ssh::ConnectError::AuthRejected),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            let failure = view
+                .read(app)
+                .remote_state()
+                .and_then(|panel| panel.status().failure())
+                .cloned()
+                .expect("the attempt failed");
+            (failure.phase(), failure.reason().to_owned())
+        })
+    };
+
+    let (phase, reason) = fail_at(cx, &bastion, 0);
+    assert_eq!(
+        phase,
+        Some(FailurePhase::Jump),
+        "a jump host is not the target"
+    );
+    assert!(reason.contains("10.0.0.4"), "the hop is named: {reason}");
+    assert!(cx.debug_bounds("remote.failure.phase.jump").is_some());
+
+    let (phase, _) = fail_at(cx, &target, 1);
+    assert_eq!(phase, Some(FailurePhase::Target));
+
+    // A proxy failure on the way stays the proxy's.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_remote(&target, cx);
+            view.fail_chain_for_test(
+                shellune_ssh::ChainFailure::Hop {
+                    hop: Box::new(shellune_ssh::HopLocation {
+                        host_id: bastion.id(),
+                        index: 0,
+                        name: bastion.name().to_owned(),
+                        address: bastion.address().to_owned(),
+                        port: bastion.port().get(),
+                        user: bastion.user().to_owned(),
+                    }),
+                    error: Box::new(shellune_ssh::ConnectError::Proxy {
+                        proxy: "socks.corp:1080".to_owned(),
+                        stage: shellune_ssh::ProxyStage::Auth,
+                    }),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let phase = cx.update(|_window, app| {
+        view.read(app)
+            .remote_state()
+            .and_then(|panel| panel.status().failure())
+            .and_then(|failure| failure.phase())
+    });
+    assert_eq!(phase, Some(FailurePhase::ProxyAuth));
+}
+
 #[test]
 fn the_failure_card_titles_are_the_three_sides_in_both_languages() {
     use crate::app::remote::FailurePhase;
@@ -79298,6 +79540,14 @@ fn the_failure_card_titles_are_the_three_sides_in_both_languages() {
         "代理认证失败"
     );
     assert_eq!(FailurePhase::Target.title(Locale::Chinese), "目标主机失败");
+    assert_eq!(
+        FailurePhase::Jump.title(Locale::Chinese),
+        "代理后的跳板主机失败"
+    );
+    assert_eq!(
+        FailurePhase::Jump.title(Locale::English),
+        "Jump host behind the proxy failed"
+    );
     assert_eq!(
         FailurePhase::Proxy.title(Locale::English),
         "Proxy stage failed"

@@ -1589,6 +1589,7 @@ impl NativeLink {
                         target_host: target.address().to_owned(),
                         target_port: target.port(),
                         timeout: crate::app::proxy_bridge::PROXY_DIAL_TIMEOUT,
+                        dials: crate::app::proxy_bridge::dials_per_attempt(target.protocol()),
                     },
                 )
                 .map_err(|error| {
@@ -1882,6 +1883,8 @@ pub mod scripted {
         log: Arc<Mutex<Log>>,
         /// When set, every send fails with this error.
         fail: Option<LinkError>,
+        /// What the link reports as its proxy's failure (R5).
+        proxy_failure: Option<shellune_ssh::ConnectError>,
     }
 
     impl ScriptedLink {
@@ -1893,6 +1896,7 @@ pub mod scripted {
                     events: Arc::new(Mutex::new(events)),
                     log: log.clone(),
                     fail: None,
+                    proxy_failure: None,
                 },
                 log,
             )
@@ -1910,6 +1914,13 @@ pub mod scripted {
             let (mut link, log) = Self::new(events);
             link.fail = Some(error);
             (link, log)
+        }
+
+        /// The same link, reporting that its proxy could not carry the connection.
+        #[must_use]
+        pub fn with_proxy_failure(mut self, error: shellune_ssh::ConnectError) -> Self {
+            self.proxy_failure = Some(error);
+            self
         }
 
         /// A handle that can add events after the pane has started.
@@ -1987,6 +1998,10 @@ pub mod scripted {
                 Err(poisoned) => poisoned.into_inner(),
             };
             log.shutdowns += 1;
+        }
+
+        fn proxy_failure(&self) -> Option<shellune_ssh::ConnectError> {
+            self.proxy_failure.clone()
         }
     }
 

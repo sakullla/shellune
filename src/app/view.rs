@@ -14892,11 +14892,24 @@ impl ShelluneView {
         }
     }
 
-    /// The host one session's attempt was dialled for: the attempt's target, or the
-    /// host of its form when no attempt is left.
+    /// The host one session's attempt was dialled for: the attempt's target, the
+    /// target of the focused form's jump chain once its attempt is gone, or the host
+    /// of its form.
+    ///
+    /// The focused form of a chain may be asking about a jump host, so its own host is
+    /// only the last resort: the chain's target is the host being connected.
     fn attempt_target(&mut self, id: SessionId) -> Option<HostId> {
         if let Some(attempt) = self.attempts.iter().find(|attempt| attempt.id == id) {
             return Some(attempt.target.id());
+        }
+        if self.form_session == Some(id)
+            && let Some(target) = self
+                .chain
+                .as_ref()
+                .and_then(|chain| chain.target_host())
+                .map(HostConfig::id)
+        {
+            return Some(target);
         }
         self.panel_for_mut(id).map(|panel| panel.host().id())
     }
@@ -14951,14 +14964,19 @@ impl ShelluneView {
         if self.active == Some(id) {
             self.security_popover_open = false;
         }
-        // A hop that failed behind a working proxy is the host's failure, not the
-        // proxy's; a chain that was never dialled names neither (R5).
-        let proxied = matches!(failure, shellune_ssh::ChainFailure::Hop { .. })
-            && self
-                .attempt_target(id)
-                .is_some_and(|host| self.connection_leaves_through_proxy(host));
+        // A hop that failed behind a working proxy is not the proxy's failure: it is
+        // the host's when the host itself failed, and a jump host's otherwise. A chain
+        // that was never dialled names neither (R5).
+        let target = self.attempt_target(id);
+        let (proxied, at_target) = match failure {
+            shellune_ssh::ChainFailure::Hop { hop, .. } => (
+                target.is_some_and(|host| self.connection_leaves_through_proxy(host)),
+                target == Some(hop.host_id),
+            ),
+            _ => (false, true),
+        };
         if let Some(panel) = self.panel_for_mut(id) {
-            panel.fail(RemoteFailure::from_chain(failure).through_proxy(proxied));
+            panel.fail(RemoteFailure::from_chain(failure).through_proxy_at(proxied, at_target));
         }
         let session_failure = failure.session_failure();
         self.workspace.session_failed(id, session_failure.clone());

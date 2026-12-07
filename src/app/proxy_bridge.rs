@@ -8,12 +8,15 @@
 //! and the bridge opens the tunnel through the proxy with
 //! [`shellune_ssh::proxy::dial_via_proxy`] and copies bytes both ways.
 //!
-//! * The listener only binds the loopback address and lives exactly as long as the
-//!   session: every connection the client makes meanwhile - a VNC client dials its
-//!   server again once when the server closes during the handshake, through the same
-//!   dial override - gets a tunnel of its own.
+//! * The listener only binds the loopback address and carries the session's own
+//!   dials and nothing more: one tunnel at a time, and at most as many as the
+//!   protocol makes in one attempt ([`BridgeRoute::dials`]: an RDP attempt dials once,
+//!   a VNC attempt dials its server again once when the server drops the session).
+//!   A connection that arrives while a tunnel is open is closed unanswered, and once
+//!   the last dial is accepted the listener closes, so no other program on this
+//!   computer can use the signed-in proxy for the rest of the session.
 //! * The bridge ends with its session: dropping it fires the cancel flag, which closes
-//!   the listener, stops every dial in progress and every copy, and joins the worker.
+//!   the listener, stops the dial in progress and the copy, and joins the worker.
 //! * A proxy failure is kept as the [`ConnectError`] the proxy layer produced, which
 //!   names the proxy and the stage and never the password, so the pane can say which
 //!   side failed.
@@ -30,6 +33,19 @@ use shellune_ssh::proxy::{Cancel, dial_via_proxy};
 /// How long reaching the proxy and its answer may take, as one deadline.
 pub const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How many times one attempt of a desktop protocol dials its server.
+///
+/// An RDP attempt dials once and never again on its own; a VNC attempt dials again
+/// once when the server drops an established session (the desktop crate's two VNC
+/// attempts). A reconnect the user asks for is a new link with a bridge of its own.
+#[must_use]
+pub fn dials_per_attempt(protocol: shellune_core::ProtocolKind) -> usize {
+    match protocol {
+        shellune_core::ProtocolKind::Vnc => 2,
+        _ => 1,
+    }
+}
+
 /// What a bridge needs to reach the real server through its proxy.
 pub struct BridgeRoute {
     /// The proxy to dial.
@@ -42,6 +58,9 @@ pub struct BridgeRoute {
     pub target_port: u16,
     /// The deadline of the proxy exchange.
     pub timeout: Duration,
+    /// How many connections the session may make through the bridge, one after the
+    /// other; the listener closes once the last one is accepted.
+    pub dials: usize,
 }
 
 /// A loopback listener in front of a proxied desktop server, for one session.
@@ -54,7 +73,8 @@ pub struct ProxyBridge {
 
 impl ProxyBridge {
     /// Starts listening on a free loopback port and, on a worker of its own, carries
-    /// every connection the session makes until the bridge is closed.
+    /// the session's connections - one at a time, at most [`BridgeRoute::dials`] of
+    /// them - until the bridge is closed.
     ///
     /// # Errors
     ///
@@ -130,8 +150,11 @@ impl std::fmt::Debug for ProxyBridge {
     }
 }
 
-/// Accepts the desktop client's connections for as long as the session lives and
-/// carries each one through its own tunnel.
+/// Accepts the desktop client's connections one at a time, at most `route.dials` of
+/// them, and carries each through a tunnel of its own.
+///
+/// While a tunnel is open any other connection to the port is closed unanswered;
+/// after the last dial is accepted the listener is closed.
 async fn serve(
     listener: StdListener,
     route: BridgeRoute,
@@ -141,25 +164,53 @@ async fn serve(
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
         return;
     };
+    let mut listener = Some(listener);
+    let mut left = route.dials;
     let route = Arc::new(route);
-    loop {
+    while left > 0 {
+        let Some(open) = listener.as_ref() else {
+            break;
+        };
         let accepted = tokio::select! {
             biased;
-            () = cancel.cancelled() => break,
-            accepted = listener.accept() => accepted,
+            () = cancel.cancelled() => return,
+            accepted = open.accept() => accepted,
         };
         let Ok((local, _)) = accepted else {
             continue;
         };
-        tokio::spawn(carry(
+        left -= 1;
+        if left == 0 {
+            // The session's last dial: nothing else may reach the proxy through here.
+            listener = None;
+        }
+        let tunnel = carry(
             local,
             Arc::clone(&route),
             cancel.clone(),
             Arc::clone(&failure),
-        ));
+        );
+        tokio::pin!(tunnel);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut tunnel => break,
+                stray = accept_while_open(listener.as_ref()) => drop(stray),
+            }
+        }
     }
-    // The session ended: the listener closes here, and every tunnel still open sees
-    // the same cancel flag and ends.
+    // The session ended or used its dials: the listener is closed, and a tunnel that
+    // is still open ends on the same cancel flag.
+}
+
+/// The next connection to the listener while it is open; never, once it is closed.
+async fn accept_while_open(
+    listener: Option<&tokio::net::TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Opens one tunnel through the proxy and copies until either side ends or the
@@ -313,7 +364,21 @@ mod tests {
             target_host: host.to_owned(),
             target_port: port,
             timeout: Duration::from_secs(5),
+            dials: 1,
         }
+    }
+
+    /// Whether `address` refuses or closes a connection without carrying it.
+    fn turned_away(address: SocketAddr) -> bool {
+        let Ok(mut stray) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) else {
+            return true;
+        };
+        stray
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let _ = stray.write_all(b"stray");
+        let mut byte = [0_u8; 1];
+        matches!(stray.read(&mut byte), Ok(0) | Err(_))
     }
 
     /// Sends `text` through `address` and reads the echo back.
@@ -336,7 +401,10 @@ mod tests {
             ProxyBridge::open(route(proxy, "desktop.internal", target.port())).expect("bridge");
         assert!(bridge.address().ip().is_loopback());
 
-        assert_eq!(round_trip(bridge.address(), b"hello desktop"), b"hello desktop");
+        assert_eq!(
+            round_trip(bridge.address(), b"hello desktop"),
+            b"hello desktop"
+        );
         assert_eq!(
             asked.lock().expect("not poisoned").as_slice(),
             ["desktop.internal".to_owned()],
@@ -346,30 +414,73 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_dials_again_during_the_session_gets_another_tunnel() {
-        // A VNC client dials its server a second time, through the same override,
-        // when the server closes during the handshake; both dials are carried.
+    fn a_vnc_client_that_dials_again_gets_one_more_tunnel_and_no_more() {
+        // A VNC attempt dials its server a second time, through the same override,
+        // when the server drops the session; that dial is carried, and nothing after.
         let target = echo_server();
         let (proxy, asked) = socks5_proxy(target);
-        let bridge =
-            ProxyBridge::open(route(proxy, "desktop.internal", target.port())).expect("bridge");
+        let mut route = route(proxy, "desktop.internal", target.port());
+        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Vnc);
+        let bridge = ProxyBridge::open(route).expect("bridge");
         assert_eq!(round_trip(bridge.address(), b"first"), b"first");
         assert_eq!(round_trip(bridge.address(), b"retry"), b"retry");
-        // And two at once.
-        let mut one = TcpStream::connect(bridge.address()).expect("one");
-        let mut two = TcpStream::connect(bridge.address()).expect("two");
-        for (stream, text) in [(&mut one, b"one"), (&mut two, b"two")] {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("timeout");
-            stream.write_all(text).expect("write");
+        assert!(
+            turned_away(bridge.address()),
+            "a third dial is not the session's"
+        );
+        assert_eq!(asked.lock().expect("not poisoned").len(), 2, "two tunnels");
+    }
+
+    #[test]
+    fn a_connection_beside_the_open_tunnel_is_closed_unanswered() {
+        // Another program on this computer cannot ride the signed-in proxy while the
+        // session's own tunnel is open.
+        let target = echo_server();
+        let (proxy, asked) = socks5_proxy(target);
+        let mut route = route(proxy, "desktop.internal", target.port());
+        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Vnc);
+        let bridge = ProxyBridge::open(route).expect("bridge");
+        let mut session = TcpStream::connect(bridge.address()).expect("the bridge accepts");
+        session
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        session.write_all(b"live").expect("write");
+        let mut answer = [0_u8; 4];
+        session.read_exact(&mut answer).expect("echo");
+        assert_eq!(&answer, b"live");
+
+        assert!(turned_away(bridge.address()), "the stray is not carried");
+        // The session's tunnel is untouched.
+        session.write_all(b"still").expect("write");
+        let mut answer = [0_u8; 5];
+        session.read_exact(&mut answer).expect("echo");
+        assert_eq!(&answer, b"still");
+        assert_eq!(asked.lock().expect("not poisoned").len(), 1, "one tunnel");
+    }
+
+    #[test]
+    fn an_rdp_bridge_closes_its_listener_once_the_session_dialled() {
+        let target = echo_server();
+        let (proxy, _) = socks5_proxy(target);
+        let mut route = route(proxy, "desktop.internal", target.port());
+        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Rdp);
+        let bridge = ProxyBridge::open(route).expect("bridge");
+        let address = bridge.address();
+        let mut session = TcpStream::connect(address).expect("the bridge accepts");
+        session
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        session.write_all(b"x").expect("write");
+        let mut byte = [0_u8; 1];
+        session.read_exact(&mut byte).expect("echo");
+        let started = Instant::now();
+        while TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the listener is still open after the only dial"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let mut answer = [0_u8; 3];
-        one.read_exact(&mut answer).expect("echo one");
-        assert_eq!(&answer, b"one");
-        two.read_exact(&mut answer).expect("echo two");
-        assert_eq!(&answer, b"two");
-        assert_eq!(asked.lock().expect("not poisoned").len(), 4, "every dial tunnels");
     }
 
     #[test]

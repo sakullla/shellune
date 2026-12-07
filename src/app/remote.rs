@@ -217,6 +217,9 @@ pub enum FailurePhase {
     ProxyAuth,
     /// The proxy carried the connection and the host itself failed.
     Target,
+    /// The proxy carried the connection and a jump host behind it failed, before the
+    /// host was reached.
+    Jump,
 }
 
 impl FailurePhase {
@@ -239,6 +242,7 @@ impl FailurePhase {
             Self::Proxy => strings.phase_proxy,
             Self::ProxyAuth => strings.phase_proxy_auth,
             Self::Target => strings.phase_target,
+            Self::Jump => strings.phase_jump,
         }
     }
 
@@ -249,6 +253,7 @@ impl FailurePhase {
             Self::Proxy => "remote.failure.phase.proxy",
             Self::ProxyAuth => "remote.failure.phase.proxy_auth",
             Self::Target => "remote.failure.phase.target",
+            Self::Jump => "remote.failure.phase.jump",
         }
     }
 }
@@ -284,9 +289,22 @@ impl RemoteFailure {
     /// The same failure of a connection that left through a proxy: a failure that is
     /// not the proxy's own happened at the host behind it (R5).
     #[must_use]
-    pub fn through_proxy(mut self, proxied: bool) -> Self {
+    pub fn through_proxy(self, proxied: bool) -> Self {
+        self.through_proxy_at(proxied, true)
+    }
+
+    /// The same failure of a connection that left through a proxy, where `at_target`
+    /// says whether the failing hop was the host itself or a jump host on the way to
+    /// it: a jump host behind the proxy is not the host the user is connecting to,
+    /// and the card must not send them there (R5).
+    #[must_use]
+    pub fn through_proxy_at(mut self, proxied: bool, at_target: bool) -> Self {
         if proxied && self.phase.is_none() {
-            self.phase = Some(FailurePhase::Target);
+            self.phase = Some(if at_target {
+                FailurePhase::Target
+            } else {
+                FailurePhase::Jump
+            });
         }
         self
     }
