@@ -459,6 +459,8 @@ pub(crate) enum SecurityPending {
     },
     /// Start one desktop session whose shared password the vault holds.
     Desktop(shellune_core::SessionId),
+    /// Start one Telnet session whose proxy or jump hosts read the vault (R6).
+    Telnet(shellune_core::SessionId),
     /// Write the private-key export with pre-validated parameters after verification (R1, R4).
     ExportKey {
         key: KeyId,
@@ -515,7 +517,7 @@ impl PartialEq for SecurityPending {
                     take_panel: tb,
                 },
             ) => sa == sb && ha == hb && ta == tb,
-            (Self::Desktop(a), Self::Desktop(b)) => a == b,
+            (Self::Desktop(a), Self::Desktop(b)) | (Self::Telnet(a), Self::Telnet(b)) => a == b,
             (
                 Self::ExportKey {
                     key: ka,
@@ -6467,7 +6469,7 @@ impl ShelluneView {
                 SecurityPending::ResumeChain { session, host, .. } => {
                     self.abort_chain_after_verify(session, host, reason);
                 }
-                SecurityPending::Desktop(session) => {
+                SecurityPending::Desktop(session) | SecurityPending::Telnet(session) => {
                     self.security_fail_desktop(session, reason.to_owned());
                 }
                 SecurityPending::HostSecrets => {
@@ -7506,6 +7508,7 @@ impl ShelluneView {
                     | SecurityPending::Copy(_)
                     | SecurityPending::ResumeChain { .. }
                     | SecurityPending::Desktop(_)
+                    | SecurityPending::Telnet(_)
                     | SecurityPending::ExportKey { .. }
                     | SecurityPending::OpenAction(_)
                     | SecurityPending::HostSecrets
@@ -7585,6 +7588,12 @@ impl ShelluneView {
                     self.security.operation_granted = true;
                     self.security_touch(cx);
                     self.start_desktop_session(session, cx);
+                    self.security.operation_granted = false;
+                }
+                SecurityPending::Telnet(session) => {
+                    self.security.operation_granted = true;
+                    self.security_touch(cx);
+                    self.start_telnet_session(session, cx);
                     self.security.operation_granted = false;
                 }
                 SecurityPending::ExportKey {
@@ -7729,7 +7738,7 @@ impl ShelluneView {
     pub(crate) fn security_drop_pending_session(&mut self, session: shellune_core::SessionId) {
         self.security.session_verify_failures.remove(&session);
         self.security.lock.pending.retain(|step| match step {
-            SecurityPending::Desktop(id) => *id != session,
+            SecurityPending::Desktop(id) | SecurityPending::Telnet(id) => *id != session,
             SecurityPending::ResumeChain {
                 session: Some(id), ..
             } => *id != session,

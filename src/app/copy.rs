@@ -6862,6 +6862,139 @@ pub fn proxy() -> &'static ProxyStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Telnet and local shell profiles (R6)
+// ---------------------------------------------------------------------------
+
+/// Declares [`TelnetStrings`] and its two tables from one list, so a phrase cannot be
+/// added in one language and forgotten in the other.
+macro_rules! telnet_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of Telnet sessions and of the local shell profiles (R6).
+        pub struct TelnetStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl TelnetStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The Telnet strings in English.
+        pub static ENGLISH_TELNET: TelnetStrings = TelnetStrings { $($field: $en,)* };
+        /// The Telnet strings in Chinese.
+        pub static CHINESE_TELNET: TelnetStrings = TelnetStrings { $($field: $zh,)* };
+    };
+}
+
+telnet_strings! {
+    /// The warning at the top of the Telnet form
+    plaintext_warning: "Telnet is not encrypted: everything typed in the session, passwords included, crosses the network as plain text. Reach the device through an SSH jump host when you can.",
+        "Telnet 不加密：会话中输入的所有内容（包括密码）都以明文在网络上传输。条件允许时，请经 SSH 跳板连接该设备。";
+    /// Title of the question asked before the first connection to a Telnet host
+    confirm_title: "Connect without encryption?", "以未加密方式连接？";
+    /// The question asked before the first connection to a Telnet host
+    confirm_body: "Telnet sends everything, passwords included, as plain text that anyone on the network path can read. This is asked once for this host.",
+        "Telnet 以明文发送所有内容（包括密码），网络路径上的任何人都能读取。此问题对该主机只询问一次。";
+    /// The question, when the host is reached through SSH jump hosts
+    confirm_body_jumps: "Telnet itself is not encrypted. The connection is carried through SSH up to the last jump host; from there to the device it crosses the network as plain text. This is asked once for this host.",
+        "Telnet 本身不加密。连接经 SSH 送到最后一个跳板主机，从那里到设备的一段以明文传输。此问题对该主机只询问一次。";
+    /// Button: connect after the warning
+    confirm_connect: "Connect anyway", "仍然连接";
+    /// The chip on the session bar of a Telnet session that is not carried through SSH
+    unencrypted: "Unencrypted", "未加密";
+    /// Tooltip of that chip
+    unencrypted_tip: "This Telnet session crosses the network as plain text.",
+        "此 Telnet 会话以明文在网络上传输。";
+    /// Title of the jump list of the Telnet form
+    jumps_title: "SSH jump hosts", "SSH 跳板主机";
+    /// The jump list is empty
+    jumps_empty: "None: this computer connects to the device directly.", "无：由本机直接连接设备。";
+    /// What a jump list means for a Telnet host
+    jumps_note: "With jump hosts, the device is reached from the last one; the connection up to it is SSH. Jump hosts need a saved identity and a sign-in that needs nothing typed.",
+        "设置跳板后，由最后一个跳板主机连接设备；到该跳板为止的连接是 SSH。跳板主机需要已信任的身份和无需输入的登录方式。";
+    /// Heading of the hosts that can be added as jumps
+    jumps_add: "Add a jump host", "添加跳板主机";
+    /// No saved SSH host can be added
+    jumps_none_left: "No other saved SSH host to add.", "没有可添加的已保存 SSH 主机。";
+    /// The proxy is not used with jumps
+    proxy_unused_with_jumps: "With jump hosts, the proxy of the first jump host is used, not this one.",
+        "设置跳板后，使用第一个跳板主机的代理，而非此处的代理。";
+    /// A jump host is gone from the book
+    jump_missing: "A jump host of this connection is no longer saved. Edit the connection and choose its jump hosts again.",
+        "此连接的某个跳板主机已不存在。请编辑连接并重新选择跳板主机。";
+    /// A jump host needs a sign-in that cannot be given without asking
+    jump_needs_sign_in: "The jump host \"{name}\" needs a password or an answer that has to be typed. Connect to it over SSH once and remember its sign-in, then connect again.",
+        "跳板主机“{name}”需要输入密码或回答问题。请先通过 SSH 连接一次并记住其登录信息，再重新连接。";
+    /// A jump host's identity is not trusted yet
+    jump_untrusted: "The identity of the jump host \"{name}\" is not trusted yet. Connect to it over SSH once to check and trust it, then connect again.",
+        "尚未信任跳板主机“{name}”的身份。请先通过 SSH 连接一次以核对并信任它，再重新连接。";
+    /// A jump host wants to run a ProxyCommand
+    jump_proxy_command: "The jump host \"{name}\" uses a ProxyCommand, which is not started for a Telnet connection. Connect through jump hosts without one.",
+        "跳板主机“{name}”使用 ProxyCommand，Telnet 连接不会启动它。请改用不带 ProxyCommand 的跳板主机。";
+    /// The jump chain could not open the way to the device
+    jump_forward_failed: "The last jump host could not open a channel to the device: {reason}",
+        "最后一个跳板主机无法建立到设备的通道：{reason}";
+    /// A Telnet connection failed
+    connect_failed: "The Telnet connection to {target} failed: {reason}", "到 {target} 的 Telnet 连接失败：{reason}";
+    /// Settings: title of the shell profiles section
+    shells_title: "Shell profiles", "Shell 配置";
+    /// Settings: what the shell profiles are
+    shells_hint: "Shells you add here are offered with the ones found on this computer. They stay on this device and are not synced.",
+        "在此添加的 Shell 会与本机发现的 Shell 一起列出；它们只保存在本设备，不参与同步。";
+    /// Settings: no shell profile yet
+    shells_empty: "No shell profile yet.", "还没有 Shell 配置。";
+    /// Settings: button that adds a profile
+    shells_add: "Add shell", "添加 Shell";
+    /// Settings: button that edits a profile
+    shells_edit: "Edit", "编辑";
+    /// Settings: button that removes a profile
+    shells_remove: "Remove", "删除";
+    /// Settings: field label of the profile's name
+    shell_name: "Name", "名称";
+    /// Settings: field label of the profile's program
+    shell_program: "Program", "程序";
+    /// Settings: field label of the profile's arguments
+    shell_args: "Arguments (separated by spaces, quote to keep spaces)", "参数（以空格分隔，含空格时加引号）";
+    /// Settings: field label of the profile's working directory
+    shell_cwd: "Working directory (optional)", "工作目录（可选）";
+    /// Settings: field label of the profile's environment
+    shell_env: "Environment (NAME=value, separated by ;)", "环境变量（NAME=value，以 ; 分隔）";
+    /// Settings: save the profile
+    shell_save: "Save shell", "保存 Shell";
+    /// Settings: cancel the profile edit
+    shell_cancel: "Cancel", "取消";
+    /// Settings: the profile needs a program
+    shell_program_missing: "Enter the program to start.", "请填写要启动的程序。";
+    /// Settings: an environment line is not NAME=value
+    shell_env_invalid: "Entry {line} of the environment is not NAME=value.", "环境变量第 {line} 项不是 NAME=value 格式。";
+    /// Settings: another profile has the same name
+    shell_name_taken: "Another shell already has this name.", "已有同名的 Shell。";
+    /// Settings: an argument quote is not closed
+    shell_args_invalid: "A quote in the arguments is not closed.", "参数中的引号未闭合。";
+    /// A local shell whose program does not exist
+    shell_not_found: "{program} could not be started: the program does not exist or is not on the PATH.",
+        "无法启动 {program}：程序不存在或不在 PATH 中。";
+    /// A local shell the system refused to start
+    shell_denied: "{program} could not be started: access was denied.", "无法启动 {program}：访问被拒绝。";
+    /// A local shell that failed to start for another reason
+    shell_failed: "{program} could not be started: {reason}", "无法启动 {program}：{reason}";
+}
+
+/// The Telnet strings of one language.
+#[must_use]
+pub fn telnet_for(locale: Locale) -> &'static TelnetStrings {
+    match locale {
+        Locale::English => &ENGLISH_TELNET,
+        Locale::Chinese => &CHINESE_TELNET,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Updates (R2, R3)
 // ---------------------------------------------------------------------------
 
@@ -9316,6 +9449,20 @@ mod ux_tests {
                 zh.contains("{reason}"),
                 "{en} / {zh}"
             );
+        }
+    }
+
+    #[test]
+    fn both_telnet_tables_are_complete_and_translated() {
+        let english = ENGLISH_TELNET.all();
+        let chinese = CHINESE_TELNET.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for name in ["{name}", "{reason}", "{target}", "{program}", "{line}"] {
+                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
         }
     }
 

@@ -676,8 +676,18 @@ pub struct Workspace {
     hosts: Section<HostConfig>,
     transfers: Section<Transfer>,
     forwards: Section<ForwardRule>,
+    /// Every shell a new local tab can start: the ones found on this machine, then
+    /// the ones the user configured (R6).
     shells: Vec<LocalShell>,
+    /// The shells found on this machine, WSL distributions and Git Bash included.
+    discovered: Vec<LocalShell>,
+    /// The shells the user configured in Settings, kept on this device (R6).
+    custom_shells: Vec<LocalShell>,
     shell_choice: usize,
+    /// The name of the shell the user chose as the default, kept across restarts
+    /// (R6). `None` until a choice is made, so the platform default is not written
+    /// down as if the user had chosen it.
+    default_shell: Option<String>,
     local_font_size: f32,
     notice: Option<Notice>,
     /// Which context panel is beside the session workspace.
@@ -712,6 +722,7 @@ impl Workspace {
     /// saved records really are unread until the shell has read the store, and a page
     /// that showed "no hosts" before the file was read would be a claim no layer made.
     pub fn new() -> Self {
+        let discovered = shellune_terminal::discover();
         Self {
             destination: Destination::LocalShells,
             locale: Locale::default(),
@@ -729,8 +740,11 @@ impl Workspace {
             // "nothing was transferred" (R10).
             transfers: Section::ready(Vec::new()),
             forwards: Section::ready(Vec::new()),
-            shells: shellune_terminal::discover(),
+            shells: discovered.clone(),
+            discovered,
+            custom_shells: Vec::new(),
             shell_choice: 0,
+            default_shell: None,
             local_font_size: shellune_terminal::DEFAULT_FONT_SIZE,
             notice: None,
             context: PanelSection::None,
@@ -1274,10 +1288,53 @@ impl Workspace {
     /// Replaces the discovered shells, keeping the selection inside the list.
     #[cfg(test)]
     pub fn set_shells(&mut self, shells: Vec<LocalShell>) {
-        self.shells = shells;
-        if self.shell_choice >= self.shells.len() {
-            self.shell_choice = 0;
+        self.discovered = shells;
+        self.rebuild_shells();
+    }
+
+    /// The shells the user configured, in the order they were added (R6).
+    pub fn custom_shells(&self) -> &[LocalShell] {
+        &self.custom_shells
+    }
+
+    /// Replaces the configured shells (R6). Each is marked as configured, and the
+    /// default stays the shell of the same name when there still is one.
+    pub fn set_custom_shells(&mut self, shells: Vec<LocalShell>) {
+        self.custom_shells = shells
+            .into_iter()
+            .map(|shell| shell.with_kind(shellune_core::LocalShellKind::Custom))
+            .collect();
+        self.rebuild_shells();
+    }
+
+    /// Lists the discovered shells, then the configured ones, and puts the selection
+    /// back on the default by its name.
+    fn rebuild_shells(&mut self) {
+        let mut shells = self.discovered.clone();
+        for shell in &self.custom_shells {
+            if !shells.iter().any(|known| known.name() == shell.name()) {
+                shells.push(shell.clone());
+            }
         }
+        self.shells = shells;
+        self.shell_choice = self
+            .default_shell
+            .as_deref()
+            .and_then(|name| self.shells.iter().position(|shell| shell.name() == name))
+            .unwrap_or(0);
+    }
+
+    /// The name of the shell the user chose as the default, when one was chosen (R6).
+    pub fn default_shell_name(&self) -> Option<&str> {
+        self.default_shell.as_deref()
+    }
+
+    /// Restores the default shell by its name (R6). A name this machine has no shell
+    /// for is kept - another device, or a configured shell added later, may have it -
+    /// and the platform default is selected meanwhile.
+    pub fn restore_default_shell(&mut self, name: Option<String>) {
+        self.default_shell = name;
+        self.rebuild_shells();
     }
 
     /// Index of the shell the primary action starts.
@@ -1290,11 +1347,26 @@ impl Workspace {
         self.shells.get(self.shell_choice)
     }
 
-    /// Chooses which shell the primary action starts.
+    /// Chooses which shell the primary action starts, and remembers it as the
+    /// default (R6).
     pub fn select_shell(&mut self, index: usize) {
-        if index < self.shells.len() {
+        if let Some(shell) = self.shells.get(index) {
             self.shell_choice = index;
+            self.default_shell = Some(shell.name().to_owned());
         }
+    }
+
+    /// The full entry of a shell a session was started with: by its name and
+    /// program when that entry still exists, else by its program alone. A shell
+    /// started with arguments - a WSL distribution, Git Bash, a configured one -
+    /// restarts with them (R6).
+    pub fn shell_entry(&self, name: Option<&str>, program: &str) -> Option<&LocalShell> {
+        name.and_then(|name| {
+            self.shells
+                .iter()
+                .find(|shell| shell.name() == name && shell.program() == program)
+        })
+        .or_else(|| self.shells.iter().find(|shell| shell.program() == program))
     }
 
     /// Font size the terminal starts at and remembers across sessions.

@@ -119,6 +119,7 @@ pub(super) fn kind_badge_parts(
         PaneKind::Remote => (strings.session_kind_remote, true, "ssh"),
         PaneKind::Desktop => (strings.session_kind_desktop, true, "desktop"),
         PaneKind::Serial => (strings.session_kind_serial, false, "serial"),
+        PaneKind::Telnet => ("Telnet", true, "telnet"),
     }
 }
 
@@ -428,7 +429,7 @@ impl ShelluneView {
                     // A desktop is a remote machine; a serial session is a character
                     // device, so it keeps the prompt icon.
                     PaneKind::Remote => Icon::Server,
-                    PaneKind::Desktop => Icon::Server,
+                    PaneKind::Desktop | PaneKind::Telnet => Icon::Server,
                     PaneKind::Serial => Icon::Terminal,
                 },
                 current: self.active == Some(id),
@@ -3128,9 +3129,8 @@ impl ShelluneView {
                                     PaneTarget::Rdp { .. } | PaneTarget::Vnc { .. } => {
                                         PaneKind::Desktop
                                     }
-                                    PaneTarget::Serial { .. } | PaneTarget::Telnet { .. } => {
-                                        PaneKind::Serial
-                                    }
+                                    PaneTarget::Serial { .. } => PaneKind::Serial,
+                                    PaneTarget::Telnet { .. } => PaneKind::Telnet,
                                 })
                                 .unwrap_or(PaneKind::Local);
                             let (kind_label, _, _) = kind_badge_parts(kind, strings);
@@ -3361,9 +3361,8 @@ impl ShelluneView {
                             PaneTarget::Local { .. } => PaneKind::Local,
                             PaneTarget::Remote { .. } => PaneKind::Remote,
                             PaneTarget::Rdp { .. } | PaneTarget::Vnc { .. } => PaneKind::Desktop,
-                            PaneTarget::Serial { .. } | PaneTarget::Telnet { .. } => {
-                                PaneKind::Serial
-                            }
+                            PaneTarget::Serial { .. } => PaneKind::Serial,
+                            PaneTarget::Telnet { .. } => PaneKind::Telnet,
                         })
                         .unwrap_or(PaneKind::Local);
                     let (kind_label, remote, kind_word) = kind_badge_parts(kind, strings);

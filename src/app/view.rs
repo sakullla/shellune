@@ -119,8 +119,10 @@ pub(crate) mod security;
 mod sessions;
 pub(crate) mod settings;
 mod shell;
+mod shell_profiles;
 mod startup;
 mod sync;
+mod telnet;
 mod titlebar;
 mod toasts;
 mod transfer_details;
@@ -164,6 +166,8 @@ enum PaneKind {
     Desktop,
     /// A serial device: a character session that is not a network one.
     Serial,
+    /// A Telnet endpoint: a network character session with no files or forwarding.
+    Telnet,
 }
 
 impl PaneKind {
@@ -173,9 +177,8 @@ impl PaneKind {
             SessionKind::Local { .. } => Self::Local,
             SessionKind::Remote { .. } => Self::Remote,
             SessionKind::Rdp { .. } | SessionKind::Vnc { .. } => Self::Desktop,
-            // Until Telnet panes exist (R6), a Telnet session is a character session
-            // without files or forwarding, which is what a serial pane is.
-            SessionKind::Serial { .. } | SessionKind::Telnet { .. } => Self::Serial,
+            SessionKind::Serial { .. } => Self::Serial,
+            SessionKind::Telnet { .. } => Self::Telnet,
         }
     }
 }
@@ -186,6 +189,23 @@ fn default_log_dir() -> std::path::PathBuf {
     let home = shellune_storage::home_directory().unwrap_or_else(|| std::path::PathBuf::from("."));
     let downloads = home.join("Downloads");
     if downloads.is_dir() { downloads } else { home }
+}
+
+/// Why a local shell did not start, naming the program as it was configured (R6).
+fn local_launch_reason(error: &shellune_terminal::ShellLaunchError, locale: Locale) -> String {
+    let strings = copy::telnet_for(locale);
+    match error {
+        shellune_terminal::ShellLaunchError::NotFound { program } => {
+            strings.shell_not_found.replace("{program}", program)
+        }
+        shellune_terminal::ShellLaunchError::PermissionDenied { program } => {
+            strings.shell_denied.replace("{program}", program)
+        }
+        shellune_terminal::ShellLaunchError::Failed { program, reason } => strings
+            .shell_failed
+            .replace("{program}", program)
+            .replace("{reason}", reason),
+    }
 }
 
 /// A file's own name, for a message; the whole path when it has none.
@@ -778,6 +798,14 @@ pub struct ShelluneView {
     /// taken once, so one session can never serve two opens.
     #[cfg(test)]
     scripted_serials: Vec<(String, crate::app::serial::SerialLink)>,
+    /// The Telnet connections on their way, each with the session generation it
+    /// belongs to (R6). An attempt becomes a terminal or a failure; nothing else.
+    telnet_attempts: Vec<telnet::PendingTelnet>,
+    /// The Telnet host whose clear-text question is on screen, asked once per host
+    /// before its first connection (R6).
+    telnet_confirm: Option<telnet::TelnetQuestion>,
+    /// The shell profile form of Settings, while it is open (R6).
+    shell_profile: Option<shell_profiles::ShellProfileEditor>,
     /// The session whose terminal is on screen.
     active: Option<SessionId>,
     /// Why the last local start failed, when it did.
@@ -3655,6 +3683,9 @@ impl ShelluneView {
             panes: Vec::new(),
             #[cfg(test)]
             scripted_serials: Vec::new(),
+            telnet_attempts: Vec::new(),
+            telnet_confirm: None,
+            shell_profile: None,
             active: None,
             local_error: None,
             shell_path,
@@ -4236,6 +4267,12 @@ impl ShelluneView {
         self.files
             .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
         self.auto_reconnect_pref = saved.auto_reconnect;
+        // The shells configured on this device, and the default by its name (R6).
+        self.workspace
+            .set_custom_shells(saved.local_shells().to_vec());
+        if let Some(name) = saved.default_shell.clone() {
+            self.workspace.restore_default_shell(Some(name));
+        }
         if !self.notes_enabled {
             if self.tool == Some(shell::Tool::Notes) {
                 self.tool = None;
@@ -4371,21 +4408,20 @@ impl ShelluneView {
                     .as_ref()
                     .and_then(|saved| saved.auto_reconnect)
             }),
-            // The window has no control for these yet (R6, R8, R9): what the file
+            // The window has no control for these yet (R8, R9): what the file
             // holds is carried through every other edit unchanged, so a save never
             // drops a choice another build or a sync made.
             terminal_ligatures: self
                 .saved_preferences
                 .as_ref()
                 .and_then(|saved| saved.terminal_ligatures),
-            local_shells: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.local_shells.clone()),
-            default_shell: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.default_shell.clone()),
+            // The shells configured on this device and the default shell (R6). An
+            // empty list is not written, so a file that never had one keeps none.
+            local_shells: {
+                let custom = self.workspace.custom_shells();
+                (!custom.is_empty()).then(|| custom.to_vec())
+            },
+            default_shell: self.workspace.default_shell_name().map(str::to_owned),
             last_upload_dir: self
                 .saved_preferences
                 .as_ref()
@@ -5316,20 +5352,8 @@ impl ShelluneView {
             ProtocolKind::Ssh => self.connect_saved_host(id, cx),
             ProtocolKind::Rdp | ProtocolKind::Vnc => self.open_desktop_connection(id, cx),
             ProtocolKind::Serial => self.open_serial_connection(id, cx),
-            ProtocolKind::Telnet => self.refuse_telnet_for_now(cx),
+            ProtocolKind::Telnet => self.open_telnet_connection(id, cx),
         }
-    }
-
-    /// Says that a Telnet record cannot be opened by this build yet (R6).
-    ///
-    /// The record is kept and listed; only connecting is refused, with a notice
-    /// instead of a tab that would fail on its first byte.
-    pub(super) fn refuse_telnet_for_now(&mut self, cx: &mut Context<Self>) {
-        let text = match Locale::current() {
-            Locale::English => "Telnet connections are not supported yet.",
-            Locale::Chinese => "暂不支持 Telnet 连接。",
-        };
-        self.toast(Tone::Warning, text, None, cx);
     }
 
     /// Starts a saved RDP or VNC record in a tab of its own (R2, R18).
@@ -9963,14 +9987,19 @@ impl ShelluneView {
         &self,
         id: SessionId,
     ) -> Option<shellune_core::AutoReconnectConfig> {
-        let SessionKind::Remote { host } = self.workspace.session(id)?.kind() else {
-            return None;
-        };
         let global = self.auto_reconnect_config();
-        let effective = self
-            .book
-            .host(*host)
-            .map_or(global, |saved| saved.effective_auto_reconnect(global));
+        let effective = match self.workspace.session(id)?.kind() {
+            SessionKind::Remote { host } => self
+                .book
+                .host(*host)
+                .map_or(global, |saved| saved.effective_auto_reconnect(global)),
+            // A Telnet record carries the same override an SSH host does (R6).
+            SessionKind::Telnet { host } => match self.book.connection(*host) {
+                Some(ConnectionRecord::Telnet(saved)) => saved.effective_auto_reconnect(global),
+                _ => global,
+            },
+            _ => return None,
+        };
         effective.enabled.then_some(effective.normalized())
     }
 
@@ -10223,13 +10252,18 @@ impl ShelluneView {
                 if !self.workspace.session_reconnecting(id) {
                     return;
                 }
-                let name = self
+                // The entry the session was started with, arguments and all: a WSL
+                // distribution restarts as that distribution, not as bare wsl.exe (R6).
+                let title = self
                     .workspace
-                    .shells()
-                    .iter()
-                    .find(|known| known.program() == program)
-                    .map_or_else(|| program.clone(), |known| known.name().to_owned());
-                self.start_local_pane(id, LocalShell::new(name, program), cx);
+                    .session(id)
+                    .map(|session| session.title().to_owned());
+                let shell = self
+                    .workspace
+                    .shell_entry(title.as_deref(), &program)
+                    .cloned()
+                    .unwrap_or_else(|| LocalShell::new(program.clone(), program));
+                self.start_local_pane(id, shell, cx);
             }
             SessionKind::Remote { host } => {
                 let Some(host) = self.book.host(host).cloned() else {
@@ -10310,10 +10344,26 @@ impl ShelluneView {
                 }
                 self.start_serial_session(id, cx);
             }
-            // No Telnet session is started by this build yet (R6), so there is
-            // nothing to restart; the request is refused with the same notice a
-            // connect gets.
-            SessionKind::Telnet { .. } => self.refuse_telnet_for_now(cx),
+            // A Telnet session reconnects in its own tab too (R6): the stream of the
+            // previous attempt - and the jump chain under it - is closed first, and the
+            // new attempt is another generation of the same session, dialled the way the
+            // record says now.
+            SessionKind::Telnet { .. } => {
+                self.park_focused_form();
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                self.telnet_attempts
+                    .retain(|pending| pending.session() != id);
+                self.end_session_resources(id, ResourceEnd::Restarted, cx);
+                self.drop_pane(id, cx);
+                if !self.workspace.session_reconnecting(id) {
+                    let reason = self.strings().session_reconnect_missing_host.to_owned();
+                    self.refuse_reconnect(id, reason, cx);
+                    return;
+                }
+                self.start_telnet_session(id, cx);
+            }
         }
     }
 
@@ -12262,7 +12312,7 @@ impl ShelluneView {
             }
             ProtocolKind::Serial => self.open_serial_connection(id, cx),
             ProtocolKind::Ssh => self.connect_saved_host(id, cx),
-            ProtocolKind::Telnet => self.refuse_telnet_for_now(cx),
+            ProtocolKind::Telnet => self.open_telnet_connection(id, cx),
         }
     }
 
@@ -16108,7 +16158,9 @@ impl ShelluneView {
                     Ok(session) => session,
                     Err(error) => {
                         let failure = error.session_failure();
-                        let reason = failure.to_string();
+                        // The program's path and the reason it did not start, in the
+                        // window's language (R6).
+                        let reason = local_launch_reason(&error, view.workspace.locale());
                         if let LocalLaunch::New(held) = launch {
                             if !held
                                 .is_some_and(|held| view.workspace.revert_failed_adopt(id, &held))
@@ -28796,6 +28848,7 @@ impl ShelluneView {
             PaneKind::Remote => strings.session_kind_remote,
             PaneKind::Desktop => strings.session_kind_desktop,
             PaneKind::Serial => strings.session_kind_serial,
+            PaneKind::Telnet => "Telnet",
         };
         let jump = if index < crate::app::TAB_JUMP_COUNT {
             keymap::tab_jump_action(index + 1)
@@ -28944,7 +28997,7 @@ impl ShelluneView {
                         .into_any_element(),
                     None => {
                         let icon = match kind {
-                            PaneKind::Remote => Icon::Server,
+                            PaneKind::Remote | PaneKind::Telnet => Icon::Server,
                             PaneKind::Desktop => Icon::Monitor,
                             PaneKind::Local | PaneKind::Serial => Icon::Terminal,
                         };
@@ -31126,6 +31179,7 @@ impl Render for ShelluneView {
             self.group_dialog_overlay(window, cx),
             self.host_delete_overlay(window, cx),
             self.host_batch_delete_overlay(window, cx),
+            self.telnet_confirm_overlay(window, cx),
             self.backup_overlay(window, cx),
             self.security_overlay(window, cx),
             self.sync_overlay(window, cx),

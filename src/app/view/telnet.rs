@@ -1,0 +1,596 @@
+//! The window's side of a Telnet session (R6): the clear-text question asked once per
+//! host, the start of a session (directly, through the host's proxy, or through SSH
+//! jump hosts), the poll that turns an attempt into a terminal, and the chip that
+//! keeps saying a session is not encrypted.
+
+use gpui::prelude::*;
+use gpui::{Context, Div, SharedString, Window, div};
+use shellune_core::{
+    ConnectionRecord, EventTag, HostId, PaneId, PaneTarget, Session, SessionFailure, SessionId,
+    SessionKind, TelnetConfig,
+};
+use shellune_terminal::GridSize;
+
+use super::security::SecurityPending;
+use super::{ShelluneView, shell};
+use crate::app::components::{self, Variant};
+use crate::app::copy;
+use crate::app::icons::Icon;
+use crate::app::remote::{self, ChainDraft};
+use crate::app::telnet::{AttemptOutcome, LinkEvent, TelnetAttempt, encrypted_route, jump_chain};
+use crate::app::terminal::{SourceEvent, TerminalPane};
+use crate::app::theme::{self, Tone, palette, spacing};
+
+/// How often a Telnet attempt on its way is looked at.
+const TELNET_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// One Telnet connection on its way, with the session generation it belongs to.
+pub(crate) struct PendingTelnet {
+    session: SessionId,
+    generation: u32,
+    attempt: TelnetAttempt,
+}
+
+impl PendingTelnet {
+    /// The session the attempt belongs to.
+    pub(crate) fn session(&self) -> SessionId {
+        self.session
+    }
+}
+
+/// The clear-text question on screen: the host it is about, and the waiting pane a
+/// restored layout placed for it, when the question came from one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TelnetQuestion {
+    host: HostId,
+    pane: Option<PaneId>,
+}
+
+impl ShelluneView {
+    /// The saved Telnet record of a session, when the session is one and the record
+    /// is still saved.
+    fn telnet_record_of(&self, session: SessionId) -> Option<TelnetConfig> {
+        let host = match self.workspace.session(session)?.kind() {
+            SessionKind::Telnet { host } => *host,
+            _ => return None,
+        };
+        match self.book.connection(host)? {
+            ConnectionRecord::Telnet(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    /// Opens a saved Telnet record in a tab of its own (R6).
+    ///
+    /// The first connection to a host asks once whether to connect without
+    /// encryption; the answer is kept on the record.
+    pub(super) fn open_telnet_connection(&mut self, id: HostId, cx: &mut Context<Self>) {
+        self.open_telnet(id, None, cx);
+    }
+
+    /// Starts a waiting Telnet pane of a restored or split layout (R6).
+    pub(super) fn open_telnet_leaf(&mut self, pane: PaneId, host: HostId, cx: &mut Context<Self>) {
+        self.open_telnet(host, Some(pane), cx);
+    }
+
+    fn open_telnet(&mut self, id: HostId, pane: Option<PaneId>, cx: &mut Context<Self>) {
+        self.security_reset_reveal();
+        let Some(ConnectionRecord::Telnet(config)) = self.book.connection(id) else {
+            cx.notify();
+            return;
+        };
+        if !config.plaintext_confirmed() {
+            self.telnet_confirm = Some(TelnetQuestion { host: id, pane });
+            cx.notify();
+            return;
+        }
+        match pane {
+            Some(pane) => self.workspace.arm_adopt(pane),
+            // A connection from the list is its own tab, exactly as a new shell is.
+            None => self.workspace.clear_armed(),
+        }
+        let session = self.workspace.register_session_not_started(
+            SessionKind::Telnet { host: id },
+            config.name(),
+            PaneTarget::telnet(id),
+        );
+        self.start_telnet_session(session.id(), cx);
+    }
+
+    /// The answer "connect anyway" to the clear-text question: the record keeps it,
+    /// and the connection that asked goes on.
+    pub(super) fn confirm_telnet_plaintext(&mut self, cx: &mut Context<Self>) {
+        let Some(question) = self.telnet_confirm.take() else {
+            return;
+        };
+        if let Some(ConnectionRecord::Telnet(mut config)) = self.book.connection(question.host) {
+            config.set_plaintext_confirmed(true);
+            let mut next = self.book.clone();
+            if next
+                .update_connection(ConnectionRecord::Telnet(config), question.host)
+                .is_ok()
+                && self.write_hosts_file(&next).is_ok()
+            {
+                self.book = next;
+                self.note_data_changed(cx);
+            } else if let Some(ConnectionRecord::Telnet(mut held)) =
+                self.book.connection(question.host)
+            {
+                // A book that cannot be written now still lets this one connection
+                // go on: the question was answered, and it is asked again next time.
+                held.set_plaintext_confirmed(true);
+                let mut next = self.book.clone();
+                if next
+                    .update_connection(ConnectionRecord::Telnet(held), question.host)
+                    .is_ok()
+                {
+                    self.book = next;
+                }
+            }
+        }
+        self.open_telnet(question.host, question.pane, cx);
+    }
+
+    /// The answer "cancel" to the clear-text question: nothing is connected.
+    pub(super) fn cancel_telnet_plaintext(&mut self, cx: &mut Context<Self>) {
+        self.telnet_confirm = None;
+        cx.notify();
+    }
+
+    /// Whether the clear-text question is on screen, for the tests.
+    #[cfg(test)]
+    pub fn telnet_question_for_test(&self) -> Option<HostId> {
+        self.telnet_confirm.map(|question| question.host)
+    }
+
+    /// Starts the saved Telnet connection of one session (R6).
+    ///
+    /// A record whose route needs the vault - the proxy's password, or a jump host
+    /// whose sign-in the vault holds - waits for the vault first; cancelling that
+    /// leaves nothing dialled.
+    pub(super) fn start_telnet_session(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        self.security_reset_reveal();
+        let Some(config) = self.telnet_record_of(session) else {
+            let reason = self.strings().session_reconnect_missing_host.to_owned();
+            self.refuse_telnet(session, reason, cx);
+            return;
+        };
+        let locale = self.workspace.locale();
+        let strings = copy::telnet_for(locale);
+        let jumps = jump_chain(&config, self.book.hosts());
+        if !config.jumps().is_empty() && jumps.is_none() {
+            self.refuse_telnet(session, strings.jump_missing.to_owned(), cx);
+            return;
+        }
+        // The vault is waited for when the route reads anything from it.
+        let needs_vault = match &jumps {
+            None => config
+                .proxy()
+                .and_then(shellune_core::ProxyConfig::credential_id)
+                .is_some(),
+            Some((hosts, _)) => hosts.iter().any(|host| {
+                config.jumps().contains(&host.id())
+                    && (host.credential_id().is_some()
+                        || host.managed_key_id().is_some()
+                        || host.remembers_secret()
+                        || host
+                            .proxy()
+                            .and_then(shellune_core::ProxyConfig::credential_id)
+                            .is_some())
+            }),
+        };
+        if needs_vault
+            && !self.vault_content_ready()
+            && !self.security.operation_granted
+            && self.security_begin(vec![SecurityPending::Telnet(session)], cx)
+        {
+            self.workspace.session_starting(session);
+            self.show_terminal_start(session, cx);
+            return;
+        }
+        self.security.operation_granted = false;
+        self.security_clear_session_failure(session);
+        let attempt = match jumps {
+            None => {
+                let size = shellune_telnet::PtySize::new(100, 30);
+                let mut request = shellune_telnet::ConnectRequest::new(
+                    config.address(),
+                    config.port().get(),
+                    size,
+                );
+                if let Some(proxy) = config.proxy() {
+                    let secret = match proxy.credential_id() {
+                        Some(credential) => {
+                            let held = self
+                                .security
+                                .content()
+                                .and_then(|vault| vault.credential(credential))
+                                .and_then(|record| record.secret())
+                                .cloned();
+                            if held.is_none() {
+                                let reason =
+                                    copy::proxy_for(locale).credential_unavailable.to_owned();
+                                self.fail_telnet_start(session, reason, cx);
+                                return;
+                            }
+                            held
+                        }
+                        None => None,
+                    };
+                    request = request.with_proxy(proxy.clone(), secret);
+                }
+                TelnetAttempt::direct(&config, request, locale)
+            }
+            Some((hosts, target)) => match self.telnet_chain(&hosts, target, cx) {
+                Ok(chain) => TelnetAttempt::through_chain(
+                    &config,
+                    chain,
+                    &hosts,
+                    shellune_telnet::PtySize::new(100, 30),
+                    locale,
+                ),
+                Err(reason) => {
+                    self.fail_telnet_start(session, reason, cx);
+                    return;
+                }
+            },
+        };
+        // The record says the attempt is being made before the socket is opened, so a
+        // tab never shows an idle session while a connection is dialling.
+        self.workspace.session_starting(session);
+        let generation = self
+            .workspace
+            .session(session)
+            .map_or(0, Session::generation);
+        self.telnet_attempts
+            .retain(|pending| pending.session != session);
+        self.telnet_attempts.push(PendingTelnet {
+            session,
+            generation,
+            attempt,
+        });
+        self.show_terminal_start(session, cx);
+        self.watch_telnet(session, cx);
+    }
+
+    /// The SSH chain through a Telnet record's jump hosts, dialled without a shell.
+    ///
+    /// Every hop signs in with what it already has - an agent, a key, a password the
+    /// vault remembers - because a Telnet connection has no form to ask in.
+    fn telnet_chain(
+        &mut self,
+        hosts: &[shellune_core::HostConfig],
+        target: HostId,
+        cx: &mut Context<Self>,
+    ) -> Result<shellune_ssh::ChainSession, String> {
+        let strings = copy::telnet_for(self.workspace.locale());
+        let Some(target_host) = hosts.iter().find(|host| host.id() == target).cloned() else {
+            return Err(strings.jump_missing.to_owned());
+        };
+        let mut draft = ChainDraft::prepare(hosts, &target_host)
+            .with_connection_defaults(self.connection_defaults())
+            .with_security_profile(self.ssh_security_profile());
+        if let Some(fault) = draft.fault() {
+            return Err(fault.to_owned());
+        }
+        let trust = self.effective_trust();
+        for id in draft.order().to_vec() {
+            let Some(host) = draft.host(id).cloned() else {
+                return Err(strings.jump_missing.to_owned());
+            };
+            let secret = self.saved_secret(&host, cx)?;
+            let Some(auth) = remote::stored_auth(&host, secret.as_ref(), self.security.content())
+            else {
+                return Err(strings.jump_needs_sign_in.replace("{name}", host.name()));
+            };
+            let known = remote::known_host_key(&trust, &host);
+            if matches!(known, shellune_ssh::KnownHostKey::Unknown) {
+                return Err(strings.jump_untrusted.replace("{name}", host.name()));
+            }
+            let profile = host.effective_security_profile(self.ssh_security_profile());
+            draft.push_auth(
+                shellune_ssh::HopAuth::new(id, auth, known)
+                    .with_known_keys(remote::known_host_keys(&trust, &host))
+                    .with_security_profile(profile),
+            );
+        }
+        if let Some(credential) = draft.proxy_credential() {
+            let secret = self
+                .security
+                .content()
+                .and_then(|vault| vault.credential(credential))
+                .and_then(|record| record.secret())
+                .cloned();
+            match secret {
+                Some(secret) => draft.set_proxy_secret(secret),
+                None => {
+                    return Err(copy::proxy_for(self.workspace.locale())
+                        .credential_unavailable
+                        .to_owned());
+                }
+            }
+        }
+        let Some(request) = draft.into_request(shellune_ssh::PtySize::new(100, 30)) else {
+            return Err(strings.jump_missing.to_owned());
+        };
+        Ok(shellune_ssh::ChainSession::connect(request.without_shell()))
+    }
+
+    /// Records that a Telnet session cannot be started at all, and why: another
+    /// attempt cannot bring back a record that is gone, so none is offered.
+    fn refuse_telnet(&mut self, session: SessionId, reason: String, cx: &mut Context<Self>) {
+        self.workspace
+            .session_failed(session, SessionFailure::ReconnectUnavailable { reason });
+        cx.notify();
+    }
+
+    /// Records that one Telnet attempt failed before it had a terminal.
+    ///
+    /// The tab keeps the reason and offers another attempt; an automatic reconnect
+    /// that was waiting for this attempt counts it and goes on or stops.
+    fn fail_telnet_start(&mut self, session: SessionId, reason: String, cx: &mut Context<Self>) {
+        self.workspace.session_starting(session);
+        let failure = SessionFailure::ConnectionFailed { reason };
+        self.workspace.session_failed(session, failure.clone());
+        if self.auto_reconnects.contains_key(&session) {
+            self.on_auto_reconnect_attempt_failed(session, &failure, cx);
+        }
+        cx.notify();
+    }
+
+    /// Polls one attempt until it becomes a terminal or fails.
+    fn watch_telnet(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TELNET_POLL_INTERVAL).await;
+                match this.update(cx, |view, cx| view.poll_telnet(session, cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Applies what one attempt reported; returns whether to keep watching.
+    pub(super) fn poll_telnet(&mut self, session: SessionId, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self
+            .telnet_attempts
+            .iter()
+            .position(|pending| pending.session == session)
+        else {
+            return false;
+        };
+        let generation = self.telnet_attempts[index].generation;
+        let tag = EventTag::new(session, generation);
+        if !self.workspace.session_accepts_event(tag) {
+            // The tab was closed or restarted: what this attempt opened goes with it.
+            self.telnet_attempts.remove(index);
+            return false;
+        }
+        match self.telnet_attempts[index].attempt.poll() {
+            AttemptOutcome::Pending => true,
+            AttemptOutcome::Failed(reason) => {
+                self.telnet_attempts.remove(index);
+                self.fail_telnet_start(session, reason, cx);
+                false
+            }
+            AttemptOutcome::Connected(link, first) => {
+                let pending = self.telnet_attempts.remove(index);
+                let target = pending.attempt.target().to_owned();
+                self.attach_telnet(tag, *link, target, first, cx);
+                false
+            }
+        }
+    }
+
+    /// Drives every Telnet attempt once, for the tests: GPUI's test executor does not
+    /// fire the poll timer on its own.
+    #[cfg(test)]
+    pub fn poll_telnet_for_test(&mut self, cx: &mut Context<Self>) {
+        let sessions: Vec<SessionId> = self
+            .telnet_attempts
+            .iter()
+            .map(|pending| pending.session)
+            .collect();
+        for session in sessions {
+            self.poll_telnet(session, cx);
+        }
+    }
+
+    /// Whether a Telnet attempt is on its way for `session`, for the tests.
+    #[cfg(test)]
+    pub fn telnet_attempt_pending_for_test(&self, session: SessionId) -> bool {
+        self.telnet_attempts
+            .iter()
+            .any(|pending| pending.session == session)
+    }
+
+    /// Puts the open Telnet stream in a terminal pane and shows it.
+    fn attach_telnet(
+        &mut self,
+        tag: EventTag,
+        link: crate::app::telnet::TelnetLink,
+        target: String,
+        first: Vec<LinkEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let session = tag.session;
+        let terminal_appearance = self.terminal_appearance_now(cx);
+        let mode = self.workspace.layout().session_mode(session);
+        let pane = cx.new(|pane_cx| {
+            let mut pane = TerminalPane::start_telnet(
+                link,
+                tag,
+                target,
+                GridSize::initial(),
+                self.workspace.local_font_size(),
+                terminal_appearance,
+                self.workspace.locale(),
+                pane_cx,
+            );
+            pane.apply_presentation(mode);
+            pane
+        });
+        let events: Vec<SourceEvent> = first
+            .into_iter()
+            .map(|event| match event {
+                LinkEvent::Data(bytes) => SourceEvent::Data(bytes),
+                LinkEvent::Exited => SourceEvent::Exited(shellune_terminal::ExitReport::Clean),
+                LinkEvent::Lost(reason) => SourceEvent::Lost(reason),
+            })
+            .collect();
+        if self.workspace.session_connected(session)
+            && let Some(host) =
+                self.workspace
+                    .session(session)
+                    .and_then(|session| match session.kind() {
+                        SessionKind::Telnet { host } => Some(*host),
+                        _ => None,
+                    })
+            && self.book.contains_connection(host)
+        {
+            self.record_host_connection(host, remote::now_unix(), cx);
+        }
+        self.workspace.clear_session_failure();
+        // A reconnect that succeeded ends its countdown.
+        self.auto_reconnects.remove(&session);
+        let focus = self.terminal_start_focused(session);
+        self.attach_pane(tag, pane.clone(), focus, cx);
+        pane.update(cx, |pane, cx| {
+            pane.adopt_events(tag, events, cx);
+        });
+        self.checkpoint_layout();
+        cx.notify();
+    }
+
+    /// Whether a session is a Telnet session that crosses the network as plain text:
+    /// one dialled directly or through a proxy, not through SSH jump hosts (R6).
+    pub(super) fn telnet_unencrypted(&self, session: &Session) -> bool {
+        let SessionKind::Telnet { host } = session.kind() else {
+            return false;
+        };
+        match self.book.connection(*host) {
+            Some(ConnectionRecord::Telnet(config)) => !encrypted_route(&config),
+            _ => true,
+        }
+    }
+
+    /// The chip the session bar of a plain-text Telnet session keeps (R6).
+    pub(super) fn telnet_unencrypted_chip(&self, session: &Session) -> Option<gpui::AnyElement> {
+        if !self.telnet_unencrypted(session) {
+            return None;
+        }
+        let strings = copy::telnet_for(self.workspace.locale());
+        Some(
+            div()
+                .id("session.telnet.unencrypted")
+                .debug_selector(|| "session.telnet.unencrypted".to_owned())
+                .flex_none()
+                .tooltip(components::tooltip(strings.unencrypted_tip))
+                .child(components::chip(
+                    SharedString::from(strings.unencrypted),
+                    Tone::Warning,
+                    self.metrics(),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The clear-text question asked before the first connection to a Telnet host.
+    pub(super) fn telnet_confirm_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let question = self.telnet_confirm?;
+        let Some(ConnectionRecord::Telnet(config)) = self.book.connection(question.host) else {
+            return None;
+        };
+        let metrics = self.metrics();
+        let strings = copy::telnet_for(self.workspace.locale());
+        let (header, subtitle) = self.modal_header_lead(
+            Some(components::modal_icon(
+                Icon::Lock,
+                Some(Tone::Warning),
+                metrics,
+            )),
+            strings.confirm_title.to_owned(),
+            None,
+            None,
+            "telnet.confirm.close",
+            cx,
+            |this, cx| this.cancel_telnet_plaintext(cx),
+        );
+        let body_text = if encrypted_route(&config) {
+            strings.confirm_body_jumps
+        } else {
+            strings.confirm_body
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::LOOSE))
+            .pt(metrics.scale(spacing::TIGHT))
+            .pb(metrics.scale(spacing::BASE))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.body_size())
+                    .font_weight(metrics.medium_weight())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "telnet.confirm.target".to_owned())
+                    .child(SharedString::from(format!(
+                        "{} ({})",
+                        config.name(),
+                        config.target()
+                    ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .debug_selector(|| "telnet.confirm.body".to_owned())
+                    .child(body_text),
+            )
+            .into_any_element();
+        let footer = components::modal_footer(metrics)
+            .child(
+                self.text_button(
+                    SharedString::from("telnet.confirm.cancel"),
+                    self.strings().host_cancel,
+                    Variant::Ghost,
+                    cx,
+                    |view, cx| view.cancel_telnet_plaintext(cx),
+                )
+                .h(metrics.control_height()),
+            )
+            .child(
+                self.text_button(
+                    SharedString::from("telnet.confirm.connect"),
+                    strings.confirm_connect,
+                    Variant::Primary,
+                    cx,
+                    |view, cx| view.confirm_telnet_plaintext(cx),
+                )
+                .h(metrics.control_height()),
+            );
+        Some(self.modal(
+            window,
+            "telnet.confirm",
+            460.0,
+            shell::ModalContent {
+                header,
+                subtitle,
+                body,
+                footer: Some(footer),
+            },
+        ))
+    }
+}

@@ -2648,8 +2648,10 @@ impl ShelluneView {
             PaneTarget::Serial { host } => {
                 self.open_serial_leaf(pane, host, cx);
             }
-            // A waiting Telnet pane stays waiting until this build can start one (R6).
-            PaneTarget::Telnet { .. } => self.refuse_telnet_for_now(cx),
+            // A Telnet pane dials its own connection, one session per pane (R6).
+            PaneTarget::Telnet { host } => {
+                self.open_telnet_leaf(pane, host, cx);
+            }
         }
     }
 

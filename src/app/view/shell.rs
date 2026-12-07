@@ -526,6 +526,9 @@ impl ShelluneView {
                     cx,
                 ),
             )
+            // A Telnet session that is not carried through SSH says so for as long as
+            // it is on screen, whatever its state (R6).
+            .children(self.telnet_unencrypted_chip(session))
             .when(!live && !banner_shown, |row| {
                 if self.security_verifying_for_desktop(id) {
                     let security = copy::security_for(self.workspace.locale());

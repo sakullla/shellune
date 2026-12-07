@@ -673,7 +673,7 @@ impl ShelluneView {
             ProtocolKind::Ssh => {
                 self.connect_saved_host(id, cx);
             }
-            ProtocolKind::Telnet => self.refuse_telnet_for_now(cx),
+            ProtocolKind::Telnet => self.open_telnet_connection(id, cx),
         }
     }
 
@@ -2781,14 +2781,9 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let mut choices = components::segmented(metrics);
-        // Telnet joins the chooser together with its form (R6); until then a Telnet
-        // record can be listed but not created here.
-        for protocol in ProtocolKind::ALL
-            .into_iter()
-            .filter(|protocol| *protocol != ProtocolKind::Telnet)
-        {
-            // The track spans the form, so its four choices share it equally rather
-            // than bunching at its left end beside an empty groove.
+        for protocol in ProtocolKind::ALL {
+            // The track spans the form, so its choices share it equally rather than
+            // bunching at its left end beside an empty groove.
             choices = choices.child(
                 components::segment(protocol.label(), protocol == current, metrics)
                     .flex_1()
@@ -2812,6 +2807,136 @@ impl ShelluneView {
                 metrics,
             ))
             .child(choices)
+    }
+
+    /// The SSH jump hosts of a Telnet connection, in the order they are visited, and
+    /// the saved SSH hosts that can be added (R6).
+    fn telnet_jump_section(
+        &self,
+        draft: &crate::app::hosts::ProtocolDraft,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::telnet_for(self.workspace.locale());
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::NARROW))
+            .mt(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "connection.telnet.jumps".to_owned())
+            .child(components::form_label(strings.jumps_title, metrics));
+        if draft.jumps().is_empty() {
+            column = column.child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "connection.telnet.jumps.empty".to_owned())
+                    .child(strings.jumps_empty),
+            );
+        } else if draft.proxy().is_set() {
+            column = column.child(
+                div()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .debug_selector(|| "connection.telnet.proxy_unused".to_owned())
+                    .child(strings.proxy_unused_with_jumps),
+            );
+        }
+        for (index, id) in draft.jumps().iter().copied().enumerate() {
+            let name = self
+                .book
+                .host(id)
+                .map(|host| host.name().to_owned())
+                .unwrap_or_else(|| id.to_string());
+            column = column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .pl(metrics.scale(spacing::TIGHT))
+                    .rounded(px(radius::MEDIUM))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(theme::swatch(palette::CHROME))
+                    .debug_selector(move || format!("connection.telnet.jump.{index}"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(format!("{}", index + 1))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(name)),
+                    )
+                    .child(self.row_icon_button(
+                        SharedString::from(format!("connection.telnet.jump.remove.{index}")),
+                        Icon::Close,
+                        self.strings().host_jump_remove,
+                        true,
+                        cx,
+                        move |view, cx| {
+                            if let Some(draft) = view.hosts.protocol_draft_mut()
+                                && draft.remove_jump(index)
+                            {
+                                view.mark_host_draft_dirty();
+                            }
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+        let candidates = draft.jump_candidates(self.book.hosts());
+        let mut adder = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .debug_selector(|| "connection.telnet.jump.candidates".to_owned());
+        if candidates.is_empty() {
+            adder = adder.child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(strings.jumps_none_left),
+            );
+        }
+        for (index, id) in candidates.into_iter().enumerate() {
+            let Some(host) = self.book.host(id) else {
+                continue;
+            };
+            adder = adder.child(
+                components::compact_button(
+                    SharedString::from(format!("+ {}", host.name())),
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id(SharedString::from(format!(
+                    "connection.telnet.jump.add.{index}"
+                )))
+                .debug_selector(move || format!("connection.telnet.jump.add.{index}"))
+                .tooltip(components::tooltip(SharedString::from(host.target())))
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    if let Some(draft) = view.hosts.protocol_draft_mut()
+                        && draft.add_jump(id)
+                    {
+                        view.mark_host_draft_dirty();
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        column
+            .child(components::form_label(strings.jumps_add, metrics))
+            .child(adder)
+            .child(components::form_hint(strings.jumps_note, metrics))
     }
 
     /// One typed field of the protocol form.
@@ -2927,6 +3052,20 @@ impl ShelluneView {
 
         if !editing {
             body = body.child(self.protocol_chooser(draft.protocol(), cx));
+        }
+        // Telnet says what it is before anything is typed into it: everything a
+        // session sends crosses the network as plain text (R6).
+        if draft.protocol() == ProtocolKind::Telnet {
+            body = body.child(
+                components::banner(Tone::Warning, metrics)
+                    .debug_selector(|| "connection.telnet.warning".to_owned())
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(copy::telnet_for(self.workspace.locale()).plaintext_warning),
+                    ),
+            );
         }
 
         // Two titled groups (ADR-7): where and who, then what this protocol lets the
@@ -3640,7 +3779,10 @@ impl ShelluneView {
         if has_options {
             body = body.child(options);
         }
-        if let Some(proxy_group) = proxy_group {
+        if let Some(mut proxy_group) = proxy_group {
+            if draft.protocol() == ProtocolKind::Telnet {
+                proxy_group = proxy_group.child(self.telnet_jump_section(&draft, cx));
+            }
             body = body.child(proxy_group);
         }
 

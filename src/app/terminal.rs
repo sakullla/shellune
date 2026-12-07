@@ -903,6 +903,12 @@ pub enum PaneSource {
     /// source differs. It is not a remote shell and it has no window size, which is why
     /// a resize is not sent anywhere.
     Serial(SerialLink),
+    /// A Telnet session, directly or through SSH jump hosts (R6).
+    ///
+    /// The bytes it delivers are the remote end's terminal output with the protocol
+    /// already taken out, so the grid, the log and the input encoding are the same a
+    /// remote shell uses; a resize is reported to the device with NAWS.
+    Telnet(crate::app::telnet::TelnetLink),
 }
 
 /// Something a source produced, in the terms the pane thinks in.
@@ -980,6 +986,7 @@ impl PaneSource {
             Self::Chain(session) => session.try_write(bytes),
             Self::SharedShell(session) => session.try_write(bytes),
             Self::Serial(link) => link.write_for(bytes, locale),
+            Self::Telnet(link) => link.try_write(bytes),
         }
     }
 
@@ -993,6 +1000,7 @@ impl PaneSource {
             // nothing about rows or columns. Saying "resized" would be a claim about a
             // device that never heard of it, so nothing is sent and nothing is reported.
             Self::Serial(_) => Ok(()),
+            Self::Telnet(link) => link.resize(pty_size(grid)),
         }
     }
 
@@ -1016,6 +1024,15 @@ impl PaneSource {
                 .drain()
                 .into_iter()
                 .filter_map(SourceEvent::from_remote)
+                .collect(),
+            Self::Telnet(link) => link
+                .drain()
+                .into_iter()
+                .map(|event| match event {
+                    crate::app::telnet::LinkEvent::Data(bytes) => SourceEvent::Data(bytes),
+                    crate::app::telnet::LinkEvent::Exited => SourceEvent::Exited(ExitReport::Clean),
+                    crate::app::telnet::LinkEvent::Lost(reason) => SourceEvent::Lost(reason),
+                })
                 .collect(),
             Self::Serial(link) => link
                 .poll_for(locale)
@@ -1094,6 +1111,10 @@ impl PaneSource {
                 session.close();
                 Vec::new()
             }
+            Self::Telnet(link) => {
+                link.close();
+                Vec::new()
+            }
             // A serial port is released through `SerialLink::close_for`, which reports
             // what the close achieved: the pane states a port it could not release
             // instead of pretending the device is free.
@@ -1145,6 +1166,12 @@ pub enum PaneOrigin {
         /// The port the session holds, as the platform spells it.
         device: String,
     },
+    /// A Telnet endpoint (R6): a character session with no file channel to upload
+    /// over and no clipboard of its own.
+    Telnet {
+        /// `host:port` of the endpoint.
+        target: String,
+    },
 }
 
 impl PaneOrigin {
@@ -1153,7 +1180,7 @@ impl PaneOrigin {
     pub fn label(&self) -> &str {
         match self {
             Self::Local(shell) => shell.name(),
-            Self::Remote { target } => target,
+            Self::Remote { target } | Self::Telnet { target } => target,
             Self::Serial { device } => device,
         }
     }
@@ -1169,7 +1196,7 @@ impl PaneOrigin {
                 shell: shell.program().to_owned(),
                 reason,
             },
-            Self::Remote { target } => SessionFailure::RemoteIoFailed {
+            Self::Remote { target } | Self::Telnet { target } => SessionFailure::RemoteIoFailed {
                 host: target.clone(),
                 reason,
             },
@@ -1651,6 +1678,7 @@ fn single_line_query(text: &str) -> String {
 /// What a pane's reader waits on between drains.
 enum Ready {
     Ssh(shellune_ssh::OutputReady),
+    Telnet(shellune_telnet::OutputReady),
     #[cfg_attr(test, allow(dead_code))]
     Local(shellune_terminal::LocalOutputReady),
 }
@@ -1659,6 +1687,7 @@ impl Ready {
     async fn wait(&self) {
         match self {
             Self::Ssh(ready) => ready.wait().await,
+            Self::Telnet(ready) => ready.wait().await,
             Self::Local(ready) => ready.wait().await,
         }
     }
@@ -2177,6 +2206,144 @@ impl TerminalPane {
         pane
     }
 
+    /// Wraps a live Telnet session in a pane (R6).
+    ///
+    /// The stream is already open, so the pane starts live: the grid, selection,
+    /// scrollback, session log and input encoding are the ones every terminal uses,
+    /// and a resize reaches the device as NAWS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_telnet(
+        link: crate::app::telnet::TelnetLink,
+        tag: EventTag,
+        target: impl Into<String>,
+        grid: GridSize,
+        font_size: f32,
+        terminal_appearance: theme::Appearance,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let font_size = sanitize_font_size(font_size);
+        let grid = grid.clamped();
+        let target = target.into();
+        let core = new_core(
+            grid,
+            shellune_terminal::DEFAULT_SCROLLBACK,
+            terminal_appearance,
+        );
+        let mut pane = Self {
+            tag,
+            core,
+            source: Some(PaneSource::Telnet(link)),
+            protocol_writes: std::collections::VecDeque::new(),
+            protocol_retry: None,
+            #[cfg(test)]
+            reject_writes: 0,
+            origin: PaneOrigin::Telnet { target },
+            state: PaneState::Live,
+            #[cfg(test)]
+            sent: Vec::new(),
+            font_size,
+            base_font_size: sanitize_font_size(font_size),
+            cell: CellSize::for_font_size(font_size),
+            grid,
+            viewport: None,
+            focus: cx.focus_handle(),
+            drag: None,
+            autoscrolling: false,
+            scrollbar_drag: false,
+            cursor_blink: CursorBlink::default(),
+            style_config: TerminalStyleConfig::default(),
+            resolved_font: ResolvedTerminalFont::default(),
+            font_validated: false,
+            mouse_held: None,
+            last_report_cell: None,
+            menu: None,
+            menu_link: None,
+            menu_cursor: None,
+            menu_scroll: gpui::ScrollHandle::new(),
+            more_scroll: gpui::ScrollHandle::new(),
+            blocks_focused: false,
+            blocks_part: BlocksPart::default(),
+            block_filter_cursor: 0,
+            block_row: 0,
+            block_details: None,
+            listed_ids: None,
+            block_list_scroll: gpui::UniformListScrollHandle::new(),
+            block_output_scroll: gpui::ScrollHandle::new(),
+            block_panel_scrolling: BlockPanelScrolling::new(),
+            #[cfg(test)]
+            block_rows_built: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            listed_ids_searches: std::cell::Cell::new(0),
+            #[cfg(test)]
+            visible_row_commands: std::cell::Cell::new(0),
+            hovered_link: None,
+            link_armed: false,
+            last_hover_position: None,
+            last_hover_modifiers: gpui::Modifiers::default(),
+            #[cfg(test)]
+            opened_urls: Vec::new(),
+            marked: None,
+            last_copy: None,
+            #[cfg(feature = "ui-capture")]
+            capture_selection: None,
+            #[cfg(feature = "ui-capture")]
+            capture_link_hover: false,
+            locale,
+            poll_task: None,
+            pending_paste: None,
+            paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ai_enabled: true,
+            search_open: false,
+            session_slot: std::cell::RefCell::new(None),
+            banner_slot: std::cell::RefCell::new(None),
+            banner_focus: std::cell::RefCell::new(None),
+            bar_room: std::cell::Cell::new(BarRoom::default()),
+            more_menu: None,
+            bar_has_slot: std::cell::Cell::new(false),
+            focus_mode: std::cell::Cell::new(false),
+            overlay_panel_side: std::cell::Cell::new(OverlayPanelSide::Bottom),
+            search_focused: false,
+            search_part: SearchPart::Query,
+            search_query: String::new(),
+            search_cursor: 0,
+            search_selection: None,
+            search_text_bounds: std::cell::Cell::new(None),
+            unseen_output: false,
+            search_error: None,
+            input_busy: false,
+            output_repaint: OutputRepaint::default(),
+            output_search_at: None,
+            output_search_pending: false,
+            search_flush: None,
+            search_evicted: false,
+            search_hits: Vec::new(),
+            search_at: 0,
+            search_mark: None,
+            search_options: SearchOptions::literal(),
+            search_scroll: None,
+            scroll_fraction: 0.0,
+            scroll_fraction_x: 0.0,
+            scroll_gesture_active: false,
+            scroll_gesture_pinned: false,
+            block_filter: BlockFilter::All,
+            shortcuts: TerminalShortcuts::defaults(),
+            attention: TerminalAttention::default(),
+            system_notices: Vec::new(),
+            log: None,
+            image_cache: std::cell::RefCell::default(),
+            #[cfg(test)]
+            painted_images: std::cell::Cell::new(0),
+            x11: None,
+            agent_forward: None,
+            directory: None,
+            environment_notes: Vec::new(),
+            serial: None,
+        };
+        pane.start_polling(cx);
+        pane
+    }
+
     /// Wraps an additional multiplexed SSH shell channel opened via
     /// [`SharedSshTransport::open_additional_shell`] in a live terminal pane (R10).
     #[allow(clippy::too_many_arguments)]
@@ -2341,7 +2508,7 @@ impl TerminalPane {
             PaneSource::Remote(session) => session.shared_transport(),
             PaneSource::Chain(session) => session.shared_transport(),
             PaneSource::SharedShell(session) => session.shared_transport(),
-            PaneSource::Local(_) | PaneSource::Serial(_) => None,
+            PaneSource::Local(_) | PaneSource::Serial(_) | PaneSource::Telnet(_) => None,
         }
     }
 
@@ -3756,6 +3923,7 @@ impl TerminalPane {
             Some(PaneSource::Remote(session)) => Some(Ready::Ssh(session.output_ready())),
             Some(PaneSource::Chain(session)) => Some(Ready::Ssh(session.output_ready())),
             Some(PaneSource::SharedShell(session)) => Some(Ready::Ssh(session.output_ready())),
+            Some(PaneSource::Telnet(link)) => Some(Ready::Telnet(link.output_ready())),
             // GPUI's test executor never fires timers, so the tests have always driven
             // a real shell's output by hand; a wakeup from the PTY's own thread would
             // drain whatever the platform's shell prints in the middle of a test. The
@@ -3906,7 +4074,10 @@ impl TerminalPane {
         };
         let ssh = matches!(
             source,
-            PaneSource::Remote(_) | PaneSource::Chain(_) | PaneSource::SharedShell(_)
+            PaneSource::Remote(_)
+                | PaneSource::Chain(_)
+                | PaneSource::SharedShell(_)
+                | PaneSource::Telnet(_)
         );
         // A source that wakes its reader drains until it is empty (within the budget):
         // the wakeup that brought this drain may stand for more than one batch.
@@ -4976,8 +5147,9 @@ impl TerminalPane {
             PaneOrigin::Remote { .. } => cx.emit(PaneRequest::PasteImage(image)),
             // A serial device has no clipboard to read and no channel to upload over, so
             // an image pasted here goes nowhere and is not claimed to have gone
-            // anywhere (R21: no file capability for a serial session).
-            PaneOrigin::Serial { .. } => {}
+            // anywhere (R21: no file capability for a serial session). A Telnet
+            // session has no file channel either (R6).
+            PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => {}
         }
     }
 
@@ -5006,7 +5178,8 @@ impl TerminalPane {
             PaneOrigin::Remote { .. } => cx.emit(PaneRequest::UploadFiles(paths.to_vec())),
             // A serial port transfers bytes, not files: a dropped file has nowhere to
             // be uploaded to and no shell to receive its path, so nothing is written.
-            PaneOrigin::Serial { .. } => {}
+            // A Telnet session has no SFTP channel to upload over (R6).
+            PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => {}
         }
     }
 
@@ -5474,10 +5647,12 @@ impl TerminalPane {
                 if item.text().is_some_and(|text| !text.is_empty()) {
                     return true;
                 }
-                !matches!(self.origin, PaneOrigin::Serial { .. })
-                    && item
-                        .into_entries()
-                        .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
+                !matches!(
+                    self.origin,
+                    PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. }
+                ) && item
+                    .into_entries()
+                    .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
             })
         };
         let scrolled_back = !self.alternate_screen() && self.core.display_offset() > 0;

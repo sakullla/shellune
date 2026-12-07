@@ -58,7 +58,11 @@ pub mod remote;
 /// The serial sessions a saved device opens, and the port list behind them (R17, R21).
 pub mod scrollbar;
 pub mod serial;
+/// The local shell profiles configured in Settings (R6).
+pub mod shells;
 pub mod snippets;
+/// Telnet sessions a saved Telnet record opens, directly or through SSH jumps (R6).
+pub mod telnet;
 pub mod terminal;
 pub mod text_area;
 pub mod text_field;

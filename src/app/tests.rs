@@ -78595,62 +78595,604 @@ async fn shift_insert_pastes_in_terminal_and_text_area(cx: &mut TestAppContext) 
     );
 }
 
-/// A Telnet record saved by a later step of this release is listed, but connecting,
-/// reconnecting a waiting pane or saving its form only says that Telnet is not
-/// supported yet (R6 placeholder). Nothing starts, nothing panics, and the record is
-/// left exactly as it was written.
-#[gpui::test]
-async fn a_saved_telnet_record_is_listed_but_says_it_is_not_supported_yet(cx: &mut TestAppContext) {
-    let dir = TempDir::new("telnet-placeholder");
-    let store = dir.store();
-    let mut book = HostBook::new();
-    let telnet = shellune_core::TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
-    let id = telnet.id();
-    book.insert_connection(shellune_core::ConnectionRecord::Telnet(telnet))
-        .expect("inserted");
-    store.save(&book).expect("saved");
-    let before = std::fs::read(dir.file()).expect("written");
+// ---------------------------------------------------------------------------
+// Telnet sessions and local shell profiles (R6)
+// ---------------------------------------------------------------------------
 
-    let (view, cx) = hosts_view(cx, store);
-    assert_eq!(
-        cx.update(|_window, app| view
-            .read(app)
-            .book()
-            .connection(id)
-            .map(|record| record.protocol())),
-        Some(shellune_core::ProtocolKind::Telnet),
-        "the record is loaded and listed"
+/// Polls every Telnet attempt of the window until `session` has a terminal, and
+/// returns it.
+fn telnet_pane_for(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    session: SessionId,
+) -> Entity<TerminalPane> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.poll_telnet_for_test(cx));
+        });
+        cx.run_until_parked();
+        if let Some(pane) = cx.update(|_window, app| view.read(app).pane_of(session).cloned()) {
+            return pane;
+        }
+        let state = cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .session(session)
+                .map(|session| session.state().clone())
+        });
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Telnet session never got a terminal; it is {state:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Pumps a pane until its screen shows `text`, and returns the screen.
+fn telnet_screen_until(
+    cx: &mut VisualTestContext,
+    pane: &Entity<TerminalPane>,
+    text: &str,
+) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.pump_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        let screen = cx.update(|_window, app| pane.read(app).visible_text().join("\n"));
+        if screen.contains(text) {
+            return screen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Telnet screen never showed {text:?}; it shows {screen:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The one Telnet session of a window.
+fn telnet_session(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<SessionId> {
+    cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .sessions()
+            .items()
+            .iter()
+            .rev()
+            .find(|session| matches!(session.kind(), SessionKind::Telnet { .. }))
+            .map(Session::id)
+    })
+}
+
+/// A Telnet connection is created in its own form: the form says first that Telnet is
+/// not encrypted, offers the saved SSH hosts as jump hosts and the proxy, and saves a
+/// record that opens again as itself (R6).
+#[gpui::test]
+async fn a_telnet_connection_is_made_in_its_form_with_the_warning_and_its_jump_hosts(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("telnet-form");
+    let bastion = HostConfig::new("bastion", "203.0.113.5", 22, "ops").expect("host");
+    let bastion_id = bastion.id();
+    seed(&dir.store(), vec![bastion]);
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.simulate_resize(size(px(1400.0), px(1600.0)));
+    cx.run_until_parked();
+
+    click(cx, "hosts.new");
+    click(cx, "connection.protocol.telnet");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("connection.telnet.warning").is_some(),
+        "the Telnet form warns about clear text at its top"
     );
+    assert!(cx.debug_bounds("connection.telnet.jumps.empty").is_some());
+    let fields = cx
+        .update(|_window, app| {
+            view.read(app)
+                .hosts_state()
+                .protocol_draft()
+                .map(|draft| draft.fields().to_vec())
+        })
+        .expect("the Telnet form is open");
+    assert!(fields.contains(&ConnectionFormField::Address));
+    assert!(fields.contains(&ConnectionFormField::ProxyHost));
+    assert!(
+        !fields.contains(&ConnectionFormField::Secret),
+        "a Telnet record keeps no password"
+    );
+    type_into(cx, "connection.field.address", "10.0.0.7");
+    clear_field(cx, "connection.field.port", 2);
+    type_into(cx, "connection.field.port", "2323");
+    click(cx, "connection.telnet.jump.add.0");
+    assert!(cx.debug_bounds("connection.telnet.jump.0").is_some());
+    click(cx, "connection.save");
+    let saved = cx.update(|_window, app| {
+        view.read(app)
+            .book()
+            .connections()
+            .iter()
+            .find_map(|record| match record {
+                shellune_core::ConnectionRecord::Telnet(config) => Some(config.clone()),
+                _ => None,
+            })
+    });
+    let saved = saved.expect("the Telnet connection was saved");
+    assert_eq!(saved.address(), "10.0.0.7");
+    assert_eq!(saved.port().get(), 2323);
+    assert_eq!(saved.jumps(), [bastion_id]);
+    assert!(!saved.plaintext_confirmed(), "nothing was confirmed yet");
+    let on_disk = dir.store().load().expect("the file loads");
+    assert!(
+        matches!(
+            on_disk.connection(saved.id()),
+            Some(shellune_core::ConnectionRecord::Telnet(_))
+        ),
+        "the record is written"
+    );
+
+    // Opened again, the record reads as itself, and the jump host can be taken out.
+    let id = saved.id();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.edit_connection_for_test(id, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection.telnet.warning").is_some());
+    assert!(cx.debug_bounds("connection.telnet.jump.0").is_some());
+    click(cx, "connection.telnet.jump.remove.0");
+    click(cx, "connection.save");
+    let edited = cx.update(|_window, app| view.read(app).book().connection(id));
+    match edited {
+        Some(shellune_core::ConnectionRecord::Telnet(config)) => {
+            assert!(config.jumps().is_empty());
+            assert_eq!(config.port().get(), 2323);
+        }
+        other => panic!("the record is still a Telnet one, got {other:?}"),
+    }
+    // The home list can be narrowed to Telnet records.
+    let filter = crate::app::hosts::HostProtocolFilter::Telnet;
+    assert!(crate::app::hosts::HostProtocolFilter::ALL.contains(&filter));
+    assert!(filter.matches(shellune_core::ProtocolKind::Telnet));
+    assert!(!filter.matches(shellune_core::ProtocolKind::Ssh));
+}
+
+/// The first connection to a Telnet host asks once whether to go on without
+/// encryption; the answer is kept. The session then runs in an ordinary terminal: the
+/// log records it, a resize reaches the device as NAWS, the bar keeps saying it is
+/// unencrypted, nothing offers files, forwarding or X11, and a lost session
+/// reconnects (R6).
+#[gpui::test]
+async fn a_telnet_host_asks_once_then_runs_a_logged_resized_reconnectable_terminal(
+    cx: &mut TestAppContext,
+) {
+    use shellune_telnet::testserver::{self, TestServer};
+
+    let mut server = TestServer::start().expect("the Telnet test server starts");
+    let dir = TempDir::new("telnet-session");
+    let mut record = shellune_core::TelnetConfig::new("switch", server.host()).expect("telnet");
+    record.set_port(u32::from(server.port())).expect("port");
+    record.set_auto_reconnect(Some(shellune_core::AutoReconnectConfig {
+        enabled: true,
+        ..shellune_core::AutoReconnectConfig::default()
+    }));
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+
+    // The first connection asks, and nothing is dialled until it is answered.
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.connect_saved_connection(id, cx));
     });
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_window, app| view.read(app).toast_titles()),
-        vec!["Telnet connections are not supported yet.".to_owned()]
+        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
+        Some(id)
     );
+    assert!(cx.debug_bounds("telnet.confirm").is_some());
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().sessions().count()),
         0,
-        "no session is started"
+        "nothing starts before the answer"
     );
+    click(cx, "telnet.confirm.cancel");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
+        None
+    );
+    assert_eq!(server.observed().connections, 0, "a cancel dials nothing");
 
-    // The form opens on the record and refuses to save it, so it stays as written.
     cx.update(|_window, app| {
-        view.update(app, |view, cx| view.edit_connection_for_test(id, cx));
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
     });
     cx.run_until_parked();
-    let record = cx
-        .update(|_window, app| view.read(app).book().connection(id))
-        .expect("still saved");
-    let refused = crate::app::hosts::ProtocolDraft::edit(&record)
-        .build()
-        .expect_err("a Telnet record is not saved by this form yet");
-    assert_eq!(refused.field(), ConnectionFormField::Address);
+    click(cx, "telnet.confirm.connect");
+    match dir.store().load().expect("the file loads").connection(id) {
+        Some(shellune_core::ConnectionRecord::Telnet(config)) => {
+            assert!(
+                config.plaintext_confirmed(),
+                "the answer is kept on the record"
+            );
+        }
+        other => panic!("the record is still a Telnet one, got {other:?}"),
+    }
+    let session = telnet_session(cx, &view).expect("a Telnet session is registered");
+    let pane = telnet_pane_for(cx, &view, session);
+    telnet_screen_until(cx, &pane, "login:");
+    assert!(
+        matches!(
+            cx.update(|_window, app| view
+                .read(app)
+                .workspace()
+                .session(session)
+                .map(|session| session.state().clone())),
+            Some(SessionState::Connected)
+        ),
+        "the session is connected"
+    );
+    assert!(
+        cx.debug_bounds("session.telnet.unencrypted").is_some(),
+        "the bar says the session is not encrypted"
+    );
+    // A Telnet session is a terminal and nothing more.
+    let caps = cx.update(|_window, app| view.read(app).workspace().capabilities(session));
+    assert!(caps.allows(Capability::Terminal));
+    for missing in [Capability::Files, Capability::Forwarding, Capability::X11] {
+        assert!(!caps.allows(missing), "Telnet offers no {missing:?}");
+    }
+
+    // The session log records what the device printed.
+    let log_path = dir.path().join("telnet.log");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.start_log(&log_path, shellune_terminal::LogFormat::Plain, cx)
+                .expect("the log starts");
+        });
+    });
+    type_into_pane(cx, &pane, &format!("{}\r", testserver::USER));
+    telnet_screen_until(cx, &pane, "Password:");
+    type_into_pane(cx, &pane, &format!("{}\r", testserver::PASSWORD));
+    telnet_screen_until(cx, &pane, testserver::WELCOME);
+    type_into_pane(cx, &pane, "hello-telnet\r");
+    telnet_screen_until(cx, &pane, "you typed: hello-telnet");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let _ = pane.stop_log(cx);
+        });
+    });
+    let logged = std::fs::read_to_string(&log_path).expect("the log was written");
+    assert!(
+        logged.contains("you typed: hello-telnet"),
+        "the log has the session's output: {logged:?}"
+    );
+    assert!(
+        !logged.contains(testserver::PASSWORD),
+        "the password the device did not echo is not in the log"
+    );
+
+    // A resize reaches the device as NAWS, with the grid the pane measured.
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.pump_once(cx);
+        });
+    });
+    let grid = cx.update(|_window, app| pane.read(app).grid());
+    let expected = (
+        u16::try_from(grid.cols).expect("cols"),
+        u16::try_from(grid.rows).expect("rows"),
+    );
+    assert!(
+        server.wait_until(std::time::Duration::from_secs(10), |observed| {
+            observed.window_size() == Some(expected)
+        }),
+        "the device was told the new size {expected:?}, saw {:?}",
+        server.observed().window_sizes
+    );
+
+    // A lost session schedules its reconnect, and the reconnect dials again in the
+    // same tab.
+    let tag = cx.update(|_window, app| pane.read(app).tag());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.adopt_events(
+                tag,
+                vec![SourceEvent::Lost("connection reset by peer".to_owned())],
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).auto_reconnect_state_for_test(session))
+            .is_some(),
+        "the record's automatic reconnect is scheduled"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.reconnect_session(session, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).telnet_attempt_pending_for_test(session)),
+        "the reconnect dials again"
+    );
+    let again = telnet_pane_for(cx, &view, session);
+    assert_ne!(again.entity_id(), pane.entity_id(), "a new terminal");
+    telnet_screen_until(cx, &again, "login:");
+    assert!(server.observed().connections >= 2);
     assert_eq!(
-        std::fs::read(dir.file()).expect("still there"),
-        before,
-        "the Telnet record is not rewritten"
+        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
+        None,
+        "the question is not asked again"
+    );
+    server.stop();
+}
+
+/// A Telnet host with a proxy is dialled through it (R5, R6).
+#[gpui::test]
+async fn a_telnet_host_with_a_proxy_is_dialled_through_it(cx: &mut TestAppContext) {
+    use shellune_telnet::testserver::{TestServer, TestSocksProxy};
+
+    let mut server = TestServer::start_without_login().expect("the Telnet test server starts");
+    let mut proxy = TestSocksProxy::start().expect("the SOCKS5 test proxy starts");
+    let dir = TempDir::new("telnet-proxy");
+    let mut record = shellune_core::TelnetConfig::new("behind", server.host()).expect("telnet");
+    record.set_port(u32::from(server.port())).expect("port");
+    record.set_plaintext_confirmed(true);
+    record.set_proxy(Some(
+        shellune_core::ProxyConfig::new(
+            shellune_core::ProxyKind::Socks5,
+            proxy.host(),
+            u32::from(proxy.port()),
+        )
+        .expect("proxy"),
+    ));
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    let session = telnet_session(cx, &view).expect("no question for a confirmed host");
+    let pane = telnet_pane_for(cx, &view, session);
+    telnet_screen_until(cx, &pane, shellune_telnet::testserver::PROMPT.trim());
+    assert_eq!(
+        proxy.requests(),
+        vec![format!("{}:{}", server.host(), server.port())],
+        "the device was reached through the proxy"
+    );
+    proxy.stop();
+    server.stop();
+}
+
+/// A Telnet host whose jump host is not saved any more is refused with the reason,
+/// instead of being dialled directly behind the user's back (R6).
+#[gpui::test]
+async fn a_telnet_host_with_a_missing_jump_host_is_not_dialled_directly(cx: &mut TestAppContext) {
+    let dir = TempDir::new("telnet-missing-jump");
+    let gone = HostConfig::new("gone", "203.0.113.9", 22, "ops").expect("host");
+    let mut record = shellune_core::TelnetConfig::new("deep", "10.0.0.9").expect("telnet");
+    record.set_plaintext_confirmed(true);
+    record.set_jumps([gone.id()]);
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    let session = telnet_session(cx, &view).expect("a session states the refusal");
+    let state = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .session(session)
+            .map(|session| session.state().clone())
+    });
+    match state {
+        Some(SessionState::Failed(SessionFailure::ReconnectUnavailable { reason })) => {
+            assert_eq!(reason, copy::ENGLISH_TELNET.jump_missing);
+        }
+        other => panic!("the session is refused with the reason, got {other:?}"),
+    }
+    assert!(!cx.update(|_window, app| view.read(app).telnet_attempt_pending_for_test(session)));
+}
+
+/// The WSL distributions and Git Bash a Windows machine has are offered with its
+/// built-in shells, each started with its own arguments (R6).
+#[gpui::test]
+async fn discovered_wsl_distributions_and_git_bash_are_offered_to_start(cx: &mut TestAppContext) {
+    struct Machine;
+    impl shellune_terminal::shell::ShellProbe for Machine {
+        fn exists(&self, _program: &str) -> bool {
+            true
+        }
+        fn wsl_distributions(&self) -> Vec<shellune_terminal::shell::WslDistribution> {
+            vec![shellune_terminal::shell::WslDistribution {
+                name: "Ubuntu".to_owned(),
+                state: Some(1),
+            }]
+        }
+        fn git_install_paths(&self) -> Vec<PathBuf> {
+            vec![PathBuf::from(r"C:\Program Files\Git")]
+        }
+        fn system_root(&self) -> String {
+            r"C:\Windows".to_owned()
+        }
+    }
+    let mut shells = vec![LocalShell::new("PowerShell", "powershell.exe")];
+    shells.extend(shellune_terminal::shell::windows_extra_shells(&Machine));
+    let mut workspace = Workspace::new();
+    workspace.set_shells(shells);
+    let (view, cx) =
+        cx.add_window_view(move |_window, cx| ShelluneView::with_workspace(cx, workspace));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    click(cx, "home.local");
+    let listed: Vec<(String, Vec<String>)> = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .shells()
+            .iter()
+            .map(|shell| (shell.name().to_owned(), shell.args().to_vec()))
+            .collect()
+    });
+    assert_eq!(
+        listed,
+        vec![
+            ("PowerShell".to_owned(), Vec::new()),
+            (
+                "Ubuntu (WSL)".to_owned(),
+                vec!["-d".to_owned(), "Ubuntu".to_owned()]
+            ),
+            (
+                "Git Bash".to_owned(),
+                vec!["--login".to_owned(), "-i".to_owned()]
+            ),
+        ]
+    );
+    for selector in ["shell.choice.0", "shell.choice.1", "shell.choice.2"] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the launcher offers {selector}"
+        );
+    }
+}
+
+/// Shell profiles are added, edited and removed in Settings, stay in this device's
+/// preferences with their arguments, directory and environment, and the default shell
+/// chosen there is the default after a restart. A profile whose program does not
+/// exist fails to start with its path and the reason (R6).
+#[gpui::test]
+async fn shell_profiles_are_managed_in_settings_and_the_default_survives_a_restart(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("shell-profiles");
+    let program = dir.path().join("no-such-shell.exe").display().to_string();
+    let saved = {
+        let (view, cx) = settings_view(cx, &dir);
+        click(cx, "settings.category.terminal");
+        click(cx, "settings.item.default-shell");
+        assert!(cx.debug_bounds("settings.shell_profiles.empty").is_some());
+        click(cx, "settings.shell_profile.add");
+        type_into(cx, "settings.shell_profile.field.name", "Dev shell");
+        type_into(cx, "settings.shell_profile.field.program", &program);
+        type_into(cx, "settings.shell_profile.field.args", "--login \"-c x\"");
+        type_into(
+            cx,
+            "settings.shell_profile.field.env",
+            "LANG=C.UTF-8; EDITOR=vim",
+        );
+        click(cx, "settings.shell_profile.save");
+        let custom = cx.update(|_window, app| view.read(app).workspace().custom_shells().to_vec());
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].name(), "Dev shell");
+        assert_eq!(custom[0].program(), program);
+        assert_eq!(custom[0].args(), ["--login", "-c x"]);
+        assert_eq!(
+            custom[0].env(),
+            [
+                shellune_core::ShellEnvVar::new("LANG", "C.UTF-8"),
+                shellune_core::ShellEnvVar::new("EDITOR", "vim"),
+            ]
+        );
+        // A second profile, then removed again.
+        click(cx, "settings.shell_profile.add");
+        type_into(cx, "settings.shell_profile.field.name", "Dev shell");
+        type_into(cx, "settings.shell_profile.field.program", "other.exe");
+        click(cx, "settings.shell_profile.save");
+        assert!(
+            cx.debug_bounds("settings.shell_profile.error").is_some(),
+            "a second shell of the same name is refused"
+        );
+        clear_field(cx, "settings.shell_profile.field.name", 9);
+        type_into(cx, "settings.shell_profile.field.name", "Spare");
+        click(cx, "settings.shell_profile.save");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).workspace().custom_shells().len()),
+            2
+        );
+        click(cx, "settings.shell_profile.remove.1");
+        // Edit the first: a working directory is added.
+        click(cx, "settings.shell_profile.edit.0");
+        type_into(cx, "settings.shell_profile.field.cwd", "C:\\work");
+        click(cx, "settings.shell_profile.save");
+        let custom = cx.update(|_window, app| view.read(app).workspace().custom_shells().to_vec());
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].cwd(), Some(std::path::Path::new("C:\\work")));
+        assert_eq!(
+            custom[0].args(),
+            ["--login", "-c x"],
+            "an edit keeps the rest"
+        );
+
+        // The profile is the default shell from now on.
+        let index = cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .shells()
+                .iter()
+                .position(|shell| shell.name() == "Dev shell")
+                .expect("the profile is listed")
+        });
+        let selector: &'static str = Box::leak(format!("settings.shell.{index}").into_boxed_str());
+        click(cx, selector);
+        redraw(cx);
+        let saved = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+        assert_eq!(saved.local_shells().len(), 1);
+        assert_eq!(saved.default_shell.as_deref(), Some("Dev shell"));
+        saved
+    };
+
+    // A restart is a second window that reads what the first one wrote.
+    let (restarted, cx) = settings_view(cx, &dir);
+    cx.update(|_window, app| {
+        restarted.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&saved, cx)
+        });
+    });
+    cx.run_until_parked();
+    let selected = cx.update(|_window, app| {
+        restarted
+            .read(app)
+            .workspace()
+            .selected_shell()
+            .map(|shell| (shell.name().to_owned(), shell.args().to_vec()))
+    });
+    assert_eq!(
+        selected,
+        Some((
+            "Dev shell".to_owned(),
+            vec!["--login".to_owned(), "-c x".to_owned()]
+        )),
+        "the default shell is the one chosen before the restart"
+    );
+    // The default does not exist on disk: starting it says where and why.
+    new_default_shell(cx);
+    let reason = cx
+        .update(|_window, app| restarted.read(app).local_error_for_test())
+        .expect("the failure is said");
+    assert!(
+        reason.contains(&program),
+        "the reason names the path: {reason}"
+    );
+    assert!(
+        reason.contains("does not exist"),
+        "the reason says why: {reason}"
     );
 }
 

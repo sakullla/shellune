@@ -26,8 +26,8 @@ use shellune_core::{
     DEFAULT_KEEPALIVE_INTERVAL_SECS, GroupBook, GroupPath, HostConfig, HostConnection, HostId,
     KeyId, MAX_CONNECT_TIMEOUT_SECS, MAX_KEEPALIVE_INTERVAL_SECS, MAX_KEEPALIVE_MAX_MISSES, Port,
     ProtocolKind, ProxyConfig, ProxyKind, ProxyProblem, RdpCertificatePolicy, RdpConfig,
-    SerialConfig, SerialFlow, SerialParity, SerialStopBits, SshSecurityProfile, TransferProtocol,
-    VncConfig, VncSecurity, X11Forwarding,
+    SerialConfig, SerialFlow, SerialParity, SerialStopBits, SshSecurityProfile, TelnetConfig,
+    TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
 };
 use shellune_storage::{
     DEFAULT_CONFIG_TEXT, HostBook, HostEdit, ImportOutcome, ImportPlan, ImportPreview,
@@ -1739,14 +1739,6 @@ pub(crate) fn proxy_conflict_text() -> String {
     }
 }
 
-/// Why a Telnet record cannot be saved by this build yet (R6).
-fn telnet_unsupported_text() -> String {
-    match crate::app::copy::Locale::current() {
-        crate::app::copy::Locale::English => "Telnet connections are not supported yet.".to_owned(),
-        crate::app::copy::Locale::Chinese => "暂不支持 Telnet 连接。".to_owned(),
-    }
-}
-
 /// Localizes a group path parse error when the locale is not English, preserving
 /// detailed English diagnostics in English mode.
 fn localized_group_error(error: &impl std::fmt::Display) -> String {
@@ -3290,7 +3282,7 @@ impl HostStatusFilter {
 /// The connection protocol a host list is narrowed by (R11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostProtocolFilter {
-    /// Every protocol (SSH, RDP, VNC and Serial).
+    /// Every protocol (SSH, RDP, VNC, Serial and Telnet).
     #[default]
     All,
     /// SSH hosts only.
@@ -3301,11 +3293,20 @@ pub enum HostProtocolFilter {
     Vnc,
     /// Serial connections only.
     Serial,
+    /// Telnet connections only (R6).
+    Telnet,
 }
 
 impl HostProtocolFilter {
     /// Every protocol filter option, in menu order.
-    pub const ALL: [Self; 5] = [Self::All, Self::Ssh, Self::Rdp, Self::Vnc, Self::Serial];
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Ssh,
+        Self::Rdp,
+        Self::Vnc,
+        Self::Serial,
+        Self::Telnet,
+    ];
 
     /// Label of the protocol filter, in the active language.
     #[must_use]
@@ -3316,6 +3317,7 @@ impl HostProtocolFilter {
             Self::Rdp => ProtocolKind::Rdp.label(),
             Self::Vnc => ProtocolKind::Vnc.label(),
             Self::Serial => ProtocolKind::Serial.label(),
+            Self::Telnet => ProtocolKind::Telnet.label(),
         }
     }
 
@@ -3328,6 +3330,7 @@ impl HostProtocolFilter {
             Self::Rdp => "hosts.protocol.rdp",
             Self::Vnc => "hosts.protocol.vnc",
             Self::Serial => "hosts.protocol.serial",
+            Self::Telnet => "hosts.protocol.telnet",
         }
     }
 
@@ -3340,6 +3343,7 @@ impl HostProtocolFilter {
             Self::Rdp => protocol == ProtocolKind::Rdp,
             Self::Vnc => protocol == ProtocolKind::Vnc,
             Self::Serial => protocol == ProtocolKind::Serial,
+            Self::Telnet => protocol == ProtocolKind::Telnet,
         }
     }
 }
@@ -4130,12 +4134,15 @@ impl ConnectionFormField {
                 Self::Name,
                 Self::Group,
             ],
-            // What a Telnet record shows while it cannot be saved here yet (R6): the
-            // fields it holds, so an opened record reads as itself.
+            // Where, who and what to call it, then where the connection leaves this
+            // computer through (R5, R6). The jump hosts are drawn with the proxy.
             ProtocolKind::Telnet => &[
                 Self::Address,
                 Self::Port,
                 Self::User,
+                Self::ProxyHost,
+                Self::ProxyPort,
+                Self::ProxyUser,
                 Self::Name,
                 Self::Group,
             ],
@@ -4303,6 +4310,12 @@ pub struct ProtocolDraft {
     remember: bool,
     /// The proxy a desktop connection is carried through (R5).
     proxy: ProxyDraft,
+    /// The SSH jump hosts a Telnet connection travels through, in order (R6).
+    jumps: Vec<HostId>,
+    /// The Telnet record the form was opened on: what the form does not show - its
+    /// login script, triggers, reconnect override and the answered clear-text
+    /// question - is kept exactly as it was saved.
+    telnet_base: Option<TelnetConfig>,
 }
 
 impl ProtocolDraft {
@@ -4340,6 +4353,8 @@ impl ProtocolDraft {
             // the user unticks "Remember password" (R4).
             remember: true,
             proxy: ProxyDraft::default(),
+            jumps: Vec::new(),
+            telnet_base: None,
         }
     }
 
@@ -4425,6 +4440,8 @@ impl ProtocolDraft {
                 draft.port = config.port().to_string();
                 draft.user = config.user().unwrap_or_default().to_owned();
                 draft.proxy = ProxyDraft::of(config.proxy());
+                draft.jumps = config.jumps().to_vec();
+                draft.telnet_base = Some(config.clone());
                 draft
             }
             ConnectionRecord::Ssh(host) => {
@@ -4634,6 +4651,41 @@ impl ProtocolDraft {
         true
     }
 
+    /// The SSH jump hosts of a Telnet connection, in the order they are visited.
+    #[must_use]
+    pub fn jumps(&self) -> &[HostId] {
+        &self.jumps
+    }
+
+    /// Adds a jump host at the end of the chain; a host already in it is not added
+    /// twice. Returns whether the chain changed.
+    pub fn add_jump(&mut self, id: HostId) -> bool {
+        if self.protocol != ProtocolKind::Telnet || self.jumps.contains(&id) {
+            return false;
+        }
+        self.jumps.push(id);
+        true
+    }
+
+    /// Removes the jump host at `index`. Returns whether the chain changed.
+    pub fn remove_jump(&mut self, index: usize) -> bool {
+        if index >= self.jumps.len() {
+            return false;
+        }
+        self.jumps.remove(index);
+        true
+    }
+
+    /// The saved SSH hosts that can still be added as jumps, in saved order.
+    #[must_use]
+    pub fn jump_candidates(&self, saved: &[HostConfig]) -> Vec<HostId> {
+        saved
+            .iter()
+            .map(HostConfig::id)
+            .filter(|id| !self.jumps.contains(id))
+            .collect()
+    }
+
     /// Whether this form is for a desktop protocol, whose sign-in is a password.
     fn is_desktop(&self) -> bool {
         matches!(self.protocol, ProtocolKind::Rdp | ProtocolKind::Vnc)
@@ -4722,7 +4774,7 @@ impl ProtocolDraft {
     /// User and port are only filled when their fields still hold their starting values,
     /// and unbracketed IPv6 literals are left untouched.
     pub fn split_address(&mut self) -> bool {
-        if !self.is_desktop() {
+        if !self.is_desktop() && self.protocol != ProtocolKind::Telnet {
             return false;
         }
         let text = self.address.trim().to_owned();
@@ -4890,13 +4942,40 @@ impl ProtocolDraft {
                     "an SSH connection is edited as a host",
                 ));
             }
-            // Saving a Telnet record arrives with its form (R6): refusing here keeps a
-            // record this build cannot fully edit exactly as it was saved.
             ProtocolKind::Telnet => {
-                return Err(ConnectionProblem::new(
-                    ConnectionFormField::Address,
-                    telnet_unsupported_text(),
-                ));
+                if self.address.trim().is_empty() {
+                    return Err(problem_of(
+                        shellune_core::ConnectionValidationError::EmptyAddress,
+                    ));
+                }
+                let (address, port) = desktop_endpoint(
+                    &self.address,
+                    &self.port,
+                    shellune_core::DEFAULT_TELNET_PORT,
+                )?;
+                let name = default_name(name, &address);
+                // An edit starts from the saved record, so what the form does not
+                // show - the login script, the triggers, the reconnect override and
+                // the answered clear-text question - is kept as it was (R3, R6).
+                let mut config = match &self.telnet_base {
+                    Some(base) => {
+                        let mut config = base.clone();
+                        config.set_name(name).map_err(problem_of)?;
+                        config.set_address(address).map_err(problem_of)?;
+                        config.set_group_path(None);
+                        config
+                    }
+                    None => TelnetConfig::new(name, address).map_err(problem_of)?,
+                };
+                config.set_port(port.get().into()).map_err(problem_of)?;
+                config
+                    .set_user(Some(self.user.trim()))
+                    .map_err(problem_of)?;
+                let group = group_path_from_text(&self.group)
+                    .map_err(|reason| ConnectionProblem::new(ConnectionFormField::Group, reason))?;
+                config.set_jumps(self.jumps.iter().copied());
+                config.set_proxy(proxy()?);
+                (ConnectionRecord::Telnet(config), group)
             }
         };
         let record = match group {
@@ -4913,6 +4992,10 @@ impl ProtocolDraft {
                     config.set_group_path(Some(path));
                     ConnectionRecord::Serial(config)
                 }
+                ConnectionRecord::Telnet(mut config) => {
+                    config.set_group_path(Some(path));
+                    ConnectionRecord::Telnet(config)
+                }
                 ssh => ssh,
             },
             None => record,
@@ -4921,6 +5004,9 @@ impl ProtocolDraft {
         // identity the credential store and the workspace already know.
         let record = match self.editing {
             Some(id) => record.reidentified(id),
+            // A copy of a saved Telnet record starts from that record, and is a new
+            // connection: it gets an identity of its own.
+            None if self.telnet_base.is_some() => record.reidentified(HostId::new()),
             None => record,
         };
         Ok(ConnectionEdit {
@@ -5293,6 +5379,65 @@ mod tests {
         let count = selectors.len();
         selectors.dedup();
         assert_eq!(selectors.len(), count, "every field has its own selector");
+    }
+
+    #[test]
+    fn a_telnet_form_builds_its_record_and_keeps_what_it_does_not_show() {
+        let jump = HostConfig::new("bastion", "203.0.113.5", 22, "ops").expect("host");
+        let mut draft = ProtocolDraft::create(ProtocolKind::Telnet);
+        assert_eq!(draft.text(ConnectionFormField::Port), "23");
+        draft.set_text(ConnectionFormField::Address, "admin@10.0.0.7:2323");
+        assert!(draft.split_address(), "a pasted user@host:port is split");
+        assert!(draft.add_jump(jump.id()));
+        assert!(!draft.add_jump(jump.id()), "a jump host is listed once");
+        assert!(
+            draft
+                .jump_candidates(std::slice::from_ref(&jump))
+                .is_empty()
+        );
+        let edit = draft.build().expect("a valid Telnet form");
+        let ConnectionRecord::Telnet(config) = edit.record().clone() else {
+            panic!("a Telnet record");
+        };
+        assert_eq!(config.address(), "10.0.0.7");
+        assert_eq!(config.port().get(), 2323);
+        assert_eq!(config.user(), Some("admin"));
+        assert_eq!(config.jumps(), [jump.id()]);
+        assert_eq!(config.name(), "10.0.0.7");
+
+        // An edit keeps the answered question and the reconnect override, which the
+        // form does not show, and the record's identity.
+        let mut saved = config.clone();
+        saved.set_plaintext_confirmed(true);
+        saved.set_auto_reconnect(Some(shellune_core::AutoReconnectConfig {
+            enabled: true,
+            ..shellune_core::AutoReconnectConfig::default()
+        }));
+        let mut draft = ProtocolDraft::edit(&ConnectionRecord::Telnet(saved.clone()));
+        draft.set_text(ConnectionFormField::Name, "core switch");
+        assert!(draft.remove_jump(0));
+        let ConnectionRecord::Telnet(edited) = draft.build().expect("valid").record().clone()
+        else {
+            panic!("a Telnet record");
+        };
+        assert_eq!(edited.id(), saved.id());
+        assert_eq!(edited.name(), "core switch");
+        assert!(edited.jumps().is_empty());
+        assert!(edited.plaintext_confirmed());
+        assert!(edited.auto_reconnect().is_some_and(|config| config.enabled));
+
+        // A copy is a new connection.
+        let mut copy = ProtocolDraft::edit(&ConnectionRecord::Telnet(saved.clone()));
+        copy.rename_for_copy("switch copy");
+        let copied = copy.build().expect("valid");
+        assert_ne!(copied.record().id(), saved.id());
+        assert_eq!(copied.replaces(), None);
+
+        let empty = ProtocolDraft::create(ProtocolKind::Telnet);
+        assert_eq!(
+            empty.build().expect_err("no address").field(),
+            ConnectionFormField::Address
+        );
     }
 
     #[test]

@@ -447,7 +447,14 @@ impl ShelluneView {
             .child(components::form_row(metrics).child(host).child(port))
             .child(user)
             .child(self.proxy_credential_picker(form, &proxy, window, cx));
-        if form == ProxyForm::Connection {
+        // Only a remote desktop goes through the local bridge; a Telnet connection
+        // dials the proxy itself, the way SSH does (R5, R6).
+        if form == ProxyForm::Connection
+            && self
+                .hosts
+                .protocol_draft()
+                .is_some_and(|draft| draft.protocol() != shellune_core::ProtocolKind::Telnet)
+        {
             column = column.child(components::form_hint(strings.desktop_note, metrics));
         }
         column

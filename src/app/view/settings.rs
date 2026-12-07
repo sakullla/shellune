@@ -1384,12 +1384,20 @@ impl ShelluneView {
                 ux.settings_clipboard_hint,
                 self.settings_clipboard_control(cx),
             ),
-            Item::DefaultShell => self.settings_row(
-                "default-shell",
-                label,
-                ux.settings_default_shell_hint,
-                self.settings_shell_control(cx),
-            ),
+            // The default shell, and under it the shells configured on this device
+            // that it can be (R6).
+            Item::DefaultShell => div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .child(self.settings_row(
+                    "default-shell",
+                    label,
+                    ux.settings_default_shell_hint,
+                    self.settings_shell_control(cx),
+                ))
+                .child(self.shell_profiles_block(cx)),
             Item::OsIcons => self.settings_row(
                 "os-icons",
                 label,
