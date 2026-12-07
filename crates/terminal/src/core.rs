@@ -1914,6 +1914,14 @@ impl TerminalCore {
     ///
     /// Off by default: a remote program naming a file is answered `EBADF` and the
     /// file is never read. Only a local shell turns it on.
+    ///
+    /// The terminal cannot tell which program wrote the bytes: a remote program
+    /// reached by typing `ssh` in a local shell can also name a local path. The
+    /// image is only drawn, never sent back, and `/proc`, `/sys` and `/dev` are
+    /// refused, but the answer (`OK`, `ENOENT`, `EPERM`) says whether the path
+    /// exists, and a `t=t` name may delete a `*tty-graphics-protocol*` file in the
+    /// temporary directory. Kitty itself behaves the same way; a caller that knows a
+    /// local shell only relays a remote session should leave this off.
     pub fn set_allow_local_media(&mut self, allow: bool) {
         self.allow_local_media = allow;
     }

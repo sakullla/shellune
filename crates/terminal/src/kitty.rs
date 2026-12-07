@@ -746,7 +746,107 @@ fn map_range(descriptor: libc::c_int, size: usize, offset: usize) -> Result<Vec<
     Ok(data)
 }
 
-#[cfg(not(unix))]
+/// Reads a named file mapping a local program created, as `t=s` on Windows.
+///
+/// Windows has no `shm_unlink`: the object goes away when its last handle closes,
+/// so closing ours is the protocol's "unlink". The object's exact size is not
+/// available, only the mapped region's, which is rounded up to a page; trailing
+/// bytes past the image are ignored by the decoder, and `S` reads an exact range.
+#[cfg(windows)]
+fn read_shared_memory(name: &str, size: usize, offset: usize) -> Result<Vec<u8>, KittyError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+        VirtualQuery,
+    };
+
+    if name.contains('\0') {
+        return Err(KittyError::invalid("the shared memory name is invalid"));
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string alive for the call.
+    let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(KittyError::new(
+            "ENOENT",
+            format!(
+                "cannot open the shared memory: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    // SAFETY: `handle` is an open file mapping; mapping all of it read-only.
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+    let result = if view.Value.is_null() {
+        Err(KittyError::new(
+            "EBADF",
+            format!(
+                "cannot map the shared memory: {}",
+                std::io::Error::last_os_error()
+            ),
+        ))
+    } else {
+        // SAFETY: an all-zero MEMORY_BASIC_INFORMATION is valid for VirtualQuery to
+        // overwrite.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `view.Value` is the start of the view mapped above and `info` is
+        // writable and as large as the length passed.
+        let written = unsafe {
+            VirtualQuery(
+                view.Value,
+                &raw mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let total = if written == 0 { 0 } else { info.RegionSize };
+        let copied = copy_range(total, size, offset, |start, length| {
+            // SAFETY: `start + length <= total`, inside the committed view.
+            unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>().add(start), length) }
+                .to_vec()
+        });
+        // SAFETY: `view` is exactly what MapViewOfFile returned.
+        unsafe {
+            UnmapViewOfFile(view);
+        }
+        copied
+    };
+    // SAFETY: `handle` was opened above and is closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    result
+}
+
+/// Checks a shared-memory range of `total` bytes and copies it with `read`.
+#[cfg(windows)]
+fn copy_range(
+    total: usize,
+    size: usize,
+    offset: usize,
+    read: impl FnOnce(usize, usize) -> Vec<u8>,
+) -> Result<Vec<u8>, KittyError> {
+    if total == 0 || offset >= total {
+        return Err(KittyError::new(
+            "ENODATA",
+            "the shared memory holds no data there",
+        ));
+    }
+    let available = total - offset;
+    let length = if size == 0 {
+        available
+    } else {
+        size.min(available)
+    };
+    if length > MAX_KITTY_TRANSFER_BYTES {
+        return Err(KittyError::new(
+            "EFBIG",
+            format!("the data is larger than {MAX_KITTY_TRANSFER_BYTES} bytes"),
+        ));
+    }
+    Ok(read(offset, length))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_shared_memory(_name: &str, _size: usize, _offset: usize) -> Result<Vec<u8>, KittyError> {
     Err(KittyError::invalid(
         "shared memory transmission is not supported on this platform",
@@ -1113,6 +1213,55 @@ mod tests {
         assert_eq!(load(&command, true).expect("read").rgba, vec![1, 2, 3, 4]);
         assert!(!file.exists(), "t=t deletes a protocol temporary file");
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_local_session_reads_a_named_file_mapping_on_windows() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        let name = format!("shellune-kitty-shm-{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let pixels = [9u8, 8, 7, 6, 5, 4, 3, 2];
+        // SAFETY: a page-file-backed mapping of 8 bytes under a NUL-terminated name.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                pixels.len() as u32,
+                wide.as_ptr(),
+            )
+        };
+        assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: `handle` is the mapping just created; the view is at least 8 bytes.
+        unsafe {
+            let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 0);
+            assert!(!view.Value.is_null());
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), view.Value.cast::<u8>(), 8);
+            UnmapViewOfFile(view);
+        }
+
+        let encoded = b64(name.as_bytes());
+        let command = parse(format!("t=s,f=32,s=2,v=1;{encoded}").as_bytes()).expect("valid");
+        assert_eq!(load(&command, true).expect("read").rgba, pixels.to_vec());
+        let command =
+            parse(format!("t=s,f=32,s=1,v=1,S=4,O=4;{encoded}").as_bytes()).expect("valid");
+        assert_eq!(load(&command, true).expect("read").rgba, vec![5, 4, 3, 2]);
+        let command = parse(format!("t=s,f=32,s=2,v=1;{encoded}").as_bytes()).expect("valid");
+        assert_eq!(load(&command, false).expect_err("remote").code(), "EBADF");
+        // SAFETY: closing the creator's handle once.
+        unsafe {
+            CloseHandle(handle);
+        }
+
+        let missing = b64(format!("{name}-missing").as_bytes());
+        let command = parse(format!("t=s,f=32,s=1,v=1;{missing}").as_bytes()).expect("valid");
+        assert_eq!(load(&command, true).expect_err("missing").code(), "ENOENT");
     }
 
     #[test]

@@ -50,13 +50,17 @@ impl std::fmt::Debug for OutputLines {
         f.debug_struct("OutputLines")
             .field("recent", &self.recent.len())
             .field("recent_bytes", &self.recent_bytes)
-            .field("current", &self.collect.current.len())
+            .field("current", &self.collect.visible().len())
             .finish_non_exhaustive()
     }
 }
 
 #[derive(Default)]
 struct Lines {
+    /// The line being written. It may hold up to twice `limit` bytes: the front is
+    /// dropped in one batch when it reaches that, so a line that never ends costs
+    /// constant time per character rather than a move of the whole buffer.
+    /// [`Lines::visible`] is the part that is shown, at most `limit` bytes.
     current: String,
     /// A carriage return arrived: the next printed character starts the line over.
     returned: bool,
@@ -68,8 +72,27 @@ struct Lines {
 impl Lines {
     fn end_line(&mut self) {
         self.returned = false;
-        self.completed.push(std::mem::take(&mut self.current));
+        let mut line = std::mem::take(&mut self.current);
+        let start = self.visible_start(&line);
+        if start > 0 {
+            line.drain(..start);
+        }
+        self.completed.push(line);
         self.changed = true;
+    }
+
+    /// Where the last `limit` bytes of `line` start, on a character boundary.
+    fn visible_start(&self, line: &str) -> usize {
+        let mut start = line.len().saturating_sub(self.limit);
+        while !line.is_char_boundary(start) {
+            start += 1;
+        }
+        start
+    }
+
+    /// The end of the line being written, at most `limit` bytes.
+    fn visible(&self) -> &str {
+        &self.current[self.visible_start(&self.current)..]
     }
 
     fn push(&mut self, character: char) {
@@ -79,12 +102,11 @@ impl Lines {
         }
         self.current.push(character);
         self.changed = true;
-        // A line that never ends is kept by its end, which is where a prompt is.
-        if self.current.len() > self.limit {
-            let mut cut = self.current.len() - self.limit;
-            while !self.current.is_char_boundary(cut) {
-                cut += 1;
-            }
+        // A line that never ends is kept by its end, which is where a prompt is. The
+        // front is dropped only once the buffer holds twice the limit, so each drop
+        // moves `limit` bytes after at least `limit` new ones: amortised O(1).
+        if self.current.len() > self.limit.saturating_mul(2) {
+            let cut = self.visible_start(&self.current);
             self.current.drain(..cut);
         }
     }
@@ -160,7 +182,7 @@ impl OutputLines {
     /// After a carriage return it is still the old text until something overwrites
     /// it, as on screen.
     pub fn current(&self) -> &str {
-        &self.collect.current
+        self.collect.visible()
     }
 
     /// The completed lines kept, oldest first.
@@ -178,7 +200,7 @@ impl OutputLines {
             text.push_str(line);
             text.push('\n');
         }
-        text.push_str(&self.collect.current);
+        text.push_str(self.collect.visible());
         text
     }
 
@@ -271,6 +293,47 @@ mod tests {
             lines.current().len()
         );
         assert!(lines.current().ends_with("é Password:"));
+    }
+
+    #[test]
+    fn a_line_of_many_megabytes_without_a_break_is_read_in_linear_time() {
+        // Before the front of the line was dropped in batches, each character past
+        // the limit moved the whole kept line: 8 MiB took minutes in a debug build.
+        let mut lines = OutputLines::new();
+        let chunk = "0123456789abcdef".repeat(4096);
+        let started = std::time::Instant::now();
+        for _ in 0..128 {
+            lines.feed(chunk.as_bytes());
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "8 MiB on one line took {elapsed:?}"
+        );
+        assert_eq!(lines.current().len(), DEFAULT_OUTPUT_LINES_BYTES);
+        assert!(lines.current().ends_with("0123456789abcdef"));
+        assert!(lines.collect.current.len() <= 2 * DEFAULT_OUTPUT_LINES_BYTES);
+
+        let update = lines.feed(b"$ \n");
+        assert_eq!(update.completed.len(), 1);
+        assert_eq!(update.completed[0].len(), DEFAULT_OUTPUT_LINES_BYTES);
+        assert!(update.completed[0].ends_with("cdef$ "));
+        assert_eq!(lines.current(), "");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_on_a_character_boundary() {
+        let mut lines = OutputLines::with_limit(1024);
+        for _ in 0..3000 {
+            lines.feed("é".as_bytes());
+        }
+        assert!(lines.current().len() <= 1024);
+        assert!(lines.current().chars().all(|c| c == 'é'));
+        lines.feed(b"\x08");
+        assert!(lines.current().chars().all(|c| c == 'é'));
+        let update = lines.feed(b"\n");
+        assert!(update.completed[0].len() <= 1024);
+        assert!(update.completed[0].chars().all(|c| c == 'é'));
     }
 
     #[test]

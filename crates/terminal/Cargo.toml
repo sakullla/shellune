@@ -30,10 +30,12 @@ flate2 = "1.1.10"
 # The shell is put into a kill-on-close Job Object so that closing a session
 # ends the whole process tree, which TerminateProcess on the shell alone does
 # not. The version is the one the other workspace crates already use.
+# Win32_System_Memory opens the named file mapping a Kitty `t=s` image is sent in.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",
     "Win32_System_Threading",
 ] }
 winreg = "0.56.0"
