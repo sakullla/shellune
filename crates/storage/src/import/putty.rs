@@ -16,10 +16,11 @@
 //!
 //! PuTTY escapes every byte of a session name outside printable ASCII as `%XX`,
 //! and those bytes are the name in the Windows ANSI code page (GBK on a Chinese
-//! system) as PuTTY saw it; newer builds may write UTF-8 instead. A name whose
-//! bytes are valid UTF-8 is read as UTF-8, and any other in the system's ANSI
-//! code page; off Windows, where a `.reg` export has no code page to go by, GBK is
-//! assumed.
+//! system) as PuTTY saw it. The bytes are read only in the system's ANSI code
+//! page, never tried as UTF-8 first: short GBK names such as "前" (`C7 B0`) are
+//! also valid UTF-8 and would be misread. On a system whose ANSI code page is
+//! UTF-8 (65001) that is UTF-8. Off Windows, where a `.reg` export has no code
+//! page to go by, GBK is assumed.
 //!
 //! A failure names the file, the line and, unless it holds a secret, the value's
 //! name; it never repeats the text of the line.
@@ -330,32 +331,48 @@ fn map_session(preview: &mut SourcePreview, session: &RawSession, code_page: &'s
 
 /// Undoes PuTTY's escaping of a session name: `%XX` is one byte.
 ///
-/// The bytes are read as UTF-8 when they are valid UTF-8, and otherwise in
-/// `code_page`, the ANSI code page PuTTY wrote them in.
+/// The bytes are read only in `code_page`, the ANSI code page PuTTY wrote them
+/// in. They are not tried as UTF-8 first: many short names in a double-byte
+/// code page are valid UTF-8 too (GBK "前" is `C7 B0`, UTF-8 "ǰ").
+/// Undecodable bytes become U+FFFD.
+///
+/// A key made by hand (in regedit or a hand-written `.reg` file) may hold
+/// literal non-ASCII characters rather than escapes; PuTTY shows those as they
+/// are, so they are kept as they are. ASCII characters stay with the escaped
+/// bytes around them, because PuTTY leaves a double-byte character's trail byte
+/// unescaped when it is printable ASCII (GBK "癆" is `B0 41`, written `%B0A`).
 fn unescape_session_name(key: &str, code_page: &'static Encoding) -> String {
-    let bytes = key.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Some(byte) = key
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            out.push(byte);
-            index += 3;
+    let mut name = String::with_capacity(key.len());
+    let mut pending = Vec::new();
+    let mut rest = key;
+    while let Some(ch) = rest.chars().next() {
+        if !ch.is_ascii() {
+            flush_code_page_bytes(&mut name, &mut pending, code_page);
+            name.push(ch);
+            rest = &rest[ch.len_utf8()..];
             continue;
         }
-        out.push(bytes[index]);
-        index += 1;
+        if ch == '%'
+            && let Some(byte) = rest
+                .get(1..3)
+                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            pending.push(byte);
+            rest = &rest[3..];
+            continue;
+        }
+        pending.push(ch as u8);
+        rest = &rest[1..];
     }
-    match String::from_utf8(out) {
-        Ok(name) => name,
-        Err(error) => code_page
-            .decode_without_bom_handling(error.as_bytes())
-            .0
-            .into_owned(),
+    flush_code_page_bytes(&mut name, &mut pending, code_page);
+    name
+}
+
+fn flush_code_page_bytes(name: &mut String, pending: &mut Vec<u8>, code_page: &'static Encoding) {
+    if !pending.is_empty() {
+        name.push_str(&code_page.decode_without_bom_handling(pending).0);
+        pending.clear();
     }
 }
 
@@ -712,13 +729,76 @@ mod tests {
         // "生产-数据库" as PuTTY escapes it on a Chinese (GBK, code page 936) system.
         let gbk = "%C9%FA%B2%FA-%CA%FD%BE%DD%BF%E2";
         assert_eq!(unescape_session_name(gbk, encoding_rs::GBK), "生产-数据库");
-        // The same name as UTF-8 bytes is read as UTF-8 whatever the code page.
+        // On a system whose ANSI code page is UTF-8, the UTF-8 bytes are read.
         let utf8 = "%E7%94%9F%E4%BA%A7-%E6%95%B0%E6%8D%AE%E5%BA%93";
         assert_eq!(
-            unescape_session_name(utf8, encoding_rs::WINDOWS_1252),
+            unescape_session_name(utf8, encoding_rs::UTF_8),
             "生产-数据库"
         );
-        assert_eq!(unescape_session_name(utf8, encoding_rs::GBK), "生产-数据库");
+        // ASCII names read the same in any code page.
+        for code_page in [encoding_rs::GBK, encoding_rs::UTF_8, encoding_rs::BIG5] {
+            assert_eq!(unescape_session_name("web-1%20db", code_page), "web-1 db");
+        }
+    }
+
+    /// GBK names whose bytes happen to be valid UTF-8 too.
+    const SINGLE_CHARACTER_GBK_NAMES: &[(&str, &str)] = &[
+        ("%C7%B0", "前"),
+        ("%CE%AC", "维"),
+        ("%D6%BE", "志"),
+        ("db%C7%B0", "db前"),
+    ];
+
+    #[test]
+    fn a_single_character_gbk_name_is_not_misread_as_utf8() {
+        // The bytes are valid UTF-8 too, which is what used to mislead the import.
+        for raw in [
+            &[0xC7, 0xB0][..],
+            &[0xCE, 0xAC],
+            &[0xD6, 0xBE],
+            b"db\xC7\xB0",
+        ] {
+            assert!(std::str::from_utf8(raw).is_ok(), "{raw:02X?}");
+        }
+        for (escaped, name) in SINGLE_CHARACTER_GBK_NAMES {
+            assert_eq!(unescape_session_name(escaped, encoding_rs::GBK), *name);
+        }
+    }
+
+    #[test]
+    fn literal_characters_in_a_hand_made_key_are_kept() {
+        assert_eq!(unescape_session_name("生产", encoding_rs::GBK), "生产");
+        assert_eq!(
+            unescape_session_name("生产%20%C7%B0-db", encoding_rs::GBK),
+            "生产 前-db"
+        );
+        // A GBK trail byte in the printable ASCII range is written unescaped.
+        assert_eq!(unescape_session_name("%B0A", encoding_rs::GBK), "癆");
+        // "%+1" is not an escape.
+        assert_eq!(unescape_session_name("a%+1", encoding_rs::GBK), "a%+1");
+    }
+
+    #[test]
+    fn a_reg_export_keeps_single_character_gbk_session_names() {
+        let mut text = String::from("Windows Registry Editor Version 5.00\r\n");
+        for (index, (escaped, _)) in SINGLE_CHARACTER_GBK_NAMES.iter().enumerate() {
+            text.push_str(&format!(
+                "\r\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\{escaped}]\r\n\
+\"HostName\"=\"10.0.0.{index}\"\r\n\"Protocol\"=\"ssh\"\r\n"
+            ));
+        }
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let preview =
+            from_reg_bytes_in("putty.reg".to_owned(), &bytes, encoding_rs::GBK).expect("parses");
+        let names: Vec<&str> = preview.candidates().iter().map(|c| c.name()).collect();
+        let expected: Vec<&str> = SINGLE_CHARACTER_GBK_NAMES
+            .iter()
+            .map(|(_, name)| *name)
+            .collect();
+        assert_eq!(names, expected);
     }
 
     #[test]
@@ -865,9 +945,7 @@ mod tests {
         }
         let (root, _) = user.create_subkey(&path).expect("test key");
         let _cleanup = Cleanup(&user, &path);
-        let (web, _) = root
-            .create_subkey("%E7%94%9F%E4%BA%A7%20web")
-            .expect("session");
+        let (web, _) = root.create_subkey("%C9%FA%B2%FA%20web").expect("session");
         web.set_value("HostName", &"deploy@web1.example.com".to_owned())
             .expect("value");
         web.set_value("PortNumber", &22u32).expect("value");
@@ -886,9 +964,31 @@ mod tests {
             .expect("value");
         plain.set_value("PortNumber", &23u32).expect("value");
 
+        for (index, (escaped, _)) in SINGLE_CHARACTER_GBK_NAMES.iter().enumerate() {
+            let (single, _) = root.create_subkey(escaped).expect("session");
+            single
+                .set_value("HostName", &format!("10.0.1.{index}"))
+                .expect("value");
+            single
+                .set_value("Protocol", &"serial".to_owned())
+                .expect("value");
+            single
+                .set_value("SerialLine", &format!("COM{}", index + 1))
+                .expect("value");
+        }
+
         let sessions = registry::read_sessions(&path, "test").expect("read");
         let preview = preview_of("test", sessions, encoding_rs::GBK);
-        assert_eq!(preview.candidates().len(), 2, "{preview:?}");
+        assert_eq!(preview.candidates().len(), 6, "{preview:?}");
+        for (index, (_, name)) in SINGLE_CHARACTER_GBK_NAMES.iter().enumerate() {
+            let line = format!("COM{}", index + 1);
+            let single = preview
+                .candidates()
+                .iter()
+                .find(|candidate| candidate.address() == Some(line.as_str()))
+                .expect("session");
+            assert_eq!(single.name(), *name);
+        }
         let find = |protocol| {
             preview
                 .candidates()
