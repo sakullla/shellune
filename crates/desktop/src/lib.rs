@@ -30,6 +30,7 @@ mod vnc;
 use framebuffer::resize_bgra;
 use mailbox::Mailbox;
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -595,6 +596,25 @@ impl DesktopClient {
         }
         if let Some(client) = self.vnc_mut() {
             client.set_server(host, port);
+            return Ok(());
+        }
+        Err(Error::State)
+    }
+
+    /// Dials `address` instead of the server given to [`DesktopClient::set_server`],
+    /// whose name is then never looked up. Only the TCP connection moves: the TLS
+    /// server name, the certificate check and question, CredSSP and every name the
+    /// session reports stay that server's host. A host uses it to put a loopback
+    /// bridge (for example to a proxy) in front of the real server. `None` dials
+    /// the server again. It applies to the next [`DesktopClient::connect`] and to
+    /// the retries that attempt makes.
+    pub fn set_dial_override(&mut self, address: Option<SocketAddr>) -> Result<(), Error> {
+        if let Some(client) = self.rdp_mut() {
+            client.set_dial_override(address);
+            return Ok(());
+        }
+        if let Some(client) = self.vnc_mut() {
+            client.set_dial_override(address);
             return Ok(());
         }
         Err(Error::State)
@@ -1196,5 +1216,121 @@ mod clipboard_cut_tests {
         let len = cut_clipboard_text(text.as_bytes(), MAX_CLIPBOARD_TEXT_BYTES);
         assert_eq!(len, MAX_CLIPBOARD_TEXT_BYTES - 1);
         assert!(std::str::from_utf8(&text.as_bytes()[..len]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod dial_override_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+
+    /// A server name that never resolves (RFC 6761): reaching the peer at all
+    /// proves the override was dialled instead of the name.
+    const SERVER: &str = "desktop.invalid";
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Connects `protocol` to SERVER with the dial override pointing at a scripted
+    /// loopback peer. The peer runs `preamble` and then a TLS server with an
+    /// untrusted certificate. Returns the host the certificate question named and
+    /// the server name the TLS ClientHello carried.
+    fn certificate_names(
+        protocol: Protocol,
+        configure: impl FnOnce(&mut DesktopClient),
+        preamble: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (String, Option<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let bridge = listener.local_addr().expect("address");
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the override is dialled");
+            stream.set_read_timeout(Some(PATIENCE)).expect("timeout");
+            preamble(&mut stream);
+            tls::fixture::serve(stream)
+        });
+        let (questions, asked) = mpsc::channel();
+        let mut client = DesktopClient::with_handler(protocol, move |event| {
+            if let Event::Certificate {
+                request_id, host, ..
+            } = event
+            {
+                let _ = questions.send((request_id, host));
+            }
+        })
+        .expect("client");
+        client.set_server(SERVER, 1).expect("server");
+        configure(&mut client);
+        client.set_dial_override(Some(bridge)).expect("override");
+        client.connect().expect("connect starts");
+        let (request_id, host) = asked
+            .recv_timeout(PATIENCE)
+            .expect("the untrusted certificate is a question");
+        client
+            .answer_certificate(request_id, false)
+            .expect("answered");
+        // The cancel also closes the socket the control keeps for shutdown, so the
+        // peer sees the end of the refused handshake.
+        client.cancel().expect("cancel");
+        client
+            .wait_for_worker(PATIENCE)
+            .expect("the worker ends after the refusal");
+        (host, peer.join().expect("peer"))
+    }
+
+    #[test]
+    #[ignore = "opt-in RDP/VNC test"]
+    fn rdp_dials_the_override_and_keeps_the_server_name_for_tls() {
+        let (host, sni) = certificate_names(
+            Protocol::Rdp,
+            |_| {},
+            |stream| {
+                // X.224 Connection Request, then a confirm that selects TLS.
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header).expect("TPKT header");
+                let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                let mut request = vec![0u8; length - 4];
+                stream.read_exact(&mut request).expect("X.224 request");
+                assert_eq!(request[1], 0xe0, "a connection request");
+                stream
+                    .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 1, 0, 0, 0])
+                    .expect("confirm");
+            },
+        );
+        assert_eq!(host, SERVER, "the certificate question names the server");
+        assert_eq!(sni.as_deref(), Some(SERVER), "TLS is for the server name");
+    }
+
+    #[test]
+    #[ignore = "opt-in RDP/VNC test"]
+    fn vnc_dials_the_override_and_keeps_the_server_name_for_tls() {
+        let (host, sni) = certificate_names(
+            Protocol::Vnc,
+            |client| {
+                client
+                    .set_vnc_security(VncSecurity::VENCRYPT)
+                    .expect("security");
+            },
+            |stream| {
+                let mut answer = [0u8; 12];
+                stream.write_all(b"RFB 003.008\n").expect("banner");
+                stream.read_exact(&mut answer).expect("version");
+                assert_eq!(&answer, b"RFB 003.008\n");
+                // VeNCrypt only, version 0.2, and the X509None sub-type.
+                stream.write_all(&[1, 19]).expect("security types");
+                let mut chosen = [0u8; 1];
+                stream.read_exact(&mut chosen).expect("chosen type");
+                assert_eq!(chosen, [19]);
+                stream.write_all(&[0, 2]).expect("VeNCrypt version");
+                let mut version = [0u8; 2];
+                stream.read_exact(&mut version).expect("version answer");
+                stream.write_all(&[0, 1, 0, 0, 1, 4]).expect("sub-types");
+                let mut subtype = [0u8; 4];
+                stream.read_exact(&mut subtype).expect("sub-type");
+                assert_eq!(u32::from_be_bytes(subtype), 260);
+                stream.write_all(&[1]).expect("TLS marker");
+            },
+        );
+        assert_eq!(host, SERVER, "the certificate question names the server");
+        assert_eq!(sni.as_deref(), Some(SERVER), "TLS is for the server name");
     }
 }

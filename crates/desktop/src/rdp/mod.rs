@@ -25,6 +25,7 @@ use crate::{
     ClipboardEntry, Failure, SD_BUTTON_LEFT, SD_BUTTON_MIDDLE, SD_BUTTON_RIGHT,
     SD_BUTTON_WHEEL_DOWN, SD_BUTTON_WHEEL_LEFT, SD_BUTTON_WHEEL_RIGHT, SD_BUTTON_WHEEL_UP, State,
 };
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -37,6 +38,9 @@ pub(super) struct Config {
     pub(super) certificate_pin: Option<String>,
     pub(super) host: String,
     pub(super) port: u16,
+    /// Where the TCP connection goes instead of `host:port`. `host` stays the
+    /// name for TLS, the certificate question and CredSSP.
+    pub(super) dial_override: Option<SocketAddr>,
     pub(super) user: String,
     pub(super) password: String,
     pub(super) domain: String,
@@ -53,6 +57,7 @@ impl Default for Config {
             certificate_pin: None,
             host: String::new(),
             port: 3389,
+            dial_override: None,
             user: String::new(),
             password: String::new(),
             domain: String::new(),
@@ -125,6 +130,10 @@ impl Client {
         self.config.port = port;
     }
 
+    pub(super) fn set_dial_override(&mut self, address: Option<SocketAddr>) {
+        self.config.dial_override = address;
+    }
+
     pub(super) fn set_credentials(
         &mut self,
         user: Option<&str>,
@@ -167,6 +176,7 @@ impl Client {
             certificate_pin: self.config.certificate_pin.clone(),
             host: self.config.host.clone(),
             port: self.config.port,
+            dial_override: self.config.dial_override,
             user: self.config.user.clone(),
             password: self.config.password.clone(),
             domain: self.config.domain.clone(),

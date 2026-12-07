@@ -147,3 +147,60 @@ pub(crate) fn tls<S: Read + Write>(
     }
     Ok(stream)
 }
+
+/// A TLS server for scripted loopback peers in tests.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::{ServerConfig, ServerConnection};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+
+    /// A self-signed certificate no trust store knows, so a client always asks.
+    const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIBljCCAT2gAwIBAgIUN7+8Vy2GgEjt5CRef/Btn9gOi0IwCgYIKoZIzj0EAwIw
+IDEeMBwGA1UEAwwVU2hlbGx1bmUgdGVzdCBmaXh0dXJlMCAXDTI2MTIwNzE0MDIy
+M1oYDzIxMjYxMTEzMTQwMjIzWjAgMR4wHAYDVQQDDBVTaGVsbHVuZSB0ZXN0IGZp
+eHR1cmUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASrlMIaA6eYU4hDD3mTC+Uf
+aPyzfKdxKyBkauIHUoGmF2/S/NKv4bSs/fy5mIEjRHlFukOpmG7acWzbSaVHDFCh
+o1MwUTAdBgNVHQ4EFgQUFKkG6TFXwzFDou/FsuJ3c9isenwwHwYDVR0jBBgwFoAU
+FKkG6TFXwzFDou/FsuJ3c9isenwwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+AgNHADBEAiBauocUHW+LDEFYs8dkZmeFzBeHXY9ug0Vrg4Rp01oJCgIgYLkcGhhM
+1x/XWgoSF2NkPscVgcG3lTrbFS+t9C3Ah5c=
+-----END CERTIFICATE-----
+";
+    /// The key of that certificate; it protects nothing outside these tests.
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBpjo71bDJ89+UiO0
+0l53TkXoSFc7f1QM+8hPPRoBwf6hRANCAASrlMIaA6eYU4hDD3mTC+UfaPyzfKdx
+KyBkauIHUoGmF2/S/NKv4bSs/fy5mIEjRHlFukOpmG7acWzbSaVHDFCh
+-----END PRIVATE KEY-----
+";
+
+    /// Runs the server side of a handshake on `socket` until the client finishes
+    /// or abandons it, and returns the server name the client sent (SNI).
+    pub(crate) fn serve(mut socket: TcpStream) -> Option<String> {
+        let certificate = CertificateDer::from_pem_slice(CERTIFICATE.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let mut connection = ServerConnection::new(Arc::new(config)).unwrap();
+        let mut name = None;
+        while connection.is_handshaking() {
+            let progress = connection.complete_io(&mut socket);
+            if name.is_none() {
+                name = connection.server_name().map(str::to_owned);
+            }
+            if progress.is_err() {
+                break;
+            }
+        }
+        name
+    }
+}

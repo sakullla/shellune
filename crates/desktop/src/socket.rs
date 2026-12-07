@@ -1,10 +1,28 @@
 //! Wake a single connection worker for socket traffic, queued input or a timer.
 use polling::{Event, Events, Poller};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The addresses a session dials, in the order it tries them.
+///
+/// A dial override (for instance a loopback bridge the host put in front of a
+/// proxy) replaces the lookup of `host` entirely, so the configured name is never
+/// resolved. Only the TCP connection moves: the caller keeps using `host` as the
+/// TLS server name, the CredSSP target and the name a certificate question shows.
+/// Without an override the lookup is the one the sessions always made.
+pub(crate) fn endpoints(
+    host: &str,
+    port: u16,
+    dial_override: Option<SocketAddr>,
+) -> io::Result<Vec<SocketAddr>> {
+    match dial_override {
+        Some(address) => Ok(vec![address]),
+        None => Ok(format!("{host}:{port}").to_socket_addrs()?.collect()),
+    }
+}
 
 struct Readiness {
     poller: Arc<Poller>,
@@ -103,6 +121,32 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    #[ignore = "opt-in RDP/VNC test"]
+    fn an_override_is_the_only_address_dialled_and_the_host_is_not_looked_up() {
+        let bridge: SocketAddr = "127.0.0.1:40123".parse().unwrap();
+        // `.invalid` never resolves (RFC 6761); a lookup would fail the call.
+        assert_eq!(
+            endpoints("desktop.invalid", 3389, Some(bridge)).unwrap(),
+            [bridge]
+        );
+        let v6: SocketAddr = "[::1]:5901".parse().unwrap();
+        assert_eq!(endpoints("desktop.invalid", 5900, Some(v6)).unwrap(), [v6]);
+    }
+
+    #[test]
+    #[ignore = "opt-in RDP/VNC test"]
+    fn without_an_override_the_configured_host_and_port_are_dialled() {
+        assert_eq!(
+            endpoints("127.0.0.1", 3389, None).unwrap(),
+            ["127.0.0.1:3389".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            endpoints("[::1]", 5900, None).unwrap(),
+            ["[::1]:5900".parse::<SocketAddr>().unwrap()]
+        );
+    }
 
     #[test]
     #[ignore = "opt-in RDP/VNC test"]

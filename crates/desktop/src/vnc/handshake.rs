@@ -8,7 +8,7 @@ use crate::socket::PollingSocket;
 use crate::tls::{self, CERTIFICATE_REJECTED, SecureStream};
 use crate::{Failure, MAX_FRAME_BYTES};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -303,8 +303,9 @@ pub(super) fn open(config: &Config, emit: &Emit, control: &Arc<Control>) -> Resu
 
 fn dial(config: &Config, control: &Arc<Control>) -> Result<TcpStream, Ended> {
     let address = format!("{}:{}", config.host, config.port);
-    let endpoints = address
-        .to_socket_addrs()
+    // Only the dial moves with an override; TLS and the certificate question
+    // keep config.host.
+    let endpoints = crate::socket::endpoints(&config.host, config.port, config.dial_override)
         .map_err(|error| Ended::io(error, Failure::Connect))?;
     let mut last = Ended::new(
         Failure::Connect,

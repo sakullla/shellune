@@ -15,7 +15,7 @@ use crate::input::Receiver;
 use crate::socket::PollingSocket;
 use crate::{Event, Failure, State};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -389,9 +389,8 @@ fn connect(
     control: &Arc<Control>,
     commands: &Receiver<Command>,
 ) -> Result<Active, Ended> {
-    let address = format!("{}:{}", config.host, config.port);
-    let endpoints = address
-        .to_socket_addrs()
+    // Only the dial moves with an override; every name below stays config.host.
+    let endpoints = crate::socket::endpoints(&config.host, config.port, config.dial_override)
         .map_err(|error| Ended::io(error, Failure::Connect))?;
     let mut last = Ended::new(Failure::Connect, "no address resolved for the RDP server");
     let mut socket = None;

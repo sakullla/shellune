@@ -19,6 +19,7 @@ use crate::{
     cut_clipboard_text,
 };
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,6 +39,9 @@ pub(super) struct Config {
     pub(super) certificate_pin: Option<String>,
     pub(super) host: String,
     pub(super) port: u16,
+    /// Where the TCP connection goes instead of `host:port`. `host` stays the
+    /// name for TLS and the certificate question.
+    pub(super) dial_override: Option<SocketAddr>,
     pub(super) user: String,
     pub(super) password: String,
     /// Which security types may be negotiated: the crate's VncSecurity bits.
@@ -53,6 +57,7 @@ impl Default for Config {
             certificate_pin: None,
             host: String::new(),
             port: 5900,
+            dial_override: None,
             user: String::new(),
             password: String::new(),
             // None and VncAuth: the two types that need no TLS backend.
@@ -70,6 +75,7 @@ impl Config {
             certificate_pin: self.certificate_pin.clone(),
             host: self.host.clone(),
             port: self.port,
+            dial_override: self.dial_override,
             user: self.user.clone(),
             password: self.password.clone(),
             security: self.security,
@@ -174,6 +180,10 @@ impl Client {
     pub(super) fn set_server(&mut self, host: &str, port: u16) {
         self.config.host = host.to_owned();
         self.config.port = if port == 0 { 5900 } else { port };
+    }
+
+    pub(super) fn set_dial_override(&mut self, address: Option<SocketAddr>) {
+        self.config.dial_override = address;
     }
 
     /// The optional user name. Only VeNCrypt's user-and-password form uses it; plain
