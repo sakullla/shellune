@@ -258,6 +258,7 @@ struct LiveSessionBox {
     session: Session,
     pane: Option<(EventTag, PaneContent)>,
     files: Option<crate::app::files::SessionFiles>,
+    pending_file_ops: Vec<(FileSource, shellune_ssh::FileOpResponse)>,
     files_filter_fields: Vec<(FileSource, Entity<TextField>)>,
     transfers: Option<crate::app::transfers::DetachedSessionTransfers>,
     forward_carrier_link: Option<shellune_ssh::ForwardLink>,
@@ -272,7 +273,7 @@ struct LiveSessionBox {
     banner_closed: Option<String>,
     active_remote_edits: Vec<RemoteEditSession>,
     pending_remote_edits: Vec<(u64, PendingRemoteEdit)>,
-    pending_remote_uploads: Vec<(u64, (SessionId, String))>,
+    pending_remote_uploads: Vec<(u64, String)>,
     reconnect_screen: Option<(Entity<TerminalPane>, SessionFailure)>,
     was_desktop_fullscreen: bool,
 }
@@ -410,6 +411,9 @@ const REMOTE_PREVIEW_MAX_HEIGHT: f32 = 180.0;
 const REMOTE_EDIT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum preview characters rendered inline in the lightweight read-only viewer (R14).
 const REMOTE_PREVIEW_MAX_CHARS: usize = 16_384;
+/// Process-global monotonic nonce for unique temp filenames in `shellune-edit-{pid}` so
+/// concurrent remote edits of identically named files across windows never collide (R5, R9).
+static NEXT_REMOTE_EDIT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteEditMode {
@@ -1263,14 +1267,12 @@ pub struct ShelluneView {
     tab_drag: Option<TabDrag>,
     /// Suppresses the trailing click immediately after completing a tab drag.
     tab_drag_suppress_click: bool,
-    /// Pending SFTP temp-file downloads for preview or external edit (R9).
-    pending_remote_edits: HashMap<u64, PendingRemoteEdit>,
+    /// Pending SFTP temp-file downloads for preview or external edit keyed by `(session, request_id)` (R5, R9).
+    pending_remote_edits: HashMap<(SessionId, u64), PendingRemoteEdit>,
     /// Active SFTP preview / external-edit sessions with controlled temp paths (R9).
     active_remote_edits: Vec<RemoteEditSession>,
-    /// Pending SFTP temp-file upload-back request IDs mapped to `(session, remote_path)`.
-    pending_remote_uploads: HashMap<u64, (SessionId, String)>,
-    /// Monotonic counter for unique temp file names in the controlled edit directory.
-    next_remote_edit_nonce: u64,
+    /// Pending SFTP temp-file upload-back keys `(session, request_id)` mapped to `remote_path` (R5, R9).
+    pending_remote_uploads: HashMap<(SessionId, u64), String>,
     /// Global SSH automatic reconnect preference (persisted to `Preferences::auto_reconnect`, R10).
     auto_reconnect_pref: Option<shellune_core::AutoReconnectConfig>,
     /// Active per-session exponential-backoff automatic reconnect trackers (R10).
@@ -3849,7 +3851,6 @@ impl ShelluneView {
             pending_remote_edits: HashMap::new(),
             active_remote_edits: Vec::new(),
             pending_remote_uploads: HashMap::new(),
-            next_remote_edit_nonce: 1,
             auto_reconnect_pref: None,
             auto_reconnects: HashMap::new(),
             auto_reconnect_generation: 0,
@@ -8981,7 +8982,7 @@ impl ShelluneView {
                     let open = self.panes.remove(idx);
                     (open.tag, open.content)
                 });
-            let files = self.files.take_session(id);
+            let (files, pending_file_ops) = self.files.take_session(id);
             let mut files_filter_fields = Vec::new();
             for source in [FileSource::Local, FileSource::Remote] {
                 if let Some(field) = self.files_filter_fields.remove(&(id, source)) {
@@ -9012,26 +9013,28 @@ impl ShelluneView {
                     true
                 }
             });
-            let edit_req_ids: Vec<u64> = self
+            let edit_req_ids: Vec<(SessionId, u64)> = self
                 .pending_remote_edits
-                .iter()
-                .filter_map(|(&req, entry)| (entry.session == id).then_some(req))
+                .keys()
+                .copied()
+                .filter(|(sid, _)| *sid == id)
                 .collect();
             let mut pending_remote_edits = Vec::with_capacity(edit_req_ids.len());
-            for req in edit_req_ids {
-                if let Some(entry) = self.pending_remote_edits.remove(&req) {
-                    pending_remote_edits.push((req, entry));
+            for key in edit_req_ids {
+                if let Some(entry) = self.pending_remote_edits.remove(&key) {
+                    pending_remote_edits.push((key.1, entry));
                 }
             }
-            let upload_req_ids: Vec<u64> = self
+            let upload_req_ids: Vec<(SessionId, u64)> = self
                 .pending_remote_uploads
-                .iter()
-                .filter_map(|(&req, (sid, _))| (*sid == id).then_some(req))
+                .keys()
+                .copied()
+                .filter(|(sid, _)| *sid == id)
                 .collect();
             let mut pending_remote_uploads = Vec::with_capacity(upload_req_ids.len());
-            for req in upload_req_ids {
-                if let Some(entry) = self.pending_remote_uploads.remove(&req) {
-                    pending_remote_uploads.push((req, entry));
+            for key in upload_req_ids {
+                if let Some(remote_path) = self.pending_remote_uploads.remove(&key) {
+                    pending_remote_uploads.push((key.1, remote_path));
                 }
             }
             let reconnect_screen = self.reconnect_screens.remove(&id);
@@ -9039,6 +9042,7 @@ impl ShelluneView {
                 session,
                 pane,
                 files,
+                pending_file_ops,
                 files_filter_fields,
                 transfers,
                 forward_carrier_link,
@@ -9068,6 +9072,7 @@ impl ShelluneView {
         } else {
             self.sync_layout_focus(cx);
         }
+        self.sync_transfer_section();
         self.sync_hub_transfer_summary(cx);
         self.checkpoint_layout();
         cx.notify();
@@ -9115,6 +9120,10 @@ impl ShelluneView {
                 if open {
                     needs_files_poll = true;
                 }
+            }
+            if !item.pending_file_ops.is_empty() {
+                self.files.push_pending_ops(id, item.pending_file_ops);
+                needs_files_poll = true;
             }
             for (source, field) in item.files_filter_fields {
                 self.files_filter_fields.insert((id, source), field);
@@ -9171,10 +9180,10 @@ impl ShelluneView {
                 needs_files_poll = true;
             }
             for (req, entry) in item.pending_remote_edits {
-                self.pending_remote_edits.insert(req, entry);
+                self.pending_remote_edits.insert((id, req), entry);
             }
-            for (req, entry) in item.pending_remote_uploads {
-                self.pending_remote_uploads.insert(req, entry);
+            for (req, remote_path) in item.pending_remote_uploads {
+                self.pending_remote_uploads.insert((id, req), remote_path);
             }
             if let Some(screen) = item.reconnect_screen {
                 self.reconnect_screens.insert(id, screen);
@@ -9204,6 +9213,7 @@ impl ShelluneView {
                 self.focus_pane(active_id, cx);
             }
         }
+        self.sync_transfer_section();
         self.sync_hub_transfer_summary(cx);
         self.checkpoint_layout();
         cx.notify();
@@ -9451,6 +9461,19 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.files_upload_remote_edit(session, remote_path, force, cx);
+    }
+
+    /// Enqueues an extended file op response directly into `FileViews::pending_ops` before
+    /// `detach_tab`, for testing migration of already-queued responses (R5).
+    #[cfg(test)]
+    pub fn queue_pending_file_op_for_test(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        response: shellune_ssh::FileOpResponse,
+    ) {
+        self.files
+            .push_pending_ops(session, vec![(source, response)]);
     }
 
     /// Answers a window close request: hide on macOS, close for real elsewhere (R13).
@@ -22348,8 +22371,7 @@ impl ShelluneView {
                 }
             })
             .collect();
-        let nonce = self.next_remote_edit_nonce;
-        self.next_remote_edit_nonce = self.next_remote_edit_nonce.saturating_add(1);
+        let nonce = NEXT_REMOTE_EDIT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let local_temp_path = Self::remote_edit_temp_dir().join(format!("{nonce}-{safe_name}"));
         if let Some(req_id) = self.files.download_to_temp(
             id,
@@ -22358,7 +22380,7 @@ impl ShelluneView {
             Some(REMOTE_EDIT_MAX_BYTES),
         ) {
             self.pending_remote_edits
-                .insert(req_id, PendingRemoteEdit { session: id, mode });
+                .insert((id, req_id), PendingRemoteEdit { session: id, mode });
             self.watch_files(cx);
             cx.notify();
         }
@@ -22415,7 +22437,7 @@ impl ShelluneView {
             force,
         ) {
             self.pending_remote_uploads
-                .insert(req_id, (session, remote_path.to_owned()));
+                .insert((session, req_id), remote_path.to_owned());
             self.watch_files(cx);
         }
         cx.notify();
@@ -22443,9 +22465,9 @@ impl ShelluneView {
     /// files whose upload failed so user edits are never silently lost (R9).
     fn cleanup_remote_edits_for_session(&mut self, session: SessionId) {
         self.pending_remote_edits
-            .retain(|_, pending| pending.session != session);
+            .retain(|(sid, _), pending| *sid != session && pending.session != session);
         self.pending_remote_uploads
-            .retain(|_, (s, _)| *s != session);
+            .retain(|(sid, _), _| *sid != session);
         let mut retained = Vec::new();
         for edit in self.active_remote_edits.drain(..) {
             if edit.session == session {
@@ -22736,7 +22758,7 @@ impl ShelluneView {
                 } => {
                     let mode = self
                         .pending_remote_edits
-                        .remove(&request)
+                        .remove(&(session, request))
                         .map_or(RemoteEditMode::Preview, |p| p.mode);
                     let raw = std::fs::read(&local_temp_path).unwrap_or_default();
                     let binary_warning = raw.iter().take(8192).any(|&b| b == 0);
@@ -22775,7 +22797,7 @@ impl ShelluneView {
                     remote_path,
                     meta: _,
                 } => {
-                    self.pending_remote_uploads.remove(&request);
+                    self.pending_remote_uploads.remove(&(session, request));
                     if let Some(pos) = self
                         .active_remote_edits
                         .iter()
@@ -22802,7 +22824,7 @@ impl ShelluneView {
                     actual,
                     ..
                 } => {
-                    self.pending_remote_uploads.remove(&request);
+                    self.pending_remote_uploads.remove(&(session, request));
                     if let Some(edit) = self
                         .active_remote_edits
                         .iter_mut()
@@ -22813,13 +22835,12 @@ impl ShelluneView {
                     }
                 }
                 shellune_ssh::FileOpResponse::Failed { request, failure } => {
-                    self.pending_remote_edits.remove(&request);
-                    if let Some((up_session, up_path)) =
-                        self.pending_remote_uploads.remove(&request)
+                    self.pending_remote_edits.remove(&(session, request));
+                    if let Some(up_path) = self.pending_remote_uploads.remove(&(session, request))
                         && let Some(edit) = self
                             .active_remote_edits
                             .iter_mut()
-                            .find(|e| e.session == up_session && e.remote_path == up_path)
+                            .find(|e| e.session == session && e.remote_path == up_path)
                     {
                         edit.uploading = false;
                         edit.last_error = Some(format!("{failure:?}"));
@@ -23391,6 +23412,7 @@ impl ShelluneView {
         // task can still change, and while a stopped task can still receive the prefix
         // its worker flushed after the last checkpoint.
         let open = self.files.any_open()
+            || self.files.has_pending_ops()
             || self.transfers.any_active()
             || self.transfers.awaiting_settlement()
             || !self.pending_remote_edits.is_empty()

@@ -1072,23 +1072,26 @@ impl ShelluneView {
 
     /// Opens the Transfers center when the topbar transfer pill is clicked (R5, R9).
     ///
-    /// If this window owns any visible transfers, opens `Tool::Transfers` here. Otherwise,
-    /// locates the highest-priority open sibling window with visible transfers
+    /// Compares this window's transfer priority against the highest-priority open sibling
     /// (`awaiting_overwrite > running > paused > failed`, deterministic tie-break by
-    /// `WindowId`), activates/unminimizes that window, and opens `Tool::Transfers` there
-    /// instead of showing an empty modal in this window.
+    /// `WindowId`). If an open sibling has a strictly higher priority than this window
+    /// (including when this window has no visible transfers, or only a lingering failed
+    /// transfer while a sibling awaits overwrite), activates/unminimizes that sibling and
+    /// opens `Tool::Transfers` there; otherwise opens `Tool::Transfers` locally.
     fn open_transfers_from_topbar_pill(&mut self, cx: &mut Context<Self>) {
-        if self.transfers.summary().visible() {
-            self.open_tool(Tool::Transfers, cx);
-            return;
-        }
+        let local_priority =
+            crate::app::hub::AppHub::transfer_summary_priority(self.transfers.summary())
+                .unwrap_or(0);
         let open_ids: Vec<gpui::WindowId> =
             cx.windows().into_iter().map(|w| w.window_id()).collect();
-        if let Some(target_id) = crate::app::hub::AppHub::select_transfer_target_window(
-            &self.hub_transfers,
-            self.window_id,
-            &open_ids,
-        ) && let Some(handle) = crate::app::hub::AppHub::handle_of(target_id, cx)
+        if let Some((target_id, sibling_priority)) =
+            crate::app::hub::AppHub::select_transfer_target_window_with_priority(
+                &self.hub_transfers,
+                self.window_id,
+                &open_ids,
+            )
+            && sibling_priority > local_priority
+            && let Some(handle) = crate::app::hub::AppHub::handle_of(target_id, cx)
         {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |view, window, cx| {
@@ -2554,6 +2557,9 @@ impl ShelluneView {
         if self.tool != Some(Tool::Snippets) || tool != Tool::Snippets {
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
+        }
+        if tool == Tool::Transfers {
+            self.sync_transfer_section();
         }
         self.remember_tool_focus_pending = true;
         self.tool = Some(tool);

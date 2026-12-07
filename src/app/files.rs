@@ -295,12 +295,19 @@ impl SessionFiles {
     }
 }
 
+/// Process-global monotonic counter for extended SFTP file operation request IDs so
+/// concurrent operations across sibling windows can never collide on tab transfer (R5).
+static NEXT_OP_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_op_request_id() -> u64 {
+    NEXT_OP_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Every browsable session and which of them show a file view.
 pub struct FileViews {
     sessions: HashMap<SessionId, SessionFiles>,
     default_local_show_hidden: bool,
     default_remote_show_hidden: bool,
-    next_op_request: u64,
     pending_ops: Vec<(SessionId, FileSource, FileOpResponse)>,
 }
 
@@ -310,7 +317,6 @@ impl Default for FileViews {
             sessions: HashMap::new(),
             default_local_show_hidden: true,
             default_remote_show_hidden: true,
-            next_op_request: 1,
             pending_ops: Vec::new(),
         }
     }
@@ -380,16 +386,46 @@ impl FileViews {
         }
     }
 
-    /// Detaches one session's live file browser state so it can move intact to another
-    /// window without closing its SFTP channel (R5).
-    pub(crate) fn take_session(&mut self, session: SessionId) -> Option<SessionFiles> {
-        self.pending_ops.retain(|(id, _, _)| *id != session);
-        self.sessions.remove(&session)
+    /// Detaches one session's live file browser state and any queued extended file op
+    /// responses belonging to it so they move intact to another window without dropping
+    /// already-queued responses or closing the SFTP channel (R5).
+    pub(crate) fn take_session(
+        &mut self,
+        session: SessionId,
+    ) -> (Option<SessionFiles>, Vec<(FileSource, FileOpResponse)>) {
+        let mut moved_ops = Vec::new();
+        let mut kept_ops = Vec::with_capacity(self.pending_ops.len());
+        for (id, source, response) in self.pending_ops.drain(..) {
+            if id == session {
+                moved_ops.push((source, response));
+            } else {
+                kept_ops.push((id, source, response));
+            }
+        }
+        self.pending_ops = kept_ops;
+        (self.sessions.remove(&session), moved_ops)
     }
 
     /// Re-attaches a session's live file browser state transferred from another window (R5).
     pub(crate) fn insert_session(&mut self, session: SessionId, files: SessionFiles) {
         self.sessions.insert(session, files);
+    }
+
+    /// Re-inserts queued extended file op responses migrated with a detached session (R5).
+    pub(crate) fn push_pending_ops(
+        &mut self,
+        session: SessionId,
+        ops: Vec<(FileSource, FileOpResponse)>,
+    ) {
+        for (source, response) in ops {
+            self.pending_ops.push((session, source, response));
+        }
+    }
+
+    /// Whether any extended file op responses are currently queued waiting for processing.
+    #[must_use]
+    pub(crate) fn has_pending_ops(&self) -> bool {
+        !self.pending_ops.is_empty()
     }
 
     /// Whether this session has a connection that can browse directories.
@@ -1212,8 +1248,7 @@ impl FileViews {
             };
             dir.to_owned()
         };
-        let request = self.next_op_request;
-        self.next_op_request = self.next_op_request.saturating_add(1);
+        let request = next_op_request_id();
         let Some(files) = self.sessions.get_mut(&session) else {
             return Err(NameProblem::NoDirectory);
         };
@@ -1249,8 +1284,7 @@ impl FileViews {
         local_temp_path: PathBuf,
         max_bytes: Option<u64>,
     ) -> Option<u64> {
-        let request = self.next_op_request;
-        self.next_op_request = self.next_op_request.saturating_add(1);
+        let request = next_op_request_id();
         let files = self.sessions.get_mut(&session)?;
         let ok = files.remote.send_op(FileOpRequest::DownloadToTemp {
             request,
@@ -1282,8 +1316,7 @@ impl FileViews {
         expected: RemoteFileMeta,
         force: bool,
     ) -> Option<u64> {
-        let request = self.next_op_request;
-        self.next_op_request = self.next_op_request.saturating_add(1);
+        let request = next_op_request_id();
         let files = self.sessions.get_mut(&session)?;
         let ok = files.remote.send_op(FileOpRequest::UploadFromTemp {
             request,

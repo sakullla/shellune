@@ -761,14 +761,14 @@ impl AppHub {
     }
 
     /// Picks the highest-priority open sibling window in `transfers` that has a visible
-    /// transfer summary (`awaiting_overwrite > running > paused > failed`), breaking ties
-    /// deterministically by lowest [`WindowId`] (R5).
+    /// transfer summary (`awaiting_overwrite > running > paused > failed`), returning
+    /// `(window_id, priority)` and breaking ties deterministically by lowest [`WindowId`] (R5).
     #[must_use]
-    pub fn select_transfer_target_window(
+    pub fn select_transfer_target_window_with_priority(
         transfers: &SharedTransferSummaries,
         own_id: Option<WindowId>,
         open_ids: &[WindowId],
-    ) -> Option<WindowId> {
+    ) -> Option<(WindowId, u8)> {
         let map = transfers.borrow();
         map.iter()
             .filter_map(|(&id, &summary)| {
@@ -781,6 +781,18 @@ impl AppHub {
             .max_by(|(id_a, prio_a), (id_b, prio_b)| {
                 prio_a.cmp(prio_b).then_with(|| id_b.cmp(id_a))
             })
+    }
+
+    /// Picks the highest-priority open sibling window in `transfers` that has a visible
+    /// transfer summary (`awaiting_overwrite > running > paused > failed`), breaking ties
+    /// deterministically by lowest [`WindowId`] (R5).
+    #[must_use]
+    pub fn select_transfer_target_window(
+        transfers: &SharedTransferSummaries,
+        own_id: Option<WindowId>,
+        open_ids: &[WindowId],
+    ) -> Option<WindowId> {
+        Self::select_transfer_target_window_with_priority(transfers, own_id, open_ids)
             .map(|(id, _)| id)
     }
 

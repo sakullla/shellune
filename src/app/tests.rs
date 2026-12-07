@@ -77858,3 +77858,457 @@ async fn t7_a5_transfer_topbar_pill_routes_to_owner_window_and_respects_priority
         "Window 2 is activated when routed from Window 1's transfer pill"
     );
 }
+
+#[gpui::test]
+async fn t7_a6_cross_window_remote_edit_no_id_or_nonce_collision_and_pending_ops_migrated(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-a6-remote-edit-id-nonce-pending");
+    seed(
+        &dir.store(),
+        vec![stored_host("sftp-box", "10.93.0.5", 22, "deploy", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.open_new_window(cx));
+    });
+    vcx1.run_until_parked();
+    let (win2_id, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Attach two independent live remote sessions in Window 1 and Window 2 listing identically named `app.conf`.
+    let s1 = live_remote(&mut vcx1, &view1);
+    let remote1 = FileAnswers::accepting();
+    let remote1_ch = remote1.clone();
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.attach_files_for_test(s1, "web1", "deploy@10.93.0.5:22", Box::new(remote1_ch), cx);
+        });
+    });
+    vcx1.run_until_parked();
+    click(&mut vcx1, "session.files");
+    remote1.reply(
+        1,
+        "/etc/app",
+        &[("app.conf", shellune_core::FileKind::File)],
+    );
+    pump_files(&mut vcx1, &view1);
+
+    let s2 = live_remote(&mut vcx2, &view2);
+    let remote2 = FileAnswers::accepting();
+    let remote2_ch = remote2.clone();
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.attach_files_for_test(s2, "web2", "deploy@10.93.0.5:22", Box::new(remote2_ch), cx);
+        });
+    });
+    vcx2.run_until_parked();
+    click(&mut vcx2, "session.files");
+    remote2.reply(
+        1,
+        "/etc/app",
+        &[("app.conf", shellune_core::FileKind::File)],
+    );
+    pump_files(&mut vcx2, &view2);
+
+    // Part A: Start concurrent external edits of identically named `app.conf` in BOTH windows!
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.files_open_remote_external_edit(s1, "app.conf", cx);
+        });
+    });
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.files_open_remote_external_edit(s2, "app.conf", cx);
+        });
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    let (req1, temp1) = match remote1.op_requests().last() {
+        Some(shellune_ssh::FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp for s1, got {other:?}"),
+    };
+    let (req2, temp2) = match remote2.op_requests().last() {
+        Some(shellune_ssh::FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected DownloadToTemp for s2, got {other:?}"),
+    };
+    assert_ne!(
+        req1, req2,
+        "process-global AtomicU64 op request IDs must never collide across sibling windows"
+    );
+    assert_ne!(
+        temp1, temp2,
+        "process-global AtomicU64 temp-file nonces must never collide for identically named files"
+    );
+
+    // Move s1's tab into Window 2 while BOTH s1 and s2 have in-flight remote-edit downloads!
+    let tab1_id = vcx1.update(|_window, app| {
+        view1
+            .read(app)
+            .workspace()
+            .tab_of_session(s1)
+            .expect("tab1")
+    });
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.move_tab_to_window_for_test(tab1_id, win2_id, cx);
+        });
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).pending_remote_edit_count_for_test()),
+        2,
+        "Window 2 holds BOTH s1 and s2 in-flight remote-edit downloads without collision"
+    );
+
+    // Complete s1's download in Window 2 -> preserves External mode for s1 while s2 remains pending.
+    std::fs::write(&temp1, "s1 = true\n").expect("write temp1");
+    let meta = shellune_ssh::RemoteFileMeta {
+        size: 10,
+        modified_unix: Some(1_700_000_000),
+        permissions: Some(0o644),
+    };
+    remote1.reply_op(shellune_ssh::FileOpResponse::DownloadedToTemp {
+        request: req1,
+        remote_path: "/etc/app/app.conf".to_owned(),
+        local_temp_path: temp1.clone(),
+        meta,
+    });
+    pump_files(&mut vcx2, &view2);
+    assert_eq!(
+        vcx2.update(|_window, app| view2
+            .read(app)
+            .remote_edit_state_for_test(s1, "/etc/app/app.conf")),
+        Some((true, false, false)),
+        "s1 download resolves cleanly in External mode without clobbering s2"
+    );
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).pending_remote_edit_count_for_test()),
+        1,
+        "s2 in-flight download remains intact in Window 2"
+    );
+
+    // Part B: Start upload-back for s1 in Window 2, queue `FileOpResponse::Failed` directly into
+    // `FileViews::pending_ops` BEFORE detach, then move s1 back into Window 1 and verify the
+    // migrated queued response is processed in Window 1 (retaining temp1 on close)!
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.files_upload_remote_edit_for_test(s1, "/etc/app/app.conf", false, cx);
+        });
+    });
+    vcx2.run_until_parked();
+    let up_req = match remote1.op_requests().last() {
+        Some(shellune_ssh::FileOpRequest::UploadFromTemp { request, .. }) => *request,
+        other => panic!("expected UploadFromTemp, got {other:?}"),
+    };
+    // Close SFTP panel in Window 2 and enqueue Failed into `FileViews::pending_ops` before detaching.
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, _cx| {
+            view.queue_pending_file_op_for_test(
+                s1,
+                crate::app::files::FileSource::Remote,
+                shellune_ssh::FileOpResponse::Failed {
+                    request: up_req,
+                    failure: shellune_core::BrowseFailure::PermissionDenied {
+                        path: "/etc/app/app.conf".to_owned(),
+                    },
+                },
+            );
+        });
+    });
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.move_tab_to_window_for_test(tab1_id, win1_id, cx);
+        });
+    });
+    vcx2.run_until_parked();
+    vcx1.run_until_parked();
+    pump_files(&mut vcx1, &view1);
+
+    assert_eq!(
+        vcx1.update(|_window, app| view1
+            .read(app)
+            .remote_edit_state_for_test(s1, "/etc/app/app.conf")),
+        Some((true, false, true)),
+        "migrated FileViews::pending_ops Failed response clears uploading and records last_error in target Window 1"
+    );
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.close_all_sessions(cx));
+    });
+    vcx1.run_until_parked();
+    assert!(
+        temp1.exists(),
+        "edited temp file retained on disk after migrated Failed response and session close (R9)"
+    );
+    let _ = std::fs::remove_file(&temp1);
+    let _ = std::fs::remove_file(&temp2);
+}
+
+#[gpui::test]
+async fn t7_a6_transfer_section_synced_across_windows_on_tab_move_and_open_tool(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-a6-transfer-section-sync");
+    seed(
+        &dir.store(),
+        vec![stored_host("xfer-sync-box", "10.94.0.5", 22, "ops", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.open_new_window(cx));
+    });
+    vcx1.run_until_parked();
+    let (win2_id, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Create an awaiting-overwrite transfer on Window 1.
+    let s1 = live_remote(&mut vcx1, &view1);
+    let (_files1, transfers1) = open_transfers(&mut vcx1, &view1, s1);
+    click(&mut vcx1, "files.upload");
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/move-xfer.bin");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    vcx1.run_until_parked();
+    let t1_id = transfers1.starts()[0].transfer;
+    transfers1.push(shellune_core::TransferEvent::target_exists(
+        t1_id,
+        Some(2048),
+    ));
+    pump_files(&mut vcx1, &view1);
+
+    assert_eq!(
+        vcx1.update(|_window, app| view1.read(app).workspace().state(Destination::Transfers)),
+        SectionState::Populated
+    );
+
+    // Move s1's tab into Window 2 -> Destination::Transfers section must sync immediately in BOTH windows!
+    let tab1_id = vcx1.update(|_window, app| {
+        view1
+            .read(app)
+            .workspace()
+            .tab_of_session(s1)
+            .expect("tab1")
+    });
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.move_tab_to_window_for_test(tab1_id, win2_id, cx);
+        });
+    });
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+
+    assert_eq!(
+        vcx1.update(|_window, app| view1.read(app).workspace().state(Destination::Transfers)),
+        SectionState::Empty,
+        "source Window 1 Transfers section clears immediately when transfer tab moves out"
+    );
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).workspace().state(Destination::Transfers)),
+        SectionState::Populated,
+        "target Window 2 Transfers section populates immediately when transfer tab arrives"
+    );
+
+    // Clicking the topbar pill from source Window 1 routes to Window 2 and renders a POPULATED modal!
+    click(&mut vcx1, "topbar.transfers");
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx1.update(|_window, app| view1.read(app).tool_for_test()),
+        None
+    );
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Transfers)
+    );
+    assert!(
+        vcx2.debug_bounds("transfers.dialog").is_some()
+            && vcx2.debug_bounds("transfers.center.summary.0").is_some()
+            && vcx2.debug_bounds("transfers.empty").is_none(),
+        "Window 2 Transfers modal renders populated transfer rows (never empty)"
+    );
+
+    // Dismiss and click topbar pill directly in Window 2 -> also renders populated modal!
+    click(&mut vcx2, "transfers.dialog.close");
+    vcx2.run_until_parked();
+    click(&mut vcx2, "topbar.transfers");
+    vcx2.run_until_parked();
+    assert!(
+        vcx2.debug_bounds("transfers.dialog").is_some()
+            && vcx2.debug_bounds("transfers.center.summary.0").is_some()
+            && vcx2.debug_bounds("transfers.empty").is_none(),
+        "Window 2 direct topbar pill click opens populated Transfers modal"
+    );
+}
+
+#[gpui::test]
+async fn t7_a6_topbar_pill_prefers_higher_priority_sibling_over_local_failed(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-a6-local-failed-vs-sibling-overwrite");
+    seed(
+        &dir.store(),
+        vec![stored_host("prio-box", "10.95.0.5", 22, "ops", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| view.open_new_window(cx));
+    });
+    vcx1.run_until_parked();
+    let (win2_id, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Window 1 has a lingering FAILED transfer (priority 1).
+    let s1 = live_remote(&mut vcx1, &view1);
+    let (_files1, transfers1) = open_transfers(&mut vcx1, &view1, s1);
+    click(&mut vcx1, "files.upload");
+    vcx1.update(|_window, app| {
+        view1.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/failed.bin");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    vcx1.run_until_parked();
+    let t1_id = transfers1.starts()[0].transfer;
+    transfers1.push(shellune_core::TransferEvent {
+        transfer: t1_id,
+        update: shellune_core::TransferUpdate::Failed {
+            failure: shellune_core::TransferFailure::ConnectionLost,
+            residue: None,
+            resume: None,
+        },
+    });
+    pump_files(&mut vcx1, &view1);
+
+    // Window 2 has an AWAITING_OVERWRITE transfer (priority 4 > local priority 1).
+    let s2 = live_remote(&mut vcx2, &view2);
+    let (_files2, transfers2) = open_transfers(&mut vcx2, &view2, s2);
+    click(&mut vcx2, "files.upload");
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/overwrite.bin");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    vcx2.run_until_parked();
+    let t2_id = transfers2.starts()[0].transfer;
+    transfers2.push(shellune_core::TransferEvent::target_exists(
+        t2_id,
+        Some(1024),
+    ));
+    pump_files(&mut vcx2, &view2);
+    vcx1.run_until_parked();
+
+    // Clicking the Overwrite pill in Window 1 routes to higher-priority Window 2 (not local failed).
+    vcx1.update(|_window, app| crate::app::AppHub::note_window_active(win1_id, app));
+    click(&mut vcx1, "topbar.transfers");
+    vcx1.run_until_parked();
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx1.update(|_window, app| view1.read(app).tool_for_test()),
+        None,
+        "local failed transfer defers to strictly higher-priority sibling overwrite prompt"
+    );
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Transfers),
+        "higher-priority sibling Window 2 opens its Transfers modal"
+    );
+    assert_eq!(
+        vcx2.update(|_window, app| crate::app::AppHub::last_active(app)),
+        Some(win2_id)
+    );
+
+    // Once Window 2 closes, Window 1 is the highest-priority owner -> opens locally!
+    vcx2.update(|window, _app| window.remove_window());
+    vcx1.run_until_parked();
+    click(&mut vcx1, "topbar.transfers");
+    vcx1.run_until_parked();
+    assert_eq!(
+        vcx1.update(|_window, app| view1.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Transfers),
+        "after higher-priority sibling closes, Window 1 opens its own Transfers modal locally"
+    );
+}
