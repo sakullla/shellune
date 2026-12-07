@@ -271,6 +271,8 @@ struct LiveSessionBox {
     diagnostic: bool,
     banner_closed: Option<String>,
     active_remote_edits: Vec<RemoteEditSession>,
+    pending_remote_edits: Vec<(u64, PendingRemoteEdit)>,
+    pending_remote_uploads: Vec<(u64, (SessionId, String))>,
     reconnect_screen: Option<(Entity<TerminalPane>, SessionFailure)>,
     was_desktop_fullscreen: bool,
 }
@@ -9010,6 +9012,28 @@ impl ShelluneView {
                     true
                 }
             });
+            let edit_req_ids: Vec<u64> = self
+                .pending_remote_edits
+                .iter()
+                .filter_map(|(&req, entry)| (entry.session == id).then_some(req))
+                .collect();
+            let mut pending_remote_edits = Vec::with_capacity(edit_req_ids.len());
+            for req in edit_req_ids {
+                if let Some(entry) = self.pending_remote_edits.remove(&req) {
+                    pending_remote_edits.push((req, entry));
+                }
+            }
+            let upload_req_ids: Vec<u64> = self
+                .pending_remote_uploads
+                .iter()
+                .filter_map(|(&req, (sid, _))| (*sid == id).then_some(req))
+                .collect();
+            let mut pending_remote_uploads = Vec::with_capacity(upload_req_ids.len());
+            for req in upload_req_ids {
+                if let Some(entry) = self.pending_remote_uploads.remove(&req) {
+                    pending_remote_uploads.push((req, entry));
+                }
+            }
             let reconnect_screen = self.reconnect_screens.remove(&id);
             sessions.push(LiveSessionBox {
                 session,
@@ -9028,6 +9052,8 @@ impl ShelluneView {
                 diagnostic,
                 banner_closed,
                 active_remote_edits,
+                pending_remote_edits,
+                pending_remote_uploads,
                 reconnect_screen,
                 was_desktop_fullscreen,
             });
@@ -9118,8 +9144,18 @@ impl ShelluneView {
             if let Some(host) = item.unsaved {
                 self.unsaved.push((id, host));
             }
-            if let Some(reconnect) = item.auto_reconnect {
+            if let Some(mut reconnect) = item.auto_reconnect {
+                let restart_timer = reconnect.waiting;
+                if restart_timer {
+                    self.auto_reconnect_generation =
+                        self.auto_reconnect_generation.saturating_add(1);
+                    reconnect.generation = self.auto_reconnect_generation;
+                }
+                let generation = reconnect.generation;
                 self.auto_reconnects.insert(id, reconnect);
+                if restart_timer {
+                    self.spawn_auto_reconnect_timer(id, generation, cx);
+                }
             }
             if item.manual_disconnect {
                 self.manual_disconnects.insert(id);
@@ -9131,6 +9167,15 @@ impl ShelluneView {
                 self.banner_closed.insert(id, closed);
             }
             self.active_remote_edits.extend(item.active_remote_edits);
+            if !item.pending_remote_edits.is_empty() || !item.pending_remote_uploads.is_empty() {
+                needs_files_poll = true;
+            }
+            for (req, entry) in item.pending_remote_edits {
+                self.pending_remote_edits.insert(req, entry);
+            }
+            for (req, entry) in item.pending_remote_uploads {
+                self.pending_remote_uploads.insert(req, entry);
+            }
             if let Some(screen) = item.reconnect_screen {
                 self.reconnect_screens.insert(id, screen);
             }
@@ -9363,6 +9408,49 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn keymap_label_for_test(&self, action: &'static str) -> Option<String> {
         self.keymap.label(action)
+    }
+
+    /// Number of in-flight remote-edit download requests owned by this window, for tests.
+    #[cfg(test)]
+    pub fn pending_remote_edit_count_for_test(&self) -> usize {
+        self.pending_remote_edits.len()
+    }
+
+    /// Number of in-flight remote-edit upload-back requests owned by this window, for tests.
+    #[cfg(test)]
+    pub fn pending_remote_upload_count_for_test(&self) -> usize {
+        self.pending_remote_uploads.len()
+    }
+
+    /// Inspects one active remote edit session as `(is_external_mode, uploading, has_error)`, for tests.
+    #[cfg(test)]
+    pub fn remote_edit_state_for_test(
+        &self,
+        session: SessionId,
+        remote_path: &str,
+    ) -> Option<(bool, bool, bool)> {
+        self.active_remote_edits
+            .iter()
+            .find(|e| e.session == session && e.remote_path == remote_path)
+            .map(|e| {
+                (
+                    e.mode == RemoteEditMode::External,
+                    e.uploading,
+                    e.last_error.is_some(),
+                )
+            })
+    }
+
+    /// Triggers upload-back for an active remote edit session, for tests.
+    #[cfg(test)]
+    pub fn files_upload_remote_edit_for_test(
+        &mut self,
+        session: SessionId,
+        remote_path: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_upload_remote_edit(session, remote_path, force, cx);
     }
 
     /// Answers a window close request: hide on macOS, close for real elsewhere (R13).
@@ -9821,6 +9909,19 @@ impl ShelluneView {
                 generation,
             },
         );
+        self.spawn_auto_reconnect_timer(id, generation, cx);
+        cx.notify();
+    }
+
+    /// Spawns the 1-second auto-reconnect countdown loop for `id` on this window's
+    /// entity context (R5, R10). Called both when scheduling a new attempt and when
+    /// adopting a detached tab whose countdown was already waiting.
+    fn spawn_auto_reconnect_timer(
+        &mut self,
+        id: SessionId,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -9857,7 +9958,6 @@ impl ShelluneView {
             }
         })
         .detach();
-        cx.notify();
     }
 
     /// Triggers an immediate retry from the auto-reconnect countdown banner (R10).

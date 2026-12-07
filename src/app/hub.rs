@@ -742,6 +742,48 @@ impl AppHub {
         total
     }
 
+    /// Priority rank of a [`TransferSummary`] for selecting which sibling window to open
+    /// when a cross-window topbar transfer pill is clicked (`awaiting_overwrite > running >
+    /// paused > failed`, R5).
+    #[must_use]
+    pub const fn transfer_summary_priority(summary: TransferSummary) -> Option<u8> {
+        if summary.awaiting_overwrite > 0 {
+            Some(4)
+        } else if summary.running > 0 {
+            Some(3)
+        } else if summary.paused > 0 {
+            Some(2)
+        } else if summary.failed > 0 {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Picks the highest-priority open sibling window in `transfers` that has a visible
+    /// transfer summary (`awaiting_overwrite > running > paused > failed`), breaking ties
+    /// deterministically by lowest [`WindowId`] (R5).
+    #[must_use]
+    pub fn select_transfer_target_window(
+        transfers: &SharedTransferSummaries,
+        own_id: Option<WindowId>,
+        open_ids: &[WindowId],
+    ) -> Option<WindowId> {
+        let map = transfers.borrow();
+        map.iter()
+            .filter_map(|(&id, &summary)| {
+                if Some(id) == own_id || !open_ids.contains(&id) {
+                    return None;
+                }
+                let priority = Self::transfer_summary_priority(summary)?;
+                Some((id, priority))
+            })
+            .max_by(|(id_a, prio_a), (id_b, prio_b)| {
+                prio_a.cmp(prio_b).then_with(|| id_b.cmp(id_a))
+            })
+            .map(|(id, _)| id)
+    }
+
     /// Returns whether `id` is the designated background sync leader for `data_root`.
     #[must_use]
     pub fn is_sync_leader(id: Option<WindowId>, data_root: &Path, cx: &App) -> bool {

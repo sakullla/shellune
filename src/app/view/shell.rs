@@ -1066,8 +1066,48 @@ impl ShelluneView {
             NoticeForm::Folded => return None,
         };
         Some(pill.on_click(cx.listener(|this, _event, _window, cx| {
-            this.open_tool(Tool::Transfers, cx);
+            this.open_transfers_from_topbar_pill(cx);
         })))
+    }
+
+    /// Opens the Transfers center when the topbar transfer pill is clicked (R5, R9).
+    ///
+    /// If this window owns any visible transfers, opens `Tool::Transfers` here. Otherwise,
+    /// locates the highest-priority open sibling window with visible transfers
+    /// (`awaiting_overwrite > running > paused > failed`, deterministic tie-break by
+    /// `WindowId`), activates/unminimizes that window, and opens `Tool::Transfers` there
+    /// instead of showing an empty modal in this window.
+    fn open_transfers_from_topbar_pill(&mut self, cx: &mut Context<Self>) {
+        if self.transfers.summary().visible() {
+            self.open_tool(Tool::Transfers, cx);
+            return;
+        }
+        let open_ids: Vec<gpui::WindowId> =
+            cx.windows().into_iter().map(|w| w.window_id()).collect();
+        if let Some(target_id) = crate::app::hub::AppHub::select_transfer_target_window(
+            &self.hub_transfers,
+            self.window_id,
+            &open_ids,
+        ) && let Some(handle) = crate::app::hub::AppHub::handle_of(target_id, cx)
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |view, window, cx| {
+                    if view.hidden_for_reopen {
+                        view.reveal_after_reopen(window, cx);
+                    } else {
+                        if window.is_minimized_window() {
+                            window.deminiaturize_window();
+                        }
+                        window.activate_window();
+                    }
+                    view.open_tool(Tool::Transfers, cx);
+                });
+                crate::app::hub::AppHub::note_window_active(target_id, cx);
+                cx.activate(true);
+            });
+            return;
+        }
+        self.open_tool(Tool::Transfers, cx);
     }
 
     /// How the top row draws its notices (R2, R9).
