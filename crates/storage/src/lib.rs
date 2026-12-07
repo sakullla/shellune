@@ -25,6 +25,10 @@
 //!   logging path can be tested for the absence of secrets instead of being trusted.
 //! * `ImportPreview` — what one SSH configuration file would contribute, read
 //!   without ever writing it, with every limitation named before anything is saved.
+//! * `import` — the sessions of PuTTY, Xshell, MobaXterm, SecureCRT and CSV read
+//!   into one `SourcePreview`, reviewed row by row against the saved hosts, and
+//!   written with `ImportTransaction` so hosts, groups and forwarding rules change
+//!   together or not at all (R4).
 //! * `ShelluneData` — the portable data file a backup writes and sync uploads: the
 //!   shared records, one section per platform for what differs between machines,
 //!   and optionally the saved passwords sealed under a passphrase. Applying one is
@@ -72,6 +76,7 @@ mod credentials;
 mod error;
 mod forwarding;
 mod group;
+pub mod import;
 mod mcp;
 mod notes;
 mod platforms;
@@ -115,6 +120,11 @@ pub use error::{BookError, PersistError, StorageError};
 pub use forwarding::{FILE_NAME as FORWARD_FILE_NAME, ForwardStore};
 pub use group::{
     FILE_NAME as GROUP_FILE_NAME, GroupDeletion, GroupError, GroupService, GroupStore, GroupUpdate,
+};
+pub use import::{
+    ClientImportPlan, Duplicate, ImportCandidate, ImportClient, ImportReview, ImportTransaction,
+    ReviewRow, SkippedSession, SourceError, SourceLocation, SourcePreview, SshImportApplied,
+    TransactionError, TransactionOutcome,
 };
 pub use mcp::{
     FILE_NAME as MCP_SETTINGS_FILE_NAME, MCP_SETTINGS_FORMAT_VERSION, McpSettings, McpSettingsStore,
