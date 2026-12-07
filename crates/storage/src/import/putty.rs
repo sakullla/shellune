@@ -11,13 +11,25 @@
 //!
 //! Both sources go through one mapping: the registry reader and the `.reg` parser
 //! each produce the same list of values per session, so the mapping is tested on
-//! any platform with `.reg` text.
+//! any platform with `.reg` text. A credential is kept from either source only as
+//! "set" (any non-empty, non-zero value) or "not set", never as its text.
+//!
+//! PuTTY escapes every byte of a session name outside printable ASCII as `%XX`,
+//! and those bytes are the name in the Windows ANSI code page (GBK on a Chinese
+//! system) as PuTTY saw it; newer builds may write UTF-8 instead. A name whose
+//! bytes are valid UTF-8 is read as UTF-8, and any other in the system's ANSI
+//! code page; off Windows, where a `.reg` export has no code page to go by, GBK is
+//! assumed.
+//!
+//! A failure names the file, the line and, unless it holds a secret, the value's
+//! name; it never repeats the text of the line.
 
 use std::path::Path;
 
+use encoding_rs::Encoding;
 use shellune_core::ProtocolKind;
 
-use super::text::{decode_text, is_credential_name};
+use super::text::{decode_text, is_credential_name, setting_for_error};
 use super::{
     ImportCandidate, ImportClient, SkippedSession, SourceError, SourceLocation, SourcePreview,
 };
@@ -64,8 +76,8 @@ const REPORTED: &[(&str, &str)] = &[
 /// that and reads nothing.
 pub fn from_registry() -> Result<SourcePreview, SourceError> {
     let origin = format!(r"HKEY_CURRENT_USER\{SESSIONS_KEY}");
-    let sessions = registry::read_sessions(&origin)?;
-    Ok(preview_of(&origin, sessions))
+    let sessions = registry::read_sessions(SESSIONS_KEY, &origin)?;
+    Ok(preview_of(&origin, sessions, ansi_code_page()))
 }
 
 /// Reads a `.reg` export.
@@ -88,7 +100,15 @@ pub fn from_reg_bytes(
     origin: impl Into<String>,
     bytes: &[u8],
 ) -> Result<SourcePreview, SourceError> {
-    let origin = origin.into();
+    from_reg_bytes_in(origin.into(), bytes, ansi_code_page())
+}
+
+/// [`from_reg_bytes`] with the code page the session names were escaped in.
+fn from_reg_bytes_in(
+    origin: String,
+    bytes: &[u8],
+    code_page: &'static Encoding,
+) -> Result<SourcePreview, SourceError> {
     let text = decode_text(bytes)
         .map_err(|error| SourceError::new(CLIENT, &origin, Some(error.location), error.reason))?;
     let sessions = parse_reg(&text).map_err(|(line, reason)| {
@@ -102,15 +122,99 @@ pub fn from_reg_bytes(
             format!(r"the file holds no key under HKEY_CURRENT_USER\{SESSIONS_KEY}"),
         ));
     }
-    Ok(preview_of(&origin, sessions))
+    Ok(preview_of(&origin, sessions, code_page))
 }
 
-fn preview_of(origin: &str, sessions: Vec<RawSession>) -> SourcePreview {
+fn preview_of(
+    origin: &str,
+    sessions: Vec<RawSession>,
+    code_page: &'static Encoding,
+) -> SourcePreview {
     let mut preview = SourcePreview::new(CLIENT, origin);
     for session in sessions {
-        map_session(&mut preview, &session);
+        map_session(&mut preview, &session, code_page);
     }
     preview
+}
+
+/// The code page PuTTY's escaped session-name bytes are in: the system's ANSI
+/// code page on Windows, GBK elsewhere or when it cannot be read.
+fn ansi_code_page() -> &'static Encoding {
+    registry::ansi_code_page()
+        .and_then(encoding_for_code_page)
+        .unwrap_or(encoding_rs::GBK)
+}
+
+/// The encoding of a Windows code page number, for the ANSI code pages Windows
+/// uses as a system default.
+fn encoding_for_code_page(code_page: u32) -> Option<&'static Encoding> {
+    let label: &[u8] = match code_page {
+        874 => b"windows-874",
+        932 => b"shift_jis",
+        936 => b"gbk",
+        949 => b"euc-kr",
+        950 => b"big5",
+        1250 => b"windows-1250",
+        1251 => b"windows-1251",
+        1252 => b"windows-1252",
+        1253 => b"windows-1253",
+        1254 => b"windows-1254",
+        1255 => b"windows-1255",
+        1256 => b"windows-1256",
+        1257 => b"windows-1257",
+        1258 => b"windows-1258",
+        54936 => b"gb18030",
+        65001 => b"utf-8",
+        _ => return None,
+    };
+    Encoding::for_label(label)
+}
+
+/// What a credential value becomes, from either source: only whether it is set.
+fn credential(set: bool) -> Value {
+    if set {
+        Value::Other
+    } else {
+        Value::Text(String::new())
+    }
+}
+
+/// The type of a value read from the registry, as far as this import tells them
+/// apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegKind {
+    /// `REG_SZ` or `REG_EXPAND_SZ`: UTF-16LE text, usually ending in a NUL.
+    Text,
+    /// `REG_DWORD`: four little-endian bytes.
+    Dword,
+    /// Anything else.
+    Other,
+}
+
+/// Turns one value as the registry stores it into a [`Value`], matching what the
+/// `.reg` parser makes of the same value. A credential is never decoded.
+pub(crate) fn registry_value(name: &str, kind: RegKind, bytes: &[u8]) -> Value {
+    if is_credential_name(name) {
+        return credential(bytes.iter().any(|byte| *byte != 0));
+    }
+    match kind {
+        RegKind::Text => {
+            let mut units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            while units.last() == Some(&0) {
+                units.pop();
+            }
+            String::from_utf16(&units).map_or(Value::Other, Value::Text)
+        }
+        RegKind::Dword => bytes
+            .first_chunk::<4>()
+            .map_or(Value::Other, |word| Value::Dword(u32::from_le_bytes(*word))),
+        RegKind::Other => Value::Other,
+    }
 }
 
 fn text<'a>(session: &'a RawSession, name: &str) -> Option<&'a str> {
@@ -136,8 +240,8 @@ fn dword(session: &RawSession, name: &str) -> Option<u32> {
         })
 }
 
-fn map_session(preview: &mut SourcePreview, session: &RawSession) {
-    let name = unescape_session_name(&session.key);
+fn map_session(preview: &mut SourcePreview, session: &RawSession, code_page: &'static Encoding) {
+    let name = unescape_session_name(&session.key, code_page);
     let origin = format!(r"Sessions\{}", session.key);
     if name == "Default Settings" {
         preview.skip(SkippedSession::new(
@@ -225,7 +329,10 @@ fn map_session(preview: &mut SourcePreview, session: &RawSession) {
 }
 
 /// Undoes PuTTY's escaping of a session name: `%XX` is one byte.
-fn unescape_session_name(key: &str) -> String {
+///
+/// The bytes are read as UTF-8 when they are valid UTF-8, and otherwise in
+/// `code_page`, the ANSI code page PuTTY wrote them in.
+fn unescape_session_name(key: &str, code_page: &'static Encoding) -> String {
     let bytes = key.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -243,7 +350,13 @@ fn unescape_session_name(key: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(name) => name,
+        Err(error) => code_page
+            .decode_without_bom_handling(error.as_bytes())
+            .0
+            .into_owned(),
+    }
 }
 
 /// Parses `.reg` text into the PuTTY session keys it holds.
@@ -295,7 +408,7 @@ fn parse_reg(text: &str) -> Result<Vec<RawSession>, (usize, String)> {
         }
         if let Some(rest) = statement.strip_prefix('[') {
             let Some(path) = rest.strip_suffix(']') else {
-                return Err((line, format!("the key header {statement:?} is not closed")));
+                return Err((line, "the key header has no closing \"]\"".to_owned()));
             };
             in_key = true;
             current = None;
@@ -323,11 +436,6 @@ fn parse_reg(text: &str) -> Result<Vec<RawSession>, (usize, String)> {
         if let Some(index) = current
             && let Some(value) = value
         {
-            // A credential's text is not kept: only that it is set matters.
-            let value = match value {
-                Value::Text(text) if is_credential_name(&name) && !text.is_empty() => Value::Other,
-                other => other,
-            };
             sessions[index].values.push((name, value));
         }
     }
@@ -335,6 +443,9 @@ fn parse_reg(text: &str) -> Result<Vec<RawSession>, (usize, String)> {
 }
 
 /// Parses `"Name"=value` or `@=value`; `None` is a deleted value.
+///
+/// A credential comes back only as set or not set (see [`credential`]). An error
+/// names the value unless it is a credential, and never repeats the line.
 fn parse_value_line(statement: &str) -> Result<(String, Option<Value>), String> {
     let (name, rest) = if let Some(rest) = statement.strip_prefix('@') {
         (String::new(), rest)
@@ -342,33 +453,53 @@ fn parse_value_line(statement: &str) -> Result<(String, Option<Value>), String> 
         let (name, consumed) = parse_quoted(statement)?;
         (name, &statement[consumed..])
     } else {
-        return Err(format!("{statement:?} is not a registry value"));
+        return Err("the line is not a registry value (\"Name\"=value)".to_owned());
     };
+    let shown = setting_for_error(&name);
     let Some(data) = rest.trim_start().strip_prefix('=') else {
-        return Err(format!("the value {name:?} has no \"=\""));
+        return Err(format!("the value {shown} has no \"=\""));
     };
     let data = data.trim();
     if data == "-" {
         return Ok((name, None));
     }
-    if data.starts_with('"') {
+    let value = if data.starts_with('"') {
         let (text, consumed) = parse_quoted(data)?;
         if !data[consumed..].trim().is_empty() {
-            return Err(format!("unexpected text after the value of {name:?}"));
+            return Err(format!("unexpected text after the value of {shown}"));
         }
-        return Ok((name, Some(Value::Text(text))));
-    }
-    if let Some(hex) = data.strip_prefix("dword:") {
+        Value::Text(text)
+    } else if let Some(hex) = data.strip_prefix("dword:") {
         let number = u32::from_str_radix(hex.trim(), 16)
-            .map_err(|_| format!("the value of {name:?} is not a valid dword"))?;
-        return Ok((name, Some(Value::Dword(number))));
+            .map_err(|_| format!("the value of {shown} is not a valid dword"))?;
+        Value::Dword(number)
+    } else if let Some(rest) = data.strip_prefix("hex") {
+        if is_credential_name(&name) {
+            // `hex:` or `hex(n):`, then comma-separated bytes; anything that is
+            // not a zero byte counts as set.
+            let bytes = rest.split_once(':').map_or("", |(_, bytes)| bytes);
+            let set = bytes
+                .split(',')
+                .map(str::trim)
+                .filter(|byte| !byte.is_empty())
+                .any(|byte| u8::from_str_radix(byte, 16) != Ok(0));
+            return Ok((name, Some(credential(set))));
+        }
+        Value::Other
+    } else {
+        return Err(format!(
+            "the value of {shown} has a type this import does not read"
+        ));
+    };
+    if is_credential_name(&name) {
+        let set = match &value {
+            Value::Text(text) => !text.is_empty(),
+            Value::Dword(number) => *number != 0,
+            Value::Other => true,
+        };
+        return Ok((name, Some(credential(set))));
     }
-    if data.starts_with("hex") {
-        return Ok((name, Some(Value::Other)));
-    }
-    Err(format!(
-        "the value of {name:?} has a type this import does not read"
-    ))
+    Ok((name, Some(value)))
 }
 
 /// Reads a `.reg` quoted string from the start of `text`; returns the string and
@@ -393,52 +524,49 @@ fn parse_quoted(text: &str) -> Result<(String, usize), String> {
 #[cfg(windows)]
 mod registry {
     use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ};
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_EXPAND_SZ, REG_SZ};
 
-    use super::{CLIENT, RawSession, SESSIONS_KEY, Value};
+    use super::{CLIENT, RawSession, RegKind, registry_value};
     use crate::import::SourceError;
 
-    pub(super) fn read_sessions(origin: &str) -> Result<Vec<RawSession>, SourceError> {
+    /// Reads every session key below `path` (relative to `HKEY_CURRENT_USER`).
+    pub(super) fn read_sessions(path: &str, origin: &str) -> Result<Vec<RawSession>, SourceError> {
+        let fail =
+            |error: std::io::Error| SourceError::new(CLIENT, origin, None, error.to_string());
         let user = RegKey::predef(HKEY_CURRENT_USER);
-        let sessions = match user.open_subkey(SESSIONS_KEY) {
+        let sessions = match user.open_subkey(path) {
             Ok(key) => key,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(SourceError::new(CLIENT, origin, None, error.to_string())),
+            Err(error) => return Err(fail(error)),
         };
         let mut out = Vec::new();
         for name in sessions.enum_keys() {
-            let name =
-                name.map_err(|error| SourceError::new(CLIENT, origin, None, error.to_string()))?;
-            let key = sessions
-                .open_subkey(&name)
-                .map_err(|error| SourceError::new(CLIENT, origin, None, error.to_string()))?;
+            let name = name.map_err(fail)?;
+            let key = sessions.open_subkey(&name).map_err(fail)?;
             let mut values = Vec::new();
             for entry in key.enum_values() {
-                let (value_name, raw) = entry
-                    .map_err(|error| SourceError::new(CLIENT, origin, None, error.to_string()))?;
-                // A credential is never decoded: only that it is set matters.
-                let value = if super::is_credential_name(&value_name) {
-                    if raw.bytes.iter().any(|byte| *byte != 0) {
-                        Value::Other
-                    } else {
-                        Value::Text(String::new())
-                    }
-                } else {
-                    match raw.vtype {
-                        REG_SZ => winreg::types::FromRegValue::from_reg_value(&raw)
-                            .map(Value::Text)
-                            .unwrap_or(Value::Other),
-                        REG_DWORD => winreg::types::FromRegValue::from_reg_value(&raw)
-                            .map(Value::Dword)
-                            .unwrap_or(Value::Other),
-                        _ => Value::Other,
-                    }
+                let (value_name, raw) = entry.map_err(fail)?;
+                let kind = match raw.vtype {
+                    REG_SZ | REG_EXPAND_SZ => RegKind::Text,
+                    REG_DWORD => RegKind::Dword,
+                    _ => RegKind::Other,
                 };
+                let value = registry_value(&value_name, kind, &raw.bytes);
                 values.push((value_name, value));
             }
             out.push(RawSession { key: name, values });
         }
         Ok(out)
+    }
+
+    /// The system's ANSI code page (`ACP`), the one PuTTY's escaped session-name
+    /// bytes are in.
+    pub(super) fn ansi_code_page() -> Option<u32> {
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage")
+            .and_then(|key| key.get_value::<String, _>("ACP"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
     }
 }
 
@@ -447,13 +575,18 @@ mod registry {
     use super::{CLIENT, RawSession};
     use crate::import::SourceError;
 
-    pub(super) fn read_sessions(origin: &str) -> Result<Vec<RawSession>, SourceError> {
+    pub(super) fn read_sessions(_path: &str, origin: &str) -> Result<Vec<RawSession>, SourceError> {
         Err(SourceError::new(
             CLIENT,
             origin,
             None,
             "the registry exists only on Windows; export the PuTTY sessions to a .reg file and import that",
         ))
+    }
+
+    /// There is no ANSI code page off Windows.
+    pub(super) fn ansi_code_page() -> Option<u32> {
+        None
     }
 }
 
@@ -567,7 +700,212 @@ mod tests {
 
     #[test]
     fn session_names_are_unescaped() {
-        assert_eq!(unescape_session_name("a%20b%2Fc"), "a b/c");
-        assert_eq!(unescape_session_name("100%"), "100%");
+        assert_eq!(
+            unescape_session_name("a%20b%2Fc", encoding_rs::GBK),
+            "a b/c"
+        );
+        assert_eq!(unescape_session_name("100%", encoding_rs::GBK), "100%");
+    }
+
+    #[test]
+    fn a_chinese_session_name_in_the_ansi_code_page_is_read() {
+        // "生产-数据库" as PuTTY escapes it on a Chinese (GBK, code page 936) system.
+        let gbk = "%C9%FA%B2%FA-%CA%FD%BE%DD%BF%E2";
+        assert_eq!(unescape_session_name(gbk, encoding_rs::GBK), "生产-数据库");
+        // The same name as UTF-8 bytes is read as UTF-8 whatever the code page.
+        let utf8 = "%E7%94%9F%E4%BA%A7-%E6%95%B0%E6%8D%AE%E5%BA%93";
+        assert_eq!(
+            unescape_session_name(utf8, encoding_rs::WINDOWS_1252),
+            "生产-数据库"
+        );
+        assert_eq!(unescape_session_name(utf8, encoding_rs::GBK), "生产-数据库");
+    }
+
+    #[test]
+    fn a_reg_export_from_a_chinese_system_keeps_its_session_names() {
+        let text = "Windows Registry Editor Version 5.00\r\n\r\n\
+[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\%C9%FA%B2%FA%20web]\r\n\
+\"HostName\"=\"ops@10.0.0.9\"\r\n\
+\"Protocol\"=\"ssh\"\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let preview =
+            from_reg_bytes_in("putty.reg".to_owned(), &bytes, encoding_rs::GBK).expect("parses");
+        assert_eq!(preview.candidates()[0].name(), "生产 web");
+    }
+
+    #[test]
+    fn windows_code_pages_map_to_their_encodings() {
+        assert_eq!(encoding_for_code_page(936), Some(encoding_rs::GBK));
+        assert_eq!(encoding_for_code_page(950), Some(encoding_rs::BIG5));
+        assert_eq!(encoding_for_code_page(932), Some(encoding_rs::SHIFT_JIS));
+        assert_eq!(
+            encoding_for_code_page(1252),
+            Some(encoding_rs::WINDOWS_1252)
+        );
+        assert_eq!(encoding_for_code_page(65001), Some(encoding_rs::UTF_8));
+        assert_eq!(encoding_for_code_page(37), None);
+        // Whatever the system says, some encoding is always chosen.
+        let _ = ansi_code_page();
+    }
+
+    #[test]
+    fn a_broken_line_is_refused_without_repeating_its_text() {
+        let header = "Windows Registry Editor Version 5.00\n\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\a]\n";
+        for (line, needle) in [
+            ("Password=\"hunter2\"", "hunter2"),
+            ("\"ProxyPassword\"=dword:hunter2", "hunter2"),
+            ("\"ProxyPassword\"\"hunter2\"", "hunter2"),
+            ("\"ProxyPassword\"=\"hunter2\" trailing", "hunter2"),
+            ("\"ProxyPassword\"=bogus:hunter2", "hunter2"),
+            ("[HKEY_CURRENT_USER\\hunter2", "hunter2"),
+        ] {
+            let text = format!("{header}{line}\n");
+            let error = from_reg_bytes("bad.reg", text.as_bytes()).expect_err("refused");
+            assert_eq!(error.location(), Some(&SourceLocation::Line(4)), "{line}");
+            assert!(!error.to_string().contains(needle), "{error}");
+            assert!(!error.to_string().contains("ProxyPassword"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_credential_counts_as_set_the_same_way_from_both_sources() {
+        let utf16 = |text: &str| -> Vec<u8> {
+            text.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        // Empty, zero and absent are "not set" from either source.
+        for (reg_line, kind, bytes, set) in [
+            ("\"ProxyPassword\"=\"\"", RegKind::Text, utf16(""), false),
+            ("\"ProxyPassword\"=\"pw\"", RegKind::Text, utf16("pw"), true),
+            (
+                "\"ProxyPassword\"=dword:00000000",
+                RegKind::Dword,
+                vec![0; 4],
+                false,
+            ),
+            (
+                "\"ProxyPassword\"=dword:00000001",
+                RegKind::Dword,
+                vec![1, 0, 0, 0],
+                true,
+            ),
+            (
+                "\"ProxyPassword\"=hex:00,00",
+                RegKind::Other,
+                vec![0, 0],
+                false,
+            ),
+            (
+                "\"ProxyPassword\"=hex:00,7f",
+                RegKind::Other,
+                vec![0, 0x7f],
+                true,
+            ),
+            ("\"ProxyPassword\"=hex:", RegKind::Other, Vec::new(), false),
+        ] {
+            let (_, from_reg) = parse_value_line(reg_line).expect("parses");
+            let from_registry = registry_value("ProxyPassword", kind, &bytes);
+            assert_eq!(from_reg, Some(from_registry.clone()), "{reg_line}");
+            let dropped = !matches!(from_registry, Value::Text(ref text) if text.is_empty());
+            assert_eq!(dropped, set, "{reg_line}");
+            assert!(!format!("{from_registry:?}").contains("pw"));
+        }
+    }
+
+    #[test]
+    fn registry_values_decode_like_their_reg_text() {
+        let utf16: Vec<u8> = "web1.example.com\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            registry_value("HostName", RegKind::Text, &utf16),
+            Value::Text("web1.example.com".to_owned())
+        );
+        assert_eq!(
+            registry_value("PortNumber", RegKind::Dword, &[0x16, 0, 0, 0]),
+            Value::Dword(22)
+        );
+        assert_eq!(
+            registry_value("PortNumber", RegKind::Dword, &[0x16]),
+            Value::Other
+        );
+        assert_eq!(
+            registry_value("Wordness0", RegKind::Other, &[1, 2]),
+            Value::Other
+        );
+    }
+
+    /// The live registry reader, against a throwaway key of the signed-in user.
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_reader_maps_sessions_like_a_reg_export() {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+
+        let path = format!(
+            r"Software\Shellune\ImportTest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        struct Cleanup<'a>(&'a RegKey, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete_subkey_all(self.1);
+            }
+        }
+        let (root, _) = user.create_subkey(&path).expect("test key");
+        let _cleanup = Cleanup(&user, &path);
+        let (web, _) = root
+            .create_subkey("%E7%94%9F%E4%BA%A7%20web")
+            .expect("session");
+        web.set_value("HostName", &"deploy@web1.example.com".to_owned())
+            .expect("value");
+        web.set_value("PortNumber", &22u32).expect("value");
+        web.set_value("Protocol", &"ssh".to_owned()).expect("value");
+        web.set_value("ProxyPassword", &"hunter2".to_owned())
+            .expect("value");
+        let (plain, _) = root.create_subkey("switch").expect("session");
+        plain
+            .set_value("HostName", &"10.0.0.2".to_owned())
+            .expect("value");
+        plain
+            .set_value("Protocol", &"telnet".to_owned())
+            .expect("value");
+        plain
+            .set_value("ProxyPassword", &String::new())
+            .expect("value");
+        plain.set_value("PortNumber", &23u32).expect("value");
+
+        let sessions = registry::read_sessions(&path, "test").expect("read");
+        let preview = preview_of("test", sessions, encoding_rs::GBK);
+        assert_eq!(preview.candidates().len(), 2, "{preview:?}");
+        let find = |protocol| {
+            preview
+                .candidates()
+                .iter()
+                .find(|candidate| candidate.protocol() == protocol)
+                .expect("session")
+        };
+        let (web, switch) = (find(ProtocolKind::Ssh), find(ProtocolKind::Telnet));
+        assert_eq!(web.name(), "生产 web");
+        assert_eq!(web.target(), "deploy@web1.example.com:22");
+        assert!(web.credential_dropped());
+        assert_eq!(switch.protocol(), ProtocolKind::Telnet);
+        assert_eq!(switch.port(), Some(23));
+        assert!(!switch.credential_dropped());
+        assert!(!format!("{preview:?}").contains("hunter2"));
+
+        let missing = registry::read_sessions(&format!(r"{path}\absent"), "test").expect("read");
+        assert!(missing.is_empty());
     }
 }

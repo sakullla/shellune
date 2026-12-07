@@ -13,19 +13,24 @@
 //! The values used are `Protocol Name`, `Hostname`, `Username`, the port of the
 //! protocol (`[SSH2] Port` for SSH, `Port` for Telnet), `Identity Filename V2`,
 //! and for a serial session `Com Port` and `Baud Rate`. Folders below the session
-//! directory become groups; `__FolderData__.ini` (folder metadata) and
-//! `Default.ini` (the template for new sessions) are not sessions.
+//! directory become groups (folders that are links are not entered);
+//! `__FolderData__.ini` (folder metadata) and `Default.ini` (the template for new
+//! sessions) are not sessions.
+//!
+//! A failure names the file, the line and, unless it holds a secret, the
+//! setting; it never repeats the text of the line, which may be a saved
+//! password.
 //!
 //! The XML export (`<VanDyke>`) keeps the same settings as `<string>` and
 //! `<dword>` elements inside nested `<key>` elements, the folders and sessions
 //! below the key named `Sessions`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use quick_xml::events::Event;
 use shellune_core::ProtocolKind;
 
-use super::text::{is_credential_name, line_of};
+use super::text::{is_credential_name, line_of, setting_for_error};
 use super::{
     ImportCandidate, ImportClient, SkippedSession, SourceError, SourceLocation, SourcePreview,
 };
@@ -51,8 +56,15 @@ enum Setting {
 /// when a directory holds no session.
 pub fn from_path(path: &Path) -> Result<SourcePreview, SourceError> {
     if path.is_dir() {
-        let mut files = Vec::new();
-        collect(path, path, &mut files)?;
+        let files = super::walk::session_files(CLIENT, path, &|file, top_level| {
+            let is_ini = file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"));
+            let stem = file_stem(file);
+            is_ini
+                && !stem.eq_ignore_ascii_case("__FolderData__")
+                && !(top_level && stem.eq_ignore_ascii_case("Default"))
+        })?;
         let mut preview = SourcePreview::new(CLIENT, path.display().to_string());
         if files.is_empty() {
             return Err(SourceError::new(
@@ -89,49 +101,6 @@ fn file_stem(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-fn collect(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(PathBuf, Vec<String>)>,
-) -> Result<(), SourceError> {
-    let error = |reason: String| SourceError::new(CLIENT, dir.display().to_string(), None, reason);
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| error(e.to_string()))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<_, _>>()
-        .map_err(|e| error(e.to_string()))?;
-    entries.sort();
-    for entry in entries {
-        if entry.is_dir() {
-            collect(root, &entry, out)?;
-            continue;
-        }
-        let is_ini = entry
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"));
-        let stem = file_stem(&entry);
-        let top_level = entry.parent() == Some(root);
-        if !is_ini
-            || stem.eq_ignore_ascii_case("__FolderData__")
-            || (top_level && stem.eq_ignore_ascii_case("Default"))
-        {
-            continue;
-        }
-        let folders = entry
-            .parent()
-            .and_then(|parent| parent.strip_prefix(root).ok())
-            .map(|relative| {
-                relative
-                    .components()
-                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push((entry, folders));
-    }
-    Ok(())
 }
 
 /// Reads one session `.ini` already in memory.
@@ -172,11 +141,18 @@ fn parse_ini_settings(text: &str) -> Result<Vec<(String, Setting)>, (usize, Stri
         let mut chars = trimmed.chars();
         let kind = chars.next().unwrap_or(' ');
         let rest = chars.as_str();
+        // The line itself is never quoted back: it may be a saved password.
+        let not_a_setting = || {
+            (
+                line,
+                "the line is not a SecureCRT setting (T:\"Name\"=value)".to_owned(),
+            )
+        };
         let Some(rest) = rest.strip_prefix(":\"") else {
-            return Err((line, format!("{trimmed:?} is not a SecureCRT setting")));
+            return Err(not_a_setting());
         };
         let Some((name, value)) = rest.split_once("\"=") else {
-            return Err((line, format!("{trimmed:?} is not a SecureCRT setting")));
+            return Err(not_a_setting());
         };
         let setting = match kind {
             'S' => {
@@ -191,14 +167,20 @@ fn parse_ini_settings(text: &str) -> Result<Vec<(String, Setting)>, (usize, Stri
             'D' => Setting::Number(u32::from_str_radix(value.trim(), 16).map_err(|_| {
                 (
                     line,
-                    format!("the value of {name:?} is not a hexadecimal number"),
+                    format!(
+                        "the value of {} is not a hexadecimal number",
+                        setting_for_error(name)
+                    ),
                 )
             })?),
             'B' | 'Z' => Setting::Other {
                 set: u32::from_str_radix(value.trim(), 16).is_ok_and(|count| count > 0),
             },
-            other => {
-                return Err((line, format!("{other:?} is not a SecureCRT setting type")));
+            _ => {
+                return Err((
+                    line,
+                    "the setting type is not one of S, D, B or Z".to_owned(),
+                ));
             }
         };
         settings.push((name.to_owned(), setting));
@@ -310,9 +292,17 @@ pub fn from_xml_bytes(
             }
             Event::Text(content) => {
                 if let Some(value) = value.as_mut() {
-                    let decoded = content
-                        .xml10_content()
-                        .map_err(|error| fail_at(position, error.to_string()))?;
+                    // The text of a value is never quoted back: it may be a
+                    // saved password.
+                    let decoded = content.xml10_content().map_err(|_| {
+                        fail_at(
+                            position,
+                            format!(
+                                "the value of {} is not valid XML text",
+                                setting_for_error(&value.name)
+                            ),
+                        )
+                    })?;
                     value.text.push_str(&decoded);
                 }
             }
@@ -325,22 +315,26 @@ pub fn from_xml_bytes(
             }
             Event::GeneralRef(reference) => {
                 if let Some(value) = value.as_mut() {
-                    let resolved = match reference
-                        .resolve_char_ref()
-                        .map_err(|error| fail_at(position, error.to_string()))?
-                    {
-                        Some(ch) => ch.to_string(),
-                        None => {
-                            let name = reference
-                                .decode()
-                                .map_err(|error| fail_at(position, error.to_string()))?;
-                            quick_xml::escape::resolve_predefined_entity(&name)
-                                .ok_or_else(|| {
-                                    fail_at(position, format!("unknown entity &{name};"))
-                                })?
-                                .to_owned()
-                        }
+                    // As above, the reference itself is not quoted back.
+                    let bad_reference = || {
+                        fail_at(
+                            position,
+                            format!(
+                                "the value of {} holds a reference (&...;) that is not valid",
+                                setting_for_error(&value.name)
+                            ),
+                        )
                     };
+                    let resolved =
+                        match reference.resolve_char_ref().map_err(|_| bad_reference())? {
+                            Some(ch) => ch.to_string(),
+                            None => {
+                                let name = reference.decode().map_err(|_| bad_reference())?;
+                                quick_xml::escape::resolve_predefined_entity(&name)
+                                    .ok_or_else(bad_reference)?
+                                    .to_owned()
+                            }
+                        };
                     value.text.push_str(&resolved);
                 }
             }
@@ -438,7 +432,10 @@ pub fn from_xml_bytes(
                     .map_err(|_| {
                         fail_at(
                             position,
-                            format!("the value of {:?} is not a number", entry.name),
+                            format!(
+                                "the value of {} is not a number",
+                                setting_for_error(&entry.name)
+                            ),
                         )
                     })?;
                 Setting::Number(number)
@@ -592,6 +589,28 @@ mod tests {
         let text = "S:\"Hostname\"=a\nthis is not a setting\n";
         let error = from_ini_bytes("x.ini", "x", &[], text.as_bytes()).expect_err("refused");
         assert_eq!(error.location(), Some(&SourceLocation::Line(2)));
+    }
+
+    #[test]
+    fn a_broken_line_is_refused_without_repeating_its_text() {
+        for line in [
+            "S:Password V2=02:hunter2",
+            "S:\"Password V2\":02:hunter2",
+            "Q:\"Password V2\"=02:hunter2",
+            "D:\"Password V2\"=hunter2",
+        ] {
+            let text = format!("S:\"Hostname\"=a\n{line}\n");
+            let error = from_ini_bytes("x.ini", "x", &[], text.as_bytes()).expect_err("refused");
+            assert_eq!(error.location(), Some(&SourceLocation::Line(2)), "{line}");
+            let shown = error.to_string();
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("Password V2"), "{shown}");
+        }
+        let xml = "<VanDyke><key name=\"Sessions\"><key name=\"a\">\n<string name=\"Password V2\">02:&hunter2;</string>\n</key></key></VanDyke>";
+        let error = from_xml_bytes("x.xml", xml.as_bytes()).expect_err("refused");
+        let shown = error.to_string();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("Password V2"), "{shown}");
     }
 
     #[test]

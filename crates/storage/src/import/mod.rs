@@ -20,7 +20,9 @@
 //! records that one was left behind. A file that is damaged, not in an encoding
 //! this module reads, or not the format it claims to be is refused as a whole with
 //! a [`SourceError`] naming the client, the file and the line; a refused file
-//! yields no candidates.
+//! yields no candidates. The error never repeats the text of the line, which
+//! could be a saved password, and names a setting only when its name is not a
+//! secret's.
 //!
 //! An [`ImportReview`] lays a preview over the saved hosts: it marks the candidates
 //! that repeat a saved name or a saved address, port and user, lets each row be
@@ -36,6 +38,7 @@ mod review;
 pub mod securecrt;
 mod text;
 mod transaction;
+mod walk;
 pub mod xshell;
 
 use std::collections::BTreeMap;

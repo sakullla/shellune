@@ -205,13 +205,13 @@ pub fn from_bytes(origin: impl Into<String>, bytes: &[u8]) -> Result<SourcePrevi
             if protocol == ProtocolKind::Serial {
                 candidate.baud = Some(
                     port.parse::<u32>()
-                        .map_err(|_| fail(location, format!("{port:?} is not a baud rate")))?,
+                        .map_err(|_| fail(location, "the port is not a baud rate".to_owned()))?,
                 );
             } else {
-                candidate.port = Some(
-                    super::parse_port(port)
-                        .ok_or_else(|| fail(location, format!("{port:?} is not a port number")))?,
-                );
+                candidate.port =
+                    Some(super::parse_port(port).ok_or_else(|| {
+                        fail(location, "the port is not a port number".to_owned())
+                    })?);
             }
         }
         if let Some(group) = value(Column::Group) {
@@ -221,7 +221,7 @@ pub fn from_bytes(origin: impl Into<String>, bytes: &[u8]) -> Result<SourcePrevi
                         line,
                         column: column_of(Column::Group),
                     },
-                    format!("{group:?} cannot be a group: {error}"),
+                    format!("the group is not a valid group path: {error}"),
                 )
             })?;
             candidate.group = Some(path);

@@ -149,7 +149,7 @@ pub fn from_bytes(origin: impl Into<String>, bytes: &[u8]) -> Result<SourcePrevi
             if !port.is_empty() && port != "-1" {
                 candidate.port = Some(
                     super::parse_port(port)
-                        .ok_or_else(|| fail(format!("{port:?} is not a port number")))?,
+                        .ok_or_else(|| fail("the port field is not a port number".to_owned()))?,
                 );
             }
             if protocol != ProtocolKind::Vnc {

@@ -180,6 +180,63 @@ fn a_securecrt_session_directory_skips_folder_data_and_the_default() {
     assert_eq!(count, 1);
 }
 
+/// Makes `link` a directory link to `target`: a symbolic link, or on Windows
+/// without the right to create one, a junction. Returns whether it worked.
+fn link_dir(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|output| output.status.success())
+            && link.exists()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+#[test]
+fn a_session_folder_that_links_back_to_its_parent_is_read_once() {
+    for (client, file, body) in [
+        (
+            ImportClient::Xshell,
+            "Prod/web.xsh",
+            &b"[CONNECTION]\nHost=10.0.1.1\nProtocol=SSH\n[CONNECTION:AUTHENTICATION]\nUserName=ops\n"[..],
+        ),
+        (
+            ImportClient::SecureCrt,
+            "Prod/web.ini",
+            &b"S:\"Protocol Name\"=SSH2\nS:\"Hostname\"=10.0.1.1\nS:\"Username\"=ops\n"[..],
+        ),
+    ] {
+        let source = TempDir::new("loop-src");
+        source.write(file, body);
+        let link = source.path().join("Prod").join("back");
+        if !link_dir(source.path(), &link) {
+            eprintln!("skipped: this system cannot create a directory link");
+            return;
+        }
+        let preview = SourcePreview::read(client, source.path()).expect("reads");
+        let names: Vec<&str> = preview.candidates().iter().map(|c| c.name()).collect();
+        assert_eq!(names, ["web"], "{client}");
+        let _ = std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link));
+    }
+}
+
 #[test]
 fn a_csv_import_run_twice_adds_nothing_the_second_time() {
     let source = TempDir::new("csv-src");

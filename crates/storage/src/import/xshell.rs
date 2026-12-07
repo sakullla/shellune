@@ -6,9 +6,9 @@
 //! names its private keys by their name in its own key store rather than by a
 //! path, so a key that does not look like a path is reported for the user to pick
 //! again. A session directory is read recursively and every folder below it
-//! becomes a group.
+//! becomes a group; folders that are links are not entered.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use shellune_core::ProtocolKind;
 
@@ -31,8 +31,10 @@ pub fn from_path(path: &Path) -> Result<SourcePreview, SourceError> {
         let name = session_name(path);
         return from_bytes(path.display().to_string(), &name, &[], &bytes);
     }
-    let mut files = Vec::new();
-    collect(path, path, &mut files)?;
+    let files = super::walk::session_files(CLIENT, path, &|file, _| {
+        file.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xsh"))
+    })?;
     if files.is_empty() {
         return Err(SourceError::new(
             CLIENT,
@@ -59,43 +61,6 @@ fn session_name(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// Every `.xsh` file below `dir`, with the folders between `root` and it, in a
-/// stable (sorted) order.
-fn collect(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(PathBuf, Vec<String>)>,
-) -> Result<(), SourceError> {
-    let error = |reason: String| SourceError::new(CLIENT, dir.display().to_string(), None, reason);
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| error(e.to_string()))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<_, _>>()
-        .map_err(|e| error(e.to_string()))?;
-    entries.sort();
-    for entry in entries {
-        if entry.is_dir() {
-            collect(root, &entry, out)?;
-        } else if entry
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("xsh"))
-        {
-            let folders = entry
-                .parent()
-                .and_then(|parent| parent.strip_prefix(root).ok())
-                .map(|relative| {
-                    relative
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push((entry, folders));
-        }
-    }
-    Ok(())
 }
 
 /// Reads one session already in memory.
@@ -169,7 +134,7 @@ pub fn from_bytes(
                 CLIENT,
                 &origin,
                 Some(SourceLocation::Line(line)),
-                format!("{port:?} is not a port number"),
+                "the Port setting is not a port number",
             )
         })?);
     }

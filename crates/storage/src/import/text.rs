@@ -148,10 +148,8 @@ pub(crate) fn parse_ini(text: &str) -> Result<Vec<IniSection>, (usize, String)> 
         }
         if let Some(rest) = trimmed.strip_prefix('[') {
             let Some(name) = rest.strip_suffix(']') else {
-                return Err((
-                    line,
-                    format!("the section header {trimmed:?} is not closed"),
-                ));
+                // The line is not quoted back: a broken line may hold a secret.
+                return Err((line, "the section header has no closing \"]\"".to_owned()));
             };
             sections.push(IniSection {
                 name: name.trim().to_owned(),
@@ -190,6 +188,18 @@ pub(crate) fn is_credential_name(name: &str) -> bool {
     ]
     .iter()
     .any(|word| lower.contains(word))
+}
+
+/// How a failure names a setting: its name in quotes, or only "a credential
+/// setting" when the name itself says it holds a secret.
+///
+/// Errors name the client, the file, the line and this; never the value.
+pub(crate) fn setting_for_error(name: &str) -> String {
+    if is_credential_name(name) {
+        "a credential setting".to_owned()
+    } else {
+        format!("{name:?}")
+    }
 }
 
 #[cfg(test)]
@@ -240,10 +250,11 @@ mod tests {
 
     #[test]
     fn an_unclosed_header_is_a_syntax_error() {
-        let Err((line, _)) = parse_ini("a=1\n[Broken\n") else {
+        let Err((line, reason)) = parse_ini("a=1\n[Password=hunter2\n") else {
             panic!("an unclosed header must be refused");
         };
         assert_eq!(line, 2);
+        assert!(!reason.contains("hunter2"), "{reason}");
     }
 
     #[test]
@@ -251,5 +262,11 @@ mod tests {
         assert!(is_credential_name("Password V2"));
         assert!(is_credential_name("Passphrase"));
         assert!(!is_credential_name("UserName"));
+    }
+
+    #[test]
+    fn errors_name_a_setting_unless_it_is_a_secret() {
+        assert_eq!(setting_for_error("Port"), "\"Port\"");
+        assert_eq!(setting_for_error("Password V2"), "a credential setting");
     }
 }
