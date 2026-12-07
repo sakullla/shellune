@@ -32,6 +32,9 @@ pub struct Pane {
     pub cancel_after: Option<u64>,
     /// Writing incoming data fails (`fail_locally`) once this many bytes were received.
     pub fail_after: Option<u64>,
+    /// The user presses Stop as the first file completes, with the rest of that batch
+    /// still unhandled.
+    pub stop_on_completed: bool,
     pub events: Vec<InbandEvent>,
     pub written: Vec<Vec<u8>>,
 }
@@ -183,6 +186,10 @@ impl Pane {
                         }
                         _ => Vec::new(),
                     }
+                }
+                InbandEvent::FileCompleted { .. } if self.stop_on_completed => {
+                    self.stop_on_completed = false;
+                    session.cancel_dropping(std::mem::take(&mut queue))
                 }
                 InbandEvent::ReadFile { index, offset, len } => match self.cancel_after {
                     Some(limit) if offset >= limit => {

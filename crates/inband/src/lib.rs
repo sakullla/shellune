@@ -26,34 +26,44 @@
 //!
 //! The window may cancel while events of an earlier call are still queued — the user
 //! pressed Stop, or writing an [`InbandEvent::FileData`] failed and the window calls
-//! [`InbandSession::fail_locally`]. Of those unhandled events it then
+//! [`InbandSession::fail_locally`]. It then hands those unhandled events to
+//! [`InbandSession::cancel_dropping`] or [`InbandSession::fail_locally_dropping`]
+//! instead, and handles what they return in their place. Which of them still count
+//! depends on how far the session had got, which only the session knows:
 //!
-//! - drops every one that would write to the remote end or to a file, or ask the user
-//!   something: `Write`, `FileData`, `ReadFile`, the questions, `Progress`,
-//!   `FileCompleted` and `FileSkipped`. A `Write` still queued (the `ZACK` after a
-//!   data subpacket, say) would otherwise reach the remote shell after the cancel
-//!   sequence;
-//! - still handles a queued [`InbandEvent::Finished`] and shows its leftover. The
-//!   session already ended with it: one read can carry a data subpacket, the remote
-//!   end's abort and the shell prompt after it. The cancel then returns nothing, so
-//!   that `Finished` is the only one the window gets, and dropping it would leave the
-//!   pane waiting for an end that never comes, with the prompt lost.
+//! - A session still running tells the remote end itself (a `#fail:` line, ZMODEM's
+//!   cancel sequence). Every unhandled event is dropped: a `Write` still queued (the
+//!   `ZACK` after a data subpacket, say) would reach the remote end after that.
+//! - A session that already ended returns nothing more, and a ZMODEM session that is
+//!   already stopping writes nothing more: [`InbandSession::cancel`] and
+//!   [`InbandSession::fail_locally`] are idempotent. Its queued
+//!   [`InbandEvent::Finished`] is still handled: one read can carry a data subpacket,
+//!   the remote end's abort and the shell prompt after it, and dropping that `Finished`
+//!   would leave the pane waiting for an end that never comes, with the prompt lost.
+//! - So are the queued writes the remote end still waits for when the session ended,
+//!   or began stopping, on its own side: all of trzsz's (it works in lockstep, so its
+//!   last batch can hold the `#SUCC` for a file's MD5 and the `#EXIT` that lets `tsz`
+//!   exit, or the `#fail:` that tells it why the transfer stopped), and ZMODEM's
+//!   cancel sequence or the `OO` that closes a completed upload. Dropping them
+//!   would leave the remote program waiting in protocol mode while the pane is back to
+//!   normal input. When the remote end ended the session (a `#fail:` it sent, its
+//!   cancel sequence), no queued write is kept: its shell would read them.
+//! - Questions, `ReadFile`, `FileData`, `Progress`, `FileCompleted` and `FileSkipped`
+//!   are dropped.
 //!
-//! [`InbandEvent::outlives_a_cancel`] tells the two apart. [`InbandSession::cancel`]
-//! and [`InbandSession::fail_locally`] are idempotent: on a session that already
-//! finished (or, for ZMODEM, is already stopping, its cancel sequence sent) they
-//! return nothing and write nothing. So a session returns `Finished` exactly once,
-//! and it is always the last event the window handles.
+//! A kept `Finished` that reports [`Outcome::Completed`] is reported with the cancel's
+//! outcome instead when part of the transfer was lost: always after
+//! [`InbandSession::fail_locally_dropping`] (the failed write or read was itself part
+//! of it), and after [`InbandSession::cancel_dropping`] only when a `FileData` or
+//! `ReadFile` was among the dropped events. A trzsz session then writes a `#fail:` line
+//! with that outcome in place of its queued writes, so `tsz`/`trz` reports the failure
+//! instead of success. (A ZMODEM session keeps its closing `OO`; no reachable ZMODEM
+//! batch holds file content together with a completion.) A Stop that drops only
+//! progress or completion notices leaves every file saved, so that completion stands
+//! and its queued writes go out.
 //!
-//! [`InbandSession::cancel_dropping`] and [`InbandSession::fail_locally_dropping`] do
-//! all of this in one call: they take the unhandled events and return those the window
-//! handles next, the kept `Finished` included. A kept `Finished` that reports
-//! [`Outcome::Completed`] is reported with the cancel's outcome instead when part of
-//! the transfer was lost: always after [`InbandSession::fail_locally_dropping`] (the
-//! failed write or read was itself part of it), and after
-//! [`InbandSession::cancel_dropping`] only when a `FileData` or `ReadFile` was among
-//! the dropped events. A Stop that drops only progress, completion notices or a final
-//! `Write` leaves every file saved, so that completion stands.
+//! Either way the session returns `Finished` exactly once, and it is always the last
+//! event the window handles.
 //!
 //! ```
 //! use std::collections::VecDeque;
@@ -258,17 +268,6 @@ pub enum InbandEvent {
     Finished { outcome: Outcome, leftover: Vec<u8> },
 }
 
-impl InbandEvent {
-    /// Whether the window still handles this event when it is left unhandled at an
-    /// [`InbandSession::cancel`] or [`InbandSession::fail_locally`] (see the crate
-    /// docs). Only [`InbandEvent::Finished`] is: the session already ended with it, and
-    /// the cancel returns no other. Everything else — writes to the remote end or to a
-    /// file, reads, questions and progress — is dropped.
-    pub fn outlives_a_cancel(&self) -> bool {
-        matches!(self, Self::Finished { .. })
-    }
-}
-
 /// How a session ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -398,9 +397,8 @@ impl InbandSession {
     /// The user stopped the transfer: tells the remote end and finishes (for ZMODEM,
     /// once the remote end let go of the terminal; see [`Self::is_stopping`]).
     /// Idempotent: a session that already finished, or is stopping, returns nothing
-    /// and writes nothing. Of the events from earlier calls the window has not handled
-    /// yet, only a queued [`InbandEvent::Finished`] is still handled (see the crate
-    /// docs); [`Self::cancel_dropping`] does that filtering.
+    /// and writes nothing. With events from earlier calls still unhandled, call
+    /// [`Self::cancel_dropping`] instead (see the crate docs).
     pub fn cancel(&mut self) -> Vec<InbandEvent> {
         match self {
             Self::Zmodem(session) => session.cancel(),
@@ -420,14 +418,16 @@ impl InbandSession {
     }
 
     /// [`Self::cancel`] while `unhandled` (events of earlier calls) are still queued:
-    /// returns what the window handles next, in order — a `Finished` among `unhandled`,
-    /// then what the cancel returned. Everything else in `unhandled` is dropped.
+    /// returns what the window handles next, in order, in place of `unhandled` — the
+    /// queued writes the remote end still waits for and a queued `Finished` (see the
+    /// crate docs), then what the cancel returned. Everything else in `unhandled` is
+    /// dropped.
     pub fn cancel_dropping(
         &mut self,
         unhandled: impl IntoIterator<Item = InbandEvent>,
     ) -> Vec<InbandEvent> {
         let returned = self.cancel();
-        after_cancel(unhandled, returned, Outcome::Cancelled, false)
+        self.after_cancel(unhandled, returned, Outcome::Cancelled, false)
     }
 
     /// [`Self::fail_locally`] while `unhandled` are still queued; see
@@ -439,12 +439,33 @@ impl InbandSession {
     ) -> Vec<InbandEvent> {
         let reason = reason.into();
         let returned = self.fail_locally(reason.clone());
-        after_cancel(
+        self.after_cancel(
             unhandled,
             returned,
             Outcome::Failed(InbandError::Local(reason)),
             true,
         )
+    }
+
+    /// What the window handles after a cancel that returned `returned` while
+    /// `unhandled` were queued. Only a cancel that returned nothing (the session had
+    /// already ended or begun stopping) leaves anything of `unhandled` standing.
+    fn after_cancel(
+        &self,
+        unhandled: impl IntoIterator<Item = InbandEvent>,
+        returned: Vec<InbandEvent>,
+        outcome: Outcome,
+        lost: bool,
+    ) -> Vec<InbandEvent> {
+        let owed = if !returned.is_empty() {
+            Owed::Nothing
+        } else {
+            match self {
+                Self::Zmodem(session) => session.owed(),
+                Self::Trzsz(session) => session.owed(&outcome),
+            }
+        };
+        after_cancel(unhandled, returned, outcome, lost, owed)
     }
 
     /// Call regularly (a few times a second is plenty). Ends the transfer once the
@@ -461,42 +482,73 @@ impl InbandSession {
     }
 }
 
+/// The queued writes a session still owes the remote end when the window cancels with
+/// them unhandled: those of a session that ended, or began stopping, on its own side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Owed {
+    /// None: the session is still running (its cancel speaks for it), or the remote end
+    /// ended it and its shell would read them.
+    Nothing,
+    /// Every queued write (trzsz, in lockstep: the remote end waits for each reply).
+    /// Should part of a completed transfer have been lost, `refusal` goes out in their
+    /// place, so the remote end does not report success.
+    Every { refusal: Vec<u8> },
+    /// Only writes of exactly these bytes (ZMODEM's cancel sequence, or the `OO` that
+    /// closes a completed upload): the frames before them answered a remote end that
+    /// may since have let go of the terminal.
+    Only(Vec<u8>),
+}
+
+impl Owed {
+    fn covers(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Every { .. } => true,
+            Self::Only(owed) => owed == bytes,
+        }
+    }
+}
+
 /// The events the window handles after a cancel that returned `returned` while
-/// `unhandled` were queued: a queued `Finished`, then `returned`. The `Finished`
-/// reports `outcome` instead of a completion when part of the transfer was lost:
-/// `lost` is already set (a local failure), or a dropped event carried file content.
+/// `unhandled` were queued: the queued writes still `owed`, a queued `Finished`, then
+/// `returned`. The `Finished` reports `outcome` instead of a completion when part of
+/// the transfer was lost: `lost` is already set (a local failure), or a dropped event
+/// carried file content; a trzsz refusal then replaces the owed writes.
 fn after_cancel(
     unhandled: impl IntoIterator<Item = InbandEvent>,
     returned: Vec<InbandEvent>,
     outcome: Outcome,
     mut lost: bool,
+    owed: Owed,
 ) -> Vec<InbandEvent> {
-    let mut kept = Vec::new();
+    let mut writes = Vec::new();
+    let mut finished = None;
     for event in unhandled {
-        if event.outlives_a_cancel() {
-            kept.push(event);
-        } else if matches!(
-            event,
-            InbandEvent::FileData { .. } | InbandEvent::ReadFile { .. }
-        ) {
-            lost = true;
+        match event {
+            InbandEvent::Finished { .. } => finished = Some(event),
+            InbandEvent::Write(bytes) if owed.covers(&bytes) => writes.push(bytes),
+            InbandEvent::FileData { .. } | InbandEvent::ReadFile { .. } => lost = true,
+            _ => {}
         }
     }
-    let mut events: Vec<InbandEvent> = kept
+    if lost
+        && let Some(InbandEvent::Finished {
+            outcome: ended @ Outcome::Completed { .. },
+            ..
+        }) = &mut finished
+    {
+        *ended = outcome;
+        if let Owed::Every { refusal } = owed {
+            writes = vec![refusal];
+        }
+    }
+    let mut events: Vec<InbandEvent> = writes
         .into_iter()
-        .map(|event| match event {
-            InbandEvent::Finished {
-                outcome: Outcome::Completed { .. },
-                leftover,
-            } if lost => InbandEvent::Finished {
-                outcome: outcome.clone(),
-                leftover,
-            },
-            event => event,
-        })
+        .map(InbandEvent::Write)
+        .chain(finished)
         .collect();
-    // A session that returned Finished returns nothing more, so at most one of the
-    // two holds events.
+    // A session whose cancel returned events had neither finished nor begun stopping,
+    // so at most one of the two holds events.
     debug_assert!(events.is_empty() || returned.is_empty());
     events.extend(returned);
     events
@@ -586,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_keeps_only_a_queued_finished_and_reports_lost_content_as_its_outcome() {
+    fn a_cancel_keeps_a_queued_finished_and_reports_lost_content_as_its_outcome() {
         let data = InbandEvent::FileData {
             index: 0,
             offset: 0,
@@ -604,7 +656,8 @@ mod tests {
                 [data.clone(), write.clone()],
                 cancel.clone(),
                 Outcome::Cancelled,
-                false
+                false,
+                Owed::Nothing,
             ),
             cancel
         );
@@ -615,7 +668,8 @@ mod tests {
                 [data.clone(), write.clone(), aborted.clone()],
                 Vec::new(),
                 Outcome::Cancelled,
-                false
+                false,
+                Owed::Nothing,
             ),
             [aborted]
         );
@@ -627,9 +681,10 @@ mod tests {
                 [write.clone(), completed.clone()],
                 Vec::new(),
                 local.clone(),
-                true
+                true,
+                Owed::Nothing,
             ),
-            [finished(local)]
+            [finished(local.clone())]
         );
         // A Stop that drops file content also reports the cancel's outcome.
         let read = InbandEvent::ReadFile {
@@ -637,18 +692,19 @@ mod tests {
             offset: 0,
             len: 1,
         };
-        for lost in [data, read] {
+        for lost in [data.clone(), read] {
             assert_eq!(
                 after_cancel(
                     [lost, completed.clone()],
                     Vec::new(),
                     Outcome::Cancelled,
-                    false
+                    false,
+                    Owed::Nothing,
                 ),
                 [finished(Outcome::Cancelled)]
             );
         }
-        // A Stop that drops only notices and a final write leaves the completion.
+        // A Stop that drops only notices leaves the completion.
         let notices = [
             InbandEvent::Progress {
                 index: 0,
@@ -656,12 +712,87 @@ mod tests {
                 total: Some(1),
             },
             InbandEvent::FileCompleted { index: 0 },
-            write,
+            write.clone(),
             completed.clone(),
         ];
         assert_eq!(
-            after_cancel(notices, Vec::new(), Outcome::Cancelled, false),
-            [completed]
+            after_cancel(
+                notices.clone(),
+                Vec::new(),
+                Outcome::Cancelled,
+                false,
+                Owed::Nothing
+            ),
+            std::slice::from_ref(&completed)
+        );
+
+        // A session that ended on its own side still owes its queued writes.
+        let exit = InbandEvent::Write(b"#EXIT:bye\n".to_vec());
+        let refusal = b"#fail:no\n".to_vec();
+        let every = || Owed::Every {
+            refusal: refusal.clone(),
+        };
+        let mut last_batch = notices.to_vec();
+        last_batch.insert(3, exit.clone());
+        assert_eq!(
+            after_cancel(
+                last_batch.clone(),
+                Vec::new(),
+                Outcome::Cancelled,
+                false,
+                every()
+            ),
+            [write.clone(), exit.clone(), completed.clone()]
+        );
+        // ... unless content was lost: the refusal goes out in their place.
+        let mut lost_batch = last_batch.clone();
+        lost_batch.insert(0, data.clone());
+        assert_eq!(
+            after_cancel(lost_batch, Vec::new(), Outcome::Cancelled, false, every()),
+            [
+                InbandEvent::Write(refusal.clone()),
+                finished(Outcome::Cancelled)
+            ]
+        );
+        assert_eq!(
+            after_cancel(last_batch, Vec::new(), local.clone(), true, every()),
+            [InbandEvent::Write(refusal.clone()), finished(local)]
+        );
+        // A failure the session already told the remote end about stays as it is.
+        let fail = InbandEvent::Write(b"#fail:damaged\n".to_vec());
+        let damaged = finished(Outcome::Failed(InbandError::Checksum { index: 0 }));
+        assert_eq!(
+            after_cancel(
+                [data.clone(), write.clone(), fail.clone(), damaged.clone()],
+                Vec::new(),
+                Outcome::Cancelled,
+                false,
+                every()
+            ),
+            [write.clone(), fail, damaged]
+        );
+        // ZMODEM owes only its closing bytes, finished or still stopping.
+        let cancel_sequence = InbandEvent::Write(ZMODEM_CANCEL.to_vec());
+        assert_eq!(
+            after_cancel(
+                [data, write.clone(), cancel_sequence.clone()],
+                Vec::new(),
+                Outcome::Cancelled,
+                false,
+                Owed::Only(ZMODEM_CANCEL.to_vec())
+            ),
+            [cancel_sequence]
+        );
+        let over_and_out = InbandEvent::Write(b"OO".to_vec());
+        assert_eq!(
+            after_cancel(
+                [write, over_and_out.clone(), completed.clone()],
+                Vec::new(),
+                Outcome::Cancelled,
+                false,
+                Owed::Only(b"OO".to_vec())
+            ),
+            [over_and_out, completed]
         );
     }
 

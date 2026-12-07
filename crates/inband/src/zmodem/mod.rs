@@ -13,7 +13,7 @@ mod send;
 use std::time::Instant;
 
 use crate::{
-    Direction, Handshake, InbandError, InbandEvent, IncomingDecision, Outcome, OutgoingFile,
+    Direction, Handshake, InbandError, InbandEvent, IncomingDecision, Outcome, OutgoingFile, Owed,
 };
 
 /// A ZMODEM transfer in either direction.
@@ -125,6 +125,15 @@ impl ZmodemSession {
         match &mut self.role {
             Role::Send(sender) => sender.end_with_cancel(outcome),
             Role::Receive(receiver) => receiver.end_with_cancel(outcome),
+        }
+    }
+
+    /// The queued write still owed to the remote end once a cancel found the session
+    /// finished or stopping: the one that ended it from this side (see the crate docs).
+    pub(crate) fn owed(&self) -> Owed {
+        match &self.role {
+            Role::Send(sender) => sender.owed(),
+            Role::Receive(receiver) => receiver.owed(),
         }
     }
 

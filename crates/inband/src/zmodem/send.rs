@@ -7,7 +7,7 @@ use super::frame::{
     Escaper, Format, Header, HeaderScan, ZCBIN, ZCRCE, ZCRCG, ZCRCQ, ZCRCW, bin_header, caps,
     hex_header, kind, scan_header, subpacket,
 };
-use crate::{InbandError, InbandEvent, Outcome, OutgoingFile, Quiet, Watchdog};
+use crate::{InbandError, InbandEvent, Outcome, OutgoingFile, Owed, Quiet, Watchdog};
 
 /// Bytes per data subpacket.
 const SUBPACKET: usize = 1024;
@@ -73,6 +73,10 @@ pub(super) struct Sender {
     completed: usize,
     watchdog: Watchdog,
     drain: Option<Drain>,
+    /// The write that ends the session from this side (the cancel sequence, or `OO`
+    /// after the receiver's `ZFIN`), owed to the receiver even when the window cancels
+    /// with it unhandled.
+    closing: Option<Vec<u8>>,
 }
 
 impl Sender {
@@ -91,6 +95,7 @@ impl Sender {
             completed: 0,
             watchdog: Watchdog::default(),
             drain: None,
+            closing: None,
         };
         let mut events = vec![InbandEvent::ChooseUpload { directory: false }];
         sender.buf.extend_from_slice(bytes);
@@ -228,6 +233,15 @@ impl Sender {
         events
     }
 
+    /// The queued write still owed to the receiver once a cancel found the session
+    /// finished or stopping (see the crate docs).
+    pub(super) fn owed(&self) -> Owed {
+        match &self.closing {
+            Some(bytes) if self.is_finished() || self.is_stopping() => Owed::Only(bytes.clone()),
+            _ => Owed::Nothing,
+        }
+    }
+
     pub(super) fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
         let mut events = Vec::new();
         if self.is_finished() {
@@ -293,6 +307,7 @@ impl Sender {
     /// headers it still sends (the unconsumed buffer first) until it lets go of the
     /// terminal.
     fn stop(&mut self, outcome: Outcome, send_cancel: bool, events: &mut Vec<InbandEvent>) {
+        self.closing = send_cancel.then(|| crate::ZMODEM_CANCEL.to_vec());
         if send_cancel {
             events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
         }
@@ -515,6 +530,7 @@ impl Sender {
             },
             kind::ZFIN => {
                 if self.stage == Stage::Closing {
+                    self.closing = Some(b"OO".to_vec());
                     events.push(InbandEvent::Write(b"OO".to_vec()));
                     return Some(Outcome::Completed {
                         files: self.completed,

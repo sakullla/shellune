@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use common::Pane;
 
 use sha2::{Digest, Sha256};
-use shellune_inband::zmodem::frame::{Header, hex_header, kind};
+use shellune_inband::zmodem::frame::{
+    Escaper, Format, Header, ZCRCW, bin_header, hex_header, kind, subpacket,
+};
 use shellune_inband::{
     Detector, Direction, InbandError, InbandEvent, InbandSession, IncomingDecision, Outcome,
     OutgoingFile, ZMODEM_CANCEL,
@@ -499,11 +501,7 @@ fn a_local_failure_after_the_remote_abort_was_queued_still_ends_the_session() {
             .iter()
             .any(|event| matches!(event, InbandEvent::Write(_) | InbandEvent::FileData { .. }))
     );
-    let kept: Vec<_> = unhandled
-        .iter()
-        .filter(|event| event.outlives_a_cancel())
-        .collect();
-    assert_eq!(kept, [events.last().unwrap()]);
+    // The remote end ended it: none of the queued writes is owed to it.
     assert_eq!(
         session.fail_locally_dropping("disk full", unhandled),
         [InbandEvent::Finished {
@@ -691,6 +689,111 @@ fn a_silent_remote_end_is_asked_again_and_then_abandoned() {
 fn zrinit_from_rz() -> Vec<u8> {
     let mut remote = Pane::default();
     remote.receive(&zrqinit())
+}
+
+#[test]
+fn a_cancel_sequence_queued_by_a_stopping_download_still_goes_out() {
+    let scan = Detector::new().feed(&zrqinit());
+    let (mut session, _) = InbandSession::start(scan.handshake.unwrap());
+    let offer = session.confirm_save_location();
+    assert!(offer.is_empty());
+    let mut escaper = Escaper::new(false);
+    let mut zfile = bin_header(Header::new(kind::ZFILE), Format::Bin32, &mut escaper);
+    subpacket(
+        &mut zfile,
+        b"a.bin\x003000 0 0\x00",
+        ZCRCW,
+        true,
+        &mut escaper,
+    );
+    assert!(matches!(
+        &session.feed(&zfile)[..],
+        [InbandEvent::IncomingFile(_)]
+    ));
+    assert!(matches!(
+        &session.decide_incoming(IncomingDecision::ACCEPT)[..],
+        [InbandEvent::Write(_)]
+    ));
+    // One read: a data subpacket, then a header that makes this end stop the transfer
+    // (a request to run a command), so the session queues its cancel sequence.
+    let mut read = bin_header(
+        Header::with_position(kind::ZDATA, 0),
+        Format::Bin32,
+        &mut escaper,
+    );
+    subpacket(&mut read, &content(1000, 2), ZCRCW, true, &mut escaper);
+    read.extend(hex_header(Header::new(kind::ZCOMMAND)));
+    let events = session.feed(&read);
+    assert!(matches!(
+        events.first(),
+        Some(InbandEvent::FileData { offset: 0, .. })
+    ));
+    let cancel = InbandEvent::Write(ZMODEM_CANCEL.to_vec());
+    assert_eq!(events.last(), Some(&cancel));
+    assert!(session.is_stopping());
+    // Saving that data fails, or the user presses Stop: the session is already
+    // stopping and writes nothing new, but the queued cancel sequence still goes out;
+    // the ZACK before it does not.
+    assert!(
+        events[1..]
+            .iter()
+            .any(|event| matches!(event, InbandEvent::Write(bytes) if bytes.starts_with(b"**")))
+    );
+    assert_eq!(
+        session.fail_locally_dropping("disk full", events[1..].to_vec()),
+        std::slice::from_ref(&cancel)
+    );
+    assert_eq!(
+        session.cancel_dropping(events[1..].to_vec()),
+        std::slice::from_ref(&cancel)
+    );
+    // `sz` answers the cancel and exits.
+    let mut exit = LRZSZ_CANIT.to_vec();
+    exit.extend_from_slice(PROMPT);
+    assert_eq!(
+        session.feed(&exit),
+        [InbandEvent::Finished {
+            outcome: Outcome::Failed(InbandError::Protocol(
+                "the remote end asked to run a command".into()
+            )),
+            leftover: PROMPT.to_vec()
+        }]
+    );
+}
+
+#[test]
+fn a_stop_with_the_last_upload_batch_queued_still_sends_over_and_out() {
+    let zrinit = zrinit_from_rz();
+    let (mut session, _) = InbandSession::start(Detector::new().feed(&zrinit).handshake.unwrap());
+    assert!(matches!(
+        &session.choose_upload(vec![OutgoingFile::file("empty", 0)])[..],
+        [InbandEvent::Write(_)]
+    ));
+    let read = session.feed(&hex_header(Header::with_position(kind::ZRPOS, 0)));
+    let [InbandEvent::ReadFile { len, .. }] = read[..] else {
+        panic!("a read request: {read:?}");
+    };
+    assert!(len > 0);
+    assert!(
+        session
+            .supply(0, 0, &[])
+            .iter()
+            .any(|event| matches!(event, InbandEvent::Write(_)))
+    );
+    let closing = session.feed(&zrinit);
+    assert!(closing.contains(&InbandEvent::FileCompleted { index: 0 }));
+    // `rz` answers ZFIN: the session completes, its `OO` queued before its Finished.
+    let events = session.feed(&hex_header(Header::new(kind::ZFIN)));
+    let finished = InbandEvent::Finished {
+        outcome: Outcome::Completed { files: 1 },
+        leftover: Vec::new(),
+    };
+    assert_eq!(
+        events,
+        [InbandEvent::Write(b"OO".to_vec()), finished.clone()]
+    );
+    assert!(session.is_finished());
+    assert_eq!(session.cancel_dropping(events.clone()), events);
 }
 
 #[test]

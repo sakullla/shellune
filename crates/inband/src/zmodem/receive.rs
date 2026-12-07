@@ -8,7 +8,8 @@ use super::frame::{
     parse_subpacket, scan_header,
 };
 use crate::{
-    InbandError, InbandEvent, IncomingDecision, IncomingFile, Outcome, Quiet, Watchdog, clean_path,
+    InbandError, InbandEvent, IncomingDecision, IncomingFile, Outcome, Owed, Quiet, Watchdog,
+    clean_path,
 };
 
 /// How long to wait for the sender's closing `OO` before finishing anyway.
@@ -116,6 +117,11 @@ pub(super) struct Receiver {
     /// before the watchdog expires, the session ends with a cancel and the answer is
     /// dropped.
     decided: Option<IncomingDecision>,
+    /// The cancel sequence, once this side stopped the transfer: owed to the sender
+    /// even when the window cancels with it unhandled. (The `ZFIN` answering the
+    /// sender's is not: the session finishes only after the sender's `OO`, which
+    /// answers it, or after waiting for one.)
+    closing: Option<Vec<u8>>,
 }
 
 fn our_zrinit() -> Vec<u8> {
@@ -144,6 +150,7 @@ impl Receiver {
             drain: None,
             stray: Stray::default(),
             decided: None,
+            closing: None,
         };
         let mut events = vec![InbandEvent::ChooseSaveLocation];
         // The handshake itself is a ZRQINIT, which the first pass answers with ZRINIT.
@@ -258,6 +265,15 @@ impl Receiver {
         events
     }
 
+    /// The queued write still owed to the sender once a cancel found the session
+    /// finished or stopping (see the crate docs).
+    pub(super) fn owed(&self) -> Owed {
+        match &self.closing {
+            Some(bytes) if self.is_finished() || self.is_stopping() => Owed::Only(bytes.clone()),
+            _ => Owed::Nothing,
+        }
+    }
+
     pub(super) fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
         let mut events = Vec::new();
         if self.is_finished() {
@@ -348,6 +364,7 @@ impl Receiver {
     fn stop(&mut self, outcome: Outcome, send_cancel: bool, events: &mut Vec<InbandEvent>) {
         // An answer held for a header is moot.
         self.decided = None;
+        self.closing = send_cancel.then(|| crate::ZMODEM_CANCEL.to_vec());
         if send_cancel {
             events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
         }

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Direction, Handshake, InbandError, InbandEvent, IncomingDecision, IncomingFile, Outcome,
-    OutgoingFile, TrzszHandshake, Watchdog, clean_path,
+    OutgoingFile, Owed, TrzszHandshake, Watchdog, clean_path,
 };
 
 /// The trzsz version this client reports.
@@ -147,6 +147,9 @@ pub struct TrzszSession {
     saved: Vec<String>,
     completed: usize,
     watchdog: Watchdog,
+    /// The session finished on its own side (completed, declined, or failed and told
+    /// the remote end), so the remote end still waits for the writes of its last batch.
+    ended_here: bool,
 }
 
 impl TrzszSession {
@@ -197,6 +200,7 @@ impl TrzszSession {
             saved: Vec::new(),
             completed: 0,
             watchdog: Watchdog::default(),
+            ended_here: false,
         };
         (session, vec![event])
     }
@@ -341,6 +345,20 @@ impl TrzszSession {
         self.decline(Outcome::Failed(InbandError::Local(reason)))
     }
 
+    /// The queued writes still owed to the remote end once a cancel with `outcome`
+    /// found the session finished (see the crate docs): all of them when the session
+    /// ended on its own side, as the remote end waits for each reply; none when the
+    /// remote end ended it with `#fail:`.
+    pub(crate) fn owed(&self, outcome: &Outcome) -> Owed {
+        if self.is_finished() && self.ended_here {
+            Owed::Every {
+                refusal: self.fail_line(outcome),
+            }
+        } else {
+            Owed::Nothing
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
         let mut events = Vec::new();
         if self.is_finished() {
@@ -369,7 +387,7 @@ impl TrzszSession {
             Stage::Done => {}
             Stage::ChooseFiles | Stage::ChooseLocation => {
                 events.push(self.action(false));
-                self.finish(outcome, &mut events);
+                self.finish(outcome, true, &mut events);
             }
             _ => self.fail(
                 Failure {
@@ -400,24 +418,32 @@ impl TrzszSession {
         self.line("ACT", &encode(action.to_string().as_bytes()))
     }
 
-    fn finish(&mut self, outcome: Outcome, events: &mut Vec<InbandEvent>) {
+    /// Ends the session; `here` when it ended on this side and the remote end still
+    /// waits for the writes of this batch.
+    fn finish(&mut self, outcome: Outcome, here: bool, events: &mut Vec<InbandEvent>) {
         self.stage = Stage::Done;
+        self.ended_here = here;
         events.push(InbandEvent::Finished {
             outcome,
             leftover: std::mem::take(&mut self.buf),
         });
     }
 
+    /// The `#fail:` line that tells the remote end the transfer ended with `outcome`.
+    fn fail_line(&self, outcome: &Outcome) -> Vec<u8> {
+        let message = match outcome {
+            Outcome::Cancelled => "Stopped".to_owned(),
+            Outcome::Failed(error) => error.to_string(),
+            Outcome::Completed { .. } => String::new(),
+        };
+        format!("#fail:{}{}", encode(message.as_bytes()), self.newline).into_bytes()
+    }
+
     fn fail(&mut self, failure: Failure, events: &mut Vec<InbandEvent>) {
         if failure.notify {
-            let message = match &failure.outcome {
-                Outcome::Cancelled => "Stopped".to_owned(),
-                Outcome::Failed(error) => error.to_string(),
-                Outcome::Completed { .. } => String::new(),
-            };
-            events.push(self.line("fail", &encode(message.as_bytes())));
+            events.push(InbandEvent::Write(self.fail_line(&failure.outcome)));
         }
-        self.finish(failure.outcome, events);
+        self.finish(failure.outcome, failure.notify, events);
     }
 
     fn complete(&mut self, events: &mut Vec<InbandEvent>) {
@@ -439,6 +465,7 @@ impl TrzszSession {
             Outcome::Completed {
                 files: self.completed,
             },
+            true,
             events,
         );
     }

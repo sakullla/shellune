@@ -548,8 +548,13 @@ fn a_silent_tsz_times_out_after_the_save_location_is_chosen() {
     );
 }
 
-#[test]
-fn a_failed_write_after_tsz_aborted_in_the_same_batch_still_ends_the_session() {
+/// One `tsz` protocol line as it reaches the pane.
+fn tsz_line(kind: &str, value: &str) -> Vec<u8> {
+    format!("#{kind}:{value}\r\n").into_bytes()
+}
+
+/// A session downloading one file of `size` bytes from `tsz`, waiting for its data.
+fn downloading(size: usize) -> InbandSession {
     let scan = Detector::new().feed(b"::TRZSZ:TRANSFER:S:1.1.6:0013253960000\r\n");
     let (mut session, _) = InbandSession::start(scan.handshake.unwrap());
     assert!(matches!(
@@ -557,18 +562,17 @@ fn a_failed_write_after_tsz_aborted_in_the_same_batch_still_ends_the_session() {
         [InbandEvent::Write(line)] if line.starts_with(b"#ACT:")
     ));
     let config = json!({"lang": "go", "binary": false, "directory": false, "protocol": 2});
-    let line = |kind: &str, value: &str| format!("#{kind}:{value}\r\n").into_bytes();
     assert!(
         session
-            .feed(&line("CFG", &encode(config.to_string().as_bytes())))
+            .feed(&tsz_line("CFG", &encode(config.to_string().as_bytes())))
             .is_empty()
     );
     assert!(matches!(
-        &session.feed(&line("NUM", "1"))[..],
+        &session.feed(&tsz_line("NUM", "1"))[..],
         [InbandEvent::Write(_)]
     ));
     assert!(matches!(
-        &session.feed(&line("NAME", &encode(b"big")))[..],
+        &session.feed(&tsz_line("NAME", &encode(b"big")))[..],
         [InbandEvent::IncomingFile(_)]
     ));
     assert!(matches!(
@@ -576,9 +580,153 @@ fn a_failed_write_after_tsz_aborted_in_the_same_batch_still_ends_the_session() {
         [InbandEvent::Write(_)]
     ));
     assert!(matches!(
-        &session.feed(&line("SIZE", "6000"))[..],
+        &session.feed(&tsz_line("SIZE", &size.to_string()))[..],
         [InbandEvent::Write(_)]
     ));
+    session
+}
+
+fn writes(events: &[InbandEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            InbandEvent::Write(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_stop_with_the_final_tsz_batch_queued_still_writes_succ_and_exit() {
+    let mut session = downloading(3);
+    let data = session.feed(&tsz_line("DATA", &encode(b"abc")));
+    assert!(matches!(
+        &data[..],
+        [
+            InbandEvent::FileData { .. },
+            InbandEvent::Write(_),
+            InbandEvent::Progress { .. }
+        ]
+    ));
+    // The MD5 line ends the transfer on this side: its batch confirms the MD5, then
+    // tells `tsz` to exit.
+    let batch = session.feed(&tsz_line("MD5", &encode(&Md5::digest(b"abc"))));
+    let completed = InbandEvent::Finished {
+        outcome: Outcome::Completed { files: 1 },
+        leftover: Vec::new(),
+    };
+    assert_eq!(batch.last(), Some(&completed));
+    let lines = writes(&batch);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("#SUCC:") && lines[1].starts_with("#EXIT:"));
+    assert!(session.is_finished());
+    // The user presses Stop with that whole batch unhandled: no file content is lost,
+    // so the completion stands and `tsz` still gets both lines.
+    let kept = session.cancel_dropping(batch.clone());
+    assert_eq!(writes(&kept), lines);
+    assert_eq!(kept.last(), Some(&completed));
+    assert_eq!(kept.len(), 3);
+    // With only the #EXIT left unhandled, that is what goes out.
+    let exit = batch
+        .iter()
+        .position(|event| matches!(event, InbandEvent::Write(line) if line.starts_with(b"#EXIT:")))
+        .unwrap();
+    assert_eq!(
+        session.cancel_dropping(batch[exit..].to_vec()),
+        batch[exit..]
+    );
+}
+
+#[test]
+fn a_stop_as_tsz_finishes_lets_the_remote_program_exit() {
+    // The stand-in reports an error unless it receives #EXIT after the last #SUCC.
+    let entries = vec![entry(&["a"], false, content(5000, 6))];
+    let pane = Pane {
+        stop_on_completed: true,
+        ..Pane::default()
+    };
+    let sent = entries.clone();
+    let (pane, names) = run(pane, false, move |remote| {
+        tsz(remote, &sent, TszOptions::default())
+    });
+    assert_eq!(names, Ok(vec!["a".to_owned()]));
+    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 1 }));
+    assert_eq!(pane.downloads[&0].1, entries[0].2);
+    assert!(pane.terminal.ends_with(b"\r\nuser@host:~$ "));
+}
+
+#[test]
+fn a_failed_write_in_the_final_tsz_batch_tells_tsz_instead_of_exiting() {
+    let mut session = downloading(3);
+    // One read holds the last data and the MD5, so the batch completes the transfer.
+    let mut read = tsz_line("DATA", &encode(b"abc"));
+    read.extend(tsz_line("MD5", &encode(&Md5::digest(b"abc"))));
+    let batch = session.feed(&read);
+    assert!(matches!(batch.first(), Some(InbandEvent::FileData { .. })));
+    assert!(matches!(
+        batch.last(),
+        Some(InbandEvent::Finished {
+            outcome: Outcome::Completed { .. },
+            ..
+        })
+    ));
+    // Saving that data fails: `tsz` is told so rather than told the file was saved.
+    let kept = session.fail_locally_dropping("disk full", batch[1..].to_vec());
+    let failed = Outcome::Failed(InbandError::Local("disk full".into()));
+    let lines = writes(&kept);
+    assert_eq!(lines.len(), 1);
+    let value = lines[0]
+        .strip_prefix("#fail:")
+        .and_then(|line| line.strip_suffix('\n'))
+        .expect("a #fail line");
+    assert_eq!(decode_text(value), "disk full");
+    assert_eq!(
+        kept.last(),
+        Some(&InbandEvent::Finished {
+            outcome: failed,
+            leftover: Vec::new()
+        })
+    );
+    // A Stop that drops that data is reported, and told, as a cancel.
+    let kept = session.cancel_dropping(batch);
+    assert_eq!(writes(&kept).len(), 1);
+    assert_eq!(
+        decode_text(writes(&kept)[0].trim_start_matches("#fail:").trim_end()),
+        "Stopped"
+    );
+    assert!(matches!(
+        kept.last(),
+        Some(InbandEvent::Finished {
+            outcome: Outcome::Cancelled,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_checksum_failure_queued_at_a_stop_still_tells_tsz() {
+    let mut session = downloading(3);
+    let mut read = tsz_line("DATA", &encode(b"abc"));
+    read.extend(tsz_line("MD5", &encode(&Md5::digest(b"abd"))));
+    let batch = session.feed(&read);
+    let damaged = InbandEvent::Finished {
+        outcome: Outcome::Failed(InbandError::Checksum { index: 0 }),
+        leftover: Vec::new(),
+    };
+    assert_eq!(batch.last(), Some(&damaged));
+    let kept = session.cancel_dropping(batch[1..].to_vec());
+    assert_eq!(kept.last(), Some(&damaged));
+    assert!(
+        writes(&kept)
+            .last()
+            .is_some_and(|line| line.starts_with("#fail:"))
+    );
+}
+
+#[test]
+fn a_failed_write_after_tsz_aborted_in_the_same_batch_still_ends_the_session() {
+    let mut session = downloading(6000);
+    let line = tsz_line;
     // One read: a data chunk, then `tsz` (interrupted) reports a failure and exits.
     let prompt = b"user@host:~$ ";
     let mut read = line("DATA", &encode(&content(3000, 1)));
