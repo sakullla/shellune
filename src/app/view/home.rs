@@ -792,7 +792,7 @@ impl ShelluneView {
                     strings.hosts_retry,
                     Variant::Primary,
                     cx,
-                    |view, cx| view.reload_hosts(cx),
+                    |view, cx| view.retry_data_reads(cx),
                 ));
             }
             return page.flex_col().overflow_y_scroll().child(
@@ -1772,6 +1772,11 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(SharedString::from(problem.clone())),
             );
+        }
+        // A file that could not be read holds saving back; the list says so and
+        // offers to read it again (R7).
+        if let Some(banner) = self.data_guard_banner("hosts.guard", cx) {
+            body = body.child(banner);
         }
         // A list narrowed or ordered by the filter menu says so, and offers one press to
         // drop it: a filter that hides hosts without naming itself is how a list looks
@@ -4107,6 +4112,9 @@ impl ShelluneView {
                         .children(self.group_destination_field.clone()),
                 )
                 .child(self.group_destination_picker(editor.destination(), &action, cx));
+        }
+        if let Some(banner) = self.data_guard_banner("hosts.group.guard", cx) {
+            body = body.child(banner);
         }
         if let Some(reason) = editor.error() {
             body = body.child(

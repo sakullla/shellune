@@ -1004,6 +1004,11 @@ impl ShelluneView {
                     .child(SharedString::from(error.to_owned())),
             );
         }
+        // A file that could not be read holds saving back; the list offers to read
+        // it again (R7).
+        if let Some(banner) = self.data_guard_banner("forwards.guard", cx) {
+            list = list.child(banner);
+        }
         if let Some(error) = self.forwards.action_error() {
             list = list.child(
                 components::banner(Tone::Danger, metrics)

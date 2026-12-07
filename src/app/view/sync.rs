@@ -32,6 +32,11 @@
 //!   disk, the reason is shown in the settings and as a marker in the top bar, and sync
 //!   tries again after [`RETRY_FIRST`], doubling the wait up to [`RETRY_MAX`], as well
 //!   as after the next change or check;
+//! * data written by a newer Shellune, in the cloud or on this computer, is not a
+//!   failure a retry can mend: sync *pauses* (R7). No retry, poll or upload after a
+//!   change starts by itself; the settings and the top bar keep asking for an update,
+//!   the conflict question can only be put away, and a sync the user asks for (the
+//!   page's "Retry") is the one way out of the pause;
 //! * a conflict is a question with three answers, and nothing is overwritten before the
 //!   user answers it. Dismissing it keeps the conflict (and the marker) until it is
 //!   answered; automatic checks do not ask again until it is, a manual one does.
@@ -48,11 +53,12 @@ use shellune_storage::{
     StorageError, Touched, VaultStoreError,
 };
 use shellune_sync::{
-    ConfigError, ConflictReport, LastResult, PullReport, Resolution, SyncConfig, SyncError,
-    SyncOutcome, SyncService, SyncState, WebDavError,
+    ConfigError, ConflictReport, FormatSide, LastResult, PullReport, Resolution, SyncConfig,
+    SyncError, SyncOutcome, SyncService, SyncState, WebDavError,
 };
 
 use super::ShelluneView;
+use super::data_guard::GuardedWrite;
 use super::settings::Category;
 use super::shell::{ModalContent, NoticeForm, notice_icon, notice_words};
 use crate::app::components::{self, Variant};
@@ -242,6 +248,9 @@ pub(super) struct SyncCenter {
     retry_delay: Duration,
     /// Bumped by every retry timer and every success; a timer only fires for the newest.
     retry_generation: u64,
+    /// Sync is paused: the last attempt met data a newer build wrote, on this side
+    /// (R7). Nothing automatic starts until a sync the user asked for ends otherwise.
+    paused: Option<FormatSide>,
     /// The tests stop a finished job before the window takes it in, to act in between.
     #[cfg(test)]
     hold_finish: bool,
@@ -338,21 +347,64 @@ fn sync_error_text(error: &SyncError, strings: &SyncStrings) -> String {
             format!("{} {}", strings.error_local, detail(&error.to_string()))
         }
         SyncError::Busy => strings.error_busy.to_owned(),
-        // Data from a newer build (R7): the words the remote or local failure had,
-        // until the pause and its own sentence arrive with the window's sync state.
+        // Data from a newer build (R7): the request to update, then which data set,
+        // where, and the two formats.
         SyncError::NewerFormat {
-            side: shellune_sync::FormatSide::Remote,
-            ..
-        } => format!(
-            "{} {}",
-            strings.error_remote_document,
-            detail(&error.to_string())
-        ),
-        SyncError::NewerFormat {
-            side: shellune_sync::FormatSide::Local,
-            ..
-        } => format!("{} {}", strings.error_local, detail(&error.to_string())),
+            side,
+            dataset,
+            found,
+            supported,
+        } => newer_format_text(*side, *dataset, *found, *supported, strings),
     }
+}
+
+/// The sentence of a sync paused at data a newer build wrote (R7): the request to
+/// update, and the data set, the side and the formats.
+fn newer_format_text(
+    side: FormatSide,
+    dataset: Option<&str>,
+    found: u32,
+    supported: u32,
+    strings: &SyncStrings,
+) -> String {
+    let dataset = dataset.map_or_else(
+        || strings.newer_whole_file.to_owned(),
+        |key| copy::dataset_name_in(key, strings),
+    );
+    let place = match side {
+        FormatSide::Remote => strings.newer_place_remote,
+        FormatSide::Local => strings.newer_place_local,
+    };
+    format!(
+        "{} {}",
+        strings.newer_format,
+        copy::fill(
+            strings.newer_format_detail,
+            &[
+                ("dataset", &dataset),
+                ("place", place),
+                ("found", &found.to_string()),
+                ("supported", &supported.to_string()),
+            ],
+        )
+    )
+}
+
+/// A newer-format failure as `sync-state.json` keeps it (the engine's English
+/// sentence), read back: the side, the data set (`None` for the whole file), and
+/// the two formats. `None` for any other reason.
+fn newer_format_of(reason: &str) -> Option<(FormatSide, Option<String>, u32, u32)> {
+    const MARK: &str = " was written by a newer Shellune (format ";
+    let (subject, rest) = reason.split_once(MARK)?;
+    let (what, side) = match subject.strip_suffix(" in the cloud") {
+        Some(what) => (what, FormatSide::Remote),
+        None => (subject.strip_suffix(" on this machine")?, FormatSide::Local),
+    };
+    let what = what.strip_prefix("the ").unwrap_or(what);
+    let dataset = (what != "data file").then(|| what.to_owned());
+    let (found, rest) = rest.split_once("; this build reads up to ")?;
+    let supported = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((side, dataset, found.parse().ok()?, supported.parse().ok()?))
 }
 
 /// The width of the sync passphrase field in its settings row, before zoom.
@@ -423,6 +475,9 @@ fn saved_reason_text(reason: &str, strings: &SyncStrings) -> String {
         .to_string(),
     ) {
         return copy::fill(strings.error_insecure_http, &[("host", &host)]);
+    }
+    if let Some((side, dataset, found, supported)) = newer_format_of(reason) {
+        return newer_format_text(side, dataset.as_deref(), found, supported, strings);
     }
     if let Some((found, applied)) = rollback_versions(reason) {
         return copy::fill(
@@ -735,6 +790,7 @@ impl SyncCenter {
             waiting_backup: None,
             retry_delay: RETRY_FIRST,
             retry_generation: 0,
+            paused: None,
             #[cfg(test)]
             hold_finish: false,
             #[cfg(test)]
@@ -772,6 +828,22 @@ impl SyncCenter {
     fn has_failure(&self) -> bool {
         self.failure.is_some() || matches!(self.state.last_result, Some(LastResult::Failed { .. }))
     }
+
+    /// Where the data a newer build wrote is, while sync is held back by it (R7):
+    /// the pause of this run, or - before this run tried - the last attempt's saved
+    /// reason, so the request to update shows from the start.
+    fn newer_format(&self) -> Option<FormatSide> {
+        if self.paused.is_some() {
+            return self.paused;
+        }
+        if self.failure.is_some() {
+            return None;
+        }
+        match &self.state.last_result {
+            Some(LastResult::Failed { reason }) => newer_format_of(reason).map(|(side, ..)| side),
+            _ => None,
+        }
+    }
 }
 
 impl ShelluneView {
@@ -808,6 +880,7 @@ impl ShelluneView {
             shared.failure = self.sync.failure.clone();
             shared.conflict = self.sync.conflict.clone();
             shared.deferred_locked = self.sync.deferred_locked;
+            shared.paused = self.sync.paused;
         }
         self.broadcast_hub(crate::app::hub::HubBroadcast::SyncUpdated, cx);
     }
@@ -827,6 +900,7 @@ impl ShelluneView {
         self.sync.state = snapshot.state;
         self.sync.failure = snapshot.failure;
         self.sync.deferred_locked = snapshot.deferred_locked;
+        self.sync.paused = snapshot.paused;
         if let Some(config) = &snapshot.config {
             self.sync.draft_auto = config.auto;
             self.sync.draft_separate_passphrase = config.separate_vault_passphrase;
@@ -961,6 +1035,12 @@ impl ShelluneView {
         if !self.sync.network || !self.sync.configured() {
             return;
         }
+        // Paused at data a newer build wrote (R7): nothing starts by itself - not a
+        // retry, a poll, an upload after a change or the one after an unlock. Only a
+        // sync the user asks for tries again.
+        if job == SyncJob::Auto && self.sync.paused.is_some() {
+            return;
+        }
         // An automatic sync never raises a system verification behind the
         // user's back: while the vault of this device is locked and the sync
         // would carry it, the job waits for the unlock (or a manual sync)
@@ -1038,6 +1118,14 @@ impl ShelluneView {
         if result.is_ok() {
             self.reset_sync_retry();
         }
+        // Any end but newer data again lifts a pause (R7) - except putting a
+        // conflict away, which asks nothing of either side.
+        if job != SyncJob::Resolve(Resolution::Cancel) {
+            self.sync.paused = match &result {
+                Err(SyncError::NewerFormat { side, .. }) => Some(*side),
+                _ => None,
+            };
+        }
         let strings = self.sync_strings();
         match result {
             Ok(SyncOutcome::UpToDate) => {
@@ -1086,6 +1174,16 @@ impl ShelluneView {
                 self.sync.conflict_dismissed = true;
             }
             Err(SyncError::NotConfigured) => {}
+            // Data a newer build wrote: retrying cannot mend it, so sync pauses
+            // instead - no retry is scheduled and one still waiting is dropped (R7).
+            Err(error @ SyncError::NewerFormat { .. }) => {
+                let text = sync_error_text(&error, strings);
+                self.sync.failure = Some(text.clone());
+                self.reset_sync_retry();
+                if job.manual() {
+                    self.toast(Tone::Danger, strings.toast_paused, Some(text), cx);
+                }
+            }
             Err(error) => {
                 let text = sync_error_text(&error, strings);
                 self.sync.failure = Some(text.clone());
@@ -1182,6 +1280,9 @@ impl ShelluneView {
     /// engine's own precondition; the button that lands here is only drawn
     /// when the last open one was answered.
     pub(super) fn resolve_sync_vault(&mut self, cx: &mut Context<Self>) {
+        if !self.sync_conflict_answerable() {
+            return;
+        }
         let document: Vec<(String, shellune_storage::MergeSide)> = self
             .sync
             .document_choices
@@ -1493,12 +1594,21 @@ impl ShelluneView {
     }
 
     /// Writes the host book, or holds the write back while a writer runs.
-    pub(super) fn write_hosts_file(&mut self, book: &HostBook) -> Result<(), StorageError> {
+    ///
+    /// Refused - with nothing written or held - while a data file could not be read:
+    /// the book in memory then stands in for a file that holds something else (R7).
+    pub(super) fn write_hosts_file(
+        &mut self,
+        book: &HostBook,
+    ) -> Result<(), GuardedWrite<StorageError>> {
+        if let Some(reason) = self.data_write_refusal() {
+            return Err(GuardedWrite::Refused(reason));
+        }
         if let Some(gate) = self.sync.gate.as_mut() {
             gate.touched.hosts = true;
             return Ok(());
         }
-        self.store.save(book)
+        self.store.save(book).map_err(GuardedWrite::Failed)
     }
 
     /// Writes the trusted identities the window holds, or holds the write back.
@@ -1510,13 +1620,22 @@ impl ShelluneView {
         self.trust.save(&self.trust_book)
     }
 
-    /// Writes the forwarding rules, or holds the write back.
-    pub(super) fn write_forwards_file(&mut self, book: &ForwardBook) -> Result<(), PersistError> {
+    /// Writes the forwarding rules, or holds the write back. Refused like
+    /// [`Self::write_hosts_file`] while a data file could not be read (R7).
+    pub(super) fn write_forwards_file(
+        &mut self,
+        book: &ForwardBook,
+    ) -> Result<(), GuardedWrite<PersistError>> {
+        if let Some(reason) = self.data_write_refusal() {
+            return Err(GuardedWrite::Refused(reason));
+        }
         if let Some(gate) = self.sync.gate.as_mut() {
             gate.touched.forwards = true;
             return Ok(());
         }
-        ForwardStore::at(self.store.root()).save(book)
+        ForwardStore::at(self.store.root())
+            .save(book)
+            .map_err(GuardedWrite::Failed)
     }
 
     /// Writes the preferences, or holds the write back.
@@ -1938,6 +2057,11 @@ impl ShelluneView {
 
     /// Answers the conflict question. Cancel changes nothing and keeps the conflict.
     pub(super) fn resolve_sync_conflict(&mut self, resolution: Resolution, cx: &mut Context<Self>) {
+        // While data a newer build wrote is in the way only Cancel is offered; any
+        // other answer that still arrives is not sent (R7).
+        if resolution != Resolution::Cancel && !self.sync_conflict_answerable() {
+            return;
+        }
         self.sync.dialog = false;
         if resolution == Resolution::Cancel {
             self.sync.conflict_dismissed = true;
@@ -1945,6 +2069,12 @@ impl ShelluneView {
         }
         self.run_sync_job(SyncJob::Resolve(resolution), cx);
         cx.notify();
+    }
+
+    /// Whether the conflict question can be answered with a side: not while data a
+    /// newer build wrote is in the way, when it can only be put away (R7).
+    fn sync_conflict_answerable(&self) -> bool {
+        self.sync.newer_format().is_none()
     }
 
     /// Whether the conflict question is on screen.
@@ -2066,7 +2196,11 @@ impl ShelluneView {
             LastResult::Conflict => (strings.result_conflict.to_owned(), Some(Tone::Warning)),
             LastResult::Failed { reason } => (
                 copy::fill(
-                    strings.result_failed,
+                    if self.sync.newer_format().is_some() {
+                        strings.result_paused
+                    } else {
+                        strings.result_failed
+                    },
                     &[(
                         "reason",
                         &self
@@ -2375,6 +2509,39 @@ impl ShelluneView {
                         |this, cx| this.request_sync(SyncJob::RepairRollback, cx),
                     )),
             );
+        } else if self.sync.configured()
+            && self.sync.newer_format().is_some()
+            && self.sync.running.is_none()
+        {
+            // Paused at newer data (R7): nothing retries by itself, so the way to try
+            // again is on the page, beside why.
+            rows.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .px(metrics.scale(spacing::LOOSE))
+                    .py(metrics.scale(spacing::SNUG))
+                    .debug_selector(|| "settings.sync.paused".to_owned())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(strings.paused_note),
+                    )
+                    .child(self.text_button(
+                        SharedString::from("settings.sync.paused.retry"),
+                        strings.paused_retry,
+                        Variant::Primary,
+                        cx,
+                        |this, cx| this.request_sync(SyncJob::Check, cx),
+                    )),
+            );
         } else if self.sync.configured() && self.sync.has_failure() && self.sync.running.is_none() {
             rows.push(self.sync_line(strings.retry_note, None, "settings.sync.retry"));
         }
@@ -2404,7 +2571,10 @@ impl ShelluneView {
             return None;
         }
         let strings = self.sync_strings();
-        if self.sync.has_conflict() {
+        // A pause comes first: a conflict cannot be answered while it lasts (R7).
+        if self.sync.newer_format().is_some() {
+            Some((strings.marker_paused, Tone::Danger))
+        } else if self.sync.has_conflict() {
             Some((strings.marker_conflict, Tone::Warning))
         } else if self.sync.has_failure() {
             Some((strings.marker_failed, Tone::Danger))
@@ -2423,6 +2593,12 @@ impl ShelluneView {
         let (label, tone) = self.sync_notice()?;
         let strings = self.sync_strings();
         let metrics = self.metrics();
+        // While paused the marker's tooltip is the request to update itself (R7).
+        let hint = if self.sync.newer_format().is_some() {
+            strings.newer_format
+        } else {
+            strings.marker_hint
+        };
         let open = cx.listener(|this, _event: &gpui::ClickEvent, window, cx| {
             this.open_sync_settings(window, cx);
         });
@@ -2433,14 +2609,14 @@ impl ShelluneView {
                     "topbar.sync",
                     Icon::Refresh,
                     tone,
-                    format!("{label} \u{b7} {}", strings.marker_hint),
+                    format!("{label} \u{b7} {hint}"),
                     metrics,
                 )
                 .on_click(open),
             ),
             NoticeForm::Words => Some(
                 notice_words("topbar.sync", label, tone, metrics)
-                    .tooltip(components::tooltip(SharedString::from(strings.marker_hint)))
+                    .tooltip(components::tooltip(SharedString::from(hint)))
                     .on_click(open),
             ),
         }
@@ -2455,7 +2631,12 @@ impl ShelluneView {
             return None;
         }
         let report = self.sync.conflict.as_ref()?;
-        if !report.vault.is_empty() || (report.per_record && !report.document.is_empty()) {
+        // Data a newer build wrote stands in the way: neither side can be kept, so
+        // the question can only be put away until Shellune is updated (R7).
+        let newer = !self.sync_conflict_answerable();
+        if !newer
+            && (!report.vault.is_empty() || (report.per_record && !report.document.is_empty()))
+        {
             return Some(self.vault_conflict_overlay(report, window, cx));
         }
         let strings = self.sync_strings();
@@ -2498,7 +2679,13 @@ impl ShelluneView {
             .px(metrics.scale(spacing::LOOSE))
             .pb(metrics.scale(spacing::LOOSE))
             .debug_selector(|| "sync.conflict.body".to_owned())
-            .child(
+            .child(if newer {
+                components::banner(Tone::Danger, metrics)
+                    .whitespace_normal()
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "sync.conflict.newer".to_owned())
+                    .child(strings.conflict_newer)
+            } else {
                 components::banner(Tone::Warning, metrics)
                     .whitespace_normal()
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -2507,8 +2694,8 @@ impl ShelluneView {
                         strings.conflict_first
                     } else {
                         strings.conflict_intro
-                    }),
-            )
+                    })
+            })
             .child(
                 div()
                     .w_full()
@@ -2523,14 +2710,16 @@ impl ShelluneView {
                 (!report.document.is_empty())
                     .then(|| self.document_places_preview(report, metrics)),
             )
-            .child(paragraph(
-                strings.conflict_remote_hint,
-                "sync.conflict.remote.hint",
-            ))
-            .child(paragraph(
-                strings.conflict_local_hint,
-                "sync.conflict.local.hint",
-            ))
+            .when(!newer, |body| {
+                body.child(paragraph(
+                    strings.conflict_remote_hint,
+                    "sync.conflict.remote.hint",
+                ))
+                .child(paragraph(
+                    strings.conflict_local_hint,
+                    "sync.conflict.local.hint",
+                ))
+            })
             .child(paragraph(
                 strings.conflict_cancel_hint,
                 "sync.conflict.cancel.hint",
@@ -2543,28 +2732,30 @@ impl ShelluneView {
                     }
                 }),
             );
-        let footer = components::modal_footer(metrics)
-            .child(self.text_button(
-                SharedString::from("sync.conflict.cancel"),
-                strings.cancel,
-                Variant::Ghost,
-                cx,
-                |this, cx| this.resolve_sync_conflict(Resolution::Cancel, cx),
-            ))
-            .child(self.text_button(
-                SharedString::from("sync.conflict.local"),
-                strings.use_local,
-                Variant::Secondary,
-                cx,
-                |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
-            ))
-            .child(self.text_button(
-                SharedString::from("sync.conflict.remote"),
-                strings.use_remote,
-                Variant::Primary,
-                cx,
-                |this, cx| this.resolve_sync_conflict(Resolution::UseRemote, cx),
-            ));
+        let mut footer = components::modal_footer(metrics).child(self.text_button(
+            SharedString::from("sync.conflict.cancel"),
+            strings.cancel,
+            Variant::Ghost,
+            cx,
+            |this, cx| this.resolve_sync_conflict(Resolution::Cancel, cx),
+        ));
+        if !newer {
+            footer = footer
+                .child(self.text_button(
+                    SharedString::from("sync.conflict.local"),
+                    strings.use_local,
+                    Variant::Secondary,
+                    cx,
+                    |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
+                ))
+                .child(self.text_button(
+                    SharedString::from("sync.conflict.remote"),
+                    strings.use_remote,
+                    Variant::Primary,
+                    cx,
+                    |this, cx| this.resolve_sync_conflict(Resolution::UseRemote, cx),
+                ));
+        }
         Some(self.modal(
             window,
             "sync.conflict.dialog",
@@ -3462,13 +3653,29 @@ impl ShelluneView {
         if !self.sync.configured() || self.sync.running.is_some() {
             return None;
         }
-        if self.sync.has_conflict() {
+        if self.sync.newer_format().is_some() {
+            Some("paused")
+        } else if self.sync.has_conflict() {
             Some("conflict")
         } else if self.sync.has_failure() {
             Some("failed")
         } else {
             None
         }
+    }
+
+    /// Whether the open conflict question offers a side to keep, for tests (R7).
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_conflict_answerable_for_test(&self) -> bool {
+        self.sync_conflict_answerable()
+    }
+
+    /// Whether sync is paused at data a newer build wrote, for tests (R7).
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_paused_for_test(&self) -> bool {
+        self.sync.paused.is_some()
     }
 
     /// Whether this window's periodic background WebDAV poll loop is running, for tests.
@@ -3560,6 +3767,67 @@ impl ShelluneView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_format_names_its_data_set_and_asks_for_an_update_in_both_languages() {
+        let error = SyncError::NewerFormat {
+            side: FormatSide::Remote,
+            dataset: Some("hosts"),
+            found: 2,
+            supported: 1,
+        };
+        let english = sync_error_text(&error, &copy::ENGLISH_SYNC);
+        assert!(
+            english.starts_with(copy::ENGLISH_SYNC.newer_format),
+            "{english}"
+        );
+        assert!(english.contains("hosts (in the cloud)"), "{english}");
+        assert!(english.contains("format 2"), "{english}");
+        let chinese = sync_error_text(&error, &copy::CHINESE_SYNC);
+        assert!(
+            chinese.starts_with("数据由更新版本的 Shellune 生成，请升级后再同步"),
+            "{chinese}"
+        );
+        assert!(chinese.contains("主机（云端）"), "{chinese}");
+
+        let local = SyncError::NewerFormat {
+            side: FormatSide::Local,
+            dataset: None,
+            found: 9,
+            supported: 1,
+        };
+        let chinese = sync_error_text(&local, &copy::CHINESE_SYNC);
+        assert!(chinese.contains("数据文件（本机）"), "{chinese}");
+    }
+
+    #[test]
+    fn a_saved_newer_format_is_read_back_from_the_engine_s_own_sentence() {
+        for (side, dataset) in [
+            (FormatSide::Remote, Some("snippets")),
+            (FormatSide::Local, Some("ai_providers")),
+            (FormatSide::Remote, None),
+            (FormatSide::Local, None),
+        ] {
+            let error = SyncError::NewerFormat {
+                side,
+                dataset,
+                found: 12,
+                supported: 3,
+            };
+            let saved = error.to_string();
+            assert_eq!(
+                newer_format_of(&saved),
+                Some((side, dataset.map(str::to_owned), 12, 3)),
+                "{saved}"
+            );
+            // The page says it in the window's language, as a fresh failure would.
+            assert_eq!(
+                saved_reason_text(&saved, &copy::CHINESE_SYNC),
+                sync_error_text(&error, &copy::CHINESE_SYNC)
+            );
+        }
+        assert_eq!(newer_format_of("the server could not be reached"), None);
+    }
 
     #[test]
     fn a_saved_failure_is_said_in_the_window_s_language() {

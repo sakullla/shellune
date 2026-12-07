@@ -2582,8 +2582,12 @@ impl ShelluneView {
                         ),
                 )
         });
+        // A file that could not be read holds saving back: the form says so above
+        // its buttons and offers to read it again (R7).
+        let guard = self.data_guard_banner("hosts.guard.form", cx);
         let footer = components::modal_footer(metrics)
             .children(discard_banner)
+            .children(guard)
             .children(refusal.map(|refusal| refusal.w_full()))
             .child(
                 self.text_button(
@@ -3572,8 +3576,12 @@ impl ShelluneView {
                         ),
                 )
         });
+        // A file that could not be read holds saving back: the form says so above
+        // its buttons and offers to read it again (R7).
+        let guard = self.data_guard_banner("connection.guard.form", cx);
         let footer = components::modal_footer(metrics)
             .children(discard_banner)
+            .children(guard)
             .children(refusal.map(|refusal| refusal.w_full()))
             .child(
                 self.text_button(

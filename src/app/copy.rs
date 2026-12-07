@@ -6141,6 +6141,12 @@ backup_strings! {
     /// A newer build made it
     error_newer: "A newer Shellune made this backup (format {found}; this version reads up to {supported}). Update Shellune to import it.",
         "这个备份由更新版本的 Shellune 生成（格式 {found}，当前版本最多支持 {supported}），请先更新 Shellune。";
+    /// A newer build made one data set inside it (R7)
+    error_newer_dataset: "A newer Shellune wrote the {dataset} in this backup (format {found}; this version reads up to {supported}). Update Shellune to import it.",
+        "这个备份中的{dataset}由更新版本的 Shellune 生成（格式 {found}，当前版本最多支持 {supported}），请先更新 Shellune。";
+    /// A data file on this computer was written by a newer build (R7)
+    error_local_newer: "The {dataset} on this computer were written by a newer Shellune (format {found}; this version reads up to {supported}). Nothing was changed; update Shellune first.",
+        "本机的{dataset}由更新版本的 Shellune 生成（格式 {found}，当前版本最多支持 {supported}）。没有做任何修改，请先更新 Shellune。";
     /// Damaged
     error_corrupt: "The backup file is damaged.", "备份文件已损坏。";
     /// Could not read the file
@@ -6224,6 +6230,57 @@ pub fn backup_for(locale: Locale) -> &'static BackupStrings {
         Locale::English => &ENGLISH_BACKUP,
         Locale::Chinese => &CHINESE_BACKUP,
     }
+}
+
+impl BackupStrings {
+    /// The language this table is written in, so a sentence built from it names a
+    /// data set in the same language (R7).
+    #[must_use]
+    pub fn locale(&self) -> Locale {
+        if std::ptr::eq(self, &CHINESE_BACKUP) {
+            Locale::Chinese
+        } else {
+            Locale::English
+        }
+    }
+}
+
+/// A data set as a person names it, by the key the storage layer and the sync
+/// engine use for it (`hosts`, `snippets`...), in `locale` (R7). A key this build
+/// does not know is shown as it is.
+#[must_use]
+pub fn dataset_name(key: &str, locale: Locale) -> String {
+    dataset_name_in(key, sync_for(locale))
+}
+
+/// [`dataset_name`] in the language of one sync table.
+#[must_use]
+pub fn dataset_name_in(key: &str, strings: &SyncStrings) -> String {
+    match key {
+        "hosts" => strings.doc_hosts,
+        "groups" => strings.doc_groups,
+        "forwards" => strings.doc_forwards,
+        "snippets" => strings.doc_snippets,
+        "notes" => strings.doc_notes,
+        "ai_providers" => strings.doc_ai_providers,
+        "known_hosts" => strings.doc_trust,
+        "preferences" => strings.doc_preferences,
+        other => return other.replace('_', " "),
+    }
+    .to_owned()
+}
+
+/// Several data set names as one list in `locale`.
+#[must_use]
+pub fn dataset_list(keys: &[&str], locale: Locale) -> String {
+    let separator = match locale {
+        Locale::English => ", ",
+        Locale::Chinese => "、",
+    };
+    keys.iter()
+        .map(|key| dataset_name(key, locale))
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 // ---------------------------------------------------------------------------
@@ -6592,6 +6649,32 @@ sync_strings! {
     /// A pull applied the cloud's vault
     pull_vault: "The cloud's vault was applied (version {version}).",
         "已应用云端密码库（版本 {version}）。";
+    /// Sync met data written by a newer build and paused (R7)
+    newer_format: "The data was written by a newer version of Shellune. Update Shellune to sync again.",
+        "数据由更新版本的 Shellune 生成，请升级后再同步。";
+    /// Which data set, where, and the two formats
+    newer_format_detail: "Data set: {dataset} ({place}), format {found}; this version reads up to {supported}. Nothing was changed.",
+        "数据集：{dataset}（{place}），格式 {found}；当前版本最多支持 {supported}。没有做任何修改。";
+    /// The newer data is in the cloud
+    newer_place_remote: "in the cloud", "云端";
+    /// The newer data is on this computer
+    newer_place_local: "on this computer", "本机";
+    /// The whole data file is newer, not one data set in it
+    newer_whole_file: "data file", "数据文件";
+    /// One status: paused until an update
+    result_paused: "Paused: {reason}", "已暂停：{reason}";
+    /// Top bar marker: paused until an update
+    marker_paused: "Update to sync", "请升级后同步";
+    /// Under a pause
+    paused_note: "Automatic sync is paused and does not retry by itself. Nothing here or in the cloud is changed. Update Shellune, or retry once the data can be read.",
+        "自动同步已暂停，不会自行重试，本机和云端的数据都不会被修改。请升级 Shellune，或在数据可读取后手动重试。";
+    /// Button: try a paused sync again now
+    paused_retry: "Retry", "重试";
+    /// Toast: a manual sync stopped at newer data
+    toast_paused: "Sync paused", "同步已暂停";
+    /// The conflict cannot be answered while newer data is in the way
+    conflict_newer: "Data written by a newer Shellune cannot be read here, so neither side can be kept now and nothing was changed. Update Shellune, then resolve the conflict.",
+        "数据由更新版本的 Shellune 生成，当前版本无法读取，因此现在不能保留任何一边，也没有做任何修改。请升级 Shellune 后再处理冲突。";
 }
 
 /// The sync strings of one language.
@@ -6600,6 +6683,64 @@ pub fn sync_for(locale: Locale) -> &'static SyncStrings {
     match locale {
         Locale::English => &ENGLISH_SYNC,
         Locale::Chinese => &CHINESE_SYNC,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data files that could not be read (R7)
+// ---------------------------------------------------------------------------
+
+/// Declares [`GuardStrings`] and its two tables from one list, so a phrase cannot be
+/// added in one language and forgotten in the other.
+macro_rules! guard_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the saves refused while a data file could not be read.
+        pub struct GuardStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl GuardStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The guard strings in English.
+        pub static ENGLISH_GUARD: GuardStrings = GuardStrings { $($field: $en,)* };
+        /// The guard strings in Chinese.
+        pub static CHINESE_GUARD: GuardStrings = GuardStrings { $($field: $zh,)* };
+    };
+}
+
+guard_strings! {
+    /// The banner: which files could not be read and what is paused because of it
+    banner: "Saving is paused: the {list} could not be read. Hosts, groups, forwards and imports are not saved until they can be, so the files stay exactly as they are.",
+        "已暂停保存：无法读取{list}。在能够读取之前，主机、分组、转发和导入都不会保存，这些文件保持原样。";
+    /// A refused save, as the form or the notification says it
+    refused: "Not saved: the {list} could not be read, and saving now could overwrite them. Retry reading after the files are repaired or Shellune is updated.",
+        "未保存：无法读取{list}，此时保存可能会覆盖它们。请在修复文件或升级 Shellune 后重试读取。";
+    /// Title of the notification of a refused save
+    refused_title: "Not saved", "未保存";
+    /// One file's own reason, after the banner
+    reason_line: "{name}: {reason}", "{name}：{reason}";
+    /// Button: read the files again
+    retry: "Retry reading", "重试读取";
+    /// Notification: every file could be read again
+    retry_ok: "The data was read again; saving works again", "已重新读取数据，可以正常保存了";
+    /// Notification: some files still cannot be read
+    retry_still: "Still cannot be read: {list}", "仍无法读取：{list}";
+}
+
+/// The guard strings of one language.
+#[must_use]
+pub fn guard_for(locale: Locale) -> &'static GuardStrings {
+    match locale {
+        Locale::English => &ENGLISH_GUARD,
+        Locale::Chinese => &CHINESE_GUARD,
     }
 }
 
@@ -9043,6 +9184,54 @@ mod ux_tests {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
         }
+    }
+
+    #[test]
+    fn both_guard_tables_are_complete_and_translated() {
+        let english = ENGLISH_GUARD.all();
+        let chinese = CHINESE_GUARD.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for name in ["{list}", "{name}", "{reason}"] {
+                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_newer_format_sentences_name_the_same_places_in_both_languages() {
+        for (en, zh) in [
+            (
+                ENGLISH_SYNC.newer_format_detail,
+                CHINESE_SYNC.newer_format_detail,
+            ),
+            (
+                ENGLISH_BACKUP.error_newer_dataset,
+                CHINESE_BACKUP.error_newer_dataset,
+            ),
+            (
+                ENGLISH_BACKUP.error_local_newer,
+                CHINESE_BACKUP.error_local_newer,
+            ),
+        ] {
+            for name in ["{dataset}", "{found}", "{supported}", "{place}"] {
+                assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+        assert_eq!(ENGLISH_BACKUP.locale(), Locale::English);
+        assert_eq!(CHINESE_BACKUP.locale(), Locale::Chinese);
+        assert_eq!(dataset_name("snippets", Locale::Chinese), "常用命令");
+        assert_eq!(dataset_name("known_hosts", Locale::English), "trusted keys");
+        assert_eq!(
+            dataset_list(&["hosts", "groups"], Locale::Chinese),
+            "主机、分组"
+        );
+        assert_eq!(
+            dataset_list(&["hosts", "groups"], Locale::English),
+            "hosts, groups"
+        );
     }
 
     #[test]

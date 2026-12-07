@@ -78602,3 +78602,378 @@ async fn a_saved_telnet_record_is_listed_but_says_it_is_not_supported_yet(cx: &m
         "the Telnet record is not rewritten"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Newer or unreadable data: saves refused, sync paused (R7)
+// ---------------------------------------------------------------------------
+
+/// The bytes of every data file a refused save could have touched.
+fn guarded_files(dir: &TempDir) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    [
+        shellune_storage::FILE_NAME,
+        shellune_storage::GROUP_FILE_NAME,
+        shellune_storage::FORWARD_FILE_NAME,
+        shellune_storage::SNIPPETS_FILE_NAME,
+    ]
+    .into_iter()
+    .map(|name| {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).ok();
+        (path, bytes)
+    })
+    .collect()
+}
+
+fn refusal(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_window, app| view.read(app).data_write_refused_for_test())
+}
+
+fn refused_toast(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|_window, app| view.read(app).toast_entries())
+        .iter()
+        .any(|(tone, title)| *tone == Tone::Danger && title == copy::ENGLISH_GUARD.refused_title)
+}
+
+#[gpui::test]
+async fn a_newer_group_file_refuses_every_save_and_only_a_real_read_lifts_it(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("guard-groups");
+    let alpha = stored_host("alpha", "10.0.0.1", 22, "root", None);
+    seed(&dir.store(), vec![alpha.clone()]);
+    let rule = ForwardRule::local(
+        alpha.id(),
+        Endpoint::new("127.0.0.1", 15_432).expect("listen"),
+        Endpoint::loopback(5432).expect("target"),
+    );
+    let rule_id = rule.id();
+    let mut rules = ForwardBook::new();
+    rules.insert(rule).expect("rule");
+    ForwardStore::at(dir.path()).save(&rules).expect("rules");
+    // A newer Shellune wrote the group tree.
+    std::fs::write(
+        dir.path().join(shellune_storage::GROUP_FILE_NAME),
+        r#"{"version":99,"groups":[],"something_new":true}"#,
+    )
+    .expect("the newer file is written");
+    let config = dir.path().join("config");
+    std::fs::write(&config, IMPORT_CONFIG).expect("the test writes the configuration");
+    let before = guarded_files(&dir);
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    let reason = refusal(&view, cx).expect("saving is refused while the tree is unreadable");
+    assert!(
+        reason.contains("groups"),
+        "the reason names the data set: {reason}"
+    );
+    assert!(
+        cx.debug_bounds("hosts.guard").is_some(),
+        "the list says why and offers to read again"
+    );
+    assert!(cx.debug_bounds("hosts.guard.retry").is_some());
+    assert_eq!(
+        host_names(&view, cx),
+        vec!["alpha"],
+        "the hosts are still listed"
+    );
+
+    // A new host.
+    click(cx, "hosts.new");
+    assert!(
+        cx.debug_bounds("hosts.guard.form").is_some(),
+        "the form says it before anything is typed"
+    );
+    type_into(cx, "hosts.field.name", "beta");
+    type_into(cx, "hosts.field.address", "10.0.0.2");
+    type_into(cx, "hosts.field.user", "root");
+    click(cx, "hosts.save");
+    assert!(
+        cx.debug_bounds("hosts.editor").is_some(),
+        "the form stays with what was typed"
+    );
+    assert!(refused_toast(&view, cx), "the refusal is said");
+    assert_eq!(host_names(&view, cx), vec!["alpha"]);
+    cx.update(|_window, app| view.update(app, |view, cx| view.close_host_editor_for_test(cx)));
+    cx.run_until_parked();
+
+    // An edit of a saved host.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.edit_connection_for_test(alpha.id(), cx)
+        });
+    });
+    cx.run_until_parked();
+    clear_field(cx, "hosts.field.address", "10.0.0.1".len());
+    type_into(cx, "hosts.field.address", "10.0.0.9");
+    click(cx, "hosts.save");
+    assert!(cx.debug_bounds("hosts.editor").is_some());
+    cx.update(|_window, app| view.update(app, |view, cx| view.close_host_editor_for_test(cx)));
+    cx.run_until_parked();
+
+    // A favourite, which writes the host file too.
+    toggle_favorite(&view, cx, alpha.id());
+    assert!(
+        !cx.update(|_window, app| view.read(app).book().is_favorite(alpha.id())),
+        "the mark is not taken on while the file is not written"
+    );
+
+    // A new group.
+    click(cx, "hosts.group.new");
+    assert!(cx.debug_bounds("hosts.group.guard").is_some());
+    type_into(cx, "hosts.group.name", "Prod");
+    click(cx, "hosts.group.confirm");
+    let group_error = cx.update(|_window, app| {
+        view.read(app)
+            .hosts_state()
+            .group_editor()
+            .and_then(|editor| editor.error().map(str::to_owned))
+    });
+    assert!(
+        group_error
+            .as_deref()
+            .is_some_and(|error| error.contains("groups")),
+        "the dialog says why: {group_error:?}"
+    );
+    click(cx, "hosts.group.cancel");
+
+    // A forwarding rule.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.edit_forward_for_test(rule_id, cx);
+            view.set_forward_listen_for_test("127.0.0.1", "15433", cx);
+            view.save_forward_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    right_click(cx, "hosts.row.0");
+    click(cx, "host.menu.forwards");
+    assert!(
+        cx.debug_bounds("forwards.guard").is_some(),
+        "the forwarding list says why too"
+    );
+    click(cx, "forwards.dialog.close");
+
+    // An import.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_import_for_test(&config.display().to_string(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.import.guard").is_some());
+    click(cx, "hosts.import.preview");
+    // The notifications of the refusals above sit over the panel's corner until
+    // they go.
+    for _ in 0..3 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(30));
+        cx.run_until_parked();
+    }
+    click(cx, "hosts.import.apply");
+    let import_error =
+        cx.update(|_window, app| view.read(app).import_state().error().map(str::to_owned));
+    assert!(
+        import_error
+            .as_deref()
+            .is_some_and(|error| error.contains("groups")),
+        "the import says why: {import_error:?}"
+    );
+    assert_eq!(host_names(&view, cx), vec!["alpha"]);
+
+    assert_eq!(
+        guarded_files(&dir),
+        before,
+        "no data file was written while one could not be read"
+    );
+
+    // Retrying while the file is still newer keeps the refusal.
+    cx.update(|_window, app| view.update(app, |view, cx| view.close_import_for_test(cx)));
+    cx.run_until_parked();
+    click(cx, "hosts.guard.retry");
+    assert!(refusal(&view, cx).is_some());
+
+    // A tree this build reads lifts it, and saving works again.
+    std::fs::remove_file(dir.path().join(shellune_storage::GROUP_FILE_NAME))
+        .expect("the newer file is removed");
+    click(cx, "hosts.guard.retry");
+    assert_eq!(refusal(&view, cx), None);
+    toggle_favorite(&view, cx, alpha.id());
+    assert!(
+        dir.store()
+            .load()
+            .expect("the hosts read")
+            .is_favorite(alpha.id()),
+        "the next save reaches the file"
+    );
+}
+
+#[gpui::test]
+async fn a_newer_host_file_refuses_a_new_host_and_stays_as_it_was(cx: &mut TestAppContext) {
+    let dir = TempDir::new("guard-hosts");
+    let newer = r#"{"version":99,"hosts":[],"something_new":true}"#;
+    std::fs::write(dir.file(), newer).expect("the newer file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    assert!(cx.debug_bounds("hosts.retry").is_some());
+    let reason = refusal(&view, cx).expect("refused");
+    assert!(reason.contains("hosts"), "{reason}");
+
+    // The palette's "new host" still opens the form; its save is refused.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_create_host_for_test(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.guard.form").is_some());
+    type_into(cx, "hosts.field.name", "beta");
+    type_into(cx, "hosts.field.address", "10.0.0.2");
+    type_into(cx, "hosts.field.user", "root");
+    click(cx, "hosts.save");
+    assert!(refused_toast(&view, cx));
+    assert_eq!(
+        std::fs::read_to_string(dir.file()).expect("still there"),
+        newer,
+        "the newer file is exactly as it was"
+    );
+}
+
+#[gpui::test]
+async fn a_newer_cloud_file_pauses_sync_until_a_retry_the_user_asks_for(cx: &mut TestAppContext) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let dir = TempDir::new("sync-newer");
+    seed(
+        &dir.store(),
+        vec![stored_host("alpha", "10.0.0.1", 22, "root", None)],
+    );
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    configure_sync(&dir, &secrets, &server, true);
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    assert_eq!(
+        cloud_host_names(&server),
+        vec!["alpha"],
+        "the first sync uploaded"
+    );
+    let readable = server.file(&cloud_path()).expect("the cloud holds a file");
+
+    // A newer Shellune writes the cloud: its hosts are a format this build cannot read.
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&readable).expect("the cloud file is JSON");
+    value["shared"]["hosts"]["version"] = serde_json::json!(3);
+    let newer = serde_json::to_vec_pretty(&value).expect("encodes");
+    server.put_file(&cloud_path(), &newer);
+    after_poll(cx);
+
+    let paused = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).sync_paused_for_test())
+    };
+    assert!(paused(cx), "the check met the newer file and paused");
+    assert_eq!(sync_marker(&view, cx), Some("paused"));
+    assert!(
+        cx.debug_bounds("topbar.sync").is_some(),
+        "the top bar says so"
+    );
+    let failure = sync_progress(&view, cx).2.expect("the reason is kept");
+    assert!(
+        failure.starts_with(copy::ENGLISH_SYNC.newer_format),
+        "it asks for an update: {failure}"
+    );
+    assert!(
+        failure.contains("hosts (in the cloud)"),
+        "and names the data set: {failure}"
+    );
+    click(cx, "settings.category.sync");
+    assert!(cx.debug_bounds("settings.sync.paused").is_some());
+    assert!(
+        cx.debug_bounds("settings.sync.retry").is_none(),
+        "it does not promise a retry by itself"
+    );
+    let status = cx.update(|_window, app| view.read(app).sync_status_for_test().0);
+    assert!(status.contains("Paused:"), "{status}");
+
+    // Nothing starts by itself: no backoff retry, no poll, no upload after a change.
+    let requests = server.requests().len();
+    let alpha = first_host_id(&view, cx);
+    toggle_favorite(&view, cx, alpha);
+    after_debounce(cx);
+    for _ in 0..3 {
+        after_poll(cx);
+    }
+    assert_eq!(
+        server.requests().len(),
+        requests,
+        "nothing was sent while paused"
+    );
+    assert_eq!(server.file(&cloud_path()), Some(newer.clone()));
+    assert!(paused(cx));
+
+    // A retry the user asks for while the file is still newer stays paused.
+    click(cx, "settings.sync.paused.retry");
+    assert!(
+        server.requests().len() > requests,
+        "the retry asked the server"
+    );
+    assert!(paused(cx));
+    assert_eq!(server.file(&cloud_path()), Some(newer));
+
+    // Once the cloud holds data this build reads, the retry resumes sync.
+    server.put_file(&cloud_path(), &readable);
+    click(cx, "settings.sync.paused.retry");
+    assert!(!paused(cx), "a sync that got through lifts the pause");
+    assert_eq!(sync_progress(&view, cx).2, None);
+    assert_ne!(sync_marker(&view, cx), Some("paused"));
+    assert!(
+        cloud_document(&server).shared().hosts().is_favorite(alpha),
+        "the change made while paused reached the cloud"
+    );
+}
+
+#[gpui::test]
+async fn a_conflict_over_a_newer_cloud_file_can_only_be_put_away(cx: &mut TestAppContext) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let (machine_a, machine_b) = (
+        TempDir::new("newer-conflict-a"),
+        TempDir::new("newer-conflict-b"),
+    );
+    let (view, cx, _a) = conflicting_machines(cx, &server, &machine_a, &machine_b);
+    assert!(sync_conflict_open(&view, cx));
+    click(cx, "sync.conflict.cancel");
+
+    let cloud = server.file(&cloud_path()).expect("the cloud holds a file");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&cloud).expect("the cloud file is JSON");
+    value["version"] = serde_json::json!(99);
+    let newer = serde_json::to_vec_pretty(&value).expect("encodes");
+    server.put_file(&cloud_path(), &newer);
+    after_poll(cx);
+    assert!(cx.update(|_window, app| view.read(app).sync_paused_for_test()));
+    assert_eq!(sync_marker(&view, cx), Some("paused"));
+
+    click(cx, "settings.category.sync");
+    click(cx, "settings.sync.conflict");
+    assert!(sync_conflict_open(&view, cx), "the question opens again");
+    assert!(
+        cx.debug_bounds("sync.conflict.newer").is_some(),
+        "and says why"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).sync_conflict_answerable_for_test()),
+        "this computer's data cannot be chosen over a file this build cannot read"
+    );
+    // Where "use this computer's data" was drawn before, a press does nothing now.
+    click(cx, "sync.conflict.local");
+    assert_eq!(server.file(&cloud_path()), Some(newer.clone()));
+    if sync_conflict_open(&view, cx) {
+        click(cx, "sync.conflict.cancel");
+    }
+    assert!(!sync_conflict_open(&view, cx));
+    assert!(
+        cx.update(|_window, app| view.read(app).sync_paused_for_test()),
+        "putting the question away does not lift the pause"
+    );
+    assert_eq!(
+        server.file(&cloud_path()),
+        Some(newer),
+        "the cloud file is unchanged"
+    );
+    assert_eq!(
+        host_names(&view, cx),
+        vec!["alpha"],
+        "nothing here was replaced"
+    );
+}

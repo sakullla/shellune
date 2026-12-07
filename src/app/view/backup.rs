@@ -430,7 +430,9 @@ fn backup_error_text(error: &PortableError, strings: &BackupStrings) -> String {
             format!("{} {}", strings.error_not_backup, detail(reason))
         }
         PortableError::UnsupportedVersion {
-            found, supported, ..
+            dataset: None,
+            found,
+            supported,
         } => copy::fill(
             strings.error_newer,
             &[
@@ -438,11 +440,33 @@ fn backup_error_text(error: &PortableError, strings: &BackupStrings) -> String {
                 ("supported", &supported.to_string()),
             ],
         ),
-        // A data file on this machine is newer than this build: the same words a
-        // local file that cannot be read gets, with the domain's own sentence (R7).
-        PortableError::LocalNewer { .. } => {
-            format!("{} {}", strings.error_local, detail(&error.to_string()))
-        }
+        // One data set inside the file is newer: the sentence names it (R7).
+        PortableError::UnsupportedVersion {
+            dataset: Some(dataset),
+            found,
+            supported,
+        } => copy::fill(
+            strings.error_newer_dataset,
+            &[
+                ("dataset", &copy::dataset_name(dataset, strings.locale())),
+                ("found", &found.to_string()),
+                ("supported", &supported.to_string()),
+            ],
+        ),
+        // A data file on this machine is newer than this build: named, and nothing
+        // was changed (R7).
+        PortableError::LocalNewer {
+            dataset,
+            found,
+            supported,
+        } => copy::fill(
+            strings.error_local_newer,
+            &[
+                ("dataset", &copy::dataset_name(dataset, strings.locale())),
+                ("found", &found.to_string()),
+                ("supported", &supported.to_string()),
+            ],
+        ),
         PortableError::Corrupt { reason } => {
             format!("{} {}", strings.error_corrupt, detail(reason))
         }
@@ -2783,7 +2807,41 @@ impl ShelluneView {
 
 #[cfg(test)]
 mod tests {
-    use super::default_backup_name;
+    use super::{backup_error_text, default_backup_name};
+    use crate::app::copy;
+    use shellune_storage::PortableError;
+
+    #[test]
+    fn a_newer_backup_or_local_file_names_its_data_set_in_both_languages() {
+        let inside = PortableError::UnsupportedVersion {
+            dataset: Some("snippets"),
+            found: 3,
+            supported: 2,
+        };
+        let english = backup_error_text(&inside, &copy::ENGLISH_BACKUP);
+        assert!(english.contains("saved commands"), "{english}");
+        assert!(english.contains("format 3"), "{english}");
+        let chinese = backup_error_text(&inside, &copy::CHINESE_BACKUP);
+        assert!(chinese.contains("常用命令"), "{chinese}");
+        assert!(chinese.contains("更新 Shellune"), "{chinese}");
+
+        let whole = PortableError::UnsupportedVersion {
+            dataset: None,
+            found: 9,
+            supported: 1,
+        };
+        assert!(backup_error_text(&whole, &copy::ENGLISH_BACKUP).contains("this backup"));
+
+        let local = PortableError::LocalNewer {
+            dataset: "hosts",
+            found: 2,
+            supported: 1,
+        };
+        let english = backup_error_text(&local, &copy::ENGLISH_BACKUP);
+        assert!(english.contains("hosts on this computer"), "{english}");
+        let chinese = backup_error_text(&local, &copy::CHINESE_BACKUP);
+        assert!(chinese.contains("本机的主机"), "{chinese}");
+    }
 
     #[test]
     fn the_default_file_name_carries_the_date() {

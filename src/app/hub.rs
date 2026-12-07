@@ -268,6 +268,8 @@ pub struct SharedSyncState {
     pub conflict: Option<ConflictReport>,
     /// Whether an automatic sync was deferred because the Vault is locked.
     pub deferred_locked: bool,
+    /// Sync is paused at data a newer build wrote, and on which side (R7).
+    pub paused: Option<shellune_sync::FormatSide>,
 }
 
 /// Shared map of each open window's latest transfer summary for process-wide topbar pills (R5).

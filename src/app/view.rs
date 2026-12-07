@@ -104,6 +104,7 @@ mod ai;
 mod backup;
 pub(crate) mod banner;
 pub(crate) mod batch;
+mod data_guard;
 mod desktop;
 mod files_menu;
 mod forwarding;
@@ -927,6 +928,10 @@ pub struct ShelluneView {
     group_service: GroupService,
     /// Why the tree could not be read or written, when it could not.
     group_problem: Option<String>,
+    /// Why the tree could not be read when it was last read. Unlike the notice above
+    /// it is cleared only by a read that succeeds, because while it is set every
+    /// save that could replace the file is refused (R7).
+    groups_unreadable: Option<String>,
     /// The name field of the group dialog, present only while it is open.
     group_name_field: Option<Entity<TextField>>,
     /// The destination field of the group dialog, present only while it is open.
@@ -3672,6 +3677,7 @@ impl ShelluneView {
             groups: GroupBook::new(),
             group_service,
             group_problem: None,
+            groups_unreadable: None,
             group_name_field: None,
             group_destination_field: None,
             hosts_scroll: UniformListScrollHandle::new(),
@@ -4761,9 +4767,11 @@ impl ShelluneView {
             Ok(book) => {
                 self.groups = book;
                 self.group_problem = None;
+                self.groups_unreadable = None;
             }
             Err(error) => {
                 self.groups = GroupBook::new();
+                self.groups_unreadable = Some(error.clone());
                 self.group_problem = Some(error);
             }
         }
@@ -5609,6 +5617,15 @@ impl ShelluneView {
         let Some(editor) = self.hosts.group_editor().cloned() else {
             return;
         };
+        // The tree or the hosts could not be read: a change computed from the empty
+        // stand-in would replace them (R7). The dialog stays, with why.
+        if let Some(reason) = self.data_write_refusal() {
+            if let Some(editor) = self.hosts.group_editor_mut() {
+                editor.set_error(reason);
+            }
+            cx.notify();
+            return;
+        }
         let ux = copy::ux();
         let action = editor.action().clone();
         // While a sync or an import replaces the files, the change is made on a
@@ -7349,7 +7366,7 @@ impl ShelluneView {
         {
             return;
         }
-        if self.store.save(&next).is_ok() {
+        if self.write_hosts_file(&next).is_ok() {
             self.book = next;
             self.note_data_changed(cx);
         }
@@ -11757,6 +11774,11 @@ impl ShelluneView {
         if self.host_form_save_pending() {
             return None;
         }
+        // Nothing - not even a password into the vault - is saved while a data file
+        // could not be read (R7); the form keeps what was typed.
+        if self.refuse_save_while_unreadable(cx) {
+            return None;
+        }
         if self
             .hosts
             .protocol_draft_mut()
@@ -11859,6 +11881,11 @@ impl ShelluneView {
     fn save_host_inner(&mut self, connect: bool, cx: &mut Context<Self>) -> Option<HostId> {
         if self.host_form_save_pending() {
             // The save already asked is still waiting for the vault.
+            return None;
+        }
+        // Nothing - not even a password into the vault - is saved while a data file
+        // could not be read (R7); the form keeps what was typed.
+        if self.refuse_save_while_unreadable(cx) {
             return None;
         }
         if self.hosts.draft_mut().is_some_and(HostDraft::split_address) {
@@ -12245,6 +12272,24 @@ impl ShelluneView {
         self.import.is_open()
     }
 
+    /// Puts the import panel away, the way its close button does, for a test.
+    #[cfg(test)]
+    pub fn close_import_for_test(&mut self, cx: &mut Context<Self>) {
+        self.close_import(cx);
+    }
+
+    /// Opens the empty host form the way the palette's "new host" does, for a test.
+    #[cfg(test)]
+    pub fn open_create_host_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_create_host(cx);
+    }
+
+    /// Puts the host form away without asking about what was typed, for a test.
+    #[cfg(test)]
+    pub fn close_host_editor_for_test(&mut self, cx: &mut Context<Self>) {
+        self.close_host_editor(cx);
+    }
+
     fn open_import_at(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.import.is_open() {
             self.remember_tool_focus_pending = true;
@@ -12316,6 +12361,13 @@ impl ShelluneView {
         let Some(preview) = self.import.preview().cloned() else {
             return;
         };
+        // A file that could not be read is not overwritten by an import planned
+        // against the empty stand-in for it (R7): the preview stays, with why.
+        if let Some(reason) = self.data_write_refusal() {
+            self.import.set_apply_error(reason);
+            cx.notify();
+            return;
+        }
         let plan = preview.plan(&self.book);
         let imported = plan.len();
         // A host whose name was already saved is not imported at all, so it must not
@@ -13214,7 +13266,16 @@ impl ShelluneView {
                     next: strings.quick_saved_next.to_owned(),
                 });
             }
-            Err(error) => {
+            // Refused while a data file could not be read (R7): the bar says the
+            // host was not saved, and why.
+            Err(data_guard::GuardedWrite::Refused(reason)) => {
+                self.quick_save_notice = Some(QuickSaveNotice {
+                    failed: true,
+                    reason: format!("{} {reason}", strings.quick_save_write_failed),
+                    next: strings.quick_save_write_next.to_owned(),
+                });
+            }
+            Err(data_guard::GuardedWrite::Failed(error)) => {
                 let (reason, next_step) = quick_storage_failure(&error, strings);
                 self.quick_save_notice = Some(QuickSaveNotice {
                     failed: true,
@@ -15598,6 +15659,10 @@ impl ShelluneView {
                 cx.notify();
                 true
             }
+            // Refused while a data file could not be read (R7): the place the
+            // connection started from already says why, so the record is simply
+            // not kept.
+            Err(data_guard::GuardedWrite::Refused(_)) => false,
             Err(error) => {
                 self.hosts.set_message(error.to_string(), true);
                 cx.notify();
@@ -17482,6 +17547,9 @@ impl ShelluneView {
             None => div().flex_1(),
         };
 
+        // A file that could not be read holds the import back; the panel says so
+        // before anything is chosen (R7).
+        let guard = self.data_guard_banner("hosts.import.guard", cx);
         // The dialog around the panel carries its title and close button.
         let mut card = div()
             .flex()
@@ -17489,6 +17557,7 @@ impl ShelluneView {
             .w_full()
             .gap(metrics.scale(spacing::SNUG + 2.0))
             .debug_selector(|| "hosts.import.panel".to_owned())
+            .children(guard)
             .child(
                 components::field_row(strings.import_path_label, metrics)
                     .child(path_field)
