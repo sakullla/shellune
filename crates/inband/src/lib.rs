@@ -22,6 +22,13 @@
 //! [`InbandEvent::Finished`], which carries the bytes the session received but did not
 //! consume — the terminal shows them as ordinary output.
 //!
+//! Once the window calls [`InbandSession::cancel`] or [`InbandSession::fail_locally`]
+//! — for example because writing an [`InbandEvent::FileData`] failed — it drops the
+//! events of earlier calls it has not handled yet and handles only those the cancel
+//! returns and later calls return. A `Write` still queued from the same batch (the
+//! `ZACK` after a data subpacket, say) would otherwise reach the remote shell after
+//! the cancel sequence.
+//!
 //! A ZMODEM transfer that stops early (a cancel, a local failure, a timeout or an abort
 //! by the remote end) does not finish at once: the remote program may still have frames
 //! in flight, which are not terminal output. The session swallows them until the remote
@@ -35,8 +42,9 @@
 //! follows within two seconds does the session take the remote `sz` to be gone (or the
 //! line to have damaged its frame): it sends the cancel sequence and stops as above,
 //! so the text reaches the terminal and no protocol byte does. An answer to the offer
-//! given during that wait writes nothing: the sender's next `ZFILE` gets it, and a
-//! cancel drops it.
+//! given during that wait writes nothing: only the sender's next `ZFILE` carries it
+//! (any other header merely ends the wait), and a cancel, a timeout or the end of the
+//! session drops it.
 
 mod crc;
 pub mod detect;
@@ -321,7 +329,9 @@ impl InbandSession {
     }
 
     /// The user stopped the transfer: tells the remote end and finishes (for ZMODEM,
-    /// once the remote end let go of the terminal; see [`Self::is_stopping`]).
+    /// once the remote end let go of the terminal; see [`Self::is_stopping`]). Events
+    /// from earlier calls the window has not handled yet are dropped, not handled
+    /// after these (see the crate docs).
     pub fn cancel(&mut self) -> Vec<InbandEvent> {
         match self {
             Self::Zmodem(session) => session.cancel(),
@@ -330,6 +340,8 @@ impl InbandSession {
     }
 
     /// A local file could not be read or written: tells the remote end and fails.
+    /// As with [`Self::cancel`], events from earlier calls the window has not handled
+    /// yet are dropped.
     pub fn fail_locally(&mut self, reason: impl Into<String>) -> Vec<InbandEvent> {
         let reason = reason.into();
         match self {

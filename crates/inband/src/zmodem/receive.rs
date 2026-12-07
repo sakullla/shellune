@@ -107,9 +107,12 @@ pub(super) struct Receiver {
     drain: Option<Drain>,
     stray: Stray,
     /// The user's answer to the shown offer, given while held text waited for a header
-    /// (see [`Stray`]): the remote program may be gone, so nothing is written yet. The
-    /// sender's next `ZFILE` gets the answer; with no header in time the session ends
-    /// with a cancel and the answer is dropped.
+    /// (see [`Stray`]): the remote program may be gone, so nothing is written yet. Only
+    /// the sender's next `ZFILE` carries the answer: another header just ends the wait
+    /// (a `ZRQINIT` is answered with `ZRINIT`, after which `sz` sends `ZFILE` again),
+    /// and `sz` repeats an unanswered `ZFILE` itself. With no header in time, or no
+    /// `ZFILE` before the watchdog expires, the session ends with a cancel and the
+    /// answer is dropped.
     decided: Option<IncomingDecision>,
 }
 
