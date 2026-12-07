@@ -21,6 +21,14 @@
 //! Every call returns [`InbandEvent`]s in order. The last one of a session is always
 //! [`InbandEvent::Finished`], which carries the bytes the session received but did not
 //! consume — the terminal shows them as ordinary output.
+//!
+//! A ZMODEM transfer that stops early (a cancel, a local failure, a timeout or an abort
+//! by the remote end) does not finish at once: the remote program may still have frames
+//! in flight, which are not terminal output. The session swallows them until the remote
+//! end's own cancel sequence is followed by other output, or until the line stays quiet
+//! for a second (at most ten seconds in all), and only then returns
+//! [`InbandEvent::Finished`]. Meanwhile [`InbandSession::is_stopping`] is true and the
+//! pane keeps calling [`InbandSession::feed`] and [`InbandSession::tick`].
 
 mod crc;
 pub mod detect;
@@ -170,7 +178,10 @@ pub enum InbandEvent {
     /// File `index` was skipped (by the remote end, or by the user's decision).
     FileSkipped { index: usize },
     /// The session ended. `leftover` holds the bytes received after the protocol's end
-    /// (or not yet consumed when it was cancelled); show them as ordinary output.
+    /// (for a transfer stopped early: after the remote end let go of the terminal);
+    /// show them as ordinary output; frames the session recognises are kept out. When the remote
+    /// program exits while the user still chooses, this arrives without an answer:
+    /// close the dialog.
     Finished { outcome: Outcome, leftover: Vec<u8> },
 }
 
@@ -248,6 +259,16 @@ impl InbandSession {
         }
     }
 
+    /// The transfer stopped early and its outcome is settled, but the session still
+    /// swallows what the remote end sends before [`InbandEvent::Finished`] (ZMODEM
+    /// only; a trzsz session finishes at once). Questions asked before are moot.
+    pub fn is_stopping(&self) -> bool {
+        match self {
+            Self::Zmodem(session) => session.is_stopping(),
+            Self::Trzsz(_) => false,
+        }
+    }
+
     /// Bytes the remote end sent.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<InbandEvent> {
         match self {
@@ -290,7 +311,8 @@ impl InbandSession {
         }
     }
 
-    /// The user stopped the transfer: tells the remote end and finishes.
+    /// The user stopped the transfer: tells the remote end and finishes (for ZMODEM,
+    /// once the remote end let go of the terminal; see [`Self::is_stopping`]).
     pub fn cancel(&mut self) -> Vec<InbandEvent> {
         match self {
             Self::Zmodem(session) => session.cancel(),
@@ -308,8 +330,10 @@ impl InbandSession {
     }
 
     /// Call regularly (a few times a second is plenty). Ends the transfer once the
-    /// remote end has gone [`NO_PROGRESS_TIMEOUT_SECS`] without progress; time spent
-    /// waiting for the user or for a local read does not count.
+    /// remote end has gone [`NO_PROGRESS_TIMEOUT_SECS`] without progress, and ends a
+    /// stopping ZMODEM session once the line went quiet. Time spent waiting for the user
+    /// or for a local read does not count, except that a ZMODEM upload ends when `rz`
+    /// stops repeating its request while the user chooses files.
     pub fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
         match self {
             Self::Zmodem(session) => session.tick(now),

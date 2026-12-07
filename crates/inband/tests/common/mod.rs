@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 use shellune_inband::{
     Detector, InbandEvent, InbandSession, IncomingDecision, Outcome, OutgoingFile,
@@ -18,6 +19,8 @@ pub struct Pane {
     pub downloads: BTreeMap<usize, (Vec<String>, Vec<u8>)>,
     pub decisions: VecDeque<IncomingDecision>,
     pub decline_location: bool,
+    /// Cancels once this many bytes were received (downloads) or are to be read
+    /// (uploads).
     pub cancel_after: Option<u64>,
     pub events: Vec<InbandEvent>,
     pub written: Vec<Vec<u8>>,
@@ -54,6 +57,17 @@ impl Pane {
                 events
             }
         };
+        let mut out = Vec::new();
+        self.handle(events, &mut out);
+        out
+    }
+
+    /// The session's clock; returns what this end writes back.
+    pub fn tick(&mut self, now: Instant) -> Vec<u8> {
+        let Some(session) = self.session.as_mut() else {
+            return Vec::new();
+        };
+        let events = session.tick(now);
         let mut out = Vec::new();
         self.handle(events, &mut out);
         out
@@ -110,17 +124,26 @@ impl Pane {
                     match self.cancel_after {
                         Some(limit) if total >= limit => {
                             self.cancel_after = None;
+                            // What the session asked or wrote before the cancel is moot.
+                            queue.clear();
                             session.cancel()
                         }
                         _ => Vec::new(),
                     }
                 }
-                InbandEvent::ReadFile { index, offset, len } => {
-                    let content = &self.uploads[index].1;
-                    let start = (offset as usize).min(content.len());
-                    let end = (start + len).min(content.len());
-                    session.supply(index, offset, &content[start..end])
-                }
+                InbandEvent::ReadFile { index, offset, len } => match self.cancel_after {
+                    Some(limit) if offset >= limit => {
+                        self.cancel_after = None;
+                        queue.clear();
+                        session.cancel()
+                    }
+                    _ => {
+                        let content = &self.uploads[index].1;
+                        let start = (offset as usize).min(content.len());
+                        let end = (start + len).min(content.len());
+                        session.supply(index, offset, &content[start..end])
+                    }
+                },
                 _ => Vec::new(),
             };
             queue.extend(more);

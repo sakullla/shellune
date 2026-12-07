@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::drain::{Drain, is_shell_text};
 use super::frame::{
     Format, Header, HeaderScan, Parsed, ZCRCG, ZCRCQ, ZCRCW, caps, hex_header, kind,
     parse_subpacket, scan_header,
@@ -16,11 +17,29 @@ const OVER_AND_OUT_WAIT: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reading {
     Headers,
-    Zsinit { crc32: bool },
-    Zfile { crc32: bool },
-    Data { crc32: bool },
-    OverAndOut { seen: u8 },
+    Zsinit {
+        crc32: bool,
+    },
+    Zfile {
+        crc32: bool,
+    },
+    Data {
+        crc32: bool,
+    },
+    OverAndOut {
+        seen: u8,
+    },
+    /// Stopped early: swallowing what the remote end still sends (see [`Drain`]).
+    Draining,
     Done,
+}
+
+/// How a header ends the session.
+enum End {
+    /// At once; the rest of the buffer is the leftover.
+    Finish(Outcome),
+    /// Cancel the remote end and drain what it still sends.
+    Stop(Outcome),
 }
 
 #[derive(Debug)]
@@ -44,6 +63,7 @@ pub(super) struct Receiver {
     watchdog: Watchdog,
     over_and_out_since: Option<Instant>,
     pending_progress: Option<(usize, u64, Option<u64>)>,
+    drain: Option<Drain>,
 }
 
 fn our_zrinit() -> Vec<u8> {
@@ -69,6 +89,7 @@ impl Receiver {
             watchdog: Watchdog::default(),
             over_and_out_since: None,
             pending_progress: None,
+            drain: None,
         };
         let mut events = vec![InbandEvent::ChooseSaveLocation];
         // The handshake itself is a ZRQINIT, which the first pass answers with ZRINIT.
@@ -81,9 +102,25 @@ impl Receiver {
         self.reading == Reading::Done
     }
 
+    /// Stopped early and waiting for the remote end to let go of the terminal.
+    pub(super) fn is_stopping(&self) -> bool {
+        self.reading == Reading::Draining
+    }
+
+    /// Whether the session waits on the window before anything can go on.
+    fn waiting_on_user(&self) -> bool {
+        self.current.is_none() && (self.offer_shown || !self.location_ready)
+    }
+
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<InbandEvent> {
         let mut events = Vec::new();
         if self.is_finished() {
+            return events;
+        }
+        if let Some(drain) = &mut self.drain {
+            if let Some(leftover) = drain.feed(bytes) {
+                self.finish_drain(leftover, &mut events);
+            }
             return events;
         }
         self.buf.extend_from_slice(bytes);
@@ -93,7 +130,7 @@ impl Receiver {
 
     pub(super) fn confirm_save_location(&mut self) -> Vec<InbandEvent> {
         let mut events = Vec::new();
-        if self.is_finished() || self.location_ready {
+        if self.is_finished() || self.is_stopping() || self.location_ready {
             return events;
         }
         self.location_ready = true;
@@ -103,7 +140,7 @@ impl Receiver {
 
     pub(super) fn decide_incoming(&mut self, decision: IncomingDecision) -> Vec<InbandEvent> {
         let mut events = Vec::new();
-        if self.is_finished() || !self.offer_shown {
+        if self.is_finished() || self.is_stopping() || !self.offer_shown {
             return events;
         }
         let Some(offer) = self.offered.take() else {
@@ -137,18 +174,27 @@ impl Receiver {
         self.end_with_cancel(Outcome::Cancelled)
     }
 
+    /// Cancels the remote end; the session finishes with `outcome` once the remote end
+    /// let go of the terminal.
     pub(super) fn end_with_cancel(&mut self, outcome: Outcome) -> Vec<InbandEvent> {
-        if self.is_finished() {
-            return Vec::new();
+        let mut events = Vec::new();
+        if self.is_finished() || self.is_stopping() {
+            return events;
         }
-        let mut events = vec![InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec())];
-        self.finish(outcome, &mut events);
+        self.flush_progress(&mut events);
+        self.stop(outcome, true, &mut events);
         events
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
         let mut events = Vec::new();
         if self.is_finished() {
+            return events;
+        }
+        if let Some(drain) = &mut self.drain {
+            if let Some(leftover) = drain.tick(now) {
+                self.finish_drain(leftover, &mut events);
+            }
             return events;
         }
         if let Reading::OverAndOut { .. } = self.reading {
@@ -163,10 +209,16 @@ impl Receiver {
             }
             return events;
         }
-        let waiting_locally = self.offer_shown || !self.location_ready;
-        match self.watchdog.check(now, waiting_locally) {
+        match self.watchdog.check(now, self.waiting_on_user()) {
             Quiet::No => {}
-            Quiet::Expired => return self.end_with_cancel(Outcome::Failed(InbandError::Timeout)),
+            Quiet::Expired => {
+                let events = self.end_with_cancel(Outcome::Failed(InbandError::Timeout));
+                // The quiet the drain waits for counts from now.
+                if let Some(drain) = &mut self.drain {
+                    drain.tick(now);
+                }
+                return events;
+            }
             // A frame was lost: ask again for the data after the last byte received, or
             // for the next file.
             Quiet::Retry => {
@@ -182,12 +234,48 @@ impl Receiver {
         events
     }
 
+    /// Finishes at once; the unconsumed buffer is terminal output. Only for ends where
+    /// the buffer holds no part of a frame.
     fn finish(&mut self, outcome: Outcome, events: &mut Vec<InbandEvent>) {
+        let leftover = std::mem::take(&mut self.buf);
+        self.finish_with(outcome, leftover, events);
+    }
+
+    fn finish_with(&mut self, outcome: Outcome, leftover: Vec<u8>, events: &mut Vec<InbandEvent>) {
         self.reading = Reading::Done;
-        events.push(InbandEvent::Finished {
-            outcome,
-            leftover: std::mem::take(&mut self.buf),
-        });
+        self.buf.clear();
+        events.push(InbandEvent::Finished { outcome, leftover });
+    }
+
+    fn finish_drain(&mut self, leftover: Vec<u8>, events: &mut Vec<InbandEvent>) {
+        let outcome = self
+            .drain
+            .take()
+            .map_or(Outcome::Cancelled, |mut drain| drain.take_outcome());
+        self.finish_with(outcome, leftover, events);
+    }
+
+    /// Ends the transfer early: optionally cancels the remote end, then swallows the
+    /// frames it still sends (the unconsumed buffer first) until it lets go of the
+    /// terminal.
+    fn stop(&mut self, outcome: Outcome, send_cancel: bool, events: &mut Vec<InbandEvent>) {
+        if send_cancel {
+            events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
+        }
+        let data = match self.reading {
+            Reading::Zsinit { crc32 } | Reading::Zfile { crc32 } | Reading::Data { crc32 } => {
+                Some(crc32)
+            }
+            _ => None,
+        };
+        self.reading = Reading::Draining;
+        let mut drain = Drain::new(outcome, data);
+        let pending = std::mem::take(&mut self.buf);
+        let done = drain.feed(&pending);
+        self.drain = Some(drain);
+        if let Some(leftover) = done {
+            self.finish_drain(leftover, events);
+        }
     }
 
     fn show_offer(&mut self, events: &mut Vec<InbandEvent>) {
@@ -209,7 +297,7 @@ impl Receiver {
         loop {
             let rest = &self.buf[at..];
             match self.reading {
-                Reading::Done => break,
+                Reading::Done | Reading::Draining => break,
                 Reading::OverAndOut { seen } => {
                     // The end of the sender's ZFIN header may arrive late.
                     if seen == 0
@@ -261,13 +349,22 @@ impl Receiver {
                 }
                 Reading::Headers => match scan_header(rest) {
                     HeaderScan::Incomplete { noise } => {
+                        if self.waiting_on_user() && is_shell_text(&rest[..noise]) {
+                            // While the user decides, the remote program only repeats
+                            // its headers; shell text means it gave up and exited.
+                            self.buf.drain(..at);
+                            at = 0;
+                            self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                            continue;
+                        }
                         at += noise;
                         break;
                     }
                     HeaderScan::Cancelled => {
                         self.buf.drain(..at);
                         at = 0;
-                        self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                        self.flush_progress(events);
+                        self.stop(Outcome::Failed(InbandError::RemoteAborted), false, events);
                     }
                     HeaderScan::Found {
                         header,
@@ -276,14 +373,14 @@ impl Receiver {
                     } => {
                         at += consumed;
                         self.watchdog.progress();
-                        if let Some((outcome, cancel)) = self.on_header(header, format, events) {
+                        if let Some(end) = self.on_header(header, format, events) {
                             self.buf.drain(..at);
                             at = 0;
                             self.flush_progress(events);
-                            if cancel {
-                                events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
+                            match end {
+                                End::Finish(outcome) => self.finish(outcome, events),
+                                End::Stop(outcome) => self.stop(outcome, true, events),
                             }
-                            self.finish(outcome, events);
                         }
                     }
                 },
@@ -293,7 +390,8 @@ impl Receiver {
                         Parsed::Cancelled => {
                             self.buf.drain(..at);
                             at = 0;
-                            self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                            self.flush_progress(events);
+                            self.stop(Outcome::Failed(InbandError::RemoteAborted), false, events);
                         }
                         Parsed::Bad(skip) => {
                             at += skip;
@@ -351,7 +449,7 @@ impl Receiver {
             }
         }
         self.flush_progress(events);
-        if !self.is_finished() {
+        if !self.is_finished() && !self.is_stopping() {
             self.buf.drain(..at.min(self.buf.len()));
         }
     }
@@ -378,14 +476,13 @@ impl Receiver {
         self.reading = Reading::Headers;
     }
 
-    /// Handles a header; returns how the session ends (and whether to send the cancel
-    /// sequence) when the header ends it.
+    /// Handles a header; returns how the session ends when the header ends it.
     fn on_header(
         &mut self,
         header: Header,
         format: Format,
         events: &mut Vec<InbandEvent>,
-    ) -> Option<(Outcome, bool)> {
+    ) -> Option<End> {
         let crc32 = format.crc32();
         match header.kind {
             kind::ZRQINIT => {
@@ -424,16 +521,15 @@ impl Receiver {
                 self.reading = Reading::OverAndOut { seen: 0 };
             }
             kind::ZCAN | kind::ZABORT | kind::ZFERR => {
-                return Some((Outcome::Failed(InbandError::RemoteAborted), false));
+                return Some(End::Finish(Outcome::Failed(InbandError::RemoteAborted)));
             }
             kind::ZCOMMAND => {
-                // Running commands for the remote end is never allowed.
-                return Some((
-                    Outcome::Failed(InbandError::Protocol(
-                        "the remote end asked to run a command".into(),
-                    )),
-                    true,
-                ));
+                // Running commands for the remote end is never allowed. The command's
+                // subpacket follows the header, so the drain starts inside data.
+                self.reading = Reading::Data { crc32 };
+                return Some(End::Stop(Outcome::Failed(InbandError::Protocol(
+                    "the remote end asked to run a command".into(),
+                ))));
             }
             _ => {}
         }

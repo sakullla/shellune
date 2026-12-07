@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use shellune_inband::zmodem::frame::{Header, hex_header, kind};
 use shellune_inband::{
     Detector, Direction, InbandError, InbandEvent, InbandSession, IncomingDecision, Outcome,
-    ZMODEM_CANCEL,
+    OutgoingFile, ZMODEM_CANCEL,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,8 +60,16 @@ impl Link {
     }
 }
 
+/// What lrzsz writes when it aborts: ten CANs and ten backspaces.
+const LRZSZ_CANIT: &[u8] =
+    b"\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08";
+
+const PROMPT: &[u8] = b"\r\nuser@host:~$ ";
+
 /// Runs both ends until nothing is left to deliver. `start` goes to `first`. Once the
-/// remote session finishes, its shell prints a prompt.
+/// remote program ends (finished, or stopping and so about to exit), its shell prints
+/// a prompt; like lrzsz, a program that did not complete writes its cancel sequence
+/// first.
 fn run(local: &mut Pane, remote: &mut Pane, first: Side, start: Vec<u8>, link: &mut Link) {
     let mut queue = VecDeque::from([(first, start)]);
     let mut big_remote_writes = 0;
@@ -88,9 +96,30 @@ fn run(local: &mut Pane, remote: &mut Pane, first: Side, start: Vec<u8>, link: &
                 queue.push_back((other, reply));
             }
         }
-        if !prompted && remote.outcome.is_some() {
+        let stopping = remote
+            .session
+            .as_ref()
+            .is_some_and(|session| session.is_stopping());
+        if !prompted && (stopping || remote.outcome.is_some()) {
             prompted = true;
-            queue.push_back((Side::Local, b"\r\nuser@host:~$ ".to_vec()));
+            if stopping {
+                // The remote program exits: its session ends on the quiet line.
+                let now = Instant::now();
+                assert!(remote.tick(now).is_empty());
+                assert!(remote.tick(now + Duration::from_secs(1)).is_empty());
+                assert!(remote.outcome.is_some());
+            }
+            let mut exit = Vec::new();
+            if stopping
+                || matches!(
+                    remote.outcome,
+                    Some(Outcome::Failed(_) | Outcome::Cancelled)
+                )
+            {
+                exit.extend_from_slice(LRZSZ_CANIT);
+            }
+            exit.extend_from_slice(PROMPT);
+            queue.push_back((Side::Local, exit));
         }
     }
 }
@@ -277,8 +306,19 @@ fn a_skipped_file_is_not_sent() {
     );
 }
 
-#[test]
-fn cancelling_mid_transfer_aborts_the_remote_end_and_returns_the_terminal() {
+/// Whether the terminal shows only text: no byte of a ZMODEM frame reached it.
+fn assert_clean(terminal: &[u8], context: &str) {
+    assert!(
+        terminal
+            .iter()
+            .all(|&b| b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)),
+        "{context}: {} bytes reached the terminal: {:?}",
+        terminal.len(),
+        String::from_utf8_lossy(&terminal[..terminal.len().min(200)])
+    );
+}
+
+fn cancelled_download(link: &mut Link) -> (Pane, Pane) {
     let mut local = Pane {
         cancel_after: Some(50_000),
         ..Pane::default()
@@ -286,13 +326,13 @@ fn cancelling_mid_transfer_aborts_the_remote_end_and_returns_the_terminal() {
     let mut remote = Pane::sending(&files());
     let mut start = b"sz *\r\n".to_vec();
     start.extend(zrqinit());
-    run(
-        &mut local,
-        &mut remote,
-        Side::Local,
-        start,
-        &mut Link::whole(),
-    );
+    run(&mut local, &mut remote, Side::Local, start, link);
+    (local, remote)
+}
+
+#[test]
+fn cancelling_mid_transfer_aborts_the_remote_end_and_returns_the_terminal() {
+    let (local, remote) = cancelled_download(&mut Link::whole());
     assert_eq!(local.outcome, Some(Outcome::Cancelled));
     assert_eq!(local.written.last().map(Vec::as_slice), Some(ZMODEM_CANCEL));
     assert_eq!(
@@ -300,7 +340,134 @@ fn cancelling_mid_transfer_aborts_the_remote_end_and_returns_the_terminal() {
         Some(Outcome::Failed(InbandError::RemoteAborted))
     );
     assert!(local.session.is_none());
-    assert!(local.terminal.ends_with(b"user@host:~$ "));
+    assert_eq!(local.terminal, b"sz *\r\n\r\nuser@host:~$ ");
+}
+
+#[test]
+fn data_still_in_flight_after_a_cancel_never_reaches_the_terminal() {
+    for max_piece in [1, 700, 4096, 5000] {
+        let mut link = Link {
+            max_piece,
+            ..Link::whole()
+        };
+        let (local, remote) = cancelled_download(&mut link);
+        let context = format!("pieces of {max_piece}");
+        assert_eq!(local.outcome, Some(Outcome::Cancelled), "{context}");
+        assert_eq!(
+            remote.outcome,
+            Some(Outcome::Failed(InbandError::RemoteAborted)),
+            "{context}"
+        );
+        // Nothing went out after the cancel.
+        assert_eq!(
+            local.written.last().map(Vec::as_slice),
+            Some(ZMODEM_CANCEL),
+            "{context}"
+        );
+        assert_clean(&local.terminal, &context);
+        assert!(local.terminal.ends_with(PROMPT), "{context}");
+        assert!(
+            local.terminal.len() <= b"sz *\r\n**".len() + PROMPT.len(),
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_download_ends_on_a_quiet_line_without_the_remote_cancel() {
+    // A remote end that is simply gone: the in-flight data is swallowed and the
+    // session ends once nothing more arrives.
+    let mut local = Pane {
+        cancel_after: Some(50_000),
+        ..Pane::default()
+    };
+    let mut remote = Pane::sending(&files());
+    let mut start = b"sz *\r\n".to_vec();
+    start.extend(zrqinit());
+    let mut to_remote = local.receive(&start);
+    let mut steps = 0;
+    while local.session.as_ref().is_some_and(|s| !s.is_stopping()) {
+        steps += 1;
+        assert!(steps < 10_000);
+        let reply = remote.receive(&to_remote);
+        // Delivered in pieces, so part of it arrives after the cancel.
+        to_remote = Vec::new();
+        for piece in reply.chunks(1000) {
+            to_remote.extend(local.receive(piece));
+        }
+    }
+    let session = local.session.as_mut().expect("stopping");
+    assert!(session.feed(&[0x2a, 0x18, 0x43, 0x0a, 0x00]).is_empty());
+    let start = Instant::now();
+    assert!(session.tick(start).is_empty());
+    assert_eq!(
+        session.tick(start + Duration::from_secs(1)),
+        [InbandEvent::Finished {
+            outcome: Outcome::Cancelled,
+            leftover: Vec::new()
+        }]
+    );
+    assert_clean(&local.terminal, "quiet end");
+}
+
+#[test]
+fn a_remote_abort_mid_download_shows_only_what_follows_it() {
+    // The remote `sz` stops by itself partway (its user pressed Ctrl+C).
+    let mut start = b"sz *\r\n".to_vec();
+    start.extend(zrqinit());
+    for max_piece in [usize::MAX, 600] {
+        let mut link = Link {
+            max_piece,
+            ..Link::whole()
+        };
+        let mut local = Pane::default();
+        let mut remote = Pane {
+            cancel_after: Some(60_000),
+            ..Pane::sending(&files())
+        };
+        run(
+            &mut local,
+            &mut remote,
+            Side::Local,
+            start.clone(),
+            &mut link,
+        );
+        assert_eq!(
+            local.outcome,
+            Some(Outcome::Failed(InbandError::RemoteAborted)),
+            "pieces of {max_piece}"
+        );
+        assert_eq!(local.terminal, b"sz *\r\n\r\nuser@host:~$ ");
+    }
+}
+
+#[test]
+fn cancelling_an_upload_swallows_the_receivers_answers() {
+    for max_piece in [usize::MAX, 1, 500] {
+        let mut local = Pane {
+            cancel_after: Some(100_000),
+            ..Pane::sending(&files())
+        };
+        let mut remote = Pane::default();
+        let mut link = Link {
+            max_piece,
+            ..Link::whole()
+        };
+        run(&mut local, &mut remote, Side::Remote, zrqinit(), &mut link);
+        let context = format!("pieces of {max_piece}");
+        assert_eq!(local.outcome, Some(Outcome::Cancelled), "{context}");
+        assert_eq!(
+            remote.outcome,
+            Some(Outcome::Failed(InbandError::RemoteAborted)),
+            "{context}"
+        );
+        // Split before its third byte, the ZRINIT's "**" is shown before it is known.
+        let shown = local
+            .terminal
+            .strip_prefix(b"**")
+            .unwrap_or(&local.terminal);
+        assert_eq!(shown, PROMPT, "{context}");
+    }
 }
 
 #[test]
@@ -342,28 +509,39 @@ fn a_silent_remote_end_is_asked_again_and_then_abandoned() {
     let retry = session.tick(start + Duration::from_secs(10));
     assert!(matches!(&retry[..], [InbandEvent::Write(bytes)] if bytes.starts_with(b"**\x18B01")));
     let ended = session.tick(start + Duration::from_secs(30));
-    assert_eq!(ended[0], InbandEvent::Write(ZMODEM_CANCEL.to_vec()));
+    assert_eq!(ended, [InbandEvent::Write(ZMODEM_CANCEL.to_vec())]);
+    assert!(session.is_stopping());
+    // The session finishes once the line stayed quiet after the cancel.
+    assert!(
+        session
+            .tick(start + Duration::from_millis(30_500))
+            .is_empty()
+    );
     assert_eq!(
-        ended[1],
-        InbandEvent::Finished {
+        session.tick(start + Duration::from_secs(31)),
+        [InbandEvent::Finished {
             outcome: Outcome::Failed(InbandError::Timeout),
             leftover: Vec::new()
-        }
+        }]
     );
     assert!(session.is_finished());
 }
 
+fn zrinit_from_rz() -> Vec<u8> {
+    let mut remote = Pane::default();
+    remote.receive(&zrqinit())
+}
+
 #[test]
-fn time_spent_choosing_files_does_not_time_out() {
-    let zrinit = {
-        let mut remote = Pane::default();
-        remote.receive(&zrqinit())
-    };
+fn time_spent_choosing_files_does_not_time_out_while_rz_waits() {
+    let zrinit = zrinit_from_rz();
     let (mut session, events) =
         InbandSession::start(Detector::new().feed(&zrinit).handshake.unwrap());
     assert_eq!(events, [InbandEvent::ChooseUpload { directory: false }]);
     let start = Instant::now();
-    for seconds in [0, 40, 80, 120] {
+    // `rz` repeats its ZRINIT every 10 s while it waits.
+    for seconds in (0..=120).step_by(10) {
+        assert!(session.feed(&zrinit).is_empty());
         assert!(
             session
                 .tick(start + Duration::from_secs(seconds))
@@ -371,14 +549,86 @@ fn time_spent_choosing_files_does_not_time_out() {
         );
     }
     let cancelled = session.cancel();
-    assert_eq!(cancelled[0], InbandEvent::Write(ZMODEM_CANCEL.to_vec()));
-    assert!(matches!(
-        cancelled[1],
-        InbandEvent::Finished {
+    assert_eq!(cancelled, [InbandEvent::Write(ZMODEM_CANCEL.to_vec())]);
+    // `rz` answers the cancel and exits; its shell prints a prompt.
+    let mut exit = LRZSZ_CANIT.to_vec();
+    exit.extend_from_slice(PROMPT);
+    assert_eq!(
+        session.feed(&exit),
+        [InbandEvent::Finished {
             outcome: Outcome::Cancelled,
-            ..
-        }
-    ));
+            leftover: PROMPT.to_vec()
+        }]
+    );
+}
+
+#[test]
+fn an_rz_that_gave_up_while_files_were_chosen_gets_no_frame() {
+    let zrinit = zrinit_from_rz();
+    // `rz` exits without a cancel: its shell's prompt ends the session at once.
+    let (mut session, _) = InbandSession::start(Detector::new().feed(&zrinit).handshake.unwrap());
+    let ended = session.feed(b"user@host:~$ ");
+    assert_eq!(
+        ended,
+        [InbandEvent::Finished {
+            outcome: Outcome::Failed(InbandError::RemoteAborted),
+            leftover: b"user@host:~$ ".to_vec()
+        }]
+    );
+    assert!(
+        session
+            .choose_upload(vec![OutgoingFile::file("a", 1)])
+            .is_empty()
+    );
+    // `rz` stops repeating ZRINIT and nothing else arrives: the wait ends.
+    let (mut session, _) = InbandSession::start(Detector::new().feed(&zrinit).handshake.unwrap());
+    let start = Instant::now();
+    assert!(session.tick(start).is_empty());
+    assert!(session.tick(start + Duration::from_secs(20)).is_empty());
+    assert_eq!(
+        session.tick(start + Duration::from_secs(30)),
+        [InbandEvent::Write(ZMODEM_CANCEL.to_vec())]
+    );
+    assert!(
+        session
+            .tick(start + Duration::from_secs(31))
+            .iter()
+            .any(|event| matches!(
+                event,
+                InbandEvent::Finished {
+                    outcome: Outcome::Failed(InbandError::Timeout),
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn a_sender_that_gave_up_while_the_user_decided_ends_the_session() {
+    let mut start = zrqinit();
+    let mut remote = Pane::sending(&files());
+    // The remote `sz` sends ZFILE after our ZRINIT; the user has not answered yet.
+    let (mut session, events) =
+        InbandSession::start(Detector::new().feed(&start).handshake.unwrap());
+    let zrinit = events
+        .iter()
+        .find_map(|event| match event {
+            InbandEvent::Write(bytes) => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("ZRINIT");
+    let zfile = remote.receive(&zrinit);
+    assert!(!zfile.is_empty());
+    assert!(session.feed(&zfile).is_empty());
+    start = b"\r\nuser@host:~$ ".to_vec();
+    let ended = session.feed(&start);
+    assert_eq!(
+        ended,
+        [InbandEvent::Finished {
+            outcome: Outcome::Failed(InbandError::RemoteAborted),
+            leftover: start.clone()
+        }]
+    );
 }
 
 #[test]

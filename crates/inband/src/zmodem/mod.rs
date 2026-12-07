@@ -5,6 +5,7 @@
 //! The remote end's first header decides the role: `ZRQINIT` (the remote end runs
 //! `sz`) makes this end the receiver, `ZRINIT` (the remote end runs `rz`) the sender.
 
+mod drain;
 pub mod frame;
 mod receive;
 mod send;
@@ -64,6 +65,15 @@ impl ZmodemSession {
         match &self.role {
             Role::Send(sender) => sender.is_finished(),
             Role::Receive(receiver) => receiver.is_finished(),
+        }
+    }
+
+    /// Stopped early (cancelled, failed, or aborted by the remote end) and swallowing
+    /// the frames the remote end still sends; [`InbandEvent::Finished`] follows.
+    pub fn is_stopping(&self) -> bool {
+        match &self.role {
+            Role::Send(sender) => sender.is_stopping(),
+            Role::Receive(receiver) => receiver.is_stopping(),
         }
     }
 

@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use super::drain::{Drain, is_shell_text};
 use super::frame::{
     Escaper, Format, Header, HeaderScan, ZCBIN, ZCRCE, ZCRCG, ZCRCQ, ZCRCW, bin_header, caps,
     hex_header, kind, scan_header, subpacket,
@@ -26,7 +27,23 @@ enum Stage {
     EndOfFile,
     /// `ZFIN` sent; waiting for the receiver's `ZFIN`.
     Closing,
+    /// Stopped early: swallowing what the receiver still sends (see [`Drain`]).
+    Draining,
     Done,
+}
+
+/// ZMODEM positions are 32 bits.
+const WRAP: u64 = 1 << 32;
+
+/// The 64-bit offset a 32-bit position from the receiver names: the one at or before
+/// `near` (the receiver never acknowledges or asks for bytes not yet sent).
+fn unwrap_position(wrapped: u64, near: u64) -> u64 {
+    let candidate = (near & !(WRAP - 1)) | (wrapped & (WRAP - 1));
+    if candidate > near && candidate >= WRAP {
+        candidate - WRAP
+    } else {
+        candidate
+    }
 }
 
 #[derive(Debug, Default)]
@@ -55,6 +72,7 @@ pub(super) struct Sender {
     escape_control: bool,
     completed: usize,
     watchdog: Watchdog,
+    drain: Option<Drain>,
 }
 
 impl Sender {
@@ -72,6 +90,7 @@ impl Sender {
             escape_control: false,
             completed: 0,
             watchdog: Watchdog::default(),
+            drain: None,
         };
         let mut events = vec![InbandEvent::ChooseUpload { directory: false }];
         sender.buf.extend_from_slice(bytes);
@@ -83,9 +102,20 @@ impl Sender {
         self.stage == Stage::Done
     }
 
+    /// Stopped early and waiting for the receiver to let go of the terminal.
+    pub(super) fn is_stopping(&self) -> bool {
+        self.stage == Stage::Draining
+    }
+
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<InbandEvent> {
         let mut events = Vec::new();
         if self.is_finished() {
+            return events;
+        }
+        if let Some(drain) = &mut self.drain {
+            if let Some(leftover) = drain.feed(bytes) {
+                self.finish_drain(leftover, &mut events);
+            }
             return events;
         }
         self.buf.extend_from_slice(bytes);
@@ -187,25 +217,41 @@ impl Sender {
         self.end_with_cancel(Outcome::Cancelled)
     }
 
+    /// Cancels the receiver; the session finishes with `outcome` once the receiver let
+    /// go of the terminal.
     pub(super) fn end_with_cancel(&mut self, outcome: Outcome) -> Vec<InbandEvent> {
-        if self.is_finished() {
-            return Vec::new();
+        let mut events = Vec::new();
+        if self.is_finished() || self.is_stopping() {
+            return events;
         }
-        let mut events = vec![InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec())];
-        self.finish(outcome, &mut events);
+        self.stop(outcome, true, &mut events);
         events
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
-        if self.is_finished() {
-            return Vec::new();
-        }
-        let waiting_locally = self.stage == Stage::ChooseFiles
-            || (self.stage == Stage::Sending && self.data.reading.is_some());
         let mut events = Vec::new();
+        if self.is_finished() {
+            return events;
+        }
+        if let Some(drain) = &mut self.drain {
+            if let Some(leftover) = drain.tick(now) {
+                self.finish_drain(leftover, &mut events);
+            }
+            return events;
+        }
+        // While the user chooses files, `rz` repeats its ZRINIT every 10 s; once those
+        // stop for the whole timeout, `rz` is gone and no ZFILE should follow.
+        let waiting_locally = self.stage == Stage::Sending && self.data.reading.is_some();
         match self.watchdog.check(now, waiting_locally) {
             Quiet::No => {}
-            Quiet::Expired => return self.end_with_cancel(Outcome::Failed(InbandError::Timeout)),
+            Quiet::Expired => {
+                let events = self.end_with_cancel(Outcome::Failed(InbandError::Timeout));
+                // The quiet the drain waits for counts from now.
+                if let Some(drain) = &mut self.drain {
+                    drain.tick(now);
+                }
+                return events;
+            }
             // The receiver did not answer: repeat the frame it should answer.
             Quiet::Retry => match self.stage {
                 Stage::FileOffered => events.push(InbandEvent::Write(self.zfile())),
@@ -226,12 +272,38 @@ impl Sender {
         events
     }
 
+    /// Finishes at once; the unconsumed buffer is terminal output.
     fn finish(&mut self, outcome: Outcome, events: &mut Vec<InbandEvent>) {
+        let leftover = std::mem::take(&mut self.buf);
         self.stage = Stage::Done;
-        events.push(InbandEvent::Finished {
-            outcome,
-            leftover: std::mem::take(&mut self.buf),
-        });
+        events.push(InbandEvent::Finished { outcome, leftover });
+    }
+
+    fn finish_drain(&mut self, leftover: Vec<u8>, events: &mut Vec<InbandEvent>) {
+        let outcome = self
+            .drain
+            .take()
+            .map_or(Outcome::Cancelled, |mut drain| drain.take_outcome());
+        self.stage = Stage::Done;
+        self.buf.clear();
+        events.push(InbandEvent::Finished { outcome, leftover });
+    }
+
+    /// Ends the transfer early: optionally cancels the receiver, then swallows the
+    /// headers it still sends (the unconsumed buffer first) until it lets go of the
+    /// terminal.
+    fn stop(&mut self, outcome: Outcome, send_cancel: bool, events: &mut Vec<InbandEvent>) {
+        if send_cancel {
+            events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
+        }
+        self.stage = Stage::Draining;
+        let mut drain = Drain::new(outcome, None);
+        let pending = std::mem::take(&mut self.buf);
+        let done = drain.feed(&pending);
+        self.drain = Some(drain);
+        if let Some(leftover) = done {
+            self.finish_drain(leftover, events);
+        }
     }
 
     fn stop_and_wait(&self) -> bool {
@@ -329,12 +401,20 @@ impl Sender {
         while !self.is_finished() {
             match scan_header(&self.buf[at..]) {
                 HeaderScan::Incomplete { noise } => {
+                    if self.stage == Stage::ChooseFiles && is_shell_text(&self.buf[at..at + noise])
+                    {
+                        // While the user chooses, `rz` only repeats ZRINIT; shell text
+                        // means it gave up and exited. No frame may follow.
+                        self.buf.drain(..at);
+                        self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                        return;
+                    }
                     at += noise;
                     break;
                 }
                 HeaderScan::Cancelled => {
                     self.buf.drain(..at);
-                    self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                    self.stop(Outcome::Failed(InbandError::RemoteAborted), false, events);
                     return;
                 }
                 HeaderScan::Found {
@@ -392,7 +472,14 @@ impl Sender {
                     self.stage,
                     Stage::FileOffered | Stage::Sending | Stage::EndOfFile
                 ) {
-                    self.start_data(header.position(), events);
+                    // A new file starts at the offset asked for; a resend rewinds to at
+                    // most the current position.
+                    let near = if self.stage == Stage::FileOffered {
+                        0
+                    } else {
+                        self.data.position
+                    };
+                    self.start_data(unwrap_position(header.position(), near), events);
                 }
             }
             kind::ZSKIP => {
@@ -406,8 +493,8 @@ impl Sender {
             }
             kind::ZACK => {
                 if self.stage == Stage::Sending {
-                    let acknowledged = header.position();
-                    if acknowledged <= self.data.position & 0xffff_ffff {
+                    let acknowledged = unwrap_position(header.position(), self.data.position);
+                    if acknowledged <= self.data.position {
                         self.data.acknowledged = self.data.acknowledged.max(acknowledged);
                     }
                     if self.data.waiting_for_ack && self.data.reading.is_none() {
@@ -440,5 +527,91 @@ impl Sender {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zrinit() -> Vec<u8> {
+        hex_header(Header::with_flags(
+            kind::ZRINIT,
+            caps::CANFDX | caps::CANOVIO | caps::CANFC32,
+        ))
+    }
+
+    #[test]
+    fn positions_past_4_gib_are_unwrapped_against_the_current_one() {
+        assert_eq!(unwrap_position(5, 0), 5);
+        assert_eq!(unwrap_position(100, 50), 100);
+        assert_eq!(unwrap_position(10, WRAP + 20), WRAP + 10);
+        assert_eq!(unwrap_position(WRAP - 10, WRAP + 20), WRAP - 10);
+        assert_eq!(unwrap_position(7, 3 * WRAP + 7), 3 * WRAP + 7);
+    }
+
+    #[test]
+    fn an_upload_past_4_gib_keeps_streaming_and_resends_from_the_right_offset() {
+        let (mut sender, events) = Sender::start(&zrinit());
+        assert_eq!(events, [InbandEvent::ChooseUpload { directory: false }]);
+        let events = sender.choose_upload(vec![OutgoingFile::file("big.bin", 5 << 30)]);
+        assert!(matches!(&events[..], [InbandEvent::Write(_)]));
+        let events = sender.feed(&hex_header(Header::with_position(kind::ZRPOS, 0)));
+        assert_eq!(
+            events,
+            [InbandEvent::ReadFile {
+                index: 0,
+                offset: 0,
+                len: STREAM_BLOCK
+            }]
+        );
+        // Far into the file, past the 32-bit wrap, the window is full.
+        sender.data.position = WRAP + 100_000;
+        sender.data.acknowledged = WRAP + 100_000 - WINDOW;
+        sender.data.reading = None;
+        sender.data.waiting_for_ack = true;
+        let events = sender.feed(&hex_header(Header::with_position(
+            kind::ZACK,
+            WRAP + 100_000,
+        )));
+        assert_eq!(sender.data.acknowledged, WRAP + 100_000);
+        assert_eq!(
+            events,
+            [InbandEvent::ReadFile {
+                index: 0,
+                offset: WRAP + 100_000,
+                len: STREAM_BLOCK
+            }]
+        );
+        // A resend asks for a wrapped offset; the file is read from the real one.
+        let events = sender.feed(&hex_header(Header::with_position(kind::ZRPOS, WRAP + 50)));
+        assert_eq!(
+            events,
+            [InbandEvent::ReadFile {
+                index: 0,
+                offset: WRAP + 50,
+                len: STREAM_BLOCK
+            }]
+        );
+    }
+
+    #[test]
+    fn shell_text_while_choosing_files_ends_the_session_without_a_frame() {
+        let (mut sender, _) = Sender::start(&zrinit());
+        let mut bytes = zrinit();
+        bytes.extend_from_slice(b"\r\nuser@host:~$ ");
+        let events = sender.feed(&bytes);
+        assert_eq!(
+            events,
+            [InbandEvent::Finished {
+                outcome: Outcome::Failed(InbandError::RemoteAborted),
+                leftover: b"user@host:~$ ".to_vec(),
+            }]
+        );
+        assert!(
+            sender
+                .choose_upload(vec![OutgoingFile::file("a", 1)])
+                .is_empty()
+        );
     }
 }
