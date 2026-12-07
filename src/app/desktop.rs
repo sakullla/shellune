@@ -1521,8 +1521,9 @@ impl NativeLink {
     /// The password is passed straight through and is not stored: an attempt that
     /// fails leaves no copy of it behind in this value.
     ///
-    /// A target with a proxy is dialled through a one-time loopback bridge to that
-    /// proxy (R5): the client connects to the bridge, while the certificate check,
+    /// A target with a proxy is dialled through a loopback bridge to that proxy that
+    /// carries only this attempt's own dials (R5, [`crate::app::proxy_bridge`]): the
+    /// client connects to the bridge, while the certificate check,
     /// CredSSP and every name the session reports keep the server's own host.
     /// `proxy_secret` is the proxy user's password, read from the vault.
     #[allow(clippy::too_many_arguments)]

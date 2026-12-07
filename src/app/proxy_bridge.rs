@@ -9,12 +9,20 @@
 //! [`shellune_ssh::proxy::dial_via_proxy`] and copies bytes both ways.
 //!
 //! * The listener only binds the loopback address and carries the session's own
-//!   dials and nothing more: one tunnel at a time, and at most as many as the
-//!   protocol makes in one attempt ([`BridgeRoute::dials`]: an RDP attempt dials once,
-//!   a VNC attempt dials its server again once when the server drops the session).
-//!   A connection that arrives while a tunnel is open is closed unanswered, and once
-//!   the last dial is accepted the listener closes, so no other program on this
-//!   computer can use the signed-in proxy for the rest of the session.
+//!   dials and nothing more: at most as many as the protocol makes in one attempt
+//!   ([`BridgeRoute::dials`]: an RDP attempt dials once, a VNC attempt dials its
+//!   server again once when the session drops). Once the last dial is accepted the
+//!   listener closes, so no other program on this computer can use the signed-in
+//!   proxy for the rest of the session.
+//! * One tunnel at a time, and the newest dial is the session's. A desktop client
+//!   holds one connection; when it dials again it has given up the old one, even
+//!   though that socket can stay open until the new one is in place (the desktop
+//!   crate keeps a second handle to it for cancelling, replaced only once the new
+//!   dial has connected). So a dial that arrives while a tunnel is open ends that
+//!   tunnel and is carried itself, rather than waiting behind it or being turned away.
+//! * A tunnel ends as soon as either side ends or fails: desktop protocols never
+//!   half-close, and a tunnel left waiting for the other side's end would hold the
+//!   session's slot for nothing.
 //! * The bridge ends with its session: dropping it fires the cancel flag, which closes
 //!   the listener, stops the dial in progress and the copy, and joins the worker.
 //! * A proxy failure is kept as the [`ConnectError`] the proxy layer produced, which
@@ -29,6 +37,7 @@ use std::time::Duration;
 use shellune_core::{ProxyConfig, SecretString};
 use shellune_ssh::ConnectError;
 use shellune_ssh::proxy::{Cancel, dial_via_proxy};
+use tokio::io::AsyncWriteExt as _;
 
 /// How long reaching the proxy and its answer may take, as one deadline.
 pub const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -150,11 +159,12 @@ impl std::fmt::Debug for ProxyBridge {
     }
 }
 
-/// Accepts the desktop client's connections one at a time, at most `route.dials` of
-/// them, and carries each through a tunnel of its own.
+/// Accepts the desktop client's connections, at most `route.dials` of them, and
+/// carries each through a tunnel of its own, one tunnel at a time.
 ///
-/// While a tunnel is open any other connection to the port is closed unanswered;
-/// after the last dial is accepted the listener is closed.
+/// A dial that arrives while a tunnel is open is the session dialling again: the
+/// open tunnel ends and the new dial is carried. After the last dial is accepted the
+/// listener is closed.
 async fn serve(
     listener: StdListener,
     route: BridgeRoute,
@@ -164,26 +174,30 @@ async fn serve(
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
         return;
     };
-    let mut listener = Some(listener);
     let mut left = route.dials;
+    let mut listener = (left > 0).then_some(listener);
     let route = Arc::new(route);
-    while left > 0 {
-        let Some(open) = listener.as_ref() else {
-            break;
+    // A dial accepted while the previous tunnel was still open, carried next.
+    let mut redial = None;
+    loop {
+        let local = match redial.take() {
+            Some(local) => local,
+            None => {
+                let Some(open) = listener.as_ref() else {
+                    break;
+                };
+                let accepted = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    accepted = open.accept() => accepted,
+                };
+                let Ok((local, _)) = accepted else {
+                    continue;
+                };
+                spend_dial(&mut left, &mut listener);
+                local
+            }
         };
-        let accepted = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            accepted = open.accept() => accepted,
-        };
-        let Ok((local, _)) = accepted else {
-            continue;
-        };
-        left -= 1;
-        if left == 0 {
-            // The session's last dial: nothing else may reach the proxy through here.
-            listener = None;
-        }
         let tunnel = carry(
             local,
             Arc::clone(&route),
@@ -195,12 +209,29 @@ async fn serve(
             tokio::select! {
                 biased;
                 () = &mut tunnel => break,
-                stray = accept_while_open(listener.as_ref()) => drop(stray),
+                accepted = accept_while_open(listener.as_ref()) => {
+                    if let Ok((local, _)) = accepted {
+                        // The client gave up the open tunnel by dialling again;
+                        // leaving this loop drops (and so ends) that tunnel.
+                        spend_dial(&mut left, &mut listener);
+                        redial = Some(local);
+                        break;
+                    }
+                }
             }
         }
     }
     // The session ended or used its dials: the listener is closed, and a tunnel that
     // is still open ends on the same cancel flag.
+}
+
+/// Counts one accepted dial, closing the listener once the session has used them all
+/// so nothing else may reach the proxy through it.
+fn spend_dial(left: &mut usize, listener: &mut Option<tokio::net::TcpListener>) {
+    *left = left.saturating_sub(1);
+    if *left == 0 {
+        *listener = None;
+    }
 }
 
 /// The next connection to the listener while it is open; never, once it is closed.
@@ -213,8 +244,12 @@ async fn accept_while_open(
     }
 }
 
-/// Opens one tunnel through the proxy and copies until either side ends or the
-/// bridge is closed.
+/// Opens one tunnel through the proxy and copies until either side ends or fails,
+/// or the bridge is closed.
+///
+/// The side that is still open is told the other has ended (its write half is shut)
+/// and then closed as well: a desktop session never half-closes, so one side's end
+/// is the tunnel's end.
 async fn carry(
     mut local: tokio::net::TcpStream,
     route: Arc<BridgeRoute>,
@@ -244,10 +279,21 @@ async fn carry(
             return;
         }
     };
+    let (mut local_read, mut local_write) = local.split();
+    let (mut remote_read, mut remote_write) = tokio::io::split(&mut remote);
+    let upstream = async {
+        let _ = tokio::io::copy(&mut local_read, &mut remote_write).await;
+        let _ = remote_write.shutdown().await;
+    };
+    let downstream = async {
+        let _ = tokio::io::copy(&mut remote_read, &mut local_write).await;
+        let _ = local_write.shutdown().await;
+    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => {}
-        _ = tokio::io::copy_bidirectional(&mut local, &mut remote) => {}
+        () = upstream => {}
+        () = downstream => {}
     }
 }
 
@@ -267,6 +313,38 @@ mod tests {
         let address = listener.local_addr().expect("address");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => {
+                                if stream.write_all(&buffer[..read]).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    /// A VNC-like target that greets its first connection and then drops it, and
+    /// echoes every later connection.
+    fn dropping_server() -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let mut incoming = listener.incoming();
+            let Some(Ok(mut first)) = incoming.next() else {
+                return;
+            };
+            let _ = first.write_all(b"RFB 003.008\n");
+            drop(first);
+            for stream in incoming {
                 let Ok(mut stream) = stream else { return };
                 std::thread::spawn(move || {
                     let mut buffer = [0_u8; 1024];
@@ -381,6 +459,20 @@ mod tests {
         matches!(stray.read(&mut byte), Ok(0) | Err(_))
     }
 
+    /// Opens a connection through `address`, checks that `text` echoes back and
+    /// keeps the connection open, as a live desktop session does.
+    fn session(address: SocketAddr, text: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).expect("the bridge accepts");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client.write_all(text).expect("write");
+        let mut answer = vec![0_u8; text.len()];
+        client.read_exact(&mut answer).expect("echo");
+        assert_eq!(answer, text);
+        client
+    }
+
     /// Sends `text` through `address` and reads the echo back.
     fn round_trip(address: SocketAddr, text: &[u8]) -> Vec<u8> {
         let mut client = TcpStream::connect(address).expect("the bridge accepts");
@@ -414,40 +506,71 @@ mod tests {
     }
 
     #[test]
-    fn a_vnc_client_that_dials_again_gets_one_more_tunnel_and_no_more() {
-        // A VNC attempt dials its server a second time, through the same override,
-        // when the server drops the session; that dial is carried, and nothing after.
+    fn a_vnc_client_that_dials_again_while_its_old_socket_is_open_gets_the_new_tunnel() {
+        // The desktop crate keeps a second handle to the abandoned socket until the
+        // new dial has connected, so the old connection is still open when the
+        // redial arrives: the redial is carried, the old tunnel ends, nothing after.
         let target = echo_server();
         let (proxy, asked) = socks5_proxy(target);
         let mut route = route(proxy, "desktop.internal", target.port());
         route.dials = dials_per_attempt(shellune_core::ProtocolKind::Vnc);
         let bridge = ProxyBridge::open(route).expect("bridge");
-        assert_eq!(round_trip(bridge.address(), b"first"), b"first");
-        assert_eq!(round_trip(bridge.address(), b"retry"), b"retry");
+        let mut first = session(bridge.address(), b"first");
+        let mut second = session(bridge.address(), b"retry");
+
+        let mut byte = [0_u8; 1];
+        assert!(
+            matches!(first.read(&mut byte), Ok(0) | Err(_)),
+            "the abandoned tunnel ends once the session dialled again"
+        );
         assert!(
             turned_away(bridge.address()),
             "a third dial is not the session's"
         );
+        second.write_all(b"still").expect("write");
+        let mut answer = [0_u8; 5];
+        second.read_exact(&mut answer).expect("echo");
+        assert_eq!(&answer, b"still", "the redial's tunnel is untouched");
         assert_eq!(asked.lock().expect("not poisoned").len(), 2, "two tunnels");
     }
 
     #[test]
-    fn a_connection_beside_the_open_tunnel_is_closed_unanswered() {
+    fn a_vnc_session_the_server_dropped_reconnects_through_the_bridge() {
+        // The server ends the first session; the client still holds that socket
+        // when it dials again, exactly as the VNC reconnect does.
+        let target = dropping_server();
+        let (proxy, asked) = socks5_proxy(target);
+        let mut route = route(proxy, "desktop.internal", target.port());
+        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Vnc);
+        let bridge = ProxyBridge::open(route).expect("bridge");
+        let mut first = TcpStream::connect(bridge.address()).expect("the bridge accepts");
+        first
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut banner = [0_u8; 12];
+        first.read_exact(&mut banner).expect("banner");
+        assert_eq!(&banner, b"RFB 003.008\n");
+        let mut byte = [0_u8; 1];
+        assert!(
+            matches!(first.read(&mut byte), Ok(0) | Err(_)),
+            "the server dropped the session"
+        );
+
+        let _second = session(bridge.address(), b"again");
+        assert_eq!(asked.lock().expect("not poisoned").len(), 2, "two tunnels");
+        drop(first);
+    }
+
+    #[test]
+    fn a_connection_beside_the_open_rdp_tunnel_is_turned_away() {
         // Another program on this computer cannot ride the signed-in proxy while the
         // session's own tunnel is open.
         let target = echo_server();
         let (proxy, asked) = socks5_proxy(target);
         let mut route = route(proxy, "desktop.internal", target.port());
-        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Vnc);
+        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Rdp);
         let bridge = ProxyBridge::open(route).expect("bridge");
-        let mut session = TcpStream::connect(bridge.address()).expect("the bridge accepts");
-        session
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        session.write_all(b"live").expect("write");
-        let mut answer = [0_u8; 4];
-        session.read_exact(&mut answer).expect("echo");
-        assert_eq!(&answer, b"live");
+        let mut session = session(bridge.address(), b"live");
 
         assert!(turned_away(bridge.address()), "the stray is not carried");
         // The session's tunnel is untouched.

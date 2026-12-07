@@ -1095,6 +1095,16 @@ impl ChainDraft {
         Some((owner, proxy))
     }
 
+    /// The hosts of this chain whose own proxy differs from the one used and is
+    /// therefore not used (R5), as the SSH layer reports them.
+    #[must_use]
+    pub fn ignored_proxies(&self) -> Vec<HostId> {
+        if self.fault.is_some() {
+            return Vec::new();
+        }
+        shellune_ssh::connection_proxy(&self.hosts, self.target).ignored
+    }
+
     /// The vault credential whose password signs in to this connection's proxy.
     #[must_use]
     pub fn proxy_credential(&self) -> Option<CredentialId> {

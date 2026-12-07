@@ -887,6 +887,9 @@ pub struct ShelluneView {
     /// The host form's three override numbers, present only while the editor is open
     /// (R20).
     host_connection_fields: Option<HostConnectionFields>,
+    /// The connections already told that some of their hosts' proxies are not used,
+    /// so the notice is shown once per target in this window (R5).
+    proxy_ignored_told: BTreeSet<HostId>,
     /// The typed fields of the form for a connection whose protocol is not SSH,
     /// present only while that form is open (R2, R18).
     protocol_fields: Option<ProtocolFields>,
@@ -3947,6 +3950,7 @@ impl ShelluneView {
             batch_was_open: false,
             remote_opened_from_workspace: false,
             host_connection_fields: None,
+            proxy_ignored_told: BTreeSet::new(),
             protocol_fields: None,
             desktop_secrets: std::collections::HashMap::new(),
             ephemeral_ssh_secrets: std::collections::HashMap::new(),
@@ -14257,6 +14261,7 @@ impl ShelluneView {
                 }
             }
         }
+        self.tell_ignored_proxies(&draft, cx);
         let Some(mut request) = draft.into_request(PtySize::new(100, 30)) else {
             return;
         };
@@ -14890,6 +14895,42 @@ impl ShelluneView {
                 self.toggle_files(id, cx);
             }
         }
+    }
+
+    /// Says once per target that some hosts of its chain name a proxy this
+    /// connection does not use: only the first dial leaves this computer, through
+    /// the proxy the SSH layer chose (R5).
+    fn tell_ignored_proxies(&mut self, draft: &ChainDraft, cx: &mut Context<Self>) {
+        let ignored = draft.ignored_proxies();
+        let (Some((owner, _)), Some(target)) = (draft.proxy(), draft.target_host()) else {
+            return;
+        };
+        if ignored.is_empty() || !self.proxy_ignored_told.insert(target.id()) {
+            return;
+        }
+        let name = |id: HostId| {
+            draft
+                .host(id)
+                .map_or_else(|| id.to_string(), |host| host.name().to_owned())
+        };
+        let hosts = ignored
+            .iter()
+            .map(|id| format!("\"{}\"", name(*id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let strings = copy::proxy_for(self.workspace.locale());
+        let detail = copy::fill(
+            strings.ignored_detail,
+            &[("owner", &name(owner)), ("hosts", &hosts)],
+        );
+        self.toast(Tone::Neutral, strings.ignored_title, Some(detail), cx);
+    }
+
+    /// Whether this window has told a target that some proxies of its chain are not
+    /// used, for the tests.
+    #[cfg(test)]
+    pub(crate) fn proxy_ignored_told_for_test(&self, target: HostId) -> bool {
+        self.proxy_ignored_told.contains(&target)
     }
 
     /// The host one session's attempt was dialled for: the attempt's target, the

@@ -6834,6 +6834,11 @@ proxy_strings! {
     /// The proxy password could not be read when connecting
     credential_unavailable: "The proxy password could not be read from the vault. Unlock the vault, or choose the proxy password again in the host's form.",
         "无法从保险库读取代理密码。请解锁保险库，或在主机表单中重新选择代理密码。";
+    /// Title of the notice that some hosts' proxies are not used for this connection
+    ignored_title: "Some proxies are not used", "部分代理未使用";
+    /// Which proxies a connection leaves unused, and the one it leaves through
+    ignored_detail: "This connection leaves this computer through the proxy of \"{owner}\". The proxies set on {hosts} are not used: only the first dial is made from here.",
+        "此连接经“{owner}”的代理离开本机。{hosts} 上设置的代理不会使用：只有第一次拨号从本机发出。";
     /// The local bridge of a remote desktop could not be opened
     bridge_failed: "The local bridge to the proxy could not be opened: {reason}", "无法打开到代理的本机桥接：{reason}";
 }
