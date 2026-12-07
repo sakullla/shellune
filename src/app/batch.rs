@@ -2479,6 +2479,32 @@ impl RouteSource for StoredRoutes {
             .with_security_profile(self.effective_profile_for(&host)),
         );
         hosts.push(host);
+        // The proxy the run leaves through signs in with a vault password, handed to
+        // the host whose proxy it is - the same one an interactive dial uses (R5).
+        let owner = shellune_ssh::connection_proxy(&hosts, target.host_id()).owner;
+        let credential = owner
+            .and_then(|owner| hosts.iter().find(|hop| hop.id() == owner))
+            .and_then(HostConfig::proxy)
+            .and_then(shellune_core::ProxyConfig::credential_id);
+        if let (Some(owner), Some(credential)) = (owner, credential) {
+            let secret = self
+                .vault
+                .as_ref()
+                .and_then(|vault| vault.credential(credential))
+                .and_then(|record| record.secret())
+                .cloned()
+                .ok_or_else(|| copy::proxy().credential_unavailable.to_owned())?;
+            auth = auth
+                .into_iter()
+                .map(|hop| {
+                    if hop.host_id == owner {
+                        hop.with_proxy_secret(secret.clone())
+                    } else {
+                        hop
+                    }
+                })
+                .collect();
+        }
         Ok(HostRoute::Chain {
             hosts,
             target: target.host_id(),

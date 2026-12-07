@@ -19,6 +19,7 @@ use shellune_core::{
     SerialParity, SerialStopBits, TransferProtocol, VncSecurity, X11Forwarding,
 };
 
+use super::proxy_form::ProxyForm;
 use super::shell::{ModalBehaviour, ModalContent};
 use super::{HostFields, ShelluneView};
 use crate::app::components::{self, Variant};
@@ -352,12 +353,71 @@ impl ShelluneView {
             );
         }
         column = column.child(self.jump_adder(cx));
-        column = column
-            .child(
-                self.dialog_field(fields, HostField::ProxyCommand, None, 1.0)
-                    .mt(metrics.scale(spacing::TIGHT)),
-            )
-            .child(components::form_hint(strings.host_proxy_note, metrics));
+        // The proxy and the ProxyCommand are two ways out of this machine: while one
+        // is set the other is off, and says why (R5).
+        let proxy_set = draft.proxy().is_set();
+        let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
+        let proxy_strings = copy::proxy_for(self.workspace.locale());
+        column = column.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(metrics.scale(spacing::NARROW))
+                .mt(metrics.scale(spacing::TIGHT))
+                .debug_selector(|| "hosts.proxy".to_owned())
+                .child(components::form_label(proxy_strings.section, metrics))
+                .child(self.proxy_section(
+                    ProxyForm::Host,
+                    command_set && !proxy_set,
+                    [
+                        self.dialog_field(fields, HostField::ProxyHost, None, 0.72),
+                        self.dialog_field(fields, HostField::ProxyPort, None, 0.28),
+                        self.dialog_field(fields, HostField::ProxyUser, None, 1.0),
+                    ],
+                    cx,
+                )),
+        );
+        if proxy_set && !command_set {
+            column = column.child(
+                components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
+                    .mt(metrics.scale(spacing::TIGHT))
+                    .opacity(0.6)
+                    .debug_selector(|| "hosts.field.proxy.disabled".to_owned())
+                    .child(components::form_label(strings.host_proxy_label, metrics))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(metrics.scale(spacing::TIGHT + 2.0))
+                            .py(metrics.scale(spacing::NARROW))
+                            .rounded(px(radius::MEDIUM))
+                            .border_1()
+                            .border_color(theme::swatch(palette::BORDER))
+                            .bg(theme::swatch(palette::CHROME))
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(proxy_strings.command_off_for_proxy),
+                    ),
+            );
+        } else {
+            column = column
+                .child(
+                    self.dialog_field(fields, HostField::ProxyCommand, None, 1.0)
+                        .mt(metrics.scale(spacing::TIGHT)),
+                )
+                .child(components::form_hint(strings.host_proxy_note, metrics));
+        }
+        if draft.proxy_command_conflicts() {
+            column = column.child(
+                div()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .debug_selector(|| "hosts.proxy.command_conflict".to_owned())
+                    .child(SharedString::from(crate::app::hosts::proxy_conflict_text())),
+            );
+        }
         if draft.proxy_conflicts() {
             column = column.child(
                 div()
@@ -2818,6 +2878,7 @@ impl ShelluneView {
         let mut options = components::form_group(Icon::Settings, ux.host_group_options, metrics)
             .debug_selector(|| "connection.group.options".to_owned());
         let mut has_options = false;
+        let mut proxy_group: Option<Div> = None;
         for field in draft.fields() {
             let field = *field;
             match field {
@@ -3477,11 +3538,49 @@ impl ShelluneView {
                     ));
                 }
                 ConnectionFormField::Group => {}
+                // Where a desktop connection leaves this computer is a group of its
+                // own, after the protocol's options (R5).
+                ConnectionFormField::ProxyHost => {
+                    proxy_group = Some(
+                        components::form_group(
+                            Icon::Forward,
+                            copy::proxy_for(self.workspace.locale()).section,
+                            metrics,
+                        )
+                        .debug_selector(|| "connection.group.proxy".to_owned())
+                        .child(self.proxy_section(
+                            ProxyForm::Connection,
+                            false,
+                            [
+                                self.protocol_field_sized(
+                                    ConnectionFormField::ProxyHost,
+                                    0.72,
+                                    None,
+                                ),
+                                self.protocol_field_sized(
+                                    ConnectionFormField::ProxyPort,
+                                    0.28,
+                                    None,
+                                ),
+                                self.protocol_field_sized(
+                                    ConnectionFormField::ProxyUser,
+                                    1.0,
+                                    None,
+                                ),
+                            ],
+                            cx,
+                        )),
+                    );
+                }
+                ConnectionFormField::ProxyPort | ConnectionFormField::ProxyUser => {}
             }
         }
         body = body.child(basic);
         if has_options {
             body = body.child(options);
+        }
+        if let Some(proxy_group) = proxy_group {
+            body = body.child(proxy_group);
         }
 
         body = body.child(

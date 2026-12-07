@@ -25,8 +25,9 @@ use shellune_core::{
     AuthMethodKind, ConnectionDefaults, ConnectionRecord, ConnectionValueError, CredentialId,
     DEFAULT_KEEPALIVE_INTERVAL_SECS, GroupBook, GroupPath, HostConfig, HostConnection, HostId,
     KeyId, MAX_CONNECT_TIMEOUT_SECS, MAX_KEEPALIVE_INTERVAL_SECS, MAX_KEEPALIVE_MAX_MISSES, Port,
-    ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialParity,
-    SerialStopBits, SshSecurityProfile, TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
+    ProtocolKind, ProxyConfig, ProxyKind, ProxyProblem, RdpCertificatePolicy, RdpConfig,
+    SerialConfig, SerialFlow, SerialParity, SerialStopBits, SshSecurityProfile, TransferProtocol,
+    VncConfig, VncSecurity, X11Forwarding,
 };
 use shellune_storage::{
     DEFAULT_CONFIG_TEXT, HostBook, HostEdit, ImportOutcome, ImportPlan, ImportPreview,
@@ -147,11 +148,17 @@ pub enum HostField {
     StartupCommand,
     /// The ProxyCommand template. Blank means none, and nothing is run from the form.
     ProxyCommand,
+    /// The address of the proxy the first hop is dialled through (R5).
+    ProxyHost,
+    /// The port of that proxy.
+    ProxyPort,
+    /// The user that signs in to that proxy.
+    ProxyUser,
 }
 
 impl HostField {
     /// Every field, in form order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Name,
         Self::Address,
         Self::Port,
@@ -161,6 +168,9 @@ impl HostField {
         Self::Secret,
         Self::StartupCommand,
         Self::ProxyCommand,
+        Self::ProxyHost,
+        Self::ProxyPort,
+        Self::ProxyUser,
     ];
 
     /// Label shown in front of the field.
@@ -175,6 +185,9 @@ impl HostField {
             Self::Secret => strings.auth_password,
             Self::StartupCommand => strings.host_startup_label,
             Self::ProxyCommand => strings.host_proxy_label,
+            Self::ProxyHost => crate::app::copy::proxy().host_label,
+            Self::ProxyPort => crate::app::copy::proxy().port_label,
+            Self::ProxyUser => crate::app::copy::proxy().user_label,
         }
     }
 
@@ -190,6 +203,216 @@ impl HostField {
             Self::Secret => "hosts.field.secret",
             Self::StartupCommand => "hosts.field.startup",
             Self::ProxyCommand => "hosts.field.proxy",
+            Self::ProxyHost => "hosts.field.proxy_host",
+            Self::ProxyPort => "hosts.field.proxy_port",
+            Self::ProxyUser => "hosts.field.proxy_user",
+        }
+    }
+
+    /// The proxy field this host field is, when it is one.
+    #[must_use]
+    pub fn proxy_field(self) -> Option<ProxyField> {
+        match self {
+            Self::ProxyHost => Some(ProxyField::Host),
+            Self::ProxyPort => Some(ProxyField::Port),
+            Self::ProxyUser => Some(ProxyField::User),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The proxy sub-form of a host or a desktop connection (R5)
+// ---------------------------------------------------------------------------
+
+/// One typed field of the proxy sub-form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyField {
+    /// The proxy's address.
+    Host,
+    /// The proxy's port.
+    Port,
+    /// The user that signs in to the proxy.
+    User,
+}
+
+impl ProxyField {
+    /// The field of the SSH host form that holds it.
+    #[must_use]
+    pub fn host_field(self) -> HostField {
+        match self {
+            Self::Host => HostField::ProxyHost,
+            Self::Port => HostField::ProxyPort,
+            Self::User => HostField::ProxyUser,
+        }
+    }
+
+    /// The field of a desktop connection form that holds it.
+    #[must_use]
+    pub fn connection_field(self) -> ConnectionFormField {
+        match self {
+            Self::Host => ConnectionFormField::ProxyHost,
+            Self::Port => ConnectionFormField::ProxyPort,
+            Self::User => ConnectionFormField::ProxyUser,
+        }
+    }
+}
+
+/// The proxy a form is filling in, as text until it is saved (R5).
+///
+/// The type is the switch: no type means no proxy, and the typed fields are kept
+/// while the form is open so turning the proxy off and on again does not lose them.
+/// The password is never here - only the vault credential that holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxyDraft {
+    kind: Option<ProxyKind>,
+    host: String,
+    port: String,
+    user: String,
+    credential: Option<CredentialId>,
+}
+
+impl ProxyDraft {
+    /// The form of a saved proxy, or an empty one with no proxy chosen.
+    #[must_use]
+    pub fn of(proxy: Option<&ProxyConfig>) -> Self {
+        match proxy {
+            Some(proxy) => Self {
+                kind: Some(proxy.kind()),
+                host: proxy.host().to_owned(),
+                port: proxy.port().to_string(),
+                user: proxy.user().unwrap_or_default().to_owned(),
+                credential: proxy.credential_id(),
+            },
+            None => Self::default(),
+        }
+    }
+
+    /// The chosen proxy type, or `None` for no proxy.
+    #[must_use]
+    pub fn kind(&self) -> Option<ProxyKind> {
+        self.kind
+    }
+
+    /// Whether a proxy is chosen.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.kind.is_some()
+    }
+
+    /// Chooses the proxy type, or turns the proxy off, returning whether it changed.
+    ///
+    /// A port still blank or at the previous type's usual port follows the new type,
+    /// so switching SOCKS5 to HTTP CONNECT does not keep 1080 by accident.
+    pub fn set_kind(&mut self, kind: Option<ProxyKind>) -> bool {
+        if self.kind == kind {
+            return false;
+        }
+        if let Some(next) = kind {
+            let typed = self.port.trim();
+            let usual = self
+                .kind
+                .map(|previous| previous.default_port().to_string());
+            if typed.is_empty() || usual.as_deref() == Some(typed) {
+                self.port = next.default_port().to_string();
+            }
+        }
+        self.kind = kind;
+        true
+    }
+
+    /// The text of one field.
+    #[must_use]
+    pub fn text(&self, field: ProxyField) -> &str {
+        match field {
+            ProxyField::Host => &self.host,
+            ProxyField::Port => &self.port,
+            ProxyField::User => &self.user,
+        }
+    }
+
+    /// Writes the text of one field, returning whether it changed.
+    pub fn set_text(&mut self, field: ProxyField, text: impl Into<String>) -> bool {
+        let slot = match field {
+            ProxyField::Host => &mut self.host,
+            ProxyField::Port => &mut self.port,
+            ProxyField::User => &mut self.user,
+        };
+        let text = text.into();
+        if *slot == text {
+            return false;
+        }
+        *slot = text;
+        true
+    }
+
+    /// The vault credential whose password signs in to the proxy, when one is chosen.
+    #[must_use]
+    pub fn credential_id(&self) -> Option<CredentialId> {
+        self.credential
+    }
+
+    /// Chooses or clears the vault credential, returning whether it changed.
+    pub fn set_credential(&mut self, id: Option<CredentialId>) -> bool {
+        let changed = self.credential != id;
+        self.credential = id;
+        changed
+    }
+
+    /// The proxy this form describes: `None` when no type is chosen.
+    ///
+    /// # Errors
+    ///
+    /// Returns the field to change and the reason, in the window's language: a blank
+    /// or spaced address, a port that is not a number in `1..=65535`, a user with
+    /// spaces, or a vault password without a user to offer it for.
+    pub fn build(&self) -> Result<Option<ProxyConfig>, (ProxyField, String)> {
+        let Some(kind) = self.kind else {
+            return Ok(None);
+        };
+        let ux = crate::app::copy::ux();
+        let port_text = self.port.trim();
+        let port = if port_text.is_empty() {
+            u32::from(kind.default_port())
+        } else {
+            port_text.parse::<u32>().map_err(|_| {
+                (
+                    ProxyField::Port,
+                    crate::app::copy::fill(ux.validation_port_not_number, &[("text", port_text)]),
+                )
+            })?
+        };
+        let mut config = ProxyConfig::new(kind, self.host.clone(), port)
+            .map_err(|problem| proxy_problem(&problem))?;
+        config
+            .set_user(Some(self.user.clone()))
+            .map_err(|problem| proxy_problem(&problem))?;
+        if self.credential.is_some() && config.user().is_none() {
+            return Err((
+                ProxyField::User,
+                crate::app::copy::proxy().user_needed.to_owned(),
+            ));
+        }
+        config.set_credential_id(self.credential);
+        Ok(Some(config))
+    }
+}
+
+/// Names the proxy field a domain refusal belongs to, in the window's language.
+fn proxy_problem(problem: &ProxyProblem) -> (ProxyField, String) {
+    let ux = crate::app::copy::ux();
+    match problem {
+        ProxyProblem::EmptyHost => (ProxyField::Host, ux.validation_address_empty.to_owned()),
+        ProxyProblem::HostContainsWhitespace => (
+            ProxyField::Host,
+            ux.validation_address_whitespace.to_owned(),
+        ),
+        ProxyProblem::PortOutOfRange { value } => (
+            ProxyField::Port,
+            crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())]),
+        ),
+        ProxyProblem::UserContainsWhitespace => {
+            (ProxyField::User, ux.validation_user_whitespace.to_owned())
         }
     }
 }
@@ -770,6 +993,11 @@ pub struct HostDraft {
     jumps: Vec<HostId>,
     /// ProxyCommand template. Blank clears it and nothing is executed.
     proxy: String,
+    /// The SOCKS5 or HTTP CONNECT proxy the first hop is dialled through (R5).
+    ///
+    /// Never together with a ProxyCommand: the form turns one off while the other is
+    /// set, and the record refuses both.
+    proxy_server: ProxyDraft,
     /// The protocol this host's transfers start with (R10).
     ///
     /// SFTP unless changed here. A single transfer may still choose the other one; that
@@ -819,6 +1047,7 @@ impl HostDraft {
             startup: String::new(),
             jumps: Vec::new(),
             proxy: String::new(),
+            proxy_server: ProxyDraft::default(),
             protocol: TransferProtocol::Sftp,
             x11: X11Forwarding::Off,
             forward_agent: false,
@@ -864,6 +1093,7 @@ impl HostDraft {
             startup: host.startup_command().unwrap_or_default().to_owned(),
             jumps: host.jumps().to_vec(),
             proxy: host.proxy_command().unwrap_or_default().to_owned(),
+            proxy_server: ProxyDraft::of(host.proxy()),
             protocol: host.transfer_protocol(),
             x11: host.x11(),
             forward_agent: host.forward_agent(),
@@ -1060,6 +1290,7 @@ impl HostDraft {
     pub fn has_advanced(&self) -> bool {
         !self.jumps.is_empty()
             || !self.proxy.trim().is_empty()
+            || self.proxy_server.is_set()
             || !self.startup.trim().is_empty()
             || self.protocol != TransferProtocol::Sftp
             || self.x11 != X11Forwarding::Off
@@ -1162,11 +1393,34 @@ impl HostDraft {
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
             HostField::ProxyCommand => &self.proxy,
+            HostField::ProxyHost => self.proxy_server.text(ProxyField::Host),
+            HostField::ProxyPort => self.proxy_server.text(ProxyField::Port),
+            HostField::ProxyUser => self.proxy_server.text(ProxyField::User),
         }
+    }
+
+    /// The proxy this host's first hop is dialled through, as the form holds it (R5).
+    #[must_use]
+    pub fn proxy(&self) -> &ProxyDraft {
+        &self.proxy_server
+    }
+
+    /// The proxy, to be changed by the form.
+    pub fn proxy_mut(&mut self) -> &mut ProxyDraft {
+        &mut self.proxy_server
+    }
+
+    /// Whether the form holds both a proxy and a ProxyCommand, which cannot be saved.
+    #[must_use]
+    pub fn proxy_command_conflicts(&self) -> bool {
+        self.proxy_server.is_set() && !self.proxy.trim().is_empty()
     }
 
     /// Replaces the text of one field, returning whether it changed.
     pub fn set_text(&mut self, field: HostField, text: impl Into<String>) -> bool {
+        if let Some(proxy) = field.proxy_field() {
+            return self.proxy_server.set_text(proxy, text);
+        }
         let slot = match field {
             HostField::Name => &mut self.name,
             HostField::Address => &mut self.address,
@@ -1177,6 +1431,7 @@ impl HostDraft {
             HostField::Secret => &mut self.secret,
             HostField::StartupCommand => &mut self.startup,
             HostField::ProxyCommand => &mut self.proxy,
+            HostField::ProxyHost | HostField::ProxyPort | HostField::ProxyUser => return false,
         };
         let text = text.into();
         if *slot == text {
@@ -1240,6 +1495,14 @@ impl HostDraft {
             && let Err(err) = GroupPath::parse(group_trimmed)
         {
             return Some((Ok(HostField::Group), localized_group_error(&err)));
+        }
+        // A proxy and a ProxyCommand are two ways out of this machine; the form keeps
+        // only one (R5).
+        if self.proxy_command_conflicts() {
+            return Some((Ok(HostField::ProxyCommand), proxy_conflict_text()));
+        }
+        if let Err((field, reason)) = self.proxy_server.build() {
+            return Some((Ok(field.host_field()), reason));
         }
         if let Err((field, problem)) = self.connection.resolve() {
             return Some((Err(field), connection_refusal(field, &problem)));
@@ -1384,8 +1647,15 @@ impl HostDraft {
     /// A ProxyCommand on a host that already has a proxy is refused (R5), with the
     /// reason the form shows.
     fn apply_route(&self, host: &mut HostConfig) -> Result<(), String> {
+        let proxy = self.proxy_server.build().map_err(|(_, reason)| reason)?;
         host.set_jumps(self.jumps.iter().copied());
+        // The saved proxy is dropped first, so the form's ProxyCommand and proxy are
+        // checked against each other rather than against what the record had.
+        host.set_proxy(None)
+            .map_err(|error| localized_host_error(&error))?;
         host.set_proxy_command(Some(self.proxy.clone()))
+            .map_err(|error| localized_host_error(&error))?;
+        host.set_proxy(proxy)
             .map_err(|error| localized_host_error(&error))?;
         host.set_transfer_protocol(self.protocol);
         host.set_x11(self.x11);
@@ -1458,7 +1728,7 @@ fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
 }
 
 /// Why a host cannot keep both a proxy and a ProxyCommand (R5), in the window's language.
-fn proxy_conflict_text() -> String {
+pub(crate) fn proxy_conflict_text() -> String {
     match crate::app::copy::Locale::current() {
         crate::app::copy::Locale::English => {
             "A host cannot use both a proxy and a ProxyCommand. Remove one of them.".to_owned()
@@ -1771,6 +2041,12 @@ impl HostsPanel {
             (None, Some(draft)) => draft.text(ConnectionFormField::User).to_owned(),
             (None, None) => String::new(),
         };
+        // The proxy is where the network is left, whichever protocol goes through it.
+        let proxy = match (&self.draft, &self.protocol_draft) {
+            (Some(draft), _) => draft.proxy().clone(),
+            (None, Some(draft)) => draft.proxy().clone(),
+            (None, None) => ProxyDraft::default(),
+        };
         match protocol {
             ProtocolKind::Ssh => {
                 let mut draft = HostDraft::create();
@@ -1778,6 +2054,7 @@ impl HostsPanel {
                 draft.set_text(HostField::Group, group);
                 draft.set_text(HostField::Address, address);
                 draft.set_text(HostField::User, user);
+                *draft.proxy_mut() = proxy;
                 self.draft = Some(draft);
                 self.protocol_draft = None;
             }
@@ -1787,6 +2064,7 @@ impl HostsPanel {
                 draft.set_text(ConnectionFormField::Group, group);
                 draft.set_text(ConnectionFormField::Address, address);
                 draft.set_text(ConnectionFormField::User, user);
+                *draft.proxy_mut() = proxy;
                 self.protocol_draft = Some(draft);
                 self.draft = None;
             }
@@ -3770,11 +4048,17 @@ pub enum ConnectionFormField {
     Flow,
     /// Whether typed characters are echoed locally.
     LocalEcho,
+    /// The address of the proxy a desktop connection is carried through (R5).
+    ProxyHost,
+    /// The port of that proxy.
+    ProxyPort,
+    /// The user that signs in to that proxy.
+    ProxyUser,
 }
 
 impl ConnectionFormField {
     /// Every field, once.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::Name,
         Self::Group,
         Self::Address,
@@ -3793,9 +4077,15 @@ impl ConnectionFormField {
         Self::StopBits,
         Self::Flow,
         Self::LocalEcho,
+        Self::ProxyHost,
+        Self::ProxyPort,
+        Self::ProxyUser,
     ];
 
     /// Every field of one protocol, in form order.
+    ///
+    /// The proxy fields of a desktop connection are drawn as one sub-section and only
+    /// while a proxy type is chosen (R5).
     #[must_use]
     pub fn of_protocol(protocol: ProtocolKind) -> &'static [Self] {
         match protocol {
@@ -3810,6 +4100,9 @@ impl ConnectionFormField {
                 Self::Certificate,
                 Self::Clipboard,
                 Self::DriveFolder,
+                Self::ProxyHost,
+                Self::ProxyPort,
+                Self::ProxyUser,
                 Self::Name,
                 Self::Group,
             ],
@@ -3820,6 +4113,9 @@ impl ConnectionFormField {
                 Self::Secret,
                 Self::Security,
                 Self::Clipboard,
+                Self::ProxyHost,
+                Self::ProxyPort,
+                Self::ProxyUser,
                 Self::Name,
                 Self::Group,
             ],
@@ -3868,6 +4164,20 @@ impl ConnectionFormField {
             Self::StopBits => strings.connection_field_stop_bits,
             Self::Flow => strings.connection_field_flow,
             Self::LocalEcho => strings.connection_field_local_echo,
+            Self::ProxyHost => crate::app::copy::proxy().host_label,
+            Self::ProxyPort => crate::app::copy::proxy().port_label,
+            Self::ProxyUser => crate::app::copy::proxy().user_label,
+        }
+    }
+
+    /// The proxy field this form field is, when it is one.
+    #[must_use]
+    pub fn proxy_field(self) -> Option<ProxyField> {
+        match self {
+            Self::ProxyHost => Some(ProxyField::Host),
+            Self::ProxyPort => Some(ProxyField::Port),
+            Self::ProxyUser => Some(ProxyField::User),
+            _ => None,
         }
     }
 
@@ -3893,6 +4203,9 @@ impl ConnectionFormField {
             Self::StopBits => "connection.field.stop_bits",
             Self::Flow => "connection.field.flow",
             Self::LocalEcho => "connection.field.local_echo",
+            Self::ProxyHost => "connection.field.proxy_host",
+            Self::ProxyPort => "connection.field.proxy_port",
+            Self::ProxyUser => "connection.field.proxy_user",
         }
     }
 
@@ -3912,6 +4225,9 @@ impl ConnectionFormField {
                 | Self::Device
                 | Self::Baud
                 | Self::DataBits
+                | Self::ProxyHost
+                | Self::ProxyPort
+                | Self::ProxyUser
         )
     }
 
@@ -3940,7 +4256,10 @@ impl ConnectionFormField {
             | Self::Parity
             | Self::StopBits
             | Self::Flow
-            | Self::LocalEcho => false,
+            | Self::LocalEcho
+            | Self::ProxyHost
+            | Self::ProxyPort
+            | Self::ProxyUser => false,
         }
     }
 }
@@ -3982,6 +4301,8 @@ pub struct ProtocolDraft {
     flow: SerialFlow,
     local_echo: bool,
     remember: bool,
+    /// The proxy a desktop connection is carried through (R5).
+    proxy: ProxyDraft,
 }
 
 impl ProtocolDraft {
@@ -4018,6 +4339,7 @@ impl ProtocolDraft {
             // Matches SSH's default: a password typed on a new connection is kept unless
             // the user unticks "Remember password" (R4).
             remember: true,
+            proxy: ProxyDraft::default(),
         }
     }
 
@@ -4049,6 +4371,7 @@ impl ProtocolDraft {
                 draft.remember = config.remembers_secret();
                 draft.has_saved_secret = config.remembers_secret();
                 draft.credential = config.credential_id();
+                draft.proxy = ProxyDraft::of(config.proxy());
                 draft
             }
             ConnectionRecord::Vnc(config) => {
@@ -4068,6 +4391,7 @@ impl ProtocolDraft {
                 draft.remember = config.remembers_secret();
                 draft.has_saved_secret = config.remembers_secret();
                 draft.credential = config.credential_id();
+                draft.proxy = ProxyDraft::of(config.proxy());
                 draft
             }
             ConnectionRecord::Serial(config) => {
@@ -4100,6 +4424,7 @@ impl ProtocolDraft {
                 draft.address = config.address().to_owned();
                 draft.port = config.port().to_string();
                 draft.user = config.user().unwrap_or_default().to_owned();
+                draft.proxy = ProxyDraft::of(config.proxy());
                 draft
             }
             ConnectionRecord::Ssh(host) => {
@@ -4144,6 +4469,9 @@ impl ProtocolDraft {
             ConnectionFormField::Device => &self.device,
             ConnectionFormField::Baud => &self.baud,
             ConnectionFormField::DataBits => &self.data_bits,
+            ConnectionFormField::ProxyHost => self.proxy.text(ProxyField::Host),
+            ConnectionFormField::ProxyPort => self.proxy.text(ProxyField::Port),
+            ConnectionFormField::ProxyUser => self.proxy.text(ProxyField::User),
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
@@ -4154,8 +4482,22 @@ impl ProtocolDraft {
         }
     }
 
+    /// The proxy the form holds.
+    #[must_use]
+    pub fn proxy(&self) -> &ProxyDraft {
+        &self.proxy
+    }
+
+    /// The proxy, to be changed by the form.
+    pub fn proxy_mut(&mut self) -> &mut ProxyDraft {
+        &mut self.proxy
+    }
+
     /// Writes the text of one typed field, returning whether it changed.
     pub fn set_text(&mut self, field: ConnectionFormField, text: impl Into<String>) -> bool {
+        if let Some(proxy) = field.proxy_field() {
+            return self.proxy.set_text(proxy, text);
+        }
         let text = text.into();
         let slot = match field {
             ConnectionFormField::Name => &mut self.name,
@@ -4169,6 +4511,9 @@ impl ProtocolDraft {
             ConnectionFormField::Device => &mut self.device,
             ConnectionFormField::Baud => &mut self.baud,
             ConnectionFormField::DataBits => &mut self.data_bits,
+            ConnectionFormField::ProxyHost
+            | ConnectionFormField::ProxyPort
+            | ConnectionFormField::ProxyUser => return false,
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
@@ -4458,6 +4803,13 @@ impl ProtocolDraft {
     pub fn build(&self) -> Result<ConnectionEdit, ConnectionProblem> {
         let protocol = self.protocol;
         let name = self.name.trim();
+        // Only a desktop connection carries a proxy from this form; its fields are
+        // checked after the connection's own, in the order the form draws them (R5).
+        let proxy = || {
+            self.proxy
+                .build()
+                .map_err(|(field, reason)| ConnectionProblem::new(field.connection_field(), reason))
+        };
         let (record, group) = match protocol {
             ProtocolKind::Rdp => {
                 if self.address.trim().is_empty() {
@@ -4484,6 +4836,7 @@ impl ProtocolDraft {
                     .map_err(problem_of)?;
                 config.set_credential_id(self.credential_id());
                 config.set_remember_secret(self.keeps_secret());
+                config.set_proxy(proxy()?);
                 (ConnectionRecord::Rdp(config), group)
             }
             ProtocolKind::Vnc => {
@@ -4506,6 +4859,7 @@ impl ProtocolDraft {
                 config.set_clipboard(self.clipboard);
                 config.set_credential_id(self.credential_id());
                 config.set_remember_secret(self.keeps_secret());
+                config.set_proxy(proxy()?);
                 (ConnectionRecord::Vnc(config), group)
             }
             ProtocolKind::Serial => {
@@ -6767,5 +7121,154 @@ mod tests {
             ConnectionFormField::Device,
             "Serial refuses required Device before optional Name"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The proxy sub-form (R5)
+    // -----------------------------------------------------------------------
+
+    fn ssh_draft() -> HostDraft {
+        let mut draft = HostDraft::create();
+        draft.set_text(HostField::Address, "10.0.0.5");
+        draft.set_text(HostField::User, "deploy");
+        draft
+    }
+
+    #[test]
+    fn a_host_saves_the_proxy_it_was_given_and_no_password() {
+        let credential = CredentialId::new();
+        let mut draft = ssh_draft();
+        assert!(draft.proxy_mut().set_kind(Some(ProxyKind::HttpConnect)));
+        assert_eq!(
+            draft.text(HostField::ProxyPort),
+            "8080",
+            "the type's usual port"
+        );
+        draft.set_text(HostField::ProxyHost, " proxy.corp ");
+        draft.set_text(HostField::ProxyUser, "alice");
+        draft.proxy_mut().set_credential(Some(credential));
+        assert!(draft.has_advanced(), "a host with a proxy opens its route");
+
+        let saved = draft.build(None).expect("the host is saved");
+        let proxy = saved.host().proxy().expect("the proxy is kept");
+        assert_eq!(proxy.kind(), ProxyKind::HttpConnect);
+        assert_eq!(proxy.endpoint(), "proxy.corp:8080");
+        assert_eq!(proxy.user(), Some("alice"));
+        assert_eq!(proxy.credential_id(), Some(credential));
+        assert_eq!(saved.host().proxy_command(), None);
+
+        // Opening it again shows the same proxy, and turning it off removes it.
+        let mut again = HostDraft::edit(saved.host());
+        assert_eq!(again.proxy().kind(), Some(ProxyKind::HttpConnect));
+        assert_eq!(again.text(HostField::ProxyHost), "proxy.corp");
+        assert!(again.proxy_mut().set_kind(None));
+        let cleared = again.build(Some(saved.host())).expect("saved");
+        assert!(cleared.host().proxy().is_none());
+    }
+
+    #[test]
+    fn a_proxy_and_a_proxy_command_together_are_refused_on_the_command_field() {
+        let mut draft = ssh_draft();
+        draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
+        draft.set_text(HostField::ProxyHost, "proxy.corp");
+        draft.set_text(HostField::ProxyCommand, "nc %h %p");
+        assert!(draft.proxy_command_conflicts());
+        let (field, reason) = draft.first_problem(None).expect("refused");
+        assert_eq!(field, Ok(HostField::ProxyCommand));
+        assert_eq!(reason, proxy_conflict_text());
+        assert_eq!(draft.build(None).err(), Some(proxy_conflict_text()));
+
+        // Either one alone is saved, also over a record that had the other one.
+        draft.set_text(HostField::ProxyCommand, "");
+        let with_proxy = draft.build(None).expect("the proxy alone is saved");
+        let mut back = HostDraft::edit(with_proxy.host());
+        back.proxy_mut().set_kind(None);
+        back.set_text(HostField::ProxyCommand, "nc %h %p");
+        let with_command = back
+            .build(Some(with_proxy.host()))
+            .expect("the command replaces the proxy");
+        assert_eq!(with_command.host().proxy_command(), Some("nc %h %p"));
+        assert!(with_command.host().proxy().is_none());
+    }
+
+    #[test]
+    fn an_unusable_proxy_names_the_field_to_change() {
+        let mut draft = ssh_draft();
+        draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
+        assert_eq!(
+            draft.first_problem(None).map(|(field, _)| field),
+            Some(Ok(HostField::ProxyHost)),
+            "a proxy needs an address"
+        );
+        draft.set_text(HostField::ProxyHost, "proxy.corp");
+        draft.set_text(HostField::ProxyPort, "70000");
+        assert_eq!(
+            draft.first_problem(None).map(|(field, _)| field),
+            Some(Ok(HostField::ProxyPort))
+        );
+        draft.set_text(HostField::ProxyPort, "1080");
+        draft.proxy_mut().set_credential(Some(CredentialId::new()));
+        let (field, reason) = draft.first_problem(None).expect("a password needs a user");
+        assert_eq!(field, Ok(HostField::ProxyUser));
+        assert_eq!(reason, crate::app::copy::proxy().user_needed);
+        draft.set_text(HostField::ProxyUser, "alice");
+        assert!(draft.first_problem(None).is_none());
+    }
+
+    #[test]
+    fn switching_the_proxy_type_moves_only_a_port_that_was_the_usual_one() {
+        let mut proxy = ProxyDraft::default();
+        proxy.set_kind(Some(ProxyKind::Socks5));
+        assert_eq!(proxy.text(ProxyField::Port), "1080");
+        proxy.set_kind(Some(ProxyKind::HttpConnect));
+        assert_eq!(proxy.text(ProxyField::Port), "8080");
+        proxy.set_text(ProxyField::Port, "3128");
+        proxy.set_kind(Some(ProxyKind::Socks5));
+        assert_eq!(proxy.text(ProxyField::Port), "3128", "a typed port stays");
+        proxy.set_kind(None);
+        assert_eq!(proxy.build(), Ok(None), "no type is no proxy");
+    }
+
+    #[test]
+    fn a_desktop_connection_saves_its_proxy_and_checks_it_after_its_own_fields() {
+        for protocol in [ProtocolKind::Rdp, ProtocolKind::Vnc] {
+            let mut draft = ProtocolDraft::create(protocol);
+            assert!(draft.fields().contains(&ConnectionFormField::ProxyHost));
+            draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
+            assert_eq!(
+                draft.build().expect_err("refused").field(),
+                ConnectionFormField::Address,
+                "{protocol:?}: the address comes first"
+            );
+            draft.set_text(ConnectionFormField::Address, "10.0.0.9");
+            assert_eq!(
+                draft.build().expect_err("refused").field(),
+                ConnectionFormField::ProxyHost,
+                "{protocol:?}: then the proxy"
+            );
+            draft.set_text(ConnectionFormField::ProxyHost, "socks.corp");
+            let edit = draft.build().expect("saved");
+            let proxy = edit.record().proxy().expect("kept");
+            assert_eq!(proxy.endpoint(), "socks.corp:1080");
+            let reopened = ProtocolDraft::edit(edit.record());
+            assert_eq!(reopened.proxy().kind(), Some(ProxyKind::Socks5));
+            assert_eq!(reopened.text(ConnectionFormField::ProxyHost), "socks.corp");
+        }
+        let serial = ProtocolDraft::create(ProtocolKind::Serial);
+        assert!(!serial.fields().contains(&ConnectionFormField::ProxyHost));
+    }
+
+    #[test]
+    fn switching_the_protocol_of_a_new_form_keeps_its_proxy() {
+        let mut panel = HostsPanel::new();
+        panel.open_create();
+        if let Some(draft) = panel.draft_mut() {
+            draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
+            draft.set_text(HostField::ProxyHost, "socks.corp");
+        }
+        panel.switch_protocol(ProtocolKind::Rdp);
+        let draft = panel.protocol_draft().expect("the RDP form");
+        assert_eq!(draft.proxy().kind(), Some(ProxyKind::Socks5));
+        assert_eq!(draft.text(ConnectionFormField::ProxyHost), "socks.corp");
     }
 }

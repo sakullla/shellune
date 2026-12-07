@@ -52,6 +52,8 @@ pub mod notify;
 pub mod os_icons;
 pub mod palette;
 pub mod product;
+/// The loopback bridge that carries a remote desktop through its proxy (R5).
+pub mod proxy_bridge;
 pub mod remote;
 /// The serial sessions a saved device opens, and the port list behind them (R17, R21).
 pub mod scrollbar;

@@ -265,7 +265,12 @@ impl ShelluneView {
                 .chain(target.jumps().iter().copied())
                 .any(|id| {
                     self.book.host(id).is_some_and(|host| {
-                        host.remembers_secret() && host.credential_id().is_none()
+                        (host.remembers_secret() && host.credential_id().is_none())
+                            // A proxy password lives in the vault too (R5).
+                            || host
+                                .proxy()
+                                .and_then(shellune_core::ProxyConfig::credential_id)
+                                .is_some()
                     })
                 })
         });

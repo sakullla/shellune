@@ -58,6 +58,8 @@ pub enum LinkError {
     Timeout,
     /// The backend reported an internal failure.
     Internal,
+    /// The loopback bridge to the connection's proxy could not be opened (R5).
+    Bridge(String),
 }
 
 impl LinkError {
@@ -70,6 +72,7 @@ impl LinkError {
             Self::Argument => "the desktop session refused that request".to_owned(),
             Self::Timeout => "the desktop worker did not stop in time".to_owned(),
             Self::Internal => "the desktop backend reported an internal failure".to_owned(),
+            Self::Bridge(reason) => reason.clone(),
         }
     }
 }
@@ -121,6 +124,8 @@ pub struct DesktopTarget {
     clipboard: bool,
     /// The local folder offered to a RDP server as a drive, when one is chosen.
     drive_folder: Option<String>,
+    /// The proxy the connection is carried through, via a loopback bridge (R5).
+    proxy: Option<shellune_core::ProxyConfig>,
 }
 
 impl DesktopTarget {
@@ -140,6 +145,7 @@ impl DesktopTarget {
                 security: VncSecurity::Automatic,
                 clipboard: config.clipboard(),
                 drive_folder: config.drive_folder().map(str::to_owned),
+                proxy: config.proxy().cloned(),
             }),
             ConnectionRecord::Vnc(config) => Some(Self {
                 protocol: ProtocolKind::Vnc,
@@ -153,6 +159,7 @@ impl DesktopTarget {
                 clipboard: config.clipboard(),
                 // A VNC server has no drive channel to offer a folder on.
                 drive_folder: None,
+                proxy: config.proxy().cloned(),
             }),
             ConnectionRecord::Ssh(_)
             | ConnectionRecord::Serial(_)
@@ -229,6 +236,12 @@ impl DesktopTarget {
     #[must_use]
     pub fn drive_folder(&self) -> Option<&str> {
         self.drive_folder.as_deref()
+    }
+
+    /// The proxy this connection is carried through, when it has one (R5).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&shellune_core::ProxyConfig> {
+        self.proxy.as_ref()
     }
 
     /// Whether this connection asks for an encrypted transport.
@@ -1487,11 +1500,19 @@ pub trait DesktopLink: Send + 'static {
     fn resize(&self, width: u32, height: u32, percent: u32) -> Result<(), LinkError>;
     /// Stops the worker and releases what it owns. Safe to call twice.
     fn shutdown(&mut self);
+    /// Why the proxy in front of the server could not carry the connection, when
+    /// the connection has a proxy and it failed (R5). A link without one has none.
+    fn proxy_failure(&self) -> Option<shellune_ssh::ConnectError> {
+        None
+    }
 }
 
 /// The native link: one shim handle and the queue it feeds.
 pub struct NativeLink {
     client: shellune_desktop::DesktopClient,
+    /// The loopback bridge to the proxy, while the connection has one (R5). It lives
+    /// exactly as long as the link and closes with it.
+    bridge: Option<crate::app::proxy_bridge::ProxyBridge>,
 }
 
 impl NativeLink {
@@ -1499,9 +1520,16 @@ impl NativeLink {
     ///
     /// The password is passed straight through and is not stored: an attempt that
     /// fails leaves no copy of it behind in this value.
+    ///
+    /// A target with a proxy is dialled through a one-time loopback bridge to that
+    /// proxy (R5): the client connects to the bridge, while the certificate check,
+    /// CredSSP and every name the session reports keep the server's own host.
+    /// `proxy_secret` is the proxy user's password, read from the vault.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         target: &DesktopTarget,
         password: Option<&str>,
+        proxy_secret: Option<shellune_core::SecretString>,
         pin: Option<&str>,
         percent: u32,
         width: u32,
@@ -1552,8 +1580,32 @@ impl NativeLink {
             // so rather than silently accepting a depth it never produces.
             client.set_vnc_colour_depth(4).map_err(native_error)?;
         }
+        let bridge = match target.proxy() {
+            Some(proxy) => {
+                let bridge = crate::app::proxy_bridge::ProxyBridge::open(
+                    crate::app::proxy_bridge::BridgeRoute {
+                        proxy: proxy.clone(),
+                        secret: proxy_secret,
+                        target_host: target.address().to_owned(),
+                        target_port: target.port(),
+                        timeout: crate::app::proxy_bridge::PROXY_DIAL_TIMEOUT,
+                    },
+                )
+                .map_err(|error| {
+                    LinkError::Bridge(crate::app::copy::fill(
+                        crate::app::copy::proxy().bridge_failed,
+                        &[("reason", &error.to_string())],
+                    ))
+                })?;
+                client
+                    .set_dial_override(Some(bridge.address()))
+                    .map_err(native_error)?;
+                Some(bridge)
+            }
+            None => None,
+        };
         client.connect().map_err(native_error)?;
-        Ok(Self { client })
+        Ok(Self { client, bridge })
     }
 }
 
@@ -1632,6 +1684,17 @@ impl DesktopLink for NativeLink {
         // Dropping the client cancels, detaches, waits and then frees; the handle is
         // not touched afterwards, so a second call has nothing left to do.
         let _ = self.client.cancel();
+        // The bridge ends with the session (R5): its dial or copy stops now, and the
+        // worker is joined when the link is dropped, off the window's thread.
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.cancel();
+        }
+    }
+
+    fn proxy_failure(&self) -> Option<shellune_ssh::ConnectError> {
+        self.bridge
+            .as_ref()
+            .and_then(crate::app::proxy_bridge::ProxyBridge::failure)
     }
 }
 
@@ -2708,6 +2771,33 @@ mod tests {
                     down: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_target_carries_its_proxy_and_the_servers_own_address() {
+        let proxy =
+            shellune_core::ProxyConfig::new(shellune_core::ProxyKind::Socks5, "socks.corp", 1080)
+                .expect("a valid proxy");
+        let mut rdp = shellune_core::RdpConfig::new("desk", "rdp.internal", Some("ada"))
+            .expect("a valid record");
+        rdp.set_proxy(Some(proxy.clone()));
+        let target = DesktopTarget::of_record(&ConnectionRecord::Rdp(rdp))
+            .expect("a RDP record has a target");
+        assert_eq!(target.proxy(), Some(&proxy));
+        assert_eq!(
+            target.address(),
+            "rdp.internal",
+            "the name the proxy resolves and the certificate is checked against"
+        );
+        let plain = ConnectionRecord::Vnc(
+            shellune_core::VncConfig::new("desk", "vnc.example.com").expect("a valid record"),
+        );
+        assert!(
+            DesktopTarget::of_record(&plain)
+                .expect("a VNC record has a target")
+                .proxy()
+                .is_none()
         );
     }
 }

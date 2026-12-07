@@ -484,6 +484,10 @@ pub struct DesktopPane {
     asked_size: (u32, u32),
     asked_scale: u32,
     pending_dial: Option<Option<shellune_core::SecretString>>,
+    /// The password of the proxy the connection is carried through, read from the
+    /// vault when the session was started (R5). Kept for the pane's own retries -
+    /// a sign-in typed after a refusal dials the same proxy - and never drawn.
+    proxy_secret: Option<shellune_core::SecretString>,
     /// The last remote pixel a motion reported, so movement inside one pixel is not
     /// sent twice.
     last_sent: Option<(u16, u16)>,
@@ -634,6 +638,7 @@ impl DesktopPane {
             asked_size: FIRST_DESKTOP_SIZE,
             asked_scale: 100,
             pending_dial: None,
+            proxy_secret: None,
             last_sent: None,
             wheel_remainder: [0.0; 2],
             certificate: None,
@@ -1302,6 +1307,7 @@ impl DesktopPane {
         match NativeLink::open(
             &self.target,
             password.as_ref().map(|p| p.expose()),
+            self.proxy_secret.clone(),
             allowed_pin,
             self.asked_scale,
             width,
@@ -1354,8 +1360,34 @@ impl DesktopPane {
         cx.notify();
     }
 
+    /// Hands over the proxy password the next dial signs in to the proxy with (R5).
+    pub fn set_proxy_secret(&mut self, secret: Option<shellune_core::SecretString>) {
+        self.proxy_secret = secret;
+    }
+
+    /// The reason of a failure of a proxied connection, led by the side that failed:
+    /// the proxy's own reason when the proxy failed, otherwise the host's (R5).
+    fn proxied_reason(&self, reason: &str) -> Option<String> {
+        self.target.proxy()?;
+        // Without a link nothing was dialled yet: the reason is the window's own.
+        let proxy_failure = self.link.as_ref()?.proxy_failure();
+        Some(match proxy_failure {
+            Some(error) => {
+                let phase = crate::app::remote::FailurePhase::of(&error)
+                    .unwrap_or(crate::app::remote::FailurePhase::Proxy);
+                format!("{}: {error}", phase.title(self.locale))
+            }
+            None => format!(
+                "{}: {reason}",
+                crate::app::remote::FailurePhase::Target.title(self.locale)
+            ),
+        })
+    }
+
     /// Ends the session with a reason, and stops polling.
     fn fail(&mut self, failure: LinkFailure, reason: &str, cx: &mut Context<Self>) {
+        let proxied = self.proxied_reason(reason);
+        let reason = proxied.as_deref().unwrap_or(reason);
         if !reason.trim().is_empty() {
             self.layer_reason = Some(reason.to_owned());
         }

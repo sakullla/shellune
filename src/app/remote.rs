@@ -16,8 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::collections::HashMap;
 
 use shellune_core::{
-    AgentKind, AuthMethod, AuthMethodKind, ConnectionDefaults, ConnectionPolicy, HostConfig,
-    HostId, SecretString, SshSecurityProfile, X11Forwarding, connection_jump_fault,
+    AgentKind, AuthMethod, AuthMethodKind, ConnectionDefaults, ConnectionPolicy, CredentialId,
+    HostConfig, HostId, ProxyConfig, SecretString, SshSecurityProfile, X11Forwarding,
+    connection_jump_fault,
 };
 use shellune_ssh::{
     AgentForwardStatus, AuthChallenge, ChainEvent, ChainFailure, ChainRequest, ChainSession,
@@ -203,6 +204,55 @@ impl IdentityChange {
     }
 }
 
+/// Which side of a proxied connection failed (R5).
+///
+/// A connection through a proxy fails either at the proxy - reaching it, or signing
+/// in to it - or behind it, at the host itself. The card names the side, so the user
+/// is sent to the proxy settings or to the host, not to whichever was more recent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailurePhase {
+    /// The proxy could not be reached, or would not open the connection to the host.
+    Proxy,
+    /// The proxy refused the sign-in.
+    ProxyAuth,
+    /// The proxy carried the connection and the host itself failed.
+    Target,
+}
+
+impl FailurePhase {
+    /// The proxy side of a failure, when it happened at the proxy.
+    #[must_use]
+    pub fn of(error: &ConnectError) -> Option<Self> {
+        match error.proxy_stage()? {
+            shellune_ssh::ProxyStage::Auth => Some(Self::ProxyAuth),
+            shellune_ssh::ProxyStage::Connect { .. } | shellune_ssh::ProxyStage::Refused { .. } => {
+                Some(Self::Proxy)
+            }
+        }
+    }
+
+    /// The card's title for this side, in the window's language.
+    #[must_use]
+    pub fn title(self, locale: crate::app::copy::Locale) -> &'static str {
+        let strings = crate::app::copy::proxy_for(locale);
+        match self {
+            Self::Proxy => strings.phase_proxy,
+            Self::ProxyAuth => strings.phase_proxy_auth,
+            Self::Target => strings.phase_target,
+        }
+    }
+
+    /// The selector of the card's title for this side, for the tests.
+    #[must_use]
+    pub fn debug_selector(self) -> &'static str {
+        match self {
+            Self::Proxy => "remote.failure.phase.proxy",
+            Self::ProxyAuth => "remote.failure.phase.proxy_auth",
+            Self::Target => "remote.failure.phase.target",
+        }
+    }
+}
+
 /// Why the last attempt failed, and whether trying again can help.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteFailure {
@@ -213,6 +263,8 @@ pub struct RemoteFailure {
     sign_in: bool,
     /// The changed server identity behind the failure, when that is what it was.
     identity_change: Option<IdentityChange>,
+    /// Which side of a proxied connection failed, when there was a proxy (R5).
+    phase: Option<FailurePhase>,
 }
 
 impl RemoteFailure {
@@ -225,7 +277,24 @@ impl RemoteFailure {
             retryable: error.is_retryable(),
             sign_in: error.is_sign_in(),
             identity_change: None,
+            phase: FailurePhase::of(error),
         }
+    }
+
+    /// The same failure of a connection that left through a proxy: a failure that is
+    /// not the proxy's own happened at the host behind it (R5).
+    #[must_use]
+    pub fn through_proxy(mut self, proxied: bool) -> Self {
+        if proxied && self.phase.is_none() {
+            self.phase = Some(FailurePhase::Target);
+        }
+        self
+    }
+
+    /// Which side of a proxied connection failed, when there was a proxy.
+    #[must_use]
+    pub fn phase(&self) -> Option<FailurePhase> {
+        self.phase
     }
 
     /// A failure of a direct connection to `address:port`, which is how a changed
@@ -272,12 +341,17 @@ impl RemoteFailure {
             ChainFailure::Hop { hop, error } => IdentityChange::of(&hop.address, hop.port, error),
             _ => None,
         };
+        let phase = match failure {
+            ChainFailure::Hop { error, .. } => FailurePhase::of(error),
+            _ => None,
+        };
         Self {
             reason: failure.to_string(),
             next_step,
             retryable,
             sign_in,
             identity_change,
+            phase,
         }
     }
 
@@ -292,6 +366,7 @@ impl RemoteFailure {
             // The shell's own failures name no layer; the form stays, as it always did.
             sign_in: true,
             identity_change: None,
+            phase: None,
         }
     }
 
@@ -951,6 +1026,9 @@ pub struct ChainDraft {
     defaults: ConnectionDefaults,
     /// Global default SSH transport security profile resolved for hops that do not override it (R2).
     security_profile: SshSecurityProfile,
+    /// The password of the proxy this connection leaves through, read from the vault
+    /// right before the dial (R5). Handed to the one hop whose proxy is used.
+    proxy_secret: Option<SecretString>,
 }
 
 impl ChainDraft {
@@ -980,7 +1058,34 @@ impl ChainDraft {
             fault,
             defaults: ConnectionDefaults::default(),
             security_profile: SshSecurityProfile::default(),
+            proxy_secret: None,
         }
+    }
+
+    /// The host whose proxy this connection leaves through, and that proxy (R5).
+    ///
+    /// The SSH layer decides which one it is - the target's own, or else the first
+    /// jump host's - and the window asks the same question, so the password it reads
+    /// from the vault is the one for the proxy that is really dialled.
+    #[must_use]
+    pub fn proxy(&self) -> Option<(HostId, &ProxyConfig)> {
+        if self.fault.is_some() {
+            return None;
+        }
+        let owner = shellune_ssh::connection_proxy(&self.hosts, self.target).owner?;
+        let proxy = self.host(owner)?.proxy()?;
+        Some((owner, proxy))
+    }
+
+    /// The vault credential whose password signs in to this connection's proxy.
+    #[must_use]
+    pub fn proxy_credential(&self) -> Option<CredentialId> {
+        self.proxy().and_then(|(_, proxy)| proxy.credential_id())
+    }
+
+    /// Hands over the proxy password, read from the vault for this attempt only.
+    pub fn set_proxy_secret(&mut self, secret: SecretString) {
+        self.proxy_secret = Some(secret);
     }
 
     /// Sets the global SSH transport security profile default for this chain (R2).
@@ -1064,7 +1169,30 @@ impl ChainDraft {
     /// The pieces [`ChainRequest::new`] needs. The draft is consumed.
     #[must_use]
     pub fn into_parts(self) -> (Vec<HostConfig>, HostId, Vec<HopAuth>) {
-        (self.hosts, self.target, self.auths)
+        let owner = self.proxy().map(|(owner, _)| owner);
+        let Self {
+            hosts,
+            target,
+            auths,
+            proxy_secret,
+            ..
+        } = self;
+        // The proxy password goes with the credentials of the host whose proxy is
+        // used, which is where the chain looks for it (R5).
+        let auths = match (owner, proxy_secret) {
+            (Some(owner), Some(secret)) => auths
+                .into_iter()
+                .map(|auth| {
+                    if auth.host_id == owner {
+                        auth.with_proxy_secret(secret.clone())
+                    } else {
+                        auth
+                    }
+                })
+                .collect(),
+            _ => auths,
+        };
+        (hosts, target, auths)
     }
 
     /// A request for this chain, when every hop has credentials and nothing is wrong.

@@ -114,6 +114,7 @@ mod mcp;
 mod notes;
 mod overlays;
 mod panes;
+mod proxy_form;
 pub(crate) mod security;
 mod sessions;
 pub(crate) mod settings;
@@ -1797,6 +1798,10 @@ struct HostFields {
     secret: Entity<TextField>,
     startup: Entity<TextField>,
     proxy: Entity<TextField>,
+    /// The proxy sub-form (R5): address, port and user.
+    proxy_host: Entity<TextField>,
+    proxy_port: Entity<TextField>,
+    proxy_user: Entity<TextField>,
 }
 
 /// The typed fields of the form for a connection whose protocol is not SSH.
@@ -1817,6 +1822,10 @@ struct ProtocolFields {
     device: Entity<TextField>,
     baud: Entity<TextField>,
     data_bits: Entity<TextField>,
+    /// The proxy sub-form of a desktop connection (R5).
+    proxy_host: Entity<TextField>,
+    proxy_port: Entity<TextField>,
+    proxy_user: Entity<TextField>,
 }
 
 impl ProtocolFields {
@@ -1834,6 +1843,9 @@ impl ProtocolFields {
             ConnectionFormField::Device => Some(&self.device),
             ConnectionFormField::Baud => Some(&self.baud),
             ConnectionFormField::DataBits => Some(&self.data_bits),
+            ConnectionFormField::ProxyHost => Some(&self.proxy_host),
+            ConnectionFormField::ProxyPort => Some(&self.proxy_port),
+            ConnectionFormField::ProxyUser => Some(&self.proxy_user),
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
@@ -1857,6 +1869,9 @@ impl ProtocolFields {
             &self.device,
             &self.baud,
             &self.data_bits,
+            &self.proxy_host,
+            &self.proxy_port,
+            &self.proxy_user,
         ]
         .into_iter()
         .any(|field| field.read(cx).focus_handle() == handle)
@@ -1875,6 +1890,9 @@ impl HostFields {
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
             HostField::ProxyCommand => &self.proxy,
+            HostField::ProxyHost => &self.proxy_host,
+            HostField::ProxyPort => &self.proxy_port,
+            HostField::ProxyUser => &self.proxy_user,
         }
     }
 
@@ -1889,6 +1907,9 @@ impl HostFields {
             &self.secret,
             &self.startup,
             &self.proxy,
+            &self.proxy_host,
+            &self.proxy_port,
+            &self.proxy_user,
         ]
         .into_iter()
         .any(|field| field.read(cx).focus_handle() == handle)
@@ -7048,7 +7069,11 @@ impl ShelluneView {
             && record.remembers_secret()
             && !self.desktop_secrets.contains_key(&record.id())
             && !self.vault_content_ready();
-        if (record.credential_id().is_some() || remembered_waits)
+        // The proxy's password is a vault secret too (R5).
+        let proxy_credential = record
+            .proxy()
+            .and_then(shellune_core::ProxyConfig::credential_id);
+        if (record.credential_id().is_some() || proxy_credential.is_some() || remembered_waits)
             && !self.security.operation_granted
             && self.security_begin(vec![SecurityPending::Desktop(session)], cx)
         {
@@ -7075,6 +7100,29 @@ impl ShelluneView {
                 return;
             }
         };
+        // The proxy password is read from the vault the way a shared sign-in is; a
+        // vault that cannot hand it over refuses the start instead of letting the
+        // proxy report a sign-in that was never offered (R5).
+        let proxy_secret = match proxy_credential {
+            Some(credential) => {
+                let held = self
+                    .security
+                    .content()
+                    .and_then(|vault| vault.credential(credential))
+                    .and_then(|entry| entry.secret())
+                    .cloned();
+                if held.is_none() {
+                    let reason = copy::proxy_for(self.workspace.locale())
+                        .credential_unavailable
+                        .to_owned();
+                    self.refuse_desktop(session, reason, cx);
+                    self.show_terminal_start(session, cx);
+                    return;
+                }
+                held
+            }
+            None => None,
+        };
         // The record says the attempt is being made before the socket is opened, so
         // a tab never shows an idle session while a connection is dialling.
         self.workspace.session_starting(session);
@@ -7088,7 +7136,10 @@ impl ShelluneView {
             self.desktop_starts += 1;
         }
         let pane = cx.new(|cx| desktop::DesktopPane::new(target, locale, self.trust.clone(), cx));
-        pane.update(cx, |pane, cx| pane.start(password.as_deref(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.set_proxy_secret(proxy_secret);
+            pane.start(password.as_deref(), cx);
+        });
         self.attach_desktop(tag, pane, cx);
     }
 
@@ -11128,6 +11179,23 @@ impl ShelluneView {
                 cx,
             )
         });
+        let proxy_host = cx.new(|cx| {
+            TextField::with_text(PROXY_EXAMPLE_ADDRESS, draft.text(HostField::ProxyHost), cx)
+        });
+        let proxy_port = cx.new(|cx| {
+            TextField::with_text(
+                strings.host_field_port,
+                draft.text(HostField::ProxyPort),
+                cx,
+            )
+        });
+        let proxy_user = cx.new(|cx| {
+            TextField::with_text(
+                strings.host_field_user,
+                draft.text(HostField::ProxyUser),
+                cx,
+            )
+        });
         self.host_fields = Some(HostFields {
             name,
             address,
@@ -11138,6 +11206,9 @@ impl ShelluneView {
             secret,
             startup,
             proxy,
+            proxy_host,
+            proxy_port,
+            proxy_user,
         });
         for field in HostField::ALL {
             self.bind_host_field(field, cx);
@@ -11181,6 +11252,9 @@ impl ShelluneView {
             fields.group.clone(),
             fields.identity.clone(),
             fields.secret.clone(),
+            fields.proxy_host.clone(),
+            fields.proxy_port.clone(),
+            fields.proxy_user.clone(),
             fields.proxy.clone(),
             fields.startup.clone(),
             conn_fields.interval.clone(),
@@ -11213,7 +11287,18 @@ impl ShelluneView {
                     visible.push(fields.secret.clone());
                 }
                 if view.host_advanced {
-                    visible.push(fields.proxy.clone());
+                    if draft.proxy().is_set() {
+                        visible.push(fields.proxy_host.clone());
+                        visible.push(fields.proxy_port.clone());
+                        visible.push(fields.proxy_user.clone());
+                    }
+                    // A chosen proxy turns the ProxyCommand field off unless it
+                    // already holds a command that must be cleared (R5).
+                    let command_off = draft.proxy().is_set()
+                        && draft.text(HostField::ProxyCommand).trim().is_empty();
+                    if !command_off {
+                        visible.push(fields.proxy.clone());
+                    }
                     visible.push(fields.startup.clone());
                     if draft.connection().choice() == ConnectionChoice::Override
                         && let Some(conn) = view.host_connection_fields.as_ref()
@@ -11410,6 +11495,27 @@ impl ShelluneView {
                 cx,
             )
         });
+        let proxy_host = cx.new(|cx| {
+            TextField::with_text(
+                PROXY_EXAMPLE_ADDRESS,
+                text(ConnectionFormField::ProxyHost),
+                cx,
+            )
+        });
+        let proxy_port = cx.new(|cx| {
+            TextField::with_text(
+                strings.host_field_port,
+                text(ConnectionFormField::ProxyPort),
+                cx,
+            )
+        });
+        let proxy_user = cx.new(|cx| {
+            TextField::with_text(
+                strings.host_field_user,
+                text(ConnectionFormField::ProxyUser),
+                cx,
+            )
+        });
         self.protocol_fields = Some(ProtocolFields {
             name,
             group,
@@ -11422,6 +11528,9 @@ impl ShelluneView {
             device,
             baud,
             data_bits,
+            proxy_host,
+            proxy_port,
+            proxy_user,
         });
         let mut typed: Vec<ConnectionFormField> = draft
             .fields()
@@ -11433,18 +11542,40 @@ impl ShelluneView {
         // the sort is stable and keeps each group in the order it is drawn.
         typed.sort_by_key(|field| !field.is_basic());
         let mut ring = Vec::with_capacity(typed.len());
-        for field in typed {
+        for field in &typed {
             if let Some(entity) = self
                 .protocol_fields
                 .as_ref()
-                .and_then(|fields| fields.get(field))
+                .and_then(|fields| fields.get(*field))
                 .cloned()
             {
                 ring.push(entity);
             }
-            self.bind_protocol_field(field, cx);
+            self.bind_protocol_field(*field, cx);
         }
-        TextField::wire_tab_ring(&ring, cx);
+        // The proxy fields are drawn only while a proxy type is chosen (R5), so Tab
+        // skips them otherwise; every other field of the protocol is always drawn.
+        let view = cx.entity().downgrade();
+        TextField::wire_dynamic_tab_ring(
+            &ring,
+            move |app| {
+                let Some(view) = view.upgrade() else {
+                    return Vec::new();
+                };
+                let view = view.read(app);
+                let (Some(fields), Some(draft)) =
+                    (view.protocol_fields.as_ref(), view.hosts.protocol_draft())
+                else {
+                    return Vec::new();
+                };
+                typed
+                    .iter()
+                    .filter(|field| field.proxy_field().is_none() || draft.proxy().is_set())
+                    .filter_map(|field| fields.get(*field).cloned())
+                    .collect()
+            },
+            cx,
+        );
         self.focus_host_dialog = true;
         cx.notify();
     }
@@ -11904,7 +12035,17 @@ impl ShelluneView {
                 self.clear_all_host_field_invalids(cx);
                 self.last_invalid_host_field = located;
                 if let Some(which) = located {
-                    if which.is_err() {
+                    // The route and the keepalive numbers fold away; a refusal there
+                    // opens the section, so the field it names is on screen.
+                    if which.is_err()
+                        || matches!(
+                            which,
+                            Ok(HostField::ProxyCommand
+                                | HostField::ProxyHost
+                                | HostField::ProxyPort
+                                | HostField::ProxyUser)
+                        )
+                    {
                         self.host_advanced = true;
                     }
                     self.set_host_field_invalid(which, true, cx);
@@ -13725,7 +13866,13 @@ impl ShelluneView {
                 })
             })
         });
-        panel || chain
+        // The password of the proxy the connection leaves through lives in the vault
+        // as well, so a locked vault unlocks before anything is dialled (R5).
+        let proxy = self
+            .chain
+            .as_ref()
+            .is_some_and(|draft| draft.proxy_credential().is_some());
+        panel || chain || proxy
     }
 
     /// Moves the form's credentials onto the hop it is showing.
@@ -14086,6 +14233,29 @@ impl ShelluneView {
             }
             cx.notify();
             return;
+        }
+        // The proxy password is read from the vault for this attempt only and goes
+        // nowhere but the proxy socket. A vault that cannot hand it over stops the
+        // attempt here, before any socket is opened (R5).
+        let mut draft = draft;
+        if let Some(credential) = draft.proxy_credential() {
+            let secret = self
+                .security
+                .content()
+                .and_then(|vault| vault.credential(credential))
+                .and_then(|record| record.secret())
+                .cloned();
+            match secret {
+                Some(secret) => draft.set_proxy_secret(secret),
+                None => {
+                    self.chain = Some(draft);
+                    let reason = copy::proxy_for(self.workspace.locale())
+                        .credential_unavailable
+                        .to_owned();
+                    self.fail_before_dial_inner(reason, background, cx);
+                    return;
+                }
+            }
         }
         let Some(mut request) = draft.into_request(PtySize::new(100, 30)) else {
             return;
@@ -14722,6 +14892,22 @@ impl ShelluneView {
         }
     }
 
+    /// The host one session's attempt was dialled for: the attempt's target, or the
+    /// host of its form when no attempt is left.
+    fn attempt_target(&mut self, id: SessionId) -> Option<HostId> {
+        if let Some(attempt) = self.attempts.iter().find(|attempt| attempt.id == id) {
+            return Some(attempt.target.id());
+        }
+        self.panel_for_mut(id).map(|panel| panel.host().id())
+    }
+
+    /// Whether a connection to `host` leaves this machine through a saved proxy (R5).
+    fn connection_leaves_through_proxy(&self, host: HostId) -> bool {
+        shellune_ssh::connection_proxy(self.book.hosts(), host)
+            .owner
+            .is_some()
+    }
+
     /// Records an attempt that did not open, in both the form and the session list.
     fn on_remote_failed(
         &mut self,
@@ -14736,10 +14922,14 @@ impl ShelluneView {
         if self.active == Some(id) {
             self.security_popover_open = false;
         }
+        let proxied = self
+            .attempt_target(id)
+            .is_some_and(|host| self.connection_leaves_through_proxy(host));
         if let Some(panel) = self.panel_for_mut(id) {
             let host = panel.host();
             let failure =
-                RemoteFailure::from_server_error(host.address(), host.port().get(), error);
+                RemoteFailure::from_server_error(host.address(), host.port().get(), error)
+                    .through_proxy(proxied);
             panel.fail(failure);
         }
         let session_failure = error.session_failure();
@@ -14761,8 +14951,14 @@ impl ShelluneView {
         if self.active == Some(id) {
             self.security_popover_open = false;
         }
+        // A hop that failed behind a working proxy is the host's failure, not the
+        // proxy's; a chain that was never dialled names neither (R5).
+        let proxied = matches!(failure, shellune_ssh::ChainFailure::Hop { .. })
+            && self
+                .attempt_target(id)
+                .is_some_and(|host| self.connection_leaves_through_proxy(host));
         if let Some(panel) = self.panel_for_mut(id) {
-            panel.fail(RemoteFailure::from_chain(failure));
+            panel.fail(RemoteFailure::from_chain(failure).through_proxy(proxied));
         }
         let session_failure = failure.session_failure();
         self.workspace.session_failed(id, session_failure.clone());
@@ -16891,13 +17087,21 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::HAIRLINE + 2.0))
                     .py(metrics.scale(spacing::TIGHT))
                     .debug_selector(|| "remote.failure".to_owned())
-                    .child(
-                        div()
+                    .child(match failure.phase() {
+                        // A proxied connection says which side failed: the proxy,
+                        // signing in to it, or the host behind it (R5).
+                        Some(phase) => div()
+                            .text_size(metrics.body_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Tone::Danger.text())
+                            .debug_selector(move || phase.debug_selector().to_owned())
+                            .child(phase.title(self.workspace.locale())),
+                        None => div()
                             .text_size(metrics.body_size())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Tone::Danger.text())
                             .child(strings.remote_failure_title),
-                    )
+                    })
                     .child(
                         div()
                             .w_full()
@@ -28261,13 +28465,14 @@ impl ShelluneView {
                 .workspace
                 .session(id)
                 .is_some_and(|session| match session.kind() {
+                    // Every vault credential counts, the proxy's included (R5).
                     SessionKind::Remote { host } => self.book.host(*host).is_some_and(|h| {
-                        h.managed_key_id().is_some() || h.credential_id().is_some()
+                        h.managed_key_id().is_some() || !h.vault_credentials().is_empty()
                     }),
                     SessionKind::Rdp { host } | SessionKind::Vnc { host } => self
                         .book
                         .connection(*host)
-                        .is_some_and(|record| record.credential_id().is_some()),
+                        .is_some_and(|record| !record.vault_credentials().is_empty()),
                     _ => false,
                 });
         if needs_vault_unlock {
@@ -31618,6 +31823,8 @@ fn clock_text(left: std::time::Duration) -> String {
 const HOST_EXAMPLE_NAME: &str = "prod-web";
 const HOST_EXAMPLE_ADDRESS: &str = "10.0.0.12 · root@example.com:22";
 const HOST_EXAMPLE_USER: &str = "root";
+/// What a proxy address looks like, in the proxy sub-form of a host (R5).
+const PROXY_EXAMPLE_ADDRESS: &str = "proxy.example.com";
 
 fn home_relative(path: &str) -> String {
     static HOME_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();

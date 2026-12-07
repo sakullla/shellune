@@ -2826,6 +2826,15 @@ pub fn next_step_text(english: &str, locale: Locale) -> &str {
             "Confirm the command to run it, or remove the ProxyCommand from the host." => {
                 "确认后才会运行这条命令，或者从主机上去掉 ProxyCommand。"
             }
+            "Check the proxy address and that the proxy is running, then try again." => {
+                "检查代理地址并确认代理正在运行，然后重试。"
+            }
+            "Check the proxy user and its vault credential, then try again." => {
+                "检查代理用户及其保险库凭据，然后重试。"
+            }
+            "The proxy would not reach the host; check the host address and the proxy's rules." => {
+                "代理拒绝连接到目标主机；请检查主机地址和代理的访问规则。"
+            }
             other => other,
         },
     }
@@ -6745,6 +6754,104 @@ pub fn guard_for(locale: Locale) -> &'static GuardStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Per-host proxy (R5)
+// ---------------------------------------------------------------------------
+
+/// Declares [`ProxyStrings`] and its two tables from one list, so a phrase cannot be
+/// added in one language and forgotten in the other.
+macro_rules! proxy_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the per-host proxy: the form's sub-section and the failure card.
+        pub struct ProxyStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl ProxyStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The proxy strings in English.
+        pub static ENGLISH_PROXY: ProxyStrings = ProxyStrings { $($field: $en,)* };
+        /// The proxy strings in Chinese.
+        pub static CHINESE_PROXY: ProxyStrings = ProxyStrings { $($field: $zh,)* };
+    };
+}
+
+proxy_strings! {
+    /// Title of the proxy sub-section of a host form
+    section: "Proxy", "代理";
+    /// Label of the proxy type choice
+    kind_label: "Proxy type", "代理类型";
+    /// The choice that turns the proxy off
+    kind_none: "None", "不使用";
+    /// Label of the proxy address field
+    host_label: "Proxy address", "代理地址";
+    /// Label of the proxy port field
+    port_label: "Proxy port", "代理端口";
+    /// Label of the proxy user field
+    user_label: "Proxy user (optional)", "代理用户（可选）";
+    /// Label of the vault credential choice that signs in to the proxy
+    credential_label: "Proxy password from the vault", "代理密码（来自保险库）";
+    /// The choice of no proxy password
+    credential_none: "No password", "不使用密码";
+    /// Where the proxy password lives
+    credential_note: "The proxy password stays in the vault and is read only when connecting; the host never holds it.",
+        "代理密码保存在保险库中，仅在连接时读取，不会随主机保存。";
+    /// The vault is locked, so its credentials cannot be listed
+    vault_locked: "Unlock the vault to choose the proxy password.", "解锁保险库后才能选择代理密码。";
+    /// The vault holds no shared credential yet
+    vault_empty: "The vault holds no shared password yet. Add one in the vault to sign in to the proxy.",
+        "保险库中还没有共享密码。请先在保险库中添加，再用于代理登录。";
+    /// The chosen credential is gone from the vault
+    credential_missing: "The chosen proxy password is no longer in the vault. Choose another one.",
+        "所选的代理密码已不在保险库中，请重新选择。";
+    /// A proxy password without a proxy user
+    user_needed: "A proxy password needs a proxy user. Enter the user the proxy signs in as.",
+        "使用代理密码时需要填写代理用户。";
+    /// The proxy choice is off while a ProxyCommand is set
+    off_for_command: "A ProxyCommand is set, so a proxy cannot be chosen. Clear the ProxyCommand to use a proxy.",
+        "已填写 ProxyCommand，不能再选择代理。清空 ProxyCommand 后才能使用代理。";
+    /// The ProxyCommand field is off while a proxy is chosen
+    command_off_for_proxy: "A proxy is chosen, so the ProxyCommand is off. Set the proxy type to None to use a ProxyCommand.",
+        "已选择代理，ProxyCommand 不可用。将代理类型设为“不使用”后才能填写 ProxyCommand。";
+    /// How a remote desktop reaches its proxy
+    desktop_note: "The remote desktop is carried through a one-time bridge on this computer to the proxy; the certificate is still checked against the host's own name.",
+        "远程桌面经本机一次性回环桥接连接到代理；证书仍按主机自己的名称校验。";
+    /// Failure card title: the proxy could not be reached or would not open the tunnel
+    phase_proxy: "Proxy stage failed", "代理阶段失败";
+    /// Failure card title: the proxy refused the sign-in
+    phase_proxy_auth: "Proxy authentication failed", "代理认证失败";
+    /// Failure card title: the proxy worked and the host itself failed
+    phase_target: "Target host failed", "目标主机失败";
+    /// The proxy password could not be read when connecting
+    credential_unavailable: "The proxy password could not be read from the vault. Unlock the vault, or choose the proxy password again in the host's form.",
+        "无法从保险库读取代理密码。请解锁保险库，或在主机表单中重新选择代理密码。";
+    /// The local bridge of a remote desktop could not be opened
+    bridge_failed: "The local bridge to the proxy could not be opened: {reason}", "无法打开到代理的本机桥接：{reason}";
+}
+
+/// The proxy strings of one language.
+#[must_use]
+pub fn proxy_for(locale: Locale) -> &'static ProxyStrings {
+    match locale {
+        Locale::English => &ENGLISH_PROXY,
+        Locale::Chinese => &CHINESE_PROXY,
+    }
+}
+
+/// The proxy strings of the window's current language.
+#[must_use]
+pub fn proxy() -> &'static ProxyStrings {
+    proxy_for(Locale::current())
+}
+
+// ---------------------------------------------------------------------------
 // Updates (R2, R3)
 // ---------------------------------------------------------------------------
 
@@ -9183,6 +9290,22 @@ mod ux_tests {
             ] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
+        }
+    }
+
+    #[test]
+    fn both_proxy_tables_are_complete_and_translated() {
+        let english = ENGLISH_PROXY.all();
+        let chinese = CHINESE_PROXY.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            assert_eq!(
+                en.contains("{reason}"),
+                zh.contains("{reason}"),
+                "{en} / {zh}"
+            );
         }
     }
 

@@ -36725,9 +36725,13 @@ fn assert_tab_follows_drawn_order(
     };
     click(cx, drawn[0]);
     for (step, selector) in drawn.iter().enumerate().skip(1) {
-        // A non-empty revealable password field (`hosts.field.secret`) inserts its
-        // reveal toggle as a Tab stop before advancing to the next text field (R4).
-        if drawn[step - 1] == "hosts.field.secret" {
+        // A non-empty revealable password field (`hosts.field.secret`, and the
+        // desktop form's `connection.field.secret`) inserts its reveal toggle as a Tab
+        // stop before advancing to the next text field (R4).
+        if matches!(
+            drawn[step - 1],
+            "hosts.field.secret" | "connection.field.secret"
+        ) {
             cx.simulate_keystrokes("tab");
             cx.run_until_parked();
         }
@@ -36827,6 +36831,8 @@ fn assert_connection_tab_follows_drawn_order(
                     .iter()
                     .copied()
                     .filter(|field| field.is_text())
+                    // The proxy fields are drawn only once a proxy type is chosen.
+                    .filter(|field| field.proxy_field().is_none() || draft.proxy().is_set())
                     .collect()
             })
             .expect("the connection form is open")
@@ -78975,5 +78981,397 @@ async fn a_conflict_over_a_newer_cloud_file_can_only_be_put_away(cx: &mut TestAp
         host_names(&view, cx),
         vec!["alpha"],
         "nothing here was replaced"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-host proxy (R5): the form, the vault gate and the failure card
+// ---------------------------------------------------------------------------
+
+/// Writes a vault holding one shared password for a proxy user, sealed for the
+/// machine whose store `secrets` is, and returns the credential's identifier.
+fn seed_proxy_credential(
+    dir: &TempDir,
+    secrets: &Arc<shellune_storage::MemorySecrets>,
+) -> shellune_core::CredentialId {
+    let id = shellune_core::CredentialId::new();
+    let mut content = shellune_storage::VaultContent::new();
+    content
+        .insert_credential(shellune_storage::VaultCredentialRecord::new(
+            shellune_core::CredentialMeta::new(
+                id,
+                "Corp proxy".to_owned(),
+                Some("alice".to_owned()),
+                shellune_core::VaultRecordVersion::new(1, "seed"),
+            ),
+            shellune_core::SecretString::new("proxy-secret-value"),
+        ))
+        .expect("the credential is inserted");
+    shellune_storage::VaultStore::at(dir.path())
+        .save_records(
+            &content,
+            &[],
+            &[shellune_storage::UnsealSource::LocalMachine],
+            shellune_storage::KdfParams::new(8, 1, 1).expect("cheap parameters"),
+            secrets.as_ref(),
+        )
+        .expect("the vault is written");
+    id
+}
+
+/// A SOCKS5 proxy for the tests, signing in with `credential` when one is given.
+fn test_proxy(credential: Option<shellune_core::CredentialId>) -> shellune_core::ProxyConfig {
+    let proxy =
+        shellune_core::ProxyConfig::new(shellune_core::ProxyKind::Socks5, "socks.corp", 1080)
+            .expect("a valid proxy");
+    match credential {
+        Some(id) => proxy.with_sign_in("alice", Some(id)).expect("a valid user"),
+        None => proxy,
+    }
+}
+
+#[gpui::test]
+async fn the_host_form_offers_a_proxy_that_turns_the_proxy_command_off(cx: &mut TestAppContext) {
+    let (view, cx, _dir) = dialog_view(cx, Vec::new());
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+    fill_new_host(cx);
+    click(cx, "hosts.advanced");
+    assert!(cx.debug_bounds("hosts.proxy.kind.none").is_some());
+    assert!(
+        cx.debug_bounds("hosts.field.proxy_host").is_none(),
+        "no proxy type, no proxy fields"
+    );
+    assert!(cx.debug_bounds("hosts.field.proxy").is_some());
+
+    click(cx, "hosts.proxy.kind.socks5");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).proxy_kind_for_test(true)),
+        Some(shellune_core::ProxyKind::Socks5)
+    );
+    assert!(
+        cx.debug_bounds("hosts.field.proxy.disabled").is_some(),
+        "a chosen proxy turns the ProxyCommand off and says so"
+    );
+
+    assert_eq!(
+        cx.update(|_window, app| {
+            view.read(app).hosts_state().draft().map(|draft| {
+                draft
+                    .text(crate::app::hosts::HostField::ProxyPort)
+                    .to_owned()
+            })
+        }),
+        Some("1080".to_owned()),
+        "the port starts at the type's usual one"
+    );
+    type_into(cx, "hosts.field.proxy_host", "socks.corp");
+    type_into(cx, "hosts.field.proxy_user", "alice");
+    click(cx, "hosts.save");
+
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("the host was saved");
+    let proxy = host.proxy().expect("the proxy was saved");
+    assert_eq!(proxy.endpoint(), "socks.corp:1080");
+    assert_eq!(proxy.user(), Some("alice"));
+    assert_eq!(host.proxy_command(), None);
+}
+
+#[gpui::test]
+async fn a_proxy_command_keeps_the_proxy_type_from_being_chosen(cx: &mut TestAppContext) {
+    let (view, cx, _dir) = dialog_view(cx, Vec::new());
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+    fill_new_host(cx);
+    click(cx, "hosts.advanced");
+    type_into(cx, "hosts.field.proxy", "nc %h %p");
+    assert!(
+        cx.debug_bounds("hosts.proxy.off_for_command").is_some(),
+        "the proxy says why it cannot be chosen"
+    );
+    click(cx, "hosts.proxy.kind.socks5");
+    click(cx, "hosts.proxy.kind.http_connect");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).proxy_kind_for_test(true)),
+        None,
+        "the proxy stays off while the command is set"
+    );
+    assert!(cx.debug_bounds("hosts.field.proxy_host").is_none());
+    click(cx, "hosts.save");
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("the host was saved");
+    assert_eq!(host.proxy_command(), Some("nc %h %p"));
+    assert!(host.proxy().is_none());
+}
+
+#[gpui::test]
+async fn a_host_holding_both_a_proxy_and_a_command_cannot_be_saved(cx: &mut TestAppContext) {
+    // A record from a hand-edited file may hold both; the form shows the conflict
+    // and refuses to save until one of them is removed.
+    let mut host = stored_host("both", "10.0.0.5", 22, "deploy", None);
+    host.set_proxy(Some(test_proxy(None)))
+        .expect("a proxy alone");
+    let (view, cx, dir) = dialog_view(cx, vec![host.clone()]);
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+    let hosts_file = dir.path().join(shellune_storage::FILE_NAME);
+    let before = std::fs::read(&hosts_file).expect("the host file exists");
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_edit_host_for_test(&host, cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.proxy.kind.socks5").is_some(),
+        "the route is open"
+    );
+    // The command field is off while the proxy is chosen; a conflicting command can
+    // only come from the record, so it is put into the draft the way one would be.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_host_draft_text_for_test(
+                crate::app::hosts::HostField::ProxyCommand,
+                "nc %h %p",
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.proxy.command_conflict").is_some());
+    click(cx, "hosts.save");
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().is_editing()),
+        "the form stays open"
+    );
+    assert!(cx.debug_bounds("hosts.field.proxy.problem").is_some());
+    assert_eq!(
+        std::fs::read(&hosts_file).expect("the host file exists"),
+        before,
+        "nothing was written"
+    );
+}
+
+#[gpui::test]
+async fn a_proxy_password_in_a_locked_vault_unlocks_first_and_a_cancel_dials_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("proxy-locked-vault");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_proxy_credential(&dir, &secrets);
+    // The host signs in with the agent, which needs nothing from the vault: only
+    // the proxy's password does.
+    let mut host = stored_host("behind-proxy", "127.0.0.1", 1, "deploy", None);
+    host.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    host.set_proxy(Some(test_proxy(Some(credential))))
+        .expect("no ProxyCommand");
+    seed(&dir.store(), vec![host.clone()]);
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Err(shellune_storage::BiometricError::Cancelled), Ok(())]),
+    );
+    let verifier = authenticator.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(authenticator);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    let (dialling, _) = connect_remembered(&view, cx, &host);
+    assert_eq!(
+        verifier.verify_calls(),
+        1,
+        "the locked vault asked for an unlock"
+    );
+    assert!(!dialling, "a cancelled unlock dials nothing");
+    let (form_error, sessions_dialled) = cx.update(|_window, app| {
+        let view = view.read(app);
+        let error = view
+            .remote_state()
+            .and_then(|panel| panel.form_error().map(str::to_owned));
+        let dialled = view
+            .workspace()
+            .sessions()
+            .items()
+            .iter()
+            .filter(|session| view.attempt_generation_for_test(session.id()).is_some())
+            .count();
+        (error, dialled)
+    });
+    assert!(form_error.is_some(), "the form says why nothing happened");
+    assert_eq!(sessions_dialled, 0, "no attempt was started");
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    // Unlocking lets the same connection go on.
+    let (dialling, _) = connect_remembered(&view, cx, &host);
+    assert_eq!(verifier.verify_calls(), 2);
+    assert!(dialling, "the unlock let the connection go on");
+}
+
+#[gpui::test]
+async fn a_proxied_failure_names_the_proxy_its_sign_in_or_the_host(cx: &mut TestAppContext) {
+    use crate::app::remote::FailurePhase;
+    let dir = TempDir::new("proxy-failure-card");
+    let mut proxied = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    proxied
+        .set_proxy(Some(test_proxy(None)))
+        .expect("no ProxyCommand");
+    let plain = stored_host("plain", "10.0.0.6", 22, "deploy", None);
+    seed(&dir.store(), vec![proxied, plain]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let hosts = cx.update(|_window, app| view.read(app).book().hosts().to_vec());
+
+    // Fails one fresh attempt to `host` and returns the side the card names and
+    // the reason it shows.
+    let fail = |cx: &mut VisualTestContext,
+                host: &HostConfig,
+                error: shellune_ssh::ConnectError|
+     -> (Option<FailurePhase>, String) {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.open_remote(host, cx);
+                view.fail_remote_for_test(error, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            let failure = view
+                .read(app)
+                .remote_state()
+                .and_then(|panel| panel.status().failure())
+                .cloned()
+                .expect("the attempt failed");
+            (failure.phase(), failure.reason().to_owned())
+        })
+    };
+    let proxy = "socks.corp:1080".to_owned();
+    let (phase, reason) = fail(
+        cx,
+        &hosts[0],
+        shellune_ssh::ConnectError::Proxy {
+            proxy: proxy.clone(),
+            stage: shellune_ssh::ProxyStage::Auth,
+        },
+    );
+    assert_eq!(phase, Some(FailurePhase::ProxyAuth));
+    assert!(cx.debug_bounds("remote.failure.phase.proxy_auth").is_some());
+    assert!(reason.contains(&proxy), "the proxy is named: {reason}");
+    assert!(!reason.contains("proxy-secret-value"));
+
+    let (phase, _) = fail(
+        cx,
+        &hosts[0],
+        shellune_ssh::ConnectError::Proxy {
+            proxy,
+            stage: shellune_ssh::ProxyStage::Connect {
+                reason: "connection refused".to_owned(),
+            },
+        },
+    );
+    assert_eq!(phase, Some(FailurePhase::Proxy));
+    assert!(cx.debug_bounds("remote.failure.phase.proxy").is_some());
+
+    let (phase, _) = fail(cx, &hosts[0], shellune_ssh::ConnectError::AuthRejected);
+    assert_eq!(
+        phase,
+        Some(FailurePhase::Target),
+        "behind a working proxy the host failed"
+    );
+    assert!(cx.debug_bounds("remote.failure.phase.target").is_some());
+
+    // A host without a proxy keeps the card it always had.
+    let (phase, _) = fail(cx, &hosts[1], shellune_ssh::ConnectError::AuthRejected);
+    assert_eq!(phase, None);
+    assert!(cx.debug_bounds("remote.failure").is_some());
+}
+
+#[test]
+fn the_failure_card_titles_are_the_three_sides_in_both_languages() {
+    use crate::app::remote::FailurePhase;
+    assert_eq!(FailurePhase::Proxy.title(Locale::Chinese), "代理阶段失败");
+    assert_eq!(
+        FailurePhase::ProxyAuth.title(Locale::Chinese),
+        "代理认证失败"
+    );
+    assert_eq!(FailurePhase::Target.title(Locale::Chinese), "目标主机失败");
+    assert_eq!(
+        FailurePhase::Proxy.title(Locale::English),
+        "Proxy stage failed"
+    );
+    for step in [
+        shellune_ssh::ConnectError::Proxy {
+            proxy: "p:1".to_owned(),
+            stage: shellune_ssh::ProxyStage::Auth,
+        },
+        shellune_ssh::ConnectError::Proxy {
+            proxy: "p:1".to_owned(),
+            stage: shellune_ssh::ProxyStage::Connect {
+                reason: "x".to_owned(),
+            },
+        },
+        shellune_ssh::ConnectError::Proxy {
+            proxy: "p:1".to_owned(),
+            stage: shellune_ssh::ProxyStage::Refused {
+                code: 5,
+                reason: "x".to_owned(),
+            },
+        },
+    ] {
+        let english = step.next_step();
+        assert_ne!(
+            copy::next_step_text(english, Locale::Chinese),
+            english,
+            "the proxy's next step is translated"
+        );
+    }
+}
+
+#[gpui::test]
+#[ignore = "opt-in RDP/VNC test"]
+async fn the_rdp_form_saves_a_proxy_with_a_vault_password(cx: &mut TestAppContext) {
+    let dir = TempDir::new("rdp-proxy-form");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_proxy_credential(&dir, &secrets);
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+
+    click(cx, "hosts.new");
+    click(cx, "connection.protocol.rdp");
+    type_into(cx, "connection.field.address", "10.0.0.9");
+    assert!(cx.debug_bounds("connection.field.proxy_host").is_none());
+    click(cx, "connection.proxy.kind.http_connect");
+    assert!(cx.debug_bounds("connection.group.proxy").is_some());
+    type_into(cx, "connection.field.proxy_host", "proxy.corp");
+    // Choosing the vault password fills the proxy user it names.
+    click(cx, "connection.proxy.credential.0");
+    click(cx, "connection.save");
+
+    let rdp = cx
+        .update(|_window, app| {
+            view.read(app)
+                .book()
+                .connections()
+                .iter()
+                .find_map(|record| match record {
+                    shellune_core::ConnectionRecord::Rdp(config) => Some(config.clone()),
+                    _ => None,
+                })
+        })
+        .expect("the RDP connection was saved");
+    let proxy = rdp.proxy().expect("the proxy was saved");
+    assert_eq!(proxy.kind(), shellune_core::ProxyKind::HttpConnect);
+    assert_eq!(proxy.endpoint(), "proxy.corp:8080");
+    assert_eq!(proxy.user(), Some("alice"));
+    assert_eq!(proxy.credential_id(), Some(credential));
+    let text =
+        std::fs::read_to_string(dir.path().join(shellune_storage::FILE_NAME)).expect("written");
+    assert!(
+        !text.contains("proxy-secret-value"),
+        "no password in the file"
     );
 }
