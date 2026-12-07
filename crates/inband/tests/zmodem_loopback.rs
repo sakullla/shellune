@@ -565,7 +565,7 @@ fn an_upload_whose_read_fails_after_rz_aborted_in_the_same_batch_still_ends() {
     assert!(session.fail_locally("permission denied").is_empty());
     assert_eq!(
         session.fail_locally_dropping("permission denied", events[1..].to_vec()),
-        [finished.clone()]
+        std::slice::from_ref(&finished)
     );
     assert_eq!(session.cancel_dropping(events[1..].to_vec()), [finished]);
     assert!(session.feed(b"ls\r\n").is_empty());

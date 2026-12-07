@@ -48,8 +48,12 @@
 //! [`InbandSession::cancel_dropping`] and [`InbandSession::fail_locally_dropping`] do
 //! all of this in one call: they take the unhandled events and return those the window
 //! handles next, the kept `Finished` included. A kept `Finished` that reports
-//! [`Outcome::Completed`] is reported with the cancel's outcome instead, since the
-//! window dropped part of what the transfer delivered.
+//! [`Outcome::Completed`] is reported with the cancel's outcome instead when part of
+//! the transfer was lost: always after [`InbandSession::fail_locally_dropping`] (the
+//! failed write or read was itself part of it), and after
+//! [`InbandSession::cancel_dropping`] only when a `FileData` or `ReadFile` was among
+//! the dropped events. A Stop that drops only progress, completion notices or a final
+//! `Write` leaves every file saved, so that completion stands.
 //!
 //! ```
 //! use std::collections::VecDeque;
@@ -423,7 +427,7 @@ impl InbandSession {
         unhandled: impl IntoIterator<Item = InbandEvent>,
     ) -> Vec<InbandEvent> {
         let returned = self.cancel();
-        after_cancel(unhandled, returned, Outcome::Cancelled)
+        after_cancel(unhandled, returned, Outcome::Cancelled, false)
     }
 
     /// [`Self::fail_locally`] while `unhandled` are still queued; see
@@ -439,6 +443,7 @@ impl InbandSession {
             unhandled,
             returned,
             Outcome::Failed(InbandError::Local(reason)),
+            true,
         )
     }
 
@@ -457,21 +462,33 @@ impl InbandSession {
 }
 
 /// The events the window handles after a cancel that returned `returned` while
-/// `unhandled` were queued: a queued `Finished` (reporting `outcome` instead of a
-/// completion, since the dropped events were part of it), then `returned`.
+/// `unhandled` were queued: a queued `Finished`, then `returned`. The `Finished`
+/// reports `outcome` instead of a completion when part of the transfer was lost:
+/// `lost` is already set (a local failure), or a dropped event carried file content.
 fn after_cancel(
     unhandled: impl IntoIterator<Item = InbandEvent>,
     returned: Vec<InbandEvent>,
     outcome: Outcome,
+    mut lost: bool,
 ) -> Vec<InbandEvent> {
-    let mut events: Vec<InbandEvent> = unhandled
+    let mut kept = Vec::new();
+    for event in unhandled {
+        if event.outlives_a_cancel() {
+            kept.push(event);
+        } else if matches!(
+            event,
+            InbandEvent::FileData { .. } | InbandEvent::ReadFile { .. }
+        ) {
+            lost = true;
+        }
+    }
+    let mut events: Vec<InbandEvent> = kept
         .into_iter()
-        .filter(InbandEvent::outlives_a_cancel)
         .map(|event| match event {
             InbandEvent::Finished {
                 outcome: Outcome::Completed { .. },
                 leftover,
-            } => InbandEvent::Finished {
+            } if lost => InbandEvent::Finished {
                 outcome: outcome.clone(),
                 leftover,
             },
@@ -569,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_keeps_only_a_queued_finished_and_never_reports_it_completed() {
+    fn a_cancel_keeps_only_a_queued_finished_and_reports_lost_content_as_its_outcome() {
         let data = InbandEvent::FileData {
             index: 0,
             offset: 0,
@@ -586,7 +603,8 @@ mod tests {
             after_cancel(
                 [data.clone(), write.clone()],
                 cancel.clone(),
-                Outcome::Cancelled
+                Outcome::Cancelled,
+                false
             ),
             cancel
         );
@@ -596,19 +614,54 @@ mod tests {
             after_cancel(
                 [data.clone(), write.clone(), aborted.clone()],
                 Vec::new(),
-                Outcome::Cancelled
+                Outcome::Cancelled,
+                false
             ),
             [aborted]
         );
-        // A queued completion lost the dropped data: it reports the cancel's outcome.
+        // A local failure lost part of the transfer: a queued completion reports it.
         let local = Outcome::Failed(InbandError::Local("disk full".into()));
+        let completed = finished(Outcome::Completed { files: 1 });
         assert_eq!(
             after_cancel(
-                [write, finished(Outcome::Completed { files: 1 })],
+                [write.clone(), completed.clone()],
                 Vec::new(),
-                local.clone()
+                local.clone(),
+                true
             ),
             [finished(local)]
+        );
+        // A Stop that drops file content also reports the cancel's outcome.
+        let read = InbandEvent::ReadFile {
+            index: 0,
+            offset: 0,
+            len: 1,
+        };
+        for lost in [data, read] {
+            assert_eq!(
+                after_cancel(
+                    [lost, completed.clone()],
+                    Vec::new(),
+                    Outcome::Cancelled,
+                    false
+                ),
+                [finished(Outcome::Cancelled)]
+            );
+        }
+        // A Stop that drops only notices and a final write leaves the completion.
+        let notices = [
+            InbandEvent::Progress {
+                index: 0,
+                transferred: 1,
+                total: Some(1),
+            },
+            InbandEvent::FileCompleted { index: 0 },
+            write,
+            completed.clone(),
+        ];
+        assert_eq!(
+            after_cancel(notices, Vec::new(), Outcome::Cancelled, false),
+            [completed]
         );
     }
 
