@@ -2558,7 +2558,7 @@ impl ShelluneView {
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
         }
-        if tool == Tool::Transfers {
+        if tool == Tool::Transfers && !self.transfers.transfers().is_empty() {
             self.sync_transfer_section();
         }
         self.remember_tool_focus_pending = true;

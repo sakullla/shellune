@@ -786,6 +786,7 @@ impl AppHub {
     /// Picks the highest-priority open sibling window in `transfers` that has a visible
     /// transfer summary (`awaiting_overwrite > running > paused > failed`), breaking ties
     /// deterministically by lowest [`WindowId`] (R5).
+    #[cfg(test)]
     #[must_use]
     pub fn select_transfer_target_window(
         transfers: &SharedTransferSummaries,
