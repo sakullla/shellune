@@ -10,7 +10,30 @@
 //! is typed; the window warns before a first connection and marks an unencrypted
 //! session as such.
 //!
-//! The protocol and session layers are added on top of the constants below.
+//! [`protocol`] holds the protocol without any IO; [`session`] runs it over a byte
+//! stream on its own thread, with the same API shape as the SSH crate's remote
+//! session (bounded `drain`, `try_write` against the input budget, `resize`, and an
+//! [`OutputReady`] wakeup).
+
+pub mod output;
+pub mod protocol;
+pub mod session;
+
+/// An in-process Telnet server and SOCKS5 proxy, for the tests that need one.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testserver;
+
+#[cfg(test)]
+mod tests;
+
+pub use output::OutputReady;
+pub use protocol::Protocol;
+pub use session::{
+    CONNECT_TIMEOUT, Cancel, ConnectRequest, IoStream, PtySize, Route, TelnetEvent, TelnetSession,
+    dial_direct, open_route,
+};
+/// The SSH crate's proxy dialler, which a Telnet route through a proxy uses.
+pub use shellune_ssh::proxy::dial_via_proxy;
 
 /// The command bytes of RFC 854 this crate interprets.
 pub mod command {

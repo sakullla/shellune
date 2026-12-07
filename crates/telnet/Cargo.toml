@@ -18,7 +18,8 @@ shellune-core = { path = "../core" }
 # proxy dialler are the SSH crate's, so Telnet reaches a host exactly the way SSH does.
 shellune-ssh = { path = "../ssh" }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+# `macros` for `select!`: reading and writing a connection run side by side.
+tokio = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
 # The proxy and jump tests reuse the SSH crate's test doubles.
