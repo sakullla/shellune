@@ -6839,6 +6839,9 @@ proxy_strings! {
     /// Which proxies a connection leaves unused, and the one it leaves through
     ignored_detail: "This connection leaves this computer through the proxy of \"{owner}\". The proxies set on {hosts} are not used: only the first dial is made from here.",
         "此连接经“{owner}”的代理离开本机。{hosts} 上设置的代理不会使用：只有第一次拨号从本机发出。";
+    /// Which proxies a connection that leaves through no proxy leaves unused
+    ignored_detail_direct: "This connection leaves this computer without a proxy: only the target's or the first jump host's proxy is used. The proxies set on {hosts} are not used: only the first dial is made from here.",
+        "此连接不经代理离开本机：只会使用目标主机或第一个跳板主机的代理。{hosts} 上设置的代理不会使用：只有第一次拨号从本机发出。";
     /// The local bridge of a remote desktop could not be opened
     bridge_failed: "The local bridge to the proxy could not be opened: {reason}", "无法打开到代理的本机桥接：{reason}";
 }

@@ -387,6 +387,15 @@ impl ShelluneView {
     pub(super) fn last_toast_detail(&self) -> Option<String> {
         self.toasts.last().and_then(|toast| toast.detail.clone())
     }
+
+    /// The title and detail of every toast in the corner, oldest first, for tests.
+    #[cfg(test)]
+    pub(crate) fn toasts_for_test(&self) -> Vec<(String, Option<String>)> {
+        self.toasts
+            .iter()
+            .map(|toast| (toast.title.clone(), toast.detail.clone()))
+            .collect()
+    }
 }
 
 #[cfg(test)]

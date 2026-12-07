@@ -14261,13 +14261,21 @@ impl ShelluneView {
                 }
             }
         }
-        self.tell_ignored_proxies(&draft, cx);
+        // Worked out while the draft is still here, and said only once the attempt
+        // exists: a notice about a connection that never started would mislead.
+        let ignored_notice = self.ignored_proxies_notice(&draft);
         let Some(mut request) = draft.into_request(PtySize::new(100, 30)) else {
             return;
         };
         let Some(id) = self.session_for_form(&target_host) else {
             return;
         };
+        if let Some((target, detail)) = ignored_notice
+            && self.proxy_ignored_told.insert(target)
+        {
+            let title = copy::proxy_for(self.workspace.locale()).ignored_title;
+            self.toast(Tone::Neutral, title, Some(detail), cx);
+        }
         self.workspace.reset_connection_wait(id);
         let (forward_only, pending_rules) = self
             .take_active_forward_dial(target_host.id())
@@ -14897,16 +14905,16 @@ impl ShelluneView {
         }
     }
 
-    /// Says once per target that some hosts of its chain name a proxy this
-    /// connection does not use: only the first dial leaves this computer, through
-    /// the proxy the SSH layer chose (R5).
-    fn tell_ignored_proxies(&mut self, draft: &ChainDraft, cx: &mut Context<Self>) {
+    /// The notice that some hosts of this chain name a proxy the connection does not
+    /// use - only the first dial leaves this computer, through the proxy the SSH layer
+    /// chose, or through none - with the target it is told for once (R5).
+    ///
+    /// `None` when every proxy of the chain is used, or the target was already told.
+    fn ignored_proxies_notice(&self, draft: &ChainDraft) -> Option<(HostId, String)> {
         let ignored = draft.ignored_proxies();
-        let (Some((owner, _)), Some(target)) = (draft.proxy(), draft.target_host()) else {
-            return;
-        };
-        if ignored.is_empty() || !self.proxy_ignored_told.insert(target.id()) {
-            return;
+        let target = draft.target_host()?.id();
+        if ignored.is_empty() || self.proxy_ignored_told.contains(&target) {
+            return None;
         }
         let name = |id: HostId| {
             draft
@@ -14919,11 +14927,14 @@ impl ShelluneView {
             .collect::<Vec<_>>()
             .join(", ");
         let strings = copy::proxy_for(self.workspace.locale());
-        let detail = copy::fill(
-            strings.ignored_detail,
-            &[("owner", &name(owner)), ("hosts", &hosts)],
-        );
-        self.toast(Tone::Neutral, strings.ignored_title, Some(detail), cx);
+        let detail = match draft.proxy() {
+            Some((owner, _)) => copy::fill(
+                strings.ignored_detail,
+                &[("owner", &name(owner)), ("hosts", &hosts)],
+            ),
+            None => copy::fill(strings.ignored_detail_direct, &[("hosts", &hosts)]),
+        };
+        Some((target, detail))
     }
 
     /// Whether this window has told a target that some proxies of its chain are not

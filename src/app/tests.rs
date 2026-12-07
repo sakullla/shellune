@@ -79625,3 +79625,131 @@ async fn the_rdp_form_saves_a_proxy_with_a_vault_password(cx: &mut TestAppContex
         "no password in the file"
     );
 }
+
+/// A SOCKS5 proxy on this computer's loopback, so nothing in the test resolves a
+/// name; `port` tells two of them apart.
+fn loopback_proxy(port: u32) -> shellune_core::ProxyConfig {
+    shellune_core::ProxyConfig::new(shellune_core::ProxyKind::Socks5, "127.0.0.1", port)
+        .expect("a valid proxy")
+}
+
+/// The toasts in the corner titled `title`, with their details.
+fn toasts_titled(
+    view: &Entity<ShelluneView>,
+    cx: &mut VisualTestContext,
+    title: &str,
+) -> Vec<Option<String>> {
+    cx.update(|_window, app| {
+        view.read(app)
+            .toasts_for_test()
+            .into_iter()
+            .filter(|(shown, _)| shown == title)
+            .map(|(_, detail)| detail)
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn a_jump_hosts_unused_proxy_is_told_once_per_target_after_the_attempt_starts(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("proxy-ignored-notice");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let mut bastion = stored_host("bastion", "127.0.0.1", 1, "jump", None);
+    bastion.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    bastion
+        .set_proxy(Some(loopback_proxy(2)))
+        .expect("no ProxyCommand");
+    let mut target = stored_host("web", "127.0.0.1", 1, "deploy", None);
+    target.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    target
+        .set_proxy(Some(loopback_proxy(1)))
+        .expect("no ProxyCommand");
+    target.set_jumps([bastion.id()]);
+    seed(&dir.store(), vec![bastion, target.clone()]);
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let strings = cx.update(|_window, app| copy::proxy_for(view.read(app).workspace().locale()));
+
+    let (dialling, _) = connect_remembered(&view, cx, &target);
+    assert!(dialling, "the attempt started");
+    assert!(cx.update(|_window, app| view.read(app).proxy_ignored_told_for_test(target.id())));
+    let notices = toasts_titled(&view, cx, strings.ignored_title);
+    assert_eq!(notices.len(), 1, "the unused proxy is told: {notices:?}");
+    let detail = notices[0].clone().expect("the notice says which proxies");
+    assert_eq!(
+        detail,
+        copy::fill(
+            strings.ignored_detail,
+            &[("owner", "web"), ("hosts", "\"bastion\"")]
+        ),
+        "it names the proxy used and the one left unused"
+    );
+    assert!(
+        !detail.contains("127.0.0.1:2"),
+        "no proxy endpoint is shown"
+    );
+
+    // The same target dialled again in this window is not told twice.
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_remote(&target, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        toasts_titled(&view, cx, strings.ignored_title).len(),
+        1,
+        "told once per target"
+    );
+}
+
+#[gpui::test]
+async fn a_middle_jump_hosts_proxy_is_told_unused_when_the_connection_uses_none(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("proxy-ignored-direct");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let mut first = stored_host("first", "127.0.0.1", 1, "jump", None);
+    first.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    let mut middle = stored_host("middle", "127.0.0.1", 1, "jump", None);
+    middle.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    middle
+        .set_proxy(Some(loopback_proxy(2)))
+        .expect("no ProxyCommand");
+    let mut target = stored_host("web", "127.0.0.1", 1, "deploy", None);
+    target.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    target.set_jumps([first.id(), middle.id()]);
+    seed(&dir.store(), vec![first, middle, target.clone()]);
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let strings = cx.update(|_window, app| copy::proxy_for(view.read(app).workspace().locale()));
+
+    let (dialling, _) = connect_remembered(&view, cx, &target);
+    assert!(dialling, "the attempt started");
+    let notices = toasts_titled(&view, cx, strings.ignored_title);
+    assert_eq!(
+        notices,
+        vec![Some(copy::fill(
+            strings.ignored_detail_direct,
+            &[("hosts", "\"middle\"")]
+        ))],
+        "a connection with no proxy of its own still says which proxy goes unused"
+    );
+}
+
+#[gpui::test]
+async fn a_chain_whose_proxies_are_all_used_tells_nothing(cx: &mut TestAppContext) {
+    let dir = TempDir::new("proxy-ignored-none");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let mut bastion = stored_host("bastion", "127.0.0.1", 1, "jump", None);
+    bastion.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    bastion
+        .set_proxy(Some(loopback_proxy(1)))
+        .expect("no ProxyCommand");
+    let mut target = stored_host("web", "127.0.0.1", 1, "deploy", None);
+    target.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    target.set_jumps([bastion.id()]);
+    seed(&dir.store(), vec![bastion, target.clone()]);
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let strings = cx.update(|_window, app| copy::proxy_for(view.read(app).workspace().locale()));
+
+    let (dialling, _) = connect_remembered(&view, cx, &target);
+    assert!(dialling, "the attempt started");
+    assert!(toasts_titled(&view, cx, strings.ignored_title).is_empty());
+    assert!(!cx.update(|_window, app| view.read(app).proxy_ignored_told_for_test(target.id())));
+}
