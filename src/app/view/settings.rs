@@ -3956,6 +3956,28 @@ impl ShelluneView {
                     || focused(&editor.model)
                     || focused(&editor.api_key)
             })
+            || self.shell_profile_form_focused(window, cx)
+    }
+
+    /// Gives the keyboard to one control of the page, the way a search result does:
+    /// the control takes the handle when the page draws it.
+    pub(super) fn focus_settings_control(
+        &mut self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = match self.settings_target_focus(id) {
+            Some(handle) => handle,
+            None => {
+                let handle = cx.focus_handle();
+                self.settings_nav.control_focus = Some((id, handle.clone()));
+                handle
+            }
+        };
+        self.settings_nav.nav_focus = false;
+        window.focus(&handle);
+        cx.notify();
     }
 
     /// Keys the settings page reads before anything else does (R16).
@@ -3986,6 +4008,26 @@ impl ShelluneView {
         if any_input_focused && self.settings_nav.nav_focus {
             self.settings_nav.nav_focus = false;
             cx.notify();
+        }
+        // The default shell's own keys: Tab from its choice reaches the shell profiles,
+        // and Escape closes an open profile form before it reaches the page (R6).
+        if self.shell_profiles_page_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // On the default shell's page, Tab gives the keyboard to the choice of shell,
+        // from where it goes on to the shell profiles (R6).
+        if !self.settings_nav.nav_focus
+            && event.keystroke.key == "tab"
+            && !modifiers.shift
+            && self.settings_nav.current() == Item::DefaultShell
+            && self
+                .destination_focus(Destination::Settings)
+                .is_focused(window)
+        {
+            self.focus_settings_control("settings.shell", window, cx);
+            cx.stop_propagation();
+            return;
         }
         // The category column has its own mode: every page, including the shortcut list,
         // can hand the keyboard back to it with Escape, and the arrows then walk both

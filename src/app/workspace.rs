@@ -684,6 +684,11 @@ pub struct Workspace {
     /// The shells the user configured in Settings, kept on this device (R6).
     custom_shells: Vec<LocalShell>,
     shell_choice: usize,
+    /// The whole shell entry each local session was started with - arguments,
+    /// working directory and environment included - by session (R6). The session
+    /// record and the layout keep only the program, which does not tell two WSL
+    /// distributions apart.
+    local_entries: BTreeMap<SessionId, LocalShell>,
     /// The name of the shell the user chose as the default, kept across restarts
     /// (R6). `None` until a choice is made, so the platform default is not written
     /// down as if the user had chosen it.
@@ -744,6 +749,7 @@ impl Workspace {
             discovered,
             custom_shells: Vec::new(),
             shell_choice: 0,
+            local_entries: BTreeMap::new(),
             default_shell: None,
             local_font_size: shellune_terminal::DEFAULT_FONT_SIZE,
             notice: None,
@@ -1369,6 +1375,22 @@ impl Workspace {
         .or_else(|| self.shells.iter().find(|shell| shell.program() == program))
     }
 
+    /// The whole entry a local session was started with (R6): what a split, a
+    /// duplicate or a reconnect of it starts again, whatever the tab is called now.
+    pub fn local_entry(&self, id: SessionId) -> Option<&LocalShell> {
+        self.local_entries.get(&id)
+    }
+
+    /// Takes the entry of a local session that moves to another window (R5, R6).
+    pub fn take_local_entry(&mut self, id: SessionId) -> Option<LocalShell> {
+        self.local_entries.remove(&id)
+    }
+
+    /// Keeps the entry of a local session that arrived from another window.
+    pub fn restore_local_entry(&mut self, id: SessionId, shell: LocalShell) {
+        self.local_entries.insert(id, shell);
+    }
+
     /// Font size the terminal starts at and remembers across sessions.
     pub fn local_font_size(&self) -> f32 {
         self.local_font_size
@@ -1427,13 +1449,15 @@ impl Workspace {
 
     /// Creates a session record for a local shell that is starting.
     pub fn register_local_session(&mut self, shell: &LocalShell) -> Session {
-        self.register_session(
+        let session = self.register_session(
             SessionKind::Local {
                 shell: Some(shell.program().to_owned()),
             },
             shell.name(),
             PaneTarget::local(Some(shell.program().to_owned())),
-        )
+        );
+        self.local_entries.insert(session.id(), shell.clone());
+        session
     }
 
     /// Creates a session record for a host that is being connected to.
@@ -1606,6 +1630,7 @@ impl Workspace {
 
     fn forget_session_record(&mut self, id: SessionId) {
         self.connection_waits.remove(&id);
+        self.local_entries.remove(&id);
         let remaining: Vec<Session> = self
             .sessions
             .items()

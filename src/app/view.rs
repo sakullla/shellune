@@ -300,6 +300,8 @@ struct LiveSessionBox {
     pending_remote_uploads: Vec<(u64, String)>,
     reconnect_screen: Option<(Entity<TerminalPane>, SessionFailure)>,
     was_desktop_fullscreen: bool,
+    /// The whole shell entry a local session was started with (R6).
+    local_shell: Option<LocalShell>,
 }
 
 /// Complete live tab (layout tree + all live session handles) ready to be adopted by
@@ -801,9 +803,9 @@ pub struct ShelluneView {
     /// The Telnet connections on their way, each with the session generation it
     /// belongs to (R6). An attempt becomes a terminal or a failure; nothing else.
     telnet_attempts: Vec<telnet::PendingTelnet>,
-    /// The Telnet host whose clear-text question is on screen, asked once per host
-    /// before its first connection (R6).
-    telnet_confirm: Option<telnet::TelnetQuestion>,
+    /// The clear-text questions waiting for an answer, asked once per host before its
+    /// first connection (R6). The first is on screen.
+    telnet_confirm: Vec<telnet::TelnetQuestion>,
     /// The shell profile form of Settings, while it is open (R6).
     shell_profile: Option<shell_profiles::ShellProfileEditor>,
     /// The session whose terminal is on screen.
@@ -927,6 +929,22 @@ pub struct ShelluneView {
     /// stop holds the keyboard; `None` points at the chosen one (R5).
     proxy_kind_cursor: Option<usize>,
     proxy_credential_cursor: Option<usize>,
+    /// The keyboard stops of the Telnet form's jump hosts: the chosen hops, and the
+    /// saved SSH hosts that can be added (R6).
+    telnet_jump_list_focus: gpui::FocusHandle,
+    telnet_jump_add_focus: gpui::FocusHandle,
+    /// The hop or the host to add the arrow keys point at while its stop holds the
+    /// keyboard (R6).
+    telnet_jump_cursor: Option<usize>,
+    telnet_jump_add_cursor: Option<usize>,
+    /// The keyboard stop of the shell profile list of Settings: its Edit, Remove and
+    /// Add buttons, walked with the arrows (R6).
+    shell_profiles_focus: gpui::FocusHandle,
+    /// The keyboard stop of the open profile form's Cancel and Save buttons (R6).
+    shell_profile_actions_focus: gpui::FocusHandle,
+    /// The button of the profile list, or of the form, the arrow keys point at (R6).
+    shell_profiles_cursor: Option<usize>,
+    shell_profile_actions_cursor: Option<usize>,
     /// The typed fields of the form for a connection whose protocol is not SSH,
     /// present only while that form is open (R2, R18).
     protocol_fields: Option<ProtocolFields>,
@@ -3684,7 +3702,7 @@ impl ShelluneView {
             #[cfg(test)]
             scripted_serials: Vec::new(),
             telnet_attempts: Vec::new(),
-            telnet_confirm: None,
+            telnet_confirm: Vec::new(),
             shell_profile: None,
             active: None,
             local_error: None,
@@ -3999,6 +4017,14 @@ impl ShelluneView {
             proxy_kind_focus: cx.focus_handle().tab_stop(true),
             proxy_credential_focus: cx.focus_handle().tab_stop(true),
             proxy_kind_cursor: None,
+            telnet_jump_list_focus: cx.focus_handle().tab_stop(true),
+            telnet_jump_add_focus: cx.focus_handle().tab_stop(true),
+            telnet_jump_cursor: None,
+            telnet_jump_add_cursor: None,
+            shell_profiles_focus: cx.focus_handle().tab_stop(true),
+            shell_profile_actions_focus: cx.focus_handle().tab_stop(true),
+            shell_profiles_cursor: None,
+            shell_profile_actions_cursor: None,
             proxy_credential_cursor: None,
             protocol_fields: None,
             desktop_secrets: std::collections::HashMap::new(),
@@ -4270,9 +4296,10 @@ impl ShelluneView {
         // The shells configured on this device, and the default by its name (R6).
         self.workspace
             .set_custom_shells(saved.local_shells().to_vec());
-        if let Some(name) = saved.default_shell.clone() {
-            self.workspace.restore_default_shell(Some(name));
-        }
+        // No name is applied too: a window that removed the default shell says so,
+        // and another window must not keep the old name and write it back (R6).
+        self.workspace
+            .restore_default_shell(saved.default_shell.clone());
         if !self.notes_enabled {
             if self.tool == Some(shell::Tool::Notes) {
                 self.tool = None;
@@ -9140,6 +9167,7 @@ impl ShelluneView {
             let Some(session) = self.workspace.take_session_record(id) else {
                 continue;
             };
+            let local_shell = self.workspace.take_local_entry(id);
             let pane = self
                 .panes
                 .iter()
@@ -9226,6 +9254,7 @@ impl ShelluneView {
                 pending_remote_uploads,
                 reconnect_screen,
                 was_desktop_fullscreen,
+                local_shell,
             });
         }
 
@@ -9270,6 +9299,9 @@ impl ShelluneView {
         for item in detached.sessions {
             let id = item.session.id();
             self.workspace.insert_session_record(item.session);
+            if let Some(shell) = item.local_shell {
+                self.workspace.restore_local_entry(id, shell);
+            }
             if let Some((tag, content)) = item.pane {
                 match content {
                     PaneContent::Terminal(pane) => {
@@ -10253,15 +10285,10 @@ impl ShelluneView {
                     return;
                 }
                 // The entry the session was started with, arguments and all: a WSL
-                // distribution restarts as that distribution, not as bare wsl.exe (R6).
-                let title = self
-                    .workspace
-                    .session(id)
-                    .map(|session| session.title().to_owned());
+                // distribution restarts as that distribution, not as bare wsl.exe,
+                // even after its tab was renamed (R6).
                 let shell = self
-                    .workspace
-                    .shell_entry(title.as_deref(), &program)
-                    .cloned()
+                    .shell_of_session(id, Some(program.clone()))
                     .unwrap_or_else(|| LocalShell::new(program.clone(), program));
                 self.start_local_pane(id, shell, cx);
             }
@@ -11437,6 +11464,16 @@ impl ShelluneView {
                 );
                 if !self.vault_locked() {
                     visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+                }
+            }
+            // The Telnet form's jump hosts are drawn under the proxy: the chosen hops,
+            // then the hosts that can be added, each a stop while it has a row (R6).
+            if draft.protocol() == ProtocolKind::Telnet {
+                if !draft.jumps().is_empty() {
+                    visible.push(TabStop::Control(self.telnet_jump_list_focus.clone()));
+                }
+                if !draft.jump_candidates(self.book.hosts()).is_empty() {
+                    visible.push(TabStop::Control(self.telnet_jump_add_focus.clone()));
                 }
             }
         }
@@ -19534,7 +19571,8 @@ impl ShelluneView {
     /// Whether a question about something that cannot be undone is on screen: deleting
     /// a host, or closing a session or the app while work is still running (R5).
     pub(crate) fn question_open(&self) -> bool {
-        (self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
+        self.telnet_question_open()
+            || (self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
             || self
                 .closing
                 .is_some_and(|id| self.close_needs_confirmation(id))
@@ -19726,6 +19764,12 @@ impl ShelluneView {
         }
         if self.backup.is_some() {
             self.close_backup(cx);
+            return true;
+        }
+        // The clear-text question before a Telnet connection: Escape is "cancel", and
+        // nothing is dialled (R6).
+        if self.telnet_question_open() {
+            self.cancel_telnet_plaintext(cx);
             return true;
         }
         // A drop-down picker floats over the panel that opened it: Escape closes the
@@ -30796,6 +30840,13 @@ impl Render for ShelluneView {
                         && event.keystroke.modifiers.number_of_modifiers() == 0
                     {
                         this.dismiss_floating(window, cx);
+                    } else if event.keystroke.key == "enter"
+                        && event.keystroke.modifiers.number_of_modifiers() == 0
+                        && this.telnet_question_is_topmost()
+                    {
+                        // The clear-text question's Enter is its default button,
+                        // "Connect anyway", as the paste question's is (R6).
+                        this.confirm_telnet_plaintext(cx);
                     }
                     cx.stop_propagation();
                     return;

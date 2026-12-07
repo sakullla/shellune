@@ -4,14 +4,26 @@
 //! synced, and the default shell is remembered by its name.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, SharedString, Window, div};
+use gpui::{Context, Div, Entity, KeyDownEvent, SharedString, Window, div, px};
 
 use super::ShelluneView;
+use super::proxy_form::StopKey;
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::shells::ProfileDraft;
-use crate::app::text_field::TextField;
-use crate::app::theme::{self, Tone, palette, spacing};
+use crate::app::text_field::{TabStop, TextField};
+use crate::app::theme::{self, Tone, palette, radius, spacing};
+
+/// One button of the profile list, in the order the arrow keys walk them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileAction {
+    Edit(usize),
+    Remove(usize),
+    Add,
+}
+
+/// The Cancel and Save buttons of the open profile form, in their order on screen.
+const FORM_ACTIONS: usize = 2;
 
 /// The profile form while it is open.
 pub(crate) struct ShellProfileEditor {
@@ -27,6 +39,10 @@ pub(crate) struct ShellProfileEditor {
 }
 
 impl ShellProfileEditor {
+    fn fields(&self) -> [&Entity<TextField>; 5] {
+        [&self.name, &self.program, &self.args, &self.cwd, &self.env]
+    }
+
     fn draft(&self, cx: &gpui::App) -> ProfileDraft {
         ProfileDraft {
             name: self.name.read(cx).text().to_owned(),
@@ -59,17 +75,39 @@ impl ShelluneView {
         let args = field(strings.shell_args, draft.args, cx);
         let cwd = field(strings.shell_cwd, draft.cwd, cx);
         let env = field(strings.shell_env, draft.env, cx);
-        // Enter in any field saves, as in every other form of the window.
+        // Enter in any field saves, as in every other form of the window; the keyboard
+        // goes back to the list once the form is closed.
         let view = cx.entity().downgrade();
         for entity in [&name, &program, &args, &cwd, &env] {
             let view = view.clone();
             entity.update(cx, |field, _cx| {
-                field.on_submit(move |_text, _window, cx| {
-                    view.update(cx, |view, cx| view.save_shell_profile(cx))
-                        .is_ok()
+                field.on_submit(move |_text, window, app| {
+                    // The field is still being updated here, and saving reads it:
+                    // the save runs once this key is over.
+                    let view = view.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            view.save_shell_profile_from_keys(window, cx);
+                        });
+                    });
+                    false
                 });
             });
         }
+        // Tab walks the fields and then the form's buttons, and back round (R6).
+        let ring = [&name, &program, &args, &cwd, &env].map(|entity| entity.clone());
+        let stops_view = cx.entity().downgrade();
+        TextField::wire_dynamic_tab_stops(
+            &ring,
+            move |app| {
+                stops_view
+                    .upgrade()
+                    .map(|view| view.read(app).shell_profile_tab_stops())
+                    .unwrap_or_default()
+            },
+            cx,
+        );
+        self.shell_profile_actions_cursor = None;
         window.focus(name.read(cx).focus_handle());
         self.shell_profile = Some(ShellProfileEditor {
             index,
@@ -87,6 +125,218 @@ impl ShelluneView {
     pub(super) fn cancel_shell_profile(&mut self, cx: &mut Context<Self>) {
         self.shell_profile = None;
         cx.notify();
+    }
+
+    /// Saves the form from the keyboard: a form that closed hands the keyboard back
+    /// to the profile list, one that was refused keeps it.
+    fn save_shell_profile_from_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_shell_profile(cx);
+        if self.shell_profile.is_none() {
+            window.focus(&self.shell_profiles_focus);
+        }
+    }
+
+    /// The Tab ring of the open profile form: its five fields, then its buttons.
+    fn shell_profile_tab_stops(&self) -> Vec<TabStop> {
+        let Some(editor) = self.shell_profile.as_ref() else {
+            return Vec::new();
+        };
+        let mut stops: Vec<TabStop> = editor
+            .fields()
+            .into_iter()
+            .map(|field| TabStop::Field(field.clone()))
+            .collect();
+        stops.push(TabStop::Control(self.shell_profile_actions_focus.clone()));
+        stops
+    }
+
+    /// Whether the keyboard is in the open profile form.
+    pub(super) fn shell_profile_form_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.shell_profile_actions_focus.is_focused(window)
+            || self.shell_profile.as_ref().is_some_and(|editor| {
+                editor
+                    .fields()
+                    .iter()
+                    .any(|field| field.read(cx).focus_handle().is_focused(window))
+            })
+    }
+
+    /// The buttons of the profile list, in the order the arrows walk them.
+    fn shell_profile_actions(&self) -> Vec<ProfileAction> {
+        let mut actions = Vec::new();
+        for index in 0..self.workspace.custom_shells().len() {
+            actions.push(ProfileAction::Edit(index));
+            actions.push(ProfileAction::Remove(index));
+        }
+        if self.shell_profile.is_none() {
+            actions.push(ProfileAction::Add);
+        }
+        actions
+    }
+
+    /// The list button the arrows point at, when the list has the keyboard.
+    fn pointed_profile_action(&self) -> Option<ProfileAction> {
+        let actions = self.shell_profile_actions();
+        let at = self.shell_profiles_cursor?;
+        actions
+            .get(at.min(actions.len().saturating_sub(1)))
+            .copied()
+    }
+
+    /// Keys of the shell profiles that the settings page reads before its own (R6):
+    /// Tab from the default shell choice reaches the profile list, and Escape in the
+    /// open profile form closes it. Returns whether the key was used.
+    pub(super) fn shell_profiles_page_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" if self.shell_profile_form_focused(window, cx) => {
+                self.cancel_shell_profile(cx);
+                window.focus(&self.shell_profiles_focus);
+                true
+            }
+            "tab"
+                if !modifiers.shift
+                    && self
+                        .settings_target_focus("settings.shell")
+                        .is_some_and(|handle| handle.is_focused(window)) =>
+            {
+                self.shell_profiles_cursor = Some(0);
+                window.focus(&self.shell_profiles_focus);
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A key on the profile list: the arrows point at an Edit, Remove or Add button,
+    /// Enter or Space presses it, Tab moves to the open form or back to the default
+    /// shell choice (R6).
+    fn shell_profiles_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let actions = self.shell_profile_actions();
+        let at = self
+            .shell_profiles_cursor
+            .unwrap_or(0)
+            .min(actions.len().saturating_sub(1));
+        match key {
+            StopKey::Tab { back } => {
+                self.shell_profiles_cursor = None;
+                match self.shell_profile.as_ref() {
+                    Some(editor) if !back => {
+                        let first = editor.name.read(cx).focus_handle().clone();
+                        window.focus(&first);
+                    }
+                    _ => self.focus_settings_control("settings.shell", window, cx),
+                }
+                cx.notify();
+            }
+            StopKey::Choose => match actions.get(at).copied() {
+                Some(ProfileAction::Edit(index)) => {
+                    self.shell_profiles_cursor = None;
+                    self.open_shell_profile(Some(index), window, cx);
+                }
+                Some(ProfileAction::Remove(index)) => {
+                    self.remove_shell_profile(index, cx);
+                    let left = self.shell_profile_actions().len();
+                    self.shell_profiles_cursor = Some(at.min(left.saturating_sub(1)));
+                    cx.notify();
+                }
+                Some(ProfileAction::Add) => {
+                    self.shell_profiles_cursor = None;
+                    self.open_shell_profile(None, window, cx);
+                }
+                None => cx.notify(),
+            },
+            moving => {
+                self.shell_profiles_cursor = Some(moving.moved(at, actions.len()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// A key on the open form's buttons: the arrows point at Cancel or Save, Enter or
+    /// Space presses it, Tab goes on round the form (R6).
+    fn shell_profile_actions_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        // Save is the default: the pointer starts on it.
+        let at = self
+            .shell_profile_actions_cursor
+            .unwrap_or(FORM_ACTIONS - 1)
+            .min(FORM_ACTIONS - 1);
+        match key {
+            StopKey::Tab { back } => {
+                let stops = self.shell_profile_tab_stops();
+                let handle = self.shell_profile_actions_focus.clone();
+                if let Some(index) = stops.iter().position(|stop| stop.is_control(&handle)) {
+                    TabStop::step(&stops, index, back, window, cx);
+                }
+                self.shell_profile_actions_cursor = None;
+                cx.notify();
+            }
+            StopKey::Choose => {
+                self.shell_profile_actions_cursor = None;
+                if at == 0 {
+                    self.cancel_shell_profile(cx);
+                    window.focus(&self.shell_profiles_focus);
+                } else {
+                    self.save_shell_profile_from_keys(window, cx);
+                }
+            }
+            moving => {
+                self.shell_profile_actions_cursor = Some(moving.moved(at, FORM_ACTIONS));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Whether the profile form is open, for the tests.
+    #[cfg(test)]
+    pub(crate) fn shell_profile_form_open_for_test(&self) -> bool {
+        self.shell_profile.is_some()
+    }
+
+    /// Which stop of the shell profiles holds the keyboard - the list `list`, the
+    /// form's buttons `actions` or one of its fields `field` - for the tests.
+    #[cfg(test)]
+    pub(crate) fn focused_shell_profile_stop_for_test(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<&'static str> {
+        if self.shell_profiles_focus.is_focused(window) {
+            Some("list")
+        } else if self.shell_profile_actions_focus.is_focused(window) {
+            Some("actions")
+        } else if self.shell_profile_form_focused(window, cx) {
+            Some("field")
+        } else {
+            None
+        }
     }
 
     /// Saves the profile form, or keeps it open with the reason it was refused.
@@ -189,9 +439,31 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(strings.shells_hint),
             );
+        // The list's buttons are one keyboard stop: the arrows point at Edit, Remove
+        // or Add, and Enter or Space presses the one pointed at (R6).
+        let pointed = self.pointed_profile_action();
+        let ring = |button: Div, action: ProfileAction| {
+            button.when(pointed == Some(action), |button| {
+                button.border_color(theme::swatch(palette::ACCENT))
+            })
+        };
+        let mut list = div()
+            .id("settings.shell_profiles.list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::MEDIUM))
+            .debug_selector(|| "settings.shell_profiles.list".to_owned())
+            .track_focus(&self.shell_profiles_focus)
+            .focus(super::files_focus_ring)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.shell_profiles_key(event, window, cx);
+            }));
         let custom = self.workspace.custom_shells();
         if custom.is_empty() {
-            column = column.child(
+            list = list.child(
                 div()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -205,7 +477,7 @@ impl ShelluneView {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            column = column.child(
+            list = list.child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -241,10 +513,13 @@ impl ShelluneView {
                             .flex_none()
                             .gap(metrics.scale(spacing::HAIRLINE))
                             .child(
-                                components::compact_button(
-                                    strings.shells_edit,
-                                    Variant::Secondary,
-                                    metrics,
+                                ring(
+                                    components::compact_button(
+                                        strings.shells_edit,
+                                        Variant::Secondary,
+                                        metrics,
+                                    ),
+                                    ProfileAction::Edit(index),
                                 )
                                 .id(SharedString::from(format!(
                                     "settings.shell_profile.edit.{index}"
@@ -259,10 +534,13 @@ impl ShelluneView {
                                 )),
                             )
                             .child(
-                                components::compact_button(
-                                    strings.shells_remove,
-                                    Variant::Ghost,
-                                    metrics,
+                                ring(
+                                    components::compact_button(
+                                        strings.shells_remove,
+                                        Variant::Ghost,
+                                        metrics,
+                                    ),
+                                    ProfileAction::Remove(index),
                                 )
                                 .id(SharedString::from(format!(
                                     "settings.shell_profile.remove.{index}"
@@ -336,12 +614,27 @@ impl ShelluneView {
                         .child(SharedString::from(error)),
                 );
             }
+            // Cancel and Save are one keyboard stop after the fields: the arrows
+            // point at one, Enter or Space presses it, and Save is pointed at first.
+            let pointed_button = self
+                .shell_profile_actions_cursor
+                .unwrap_or(FORM_ACTIONS - 1)
+                .min(FORM_ACTIONS - 1);
+            let keyed = self.shell_profile_actions_cursor.is_some();
             form = form.child(
                 div()
+                    .id("settings.shell_profile.actions")
                     .flex()
                     .flex_wrap()
                     .justify_end()
                     .gap(metrics.scale(spacing::TIGHT))
+                    .rounded(px(radius::MEDIUM))
+                    .debug_selector(|| "settings.shell_profile.actions".to_owned())
+                    .track_focus(&self.shell_profile_actions_focus)
+                    .focus(super::files_focus_ring)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        this.shell_profile_actions_key(event, window, cx);
+                    }))
                     .child(
                         self.text_button(
                             SharedString::from("settings.shell_profile.cancel"),
@@ -350,7 +643,10 @@ impl ShelluneView {
                             cx,
                             |view, cx| view.cancel_shell_profile(cx),
                         )
-                        .h(metrics.control_height()),
+                        .h(metrics.control_height())
+                        .when(keyed && pointed_button == 0, |button| {
+                            button.border_color(theme::swatch(palette::ACCENT))
+                        }),
                     )
                     .child(
                         self.text_button(
@@ -360,21 +656,29 @@ impl ShelluneView {
                             cx,
                             |view, cx| view.save_shell_profile(cx),
                         )
-                        .h(metrics.control_height()),
+                        .h(metrics.control_height())
+                        .when(keyed && pointed_button == 1, |button| {
+                            button.border_color(theme::swatch(palette::ACCENT))
+                        }),
                     ),
             );
-            column = column.child(form);
+            column = column.child(list).child(form);
         } else {
-            column = column.child(
+            list = list.child(
                 div().flex().child(
-                    components::compact_button(strings.shells_add, Variant::Secondary, metrics)
-                        .id("settings.shell_profile.add")
-                        .debug_selector(|| "settings.shell_profile.add".to_owned())
-                        .on_click(cx.listener(|view, _event, window, cx| {
-                            view.open_shell_profile(None, window, cx);
-                        })),
+                    ring(
+                        components::compact_button(strings.shells_add, Variant::Secondary, metrics),
+                        ProfileAction::Add,
+                    )
+                    .id("settings.shell_profile.add")
+                    .debug_selector(|| "settings.shell_profile.add".to_owned())
+                    .on_click(cx.listener(|view, _event, window, cx| {
+                        view.shell_profiles_cursor = None;
+                        view.open_shell_profile(None, window, cx);
+                    })),
                 ),
             );
+            column = column.child(list);
         }
         column
     }

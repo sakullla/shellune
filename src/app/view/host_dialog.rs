@@ -2838,10 +2838,31 @@ impl ShelluneView {
                 div()
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
-                    .text_color(Tone::Warning.text())
-                    .debug_selector(|| "connection.telnet.proxy_unused".to_owned())
-                    .child(strings.proxy_unused_with_jumps),
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "connection.telnet.proxy_with_jumps".to_owned())
+                    .child(strings.proxy_with_jumps),
             );
+        }
+        // The chosen hops are one keyboard stop, as a list is: the arrows point at a
+        // hop and Enter, Space or Delete takes it out (R6).
+        let hop_count = draft.jumps().len();
+        let pointed_hop = self
+            .telnet_jump_cursor
+            .map(|at| at.min(hop_count.saturating_sub(1)));
+        let mut hops = div()
+            .id("connection.telnet.jumps.list")
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::NARROW))
+            .rounded(px(radius::MEDIUM))
+            .debug_selector(|| "connection.telnet.jumps.list".to_owned());
+        if hop_count > 0 {
+            hops = hops
+                .track_focus(&self.telnet_jump_list_focus)
+                .focus(super::files_focus_ring)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.telnet_jump_list_key(event, window, cx);
+                }));
         }
         for (index, id) in draft.jumps().iter().copied().enumerate() {
             let name = self
@@ -2849,7 +2870,8 @@ impl ShelluneView {
                 .host(id)
                 .map(|host| host.name().to_owned())
                 .unwrap_or_else(|| id.to_string());
-            column = column.child(
+            let pointed = pointed_hop == Some(index);
+            hops = hops.child(
                 div()
                     .flex()
                     .items_center()
@@ -2857,7 +2879,11 @@ impl ShelluneView {
                     .pl(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::MEDIUM))
                     .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
+                    .border_color(theme::swatch(if pointed {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
                     .bg(theme::swatch(palette::CHROME))
                     .debug_selector(move || format!("connection.telnet.jump.{index}"))
                     .child(
@@ -2888,18 +2914,35 @@ impl ShelluneView {
                             {
                                 view.mark_host_draft_dirty();
                             }
+                            view.telnet_jump_cursor = None;
                             cx.notify();
                         },
                     )),
             );
         }
+        column = column.child(hops);
         let candidates = draft.jump_candidates(self.book.hosts());
+        // The hosts that can be added are one keyboard stop too: the arrows point at
+        // one and Enter or Space adds it (R6).
+        let pointed_candidate = self
+            .telnet_jump_add_cursor
+            .map(|at| at.min(candidates.len().saturating_sub(1)));
         let mut adder = div()
+            .id("connection.telnet.jump.candidates")
             .flex()
             .flex_wrap()
             .items_center()
             .gap(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::MEDIUM))
             .debug_selector(|| "connection.telnet.jump.candidates".to_owned());
+        if !candidates.is_empty() {
+            adder = adder
+                .track_focus(&self.telnet_jump_add_focus)
+                .focus(super::files_focus_ring)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.telnet_jump_add_key(event, window, cx);
+                }));
+        }
         if candidates.is_empty() {
             adder = adder.child(
                 div()
@@ -2912,12 +2955,16 @@ impl ShelluneView {
             let Some(host) = self.book.host(id) else {
                 continue;
             };
+            let pointed = pointed_candidate == Some(index);
             adder = adder.child(
                 components::compact_button(
                     SharedString::from(format!("+ {}", host.name())),
                     Variant::Secondary,
                     metrics,
                 )
+                .when(pointed, |button| {
+                    button.border_color(theme::swatch(palette::ACCENT))
+                })
                 .id(SharedString::from(format!(
                     "connection.telnet.jump.add.{index}"
                 )))
@@ -2929,6 +2976,7 @@ impl ShelluneView {
                     {
                         view.mark_host_draft_dirty();
                     }
+                    view.telnet_jump_add_cursor = None;
                     cx.notify();
                 })),
             );

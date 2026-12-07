@@ -56,7 +56,7 @@ fn kind_choices() -> Vec<Option<ProxyKind>> {
 
 /// What a key pressed on one of the proxy form's keyboard stops asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopKey {
+pub(super) enum StopKey {
     /// Point at the previous choice.
     Previous,
     /// Point at the next choice.
@@ -72,7 +72,7 @@ enum StopKey {
 }
 
 impl StopKey {
-    fn of(event: &KeyDownEvent) -> Option<Self> {
+    pub(super) fn of(event: &KeyDownEvent) -> Option<Self> {
         let modifiers = &event.keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
             return None;
@@ -91,7 +91,7 @@ impl StopKey {
     }
 
     /// Where the pointer goes from `at` among `count` choices, for a moving key.
-    fn moved(self, at: usize, count: usize) -> usize {
+    pub(super) fn moved(self, at: usize, count: usize) -> usize {
         let last = count.saturating_sub(1);
         match self {
             Self::Previous => at.saturating_sub(1),

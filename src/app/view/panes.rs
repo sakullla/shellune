@@ -319,7 +319,7 @@ impl ShelluneView {
             };
             match session.kind().clone() {
                 SessionKind::Local { shell } => {
-                    let Some(shell) = self.shell_for_split(shell) else {
+                    let Some(shell) = self.shell_of_session(id, shell) else {
                         return;
                     };
                     if !self.workspace.arm_split(axis) {
@@ -388,7 +388,7 @@ impl ShelluneView {
         };
         match session.kind().clone() {
             SessionKind::Local { shell } => {
-                let Some(shell) = self.shell_for_split(shell) else {
+                let Some(shell) = self.shell_of_session(id, shell) else {
                     return;
                 };
                 if !self.workspace.arm_split(axis) {
@@ -586,18 +586,73 @@ impl ShelluneView {
         true
     }
 
-    fn shell_for_split(&self, program: Option<String>) -> Option<LocalShell> {
+    /// The whole shell entry a live local session starts again with, for a split or
+    /// a reconnect: the entry it was started with - arguments, working directory and
+    /// environment included - whatever its tab is called now (R6).
+    pub(super) fn shell_of_session(
+        &self,
+        id: SessionId,
+        program: Option<String>,
+    ) -> Option<LocalShell> {
+        if let Some(entry) = self.workspace.local_entry(id) {
+            return Some(entry.clone());
+        }
+        let title = self
+            .workspace
+            .session(id)
+            .map(|session| session.title().to_owned());
+        self.shell_for_target(program, title.as_deref())
+    }
+
+    /// The shell entry a waiting local pane starts with (R6).
+    ///
+    /// A restored layout keeps only the program, so the entry is found by the name
+    /// its tab was saved under together with that program - which tells two WSL
+    /// distributions apart - and else by the program alone. A program this machine
+    /// lists no entry for starts bare, named after itself.
+    fn shell_for_target(&self, program: Option<String>, name: Option<&str>) -> Option<LocalShell> {
         if let Some(program) = program.filter(|program| !program.trim().is_empty()) {
-            let name = self
-                .workspace
-                .shells()
-                .iter()
-                .find(|shell| shell.program() == program)
-                .map(|shell| shell.name().to_owned())
-                .unwrap_or_else(|| program.clone());
-            return Some(LocalShell::new(name, program));
+            if let Some(entry) = self.workspace.shell_entry(name, &program) {
+                return Some(entry.clone());
+            }
+            return Some(LocalShell::new(program.clone(), program));
         }
         self.workspace.selected_shell().cloned()
+    }
+
+    /// The shell entry a split or a reconnect of a live local session starts, for
+    /// the tests.
+    #[cfg(test)]
+    pub fn shell_of_session_for_test(&self, id: SessionId) -> Option<LocalShell> {
+        let program = match self.workspace.session(id)?.kind() {
+            SessionKind::Local { shell } => shell.clone(),
+            _ => return None,
+        };
+        self.shell_of_session(id, program)
+    }
+
+    /// The shell entry a waiting local pane with `program`, in a tab saved as
+    /// `name`, starts, for the tests.
+    #[cfg(test)]
+    pub fn shell_for_target_for_test(
+        &self,
+        program: Option<String>,
+        name: Option<&str>,
+    ) -> Option<LocalShell> {
+        self.shell_for_target(program, name)
+    }
+
+    /// The automatic title of the tab that holds `pane`: the name of the shell or
+    /// host it was saved under.
+    fn pane_tab_title(&self, pane: PaneId) -> Option<String> {
+        self.workspace.layout().tabs().iter().find_map(|tab| {
+            let mut leaves = Vec::new();
+            collect_leaves(tab.root(), &mut leaves);
+            leaves
+                .iter()
+                .any(|leaf| leaf.id() == pane)
+                .then(|| tab.title().to_owned())
+        })
     }
 
     /// Moves keyboard focus to the neighbour and gives that pane the keys.
@@ -866,7 +921,9 @@ impl ShelluneView {
             return false;
         }
         match leaf.target() {
-            PaneTarget::Local { shell } => self.shell_for_split(shell.clone()).is_some(),
+            PaneTarget::Local { shell } => self
+                .shell_for_target(shell.clone(), Some(tab.title()))
+                .is_some(),
             PaneTarget::Remote { host } => self.book.host(*host).is_some(),
             PaneTarget::Rdp { host }
             | PaneTarget::Vnc { host }
@@ -881,13 +938,13 @@ impl ShelluneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target) = self.workspace.layout().tab(tab).and_then(|t| {
+        let Some((target, title)) = self.workspace.layout().tab(tab).and_then(|t| {
             let mut leaves = Vec::new();
             collect_leaves(t.root(), &mut leaves);
             leaves
                 .first()
                 .filter(|leaf| leaf.mark().is_none())
-                .map(|leaf| leaf.target().clone())
+                .map(|leaf| (leaf.target().clone(), t.title().to_owned()))
         }) else {
             return;
         };
@@ -898,7 +955,7 @@ impl ShelluneView {
         self.session_terminal = true;
         match target {
             PaneTarget::Local { shell } => {
-                if let Some(shell) = self.shell_for_split(shell) {
+                if let Some(shell) = self.shell_for_target(shell, Some(&title)) {
                     self.start_shell(shell, cx);
                 }
             }
@@ -2067,8 +2124,9 @@ impl ShelluneView {
         }
         let (name, detail) = match leaf.target() {
             PaneTarget::Local { shell } => {
+                let title = self.pane_tab_title(leaf.id());
                 let name = self
-                    .shell_for_split(shell.clone())
+                    .shell_for_target(shell.clone(), title.as_deref())
                     .map(|found| found.name().to_owned())
                     .or_else(|| shell.as_deref().map(super::program_label))
                     .unwrap_or_else(|| strings.session_kind_local.to_owned());
@@ -2620,7 +2678,8 @@ impl ShelluneView {
         }
         match leaf.target().clone() {
             PaneTarget::Local { shell } => {
-                let Some(shell) = self.shell_for_split(shell) else {
+                let title = self.pane_tab_title(pane);
+                let Some(shell) = self.shell_for_target(shell, title.as_deref()) else {
                     return;
                 };
                 self.workspace.arm_adopt(pane);

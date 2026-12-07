@@ -4,13 +4,14 @@
 //! keeps saying a session is not encrypted.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, SharedString, Window, div};
+use gpui::{Context, Div, FocusHandle, KeyDownEvent, SharedString, Window, div};
 use shellune_core::{
     ConnectionRecord, EventTag, HostId, PaneId, PaneTarget, Session, SessionFailure, SessionId,
     SessionKind, TelnetConfig,
 };
 use shellune_terminal::GridSize;
 
+use super::proxy_form::StopKey;
 use super::security::SecurityPending;
 use super::{ShelluneView, shell};
 use crate::app::components::{self, Variant};
@@ -19,6 +20,7 @@ use crate::app::icons::Icon;
 use crate::app::remote::{self, ChainDraft};
 use crate::app::telnet::{AttemptOutcome, LinkEvent, TelnetAttempt, encrypted_route, jump_chain};
 use crate::app::terminal::{SourceEvent, TerminalPane};
+use crate::app::text_field::TabStop;
 use crate::app::theme::{self, Tone, palette, spacing};
 
 /// How often a Telnet attempt on its way is looked at.
@@ -38,9 +40,13 @@ impl PendingTelnet {
     }
 }
 
-/// The clear-text question on screen: the host it is about, and the waiting pane a
-/// restored layout placed for it, when the question came from one.
-#[derive(Clone, Copy, Debug)]
+/// One clear-text question waiting for its answer: the host it is about, and the
+/// waiting pane a restored layout placed for it, when the question came from one.
+///
+/// The window keeps them in a queue and shows the first: a restored layout with
+/// several unconfirmed Telnet panes asks about each host once, and the panes of a
+/// host all go on (or all stay waiting) with the one answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TelnetQuestion {
     host: HostId,
     pane: Option<PaneId>,
@@ -65,22 +71,33 @@ impl ShelluneView {
     /// The first connection to a host asks once whether to connect without
     /// encryption; the answer is kept on the record.
     pub(super) fn open_telnet_connection(&mut self, id: HostId, cx: &mut Context<Self>) {
-        self.open_telnet(id, None, cx);
+        self.open_telnet(id, None, false, cx);
     }
 
     /// Starts a waiting Telnet pane of a restored or split layout (R6).
     pub(super) fn open_telnet_leaf(&mut self, pane: PaneId, host: HostId, cx: &mut Context<Self>) {
-        self.open_telnet(host, Some(pane), cx);
+        self.open_telnet(host, Some(pane), false, cx);
     }
 
-    fn open_telnet(&mut self, id: HostId, pane: Option<PaneId>, cx: &mut Context<Self>) {
+    /// Opens one Telnet connection; `answered` is set when the clear-text question
+    /// was answered for this connection although the answer could not be kept.
+    fn open_telnet(
+        &mut self,
+        id: HostId,
+        pane: Option<PaneId>,
+        answered: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.security_reset_reveal();
         let Some(ConnectionRecord::Telnet(config)) = self.book.connection(id) else {
             cx.notify();
             return;
         };
-        if !config.plaintext_confirmed() {
-            self.telnet_confirm = Some(TelnetQuestion { host: id, pane });
+        if !config.plaintext_confirmed() && !answered {
+            let question = TelnetQuestion { host: id, pane };
+            if !self.telnet_confirm.contains(&question) {
+                self.telnet_confirm.push(question);
+            }
             cx.notify();
             return;
         }
@@ -97,50 +114,79 @@ impl ShelluneView {
         self.start_telnet_session(session.id(), cx);
     }
 
+    /// The questions about the host the clear-text question on screen asks about,
+    /// taken off the queue: one answer is the answer for every pane of that host.
+    fn take_telnet_questions(&mut self) -> Vec<TelnetQuestion> {
+        let Some(host) = self.telnet_confirm.first().map(|question| question.host) else {
+            return Vec::new();
+        };
+        let (answered, waiting): (Vec<_>, Vec<_>) = self
+            .telnet_confirm
+            .drain(..)
+            .partition(|question| question.host == host);
+        self.telnet_confirm = waiting;
+        answered
+    }
+
     /// The answer "connect anyway" to the clear-text question: the record keeps it,
-    /// and the connection that asked goes on.
+    /// and every connection that asked about the host goes on.
     pub(super) fn confirm_telnet_plaintext(&mut self, cx: &mut Context<Self>) {
-        let Some(question) = self.telnet_confirm.take() else {
+        let questions = self.take_telnet_questions();
+        let Some(host) = questions.first().map(|question| question.host) else {
             return;
         };
-        if let Some(ConnectionRecord::Telnet(mut config)) = self.book.connection(question.host) {
+        let mut kept = false;
+        if let Some(ConnectionRecord::Telnet(mut config)) = self.book.connection(host) {
             config.set_plaintext_confirmed(true);
             let mut next = self.book.clone();
             if next
-                .update_connection(ConnectionRecord::Telnet(config), question.host)
+                .update_connection(ConnectionRecord::Telnet(config), host)
                 .is_ok()
                 && self.write_hosts_file(&next).is_ok()
             {
                 self.book = next;
                 self.note_data_changed(cx);
-            } else if let Some(ConnectionRecord::Telnet(mut held)) =
-                self.book.connection(question.host)
-            {
-                // A book that cannot be written now still lets this one connection
-                // go on: the question was answered, and it is asked again next time.
-                held.set_plaintext_confirmed(true);
-                let mut next = self.book.clone();
-                if next
-                    .update_connection(ConnectionRecord::Telnet(held), question.host)
-                    .is_ok()
-                {
-                    self.book = next;
-                }
+                kept = true;
             }
         }
-        self.open_telnet(question.host, question.pane, cx);
-    }
-
-    /// The answer "cancel" to the clear-text question: nothing is connected.
-    pub(super) fn cancel_telnet_plaintext(&mut self, cx: &mut Context<Self>) {
-        self.telnet_confirm = None;
+        // A book that cannot be written now still lets these connections go on: the
+        // question was answered for them. Nothing is changed in memory, so a later
+        // write does not keep an answer that was never saved, and the question is
+        // asked again next time.
+        for question in questions {
+            self.open_telnet(question.host, question.pane, !kept, cx);
+        }
         cx.notify();
     }
 
-    /// Whether the clear-text question is on screen, for the tests.
+    /// The answer "cancel" to the clear-text question: nothing is connected to that
+    /// host, and the next host's question, if any, comes up.
+    pub(super) fn cancel_telnet_plaintext(&mut self, cx: &mut Context<Self>) {
+        self.take_telnet_questions();
+        cx.notify();
+    }
+
+    /// Whether a clear-text question is waiting for an answer.
+    pub(super) fn telnet_question_open(&self) -> bool {
+        !self.telnet_confirm.is_empty()
+    }
+
+    /// Whether the clear-text question is the dialog the keys are meant for: no
+    /// question or dialog that is drawn above it is open.
+    pub(super) fn telnet_question_is_topmost(&self) -> bool {
+        self.telnet_question_open()
+            && !(self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
+            && !self
+                .closing
+                .is_some_and(|id| self.close_needs_confirmation(id))
+            && !self.security_dialog_open()
+            && self.backup.is_none()
+    }
+
+    /// The host the clear-text question on screen is about, for the tests.
     #[cfg(test)]
     pub fn telnet_question_for_test(&self) -> Option<HostId> {
-        self.telnet_confirm.map(|question| question.host)
+        self.telnet_confirm.first().map(|question| question.host)
     }
 
     /// Starts the saved Telnet connection of one session (R6).
@@ -162,22 +208,37 @@ impl ShelluneView {
             self.refuse_telnet(session, strings.jump_missing.to_owned(), cx);
             return;
         }
+        // The chain is planned before anything is read, so the vault question covers
+        // every hop that is really dialled - the record's jump hosts and the hosts
+        // they are reached through - and the proxy that is really used.
+        let draft = match &jumps {
+            None => None,
+            Some((hosts, target)) => match self.telnet_chain_draft(hosts, *target) {
+                Ok(draft) => Some(draft),
+                Err(reason) => {
+                    self.fail_telnet_start(session, reason, cx);
+                    return;
+                }
+            },
+        };
         // The vault is waited for when the route reads anything from it.
-        let needs_vault = match &jumps {
+        let needs_vault = match &draft {
             None => config
                 .proxy()
                 .and_then(shellune_core::ProxyConfig::credential_id)
                 .is_some(),
-            Some((hosts, _)) => hosts.iter().any(|host| {
-                config.jumps().contains(&host.id())
-                    && (host.credential_id().is_some()
-                        || host.managed_key_id().is_some()
-                        || host.remembers_secret()
-                        || host
-                            .proxy()
-                            .and_then(shellune_core::ProxyConfig::credential_id)
-                            .is_some())
-            }),
+            Some(draft) => {
+                draft.proxy_credential().is_some()
+                    || draft
+                        .order()
+                        .iter()
+                        .filter_map(|id| draft.host(*id))
+                        .any(|host| {
+                            host.credential_id().is_some()
+                                || host.managed_key_id().is_some()
+                                || host.remembers_secret()
+                        })
+            }
         };
         if needs_vault
             && !self.vault_content_ready()
@@ -190,7 +251,8 @@ impl ShelluneView {
         }
         self.security.operation_granted = false;
         self.security_clear_session_failure(session);
-        let attempt = match jumps {
+        let hops = jumps.map(|(hosts, _)| hosts).unwrap_or_default();
+        let attempt = match draft {
             None => {
                 let size = shellune_telnet::PtySize::new(100, 30);
                 let mut request = shellune_telnet::ConnectRequest::new(
@@ -221,11 +283,11 @@ impl ShelluneView {
                 }
                 TelnetAttempt::direct(&config, request, locale)
             }
-            Some((hosts, target)) => match self.telnet_chain(&hosts, target, cx) {
+            Some(draft) => match self.telnet_chain(draft, cx) {
                 Ok(chain) => TelnetAttempt::through_chain(
                     &config,
                     chain,
-                    &hosts,
+                    &hops,
                     shellune_telnet::PtySize::new(100, 30),
                     locale,
                 ),
@@ -253,26 +315,36 @@ impl ShelluneView {
         self.watch_telnet(session, cx);
     }
 
+    /// The plan of the SSH chain through a Telnet record's jump hosts: every hop in
+    /// the order it is dialled, and the proxy the first dial leaves through.
+    fn telnet_chain_draft(
+        &self,
+        hosts: &[shellune_core::HostConfig],
+        target: HostId,
+    ) -> Result<ChainDraft, String> {
+        let strings = copy::telnet_for(self.workspace.locale());
+        let Some(target_host) = hosts.iter().find(|host| host.id() == target).cloned() else {
+            return Err(strings.jump_missing.to_owned());
+        };
+        let draft = ChainDraft::prepare(hosts, &target_host)
+            .with_connection_defaults(self.connection_defaults())
+            .with_security_profile(self.ssh_security_profile());
+        if let Some(fault) = draft.fault() {
+            return Err(fault.to_owned());
+        }
+        Ok(draft)
+    }
+
     /// The SSH chain through a Telnet record's jump hosts, dialled without a shell.
     ///
     /// Every hop signs in with what it already has - an agent, a key, a password the
     /// vault remembers - because a Telnet connection has no form to ask in.
     fn telnet_chain(
         &mut self,
-        hosts: &[shellune_core::HostConfig],
-        target: HostId,
+        mut draft: ChainDraft,
         cx: &mut Context<Self>,
     ) -> Result<shellune_ssh::ChainSession, String> {
         let strings = copy::telnet_for(self.workspace.locale());
-        let Some(target_host) = hosts.iter().find(|host| host.id() == target).cloned() else {
-            return Err(strings.jump_missing.to_owned());
-        };
-        let mut draft = ChainDraft::prepare(hosts, &target_host)
-            .with_connection_defaults(self.connection_defaults())
-            .with_security_profile(self.ssh_security_profile());
-        if let Some(fault) = draft.fault() {
-            return Err(fault.to_owned());
-        }
         let trust = self.effective_trust();
         for id in draft.order().to_vec() {
             let Some(host) = draft.host(id).cloned() else {
@@ -464,6 +536,144 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// A key on the Telnet form's chosen jump hosts: the arrows point at a hop, Enter,
+    /// Space or Delete takes it out, Tab leaves (R6).
+    pub(super) fn telnet_jump_list_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self
+            .hosts
+            .protocol_draft()
+            .map_or(0, |draft| draft.jumps().len());
+        let at = self
+            .telnet_jump_cursor
+            .unwrap_or(0)
+            .min(count.saturating_sub(1));
+        let remove = matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+            && !event.keystroke.modifiers.modified();
+        let key = if remove {
+            Some(StopKey::Choose)
+        } else {
+            StopKey::of(event)
+        };
+        let Some(key) = key else {
+            return;
+        };
+        cx.stop_propagation();
+        match key {
+            StopKey::Tab { back } => {
+                let handle = self.telnet_jump_list_focus.clone();
+                self.leave_telnet_jump_stop(&handle, back, window, cx);
+            }
+            StopKey::Choose => {
+                if let Some(draft) = self.hosts.protocol_draft_mut()
+                    && draft.remove_jump(at)
+                {
+                    self.mark_host_draft_dirty();
+                }
+                let left = count.saturating_sub(1);
+                if left == 0 {
+                    // The list is gone: the keyboard moves on to the hosts to add.
+                    self.telnet_jump_cursor = None;
+                    window.focus(&self.telnet_jump_add_focus);
+                } else {
+                    self.telnet_jump_cursor = Some(at.min(left - 1));
+                }
+                cx.notify();
+            }
+            moving => {
+                self.telnet_jump_cursor = Some(moving.moved(at, count));
+                cx.notify();
+            }
+        }
+    }
+
+    /// A key on the saved SSH hosts the Telnet form can add as jumps: the arrows point
+    /// at one, Enter or Space adds it at the end of the chain, Tab leaves (R6).
+    pub(super) fn telnet_jump_add_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let candidates = self
+            .hosts
+            .protocol_draft()
+            .map(|draft| draft.jump_candidates(self.book.hosts()))
+            .unwrap_or_default();
+        let at = self
+            .telnet_jump_add_cursor
+            .unwrap_or(0)
+            .min(candidates.len().saturating_sub(1));
+        match key {
+            StopKey::Tab { back } => {
+                let handle = self.telnet_jump_add_focus.clone();
+                self.leave_telnet_jump_stop(&handle, back, window, cx);
+            }
+            StopKey::Choose => {
+                if let Some(id) = candidates.get(at).copied()
+                    && let Some(draft) = self.hosts.protocol_draft_mut()
+                    && draft.add_jump(id)
+                {
+                    self.mark_host_draft_dirty();
+                }
+                let left = candidates.len().saturating_sub(1);
+                if left == 0 {
+                    // Every host is in the chain: the keyboard goes to the chain.
+                    self.telnet_jump_add_cursor = None;
+                    window.focus(&self.telnet_jump_list_focus);
+                } else {
+                    self.telnet_jump_add_cursor = Some(at.min(left - 1));
+                }
+                cx.notify();
+            }
+            moving => {
+                self.telnet_jump_add_cursor = Some(moving.moved(at, candidates.len()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Moves the keyboard from a jump host stop to the form's next or previous stop.
+    fn leave_telnet_jump_stop(
+        &mut self,
+        handle: &FocusHandle,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stops = self.protocol_dialog_tab_stops();
+        if let Some(index) = stops.iter().position(|stop| stop.is_control(handle)) {
+            TabStop::step(&stops, index, back, window, cx);
+        }
+        self.telnet_jump_cursor = None;
+        self.telnet_jump_add_cursor = None;
+        cx.notify();
+    }
+
+    /// Which jump host stop of the Telnet form holds the keyboard - the chosen hops
+    /// `list` or the hosts to add `add` - for the tests.
+    #[cfg(test)]
+    pub(crate) fn focused_telnet_jump_stop_for_test(
+        &self,
+        window: &Window,
+    ) -> Option<&'static str> {
+        if self.telnet_jump_list_focus.is_focused(window) {
+            Some("list")
+        } else if self.telnet_jump_add_focus.is_focused(window) {
+            Some("add")
+        } else {
+            None
+        }
+    }
+
     /// Whether a session is a Telnet session that crosses the network as plain text:
     /// one dialled directly or through a proxy, not through SSH jump hosts (R6).
     pub(super) fn telnet_unencrypted(&self, session: &Session) -> bool {
@@ -503,7 +713,7 @@ impl ShelluneView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let question = self.telnet_confirm?;
+        let question = *self.telnet_confirm.first()?;
         let Some(ConnectionRecord::Telnet(config)) = self.book.connection(question.host) else {
             return None;
         };

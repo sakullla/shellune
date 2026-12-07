@@ -79012,6 +79012,507 @@ async fn a_telnet_host_with_a_missing_jump_host_is_not_dialled_directly(cx: &mut
     assert!(!cx.update(|_window, app| view.read(app).telnet_attempt_pending_for_test(session)));
 }
 
+/// The clear-text question is answered from the keyboard: it holds every key while
+/// it is up, Escape is "cancel" and Enter is "connect anyway". Questions about
+/// several hosts come up one after the other, each answered once (R6).
+#[gpui::test]
+async fn the_telnet_question_is_answered_with_the_keyboard_one_host_at_a_time(
+    cx: &mut TestAppContext,
+) {
+    use shellune_telnet::testserver::TestServer;
+
+    let mut server = TestServer::start_without_login().expect("the Telnet test server starts");
+    let dir = TempDir::new("telnet-question-keys");
+    let record = |name: &str| {
+        let mut record = shellune_core::TelnetConfig::new(name, server.host()).expect("telnet");
+        record.set_port(u32::from(server.port())).expect("port");
+        record
+    };
+    let first = record("first");
+    let second = record("second");
+    let (first_id, second_id) = (first.id(), second.id());
+    seed_connections(
+        &dir.store(),
+        vec![
+            shellune_core::ConnectionRecord::Telnet(first),
+            shellune_core::ConnectionRecord::Telnet(second),
+        ],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    let question = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).telnet_question_for_test())
+    };
+    let sessions = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).workspace().sessions().count())
+    };
+    let confirmed = |id: HostId| match dir.store().load().expect("the file loads").connection(id) {
+        Some(shellune_core::ConnectionRecord::Telnet(config)) => config.plaintext_confirmed(),
+        other => panic!("the record is still a Telnet one, got {other:?}"),
+    };
+
+    for id in [first_id, second_id, first_id] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        question(cx),
+        Some(first_id),
+        "the first host is asked first"
+    );
+
+    // Typing is spent on the question: nothing is typed anywhere, nothing starts.
+    press_key(cx, "x");
+    press_key(cx, "space");
+    assert_eq!(question(cx), Some(first_id));
+    assert_eq!(sessions(cx), 0, "nothing starts before the answer");
+
+    // Escape cancels this host - both of its connections - and the next host's
+    // question comes up.
+    press_key(cx, "escape");
+    assert_eq!(question(cx), Some(second_id), "the next host is asked");
+    assert!(!confirmed(first_id), "a cancel keeps nothing");
+    assert_eq!(sessions(cx), 0);
+    assert!(cx.debug_bounds("telnet.confirm").is_some());
+
+    // Enter connects anyway, and the answer is kept.
+    press_key(cx, "enter");
+    assert_eq!(question(cx), None, "every question was answered");
+    assert!(confirmed(second_id), "Enter's answer is kept on the record");
+    let session = telnet_session(cx, &view).expect("the second host is dialled");
+    let host = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .session(session)
+            .map(|session| session.kind().clone())
+    });
+    assert!(
+        matches!(host, Some(SessionKind::Telnet { host }) if host == second_id),
+        "the connection that was answered is the one dialled"
+    );
+    assert_eq!(sessions(cx), 1, "the cancelled host dialled nothing");
+    server.stop();
+}
+
+/// An answer that cannot be written still lets the connection go on, but it is not
+/// kept anywhere: the question is asked again the next time (R6).
+#[gpui::test]
+async fn a_telnet_answer_that_cannot_be_saved_is_asked_again(cx: &mut TestAppContext) {
+    use shellune_telnet::testserver::TestServer;
+
+    let mut server = TestServer::start_without_login().expect("the Telnet test server starts");
+    let dir = TempDir::new("telnet-question-unsaved");
+    let mut record = shellune_core::TelnetConfig::new("switch", server.host()).expect("telnet");
+    record.set_port(u32::from(server.port())).expect("port");
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    // The data directory becomes a file, so the answer cannot be written.
+    std::fs::remove_dir_all(dir.path()).expect("the directory is removed");
+    std::fs::write(dir.path(), "not a directory").expect("the path becomes a file");
+
+    let connect = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+        });
+        cx.run_until_parked();
+    };
+    connect(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
+        Some(id)
+    );
+    press_key(cx, "enter");
+    let session = telnet_session(cx, &view).expect("the answered connection goes on");
+    assert!(
+        cx.update(|_window, app| view.read(app).telnet_attempt_pending_for_test(session)),
+        "the device is dialled"
+    );
+    let held = cx.update(|_window, app| view.read(app).book().connection(id));
+    match held {
+        Some(shellune_core::ConnectionRecord::Telnet(config)) => assert!(
+            !config.plaintext_confirmed(),
+            "an answer that was not saved is not kept in memory either"
+        ),
+        other => panic!("the record is still a Telnet one, got {other:?}"),
+    }
+    connect(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).telnet_question_for_test()),
+        Some(id),
+        "the question is asked again"
+    );
+    press_key(cx, "escape");
+    server.stop();
+}
+
+/// The Telnet form's jump hosts are chosen and taken out with the keyboard alone:
+/// Tab reaches the hosts that can be added and the chosen hops, the arrows point,
+/// Enter or Space adds, Delete removes, and Enter in a field saves (R6).
+#[gpui::test]
+async fn telnet_jump_hosts_are_chosen_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    let dir = TempDir::new("telnet-jumps-keys");
+    let edge = HostConfig::new("edge", "203.0.113.5", 22, "ops").expect("host");
+    let core = HostConfig::new("core", "10.0.0.5", 22, "ops").expect("host");
+    let (edge_id, core_id) = (edge.id(), core.id());
+    seed(&dir.store(), vec![edge, core]);
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).focused_telnet_jump_stop_for_test(window))
+    };
+    let jumps = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.read(app)
+                .hosts_state()
+                .protocol_draft()
+                .map(|draft| draft.jumps().to_vec())
+                .unwrap_or_default()
+        })
+    };
+
+    click(cx, "hosts.new");
+    click(cx, "connection.protocol.telnet");
+    type_into(cx, "connection.field.address", "10.0.0.7");
+    // Tab walks the fields and the proxy type, then reaches the hosts to add.
+    let mut tabs = 0;
+    while focused(cx) != Some("add") {
+        assert!(tabs < 16, "Tab reaches the hosts that can be added");
+        press_key(cx, "tab");
+        tabs += 1;
+    }
+    // The second host first, then the one left.
+    press_key(cx, "right");
+    press_key(cx, "enter");
+    assert_eq!(jumps(cx), vec![core_id], "Enter added the host pointed at");
+    assert_eq!(focused(cx), Some("add"), "adding keeps the keyboard there");
+    press_key(cx, "space");
+    assert_eq!(
+        jumps(cx),
+        vec![core_id, edge_id],
+        "Space added the last one"
+    );
+    assert_eq!(
+        focused(cx),
+        Some("list"),
+        "with nothing left to add, the keyboard goes to the chosen hops"
+    );
+    // Delete takes the pointed hop out; the hosts to add come back.
+    press_key(cx, "end");
+    press_key(cx, "delete");
+    assert_eq!(jumps(cx), vec![core_id]);
+    press_key(cx, "shift-tab");
+    assert_ne!(focused(cx), Some("list"), "Shift+Tab leaves the list");
+    press_key(cx, "tab");
+    assert_eq!(focused(cx), Some("list"), "Tab comes back to it");
+    press_key(cx, "tab");
+    assert_eq!(focused(cx), Some("add"), "then reaches the hosts to add");
+    // Round to the first field, where Enter saves.
+    press_key(cx, "tab");
+    assert_eq!(focused(cx), None, "the ring wraps to the fields");
+    press_key(cx, "enter");
+    let saved = cx.update(|_window, app| {
+        view.read(app)
+            .book()
+            .connections()
+            .iter()
+            .find_map(|record| match record {
+                shellune_core::ConnectionRecord::Telnet(config) => Some(config.clone()),
+                _ => None,
+            })
+    });
+    let saved = saved.expect("Enter in a field saved the connection");
+    assert_eq!(saved.jumps(), [core_id]);
+}
+
+/// The shell profiles are managed with the keyboard alone: from the default shell's
+/// choice, Tab reaches the profile list, the arrows point at Add, Edit or Remove,
+/// Enter presses it, Tab walks the form to its buttons, Escape closes the form, and
+/// the keyboard comes back to the list each time (R6).
+#[gpui::test]
+async fn shell_profiles_are_added_edited_and_removed_with_the_keyboard_alone(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("shell-profiles-keys");
+    let (view, cx) = settings_view(cx, &dir);
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.read(app)
+                .focused_shell_profile_stop_for_test(window, app)
+        })
+    };
+    let open = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).shell_profile_form_open_for_test())
+    };
+    let custom = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).workspace().custom_shells().to_vec())
+    };
+
+    click(cx, "settings.search.open");
+    cx.simulate_input("Default shell");
+    cx.run_until_parked();
+    press_key(cx, "enter");
+    press_key(cx, "tab");
+    assert_eq!(focused(cx), Some("list"), "Tab reaches the profile list");
+
+    // With no profile, Add is the only button: Enter opens the form.
+    press_key(cx, "enter");
+    assert!(open(cx), "Enter on Add opened the form");
+    assert_eq!(focused(cx), Some("field"), "the form takes the keyboard");
+    // Escape closes the form and gives the keyboard back to the list.
+    press_key(cx, "escape");
+    assert!(!open(cx), "the form is closed");
+    assert_eq!(focused(cx), Some("list"));
+
+    press_key(cx, "enter");
+    cx.simulate_input("Dev shell");
+    press_key(cx, "tab");
+    cx.simulate_input("dev.exe");
+    // Args, directory and environment, then the buttons, where Save is pointed at.
+    press_key(cx, "tab tab tab tab");
+    assert_eq!(focused(cx), Some("actions"), "Tab reaches the buttons");
+    press_key(cx, "enter");
+    let saved = custom(cx);
+    assert_eq!(saved.len(), 1, "Enter on the buttons saved the profile");
+    assert_eq!(saved[0].name(), "Dev shell");
+    assert_eq!(saved[0].program(), "dev.exe");
+    assert_eq!(focused(cx), Some("list"), "the list has the keyboard again");
+
+    // Edit is the first button of the first profile; Enter in a field saves.
+    press_key(cx, "home");
+    press_key(cx, "enter");
+    assert_eq!(focused(cx), Some("field"));
+    press_key(cx, "tab tab tab");
+    cx.simulate_input("C:\\work");
+    press_key(cx, "enter");
+    let saved = custom(cx);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].cwd(), Some(std::path::Path::new("C:\\work")));
+    assert_eq!(focused(cx), Some("list"));
+
+    // Left from the buttons' end: Cancel is reached with the arrows too.
+    press_key(cx, "home");
+    press_key(cx, "enter");
+    press_key(cx, "shift-tab");
+    assert_eq!(
+        focused(cx),
+        Some("actions"),
+        "Shift+Tab wraps to the buttons"
+    );
+    press_key(cx, "left");
+    press_key(cx, "enter");
+    assert!(!open(cx), "the form is closed");
+    assert_eq!(focused(cx), Some("list"), "Cancel gives the keyboard back");
+    assert_eq!(
+        custom(cx)[0].cwd(),
+        Some(std::path::Path::new("C:\\work")),
+        "Cancel changed nothing"
+    );
+
+    // Remove is the button after Edit.
+    press_key(cx, "home");
+    press_key(cx, "right");
+    press_key(cx, "enter");
+    assert!(custom(cx).is_empty(), "Enter on Remove removed the profile");
+    assert_eq!(focused(cx), Some("list"));
+    // Shift+Tab goes back to the default shell's choice.
+    press_key(cx, "shift-tab");
+    assert_eq!(focused(cx), None);
+}
+
+/// A split or a reconnect of a local session starts the very entry the session was
+/// started with - a WSL distribution stays that distribution, arguments and all -
+/// and a waiting pane of a restored layout is matched by the name its tab was saved
+/// under before its program alone (R6).
+#[gpui::test]
+async fn a_local_session_restarts_as_the_shell_entry_it_was_started_with(cx: &mut TestAppContext) {
+    let ubuntu = LocalShell::new("Ubuntu (WSL)", "wsl.exe").with_args(["-d", "Ubuntu"]);
+    let debian = LocalShell::new("Debian (WSL)", "wsl.exe").with_args(["-d", "Debian"]);
+    let mut workspace = Workspace::new();
+    workspace.set_shells(vec![
+        LocalShell::new("PowerShell", "powershell.exe"),
+        ubuntu.clone(),
+        debian.clone(),
+    ]);
+    let (view, cx) =
+        cx.add_window_view(move |_window, cx| ShelluneView::with_workspace(cx, workspace));
+    cx.run_until_parked();
+
+    let session = cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.workspace_mut_for_test()
+                .register_local_session(&debian)
+                .id()
+        })
+    });
+    let entry = cx.update(|_window, app| view.read(app).shell_of_session_for_test(session));
+    assert_eq!(
+        entry
+            .as_ref()
+            .map(|shell| (shell.name(), shell.args().to_vec())),
+        Some(("Debian (WSL)", vec!["-d".to_owned(), "Debian".to_owned()])),
+        "the second distribution, not the first entry of its program"
+    );
+
+    // A session that moves to another window takes its entry with it.
+    let moved = cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.workspace_mut_for_test().take_local_entry(session)
+        })
+    });
+    assert_eq!(moved.as_ref().map(LocalShell::name), Some("Debian (WSL)"));
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.workspace_mut_for_test()
+                .restore_local_entry(session, debian.clone());
+        })
+    });
+
+    // A restored pane knows only the program; its tab's saved name picks the entry.
+    let restored = cx.update(|_window, app| {
+        view.read(app)
+            .shell_for_target_for_test(Some("wsl.exe".to_owned()), Some("Debian (WSL)"))
+    });
+    assert_eq!(
+        restored.map(|shell| shell.args().to_vec()),
+        Some(debian.args().to_vec())
+    );
+    let unnamed = cx.update(|_window, app| {
+        view.read(app)
+            .shell_for_target_for_test(Some("wsl.exe".to_owned()), None)
+    });
+    assert_eq!(
+        unnamed.map(|shell| shell.args().to_vec()),
+        Some(ubuntu.args().to_vec()),
+        "without a name, the first entry of the program"
+    );
+    let unknown = cx.update(|_window, app| {
+        view.read(app)
+            .shell_for_target_for_test(Some("zsh".to_owned()), Some("zsh"))
+    });
+    assert_eq!(
+        unknown.map(|shell| (shell.name().to_owned(), shell.args().is_empty())),
+        Some(("zsh".to_owned(), true)),
+        "a program with no entry starts bare"
+    );
+}
+
+/// Preferences that name no default shell clear the one a window held: a removed
+/// default is not written back by another window (R6).
+#[gpui::test]
+async fn preferences_without_a_default_shell_clear_the_default(cx: &mut TestAppContext) {
+    let dir = TempDir::new("default-shell-cleared");
+    let (view, cx) = settings_view(cx, &dir);
+    let mut named = cx.update(|_window, app| view.read(app).current_preferences_for_test());
+    named.default_shell = Some("Gone shell".to_owned());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&named, cx)
+        })
+    });
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .workspace()
+            .default_shell_name()
+            .map(str::to_owned)),
+        Some("Gone shell".to_owned())
+    );
+    let mut cleared = named.clone();
+    cleared.default_shell = None;
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&cleared, cx)
+        })
+    });
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .workspace()
+            .default_shell_name()
+            .map(str::to_owned)),
+        None,
+        "no name clears the default"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).current_preferences_for_test())
+            .default_shell,
+        None,
+        "and the window does not write the old name back"
+    );
+}
+
+/// The vault question of a Telnet connection through jump hosts covers every hop
+/// that is dialled, the hosts its jump hosts are reached through included, and the
+/// proxy that is used: a locked vault is unlocked first, and a cancel dials nothing
+/// (R5, R6).
+#[gpui::test]
+async fn a_telnet_chain_that_reads_the_vault_through_a_nested_hop_unlocks_first(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("telnet-nested-vault");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_proxy_credential(&dir, &secrets);
+    // edge is reached through its proxy, whose password is in the vault; core is
+    // reached through edge and signs in with the agent; the Telnet record names
+    // only core.
+    let mut edge = stored_host("edge", "127.0.0.1", 1, "ops", None);
+    edge.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    edge.set_proxy(Some(test_proxy(Some(credential))))
+        .expect("no ProxyCommand");
+    let mut core = stored_host("core", "10.0.0.5", 22, "ops", None);
+    core.set_auth(Some(shellune_core::AuthMethodKind::Agent));
+    core.set_jumps([edge.id()]);
+    let mut record = shellune_core::TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
+    record.set_plaintext_confirmed(true);
+    record.set_jumps([core.id()]);
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![
+            shellune_core::ConnectionRecord::Ssh(edge),
+            shellune_core::ConnectionRecord::Ssh(core),
+            shellune_core::ConnectionRecord::Telnet(record),
+        ],
+    );
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Err(shellune_storage::BiometricError::Cancelled)]),
+    );
+    let verifier = authenticator.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(authenticator);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        verifier.verify_calls(),
+        1,
+        "the nested hop's proxy password asked for an unlock"
+    );
+    let session = telnet_session(cx, &view).expect("the session is registered");
+    assert!(
+        !cx.update(|_window, app| view.read(app).telnet_attempt_pending_for_test(session)),
+        "a cancelled unlock dials nothing"
+    );
+}
+
 /// The WSL distributions and Git Bash a Windows machine has are offered with its
 /// built-in shells, each started with its own arguments (R6).
 #[gpui::test]

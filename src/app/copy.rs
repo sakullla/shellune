@@ -6921,9 +6921,9 @@ telnet_strings! {
     jumps_add: "Add a jump host", "添加跳板主机";
     /// No saved SSH host can be added
     jumps_none_left: "No other saved SSH host to add.", "没有可添加的已保存 SSH 主机。";
-    /// The proxy is not used with jumps
-    proxy_unused_with_jumps: "With jump hosts, the proxy of the first jump host is used, not this one.",
-        "设置跳板后，使用第一个跳板主机的代理，而非此处的代理。";
+    /// What the proxy does when there are jumps
+    proxy_with_jumps: "With jump hosts, this proxy carries the connection to the first jump host; the device is reached from the last one.",
+        "设置跳板后，经此代理连接第一个跳板主机，再由最后一个跳板主机连接设备。";
     /// A jump host is gone from the book
     jump_missing: "A jump host of this connection is no longer saved. Edit the connection and choose its jump hosts again.",
         "此连接的某个跳板主机已不存在。请编辑连接并重新选择跳板主机。";
