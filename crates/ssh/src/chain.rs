@@ -1307,24 +1307,32 @@ fn plan_chain(
 
 /// Which saved proxy a connection to one host leaves this machine through (R5).
 ///
-/// Only the first hop of a connection is dialled from this machine, so a
-/// connection uses at most one proxy. It is found by walking from the target
-/// towards the first hop along each host's first jump: the target's own proxy
-/// wins, then its first jump's, and so on down to the first hop itself. With
-/// target `web` (proxy P, jumps `[bastion]`), the path is P, then `bastion`,
-/// then `web`, even when `bastion` names a proxy of its own.
+/// Only the first TCP dial of a connection is made from this machine: the target
+/// itself when it has no jumps, otherwise the first jump host. So a connection
+/// uses at most one proxy, chosen like this:
 ///
-/// The password for that proxy is the `proxy_secret` of the owner's
-/// [`HopAuth`]. A proxy on any other host in the chain is reached from inside the
-/// chain, not from this machine, so it is not used and is listed in `unused`.
+/// 1. The proxy of the host being connected (the chain's final target) wins. It
+///    carries the first dial even when that dial is to a jump host, so target
+///    `web` (proxy P, jumps `[bastion]`) runs P, then `bastion`, then `web`.
+/// 2. Otherwise the first jump host's own proxy is used.
+///
+/// When the first jump host names the same proxy as the target, that one proxy is
+/// used. When it names a different one, the target's wins: the host the user is
+/// connecting to decides how the connection leaves this machine.
+///
+/// The password for the proxy is the `proxy_secret` of the [`HopAuth`] of the
+/// `owner` host; read it from the vault for that host only. A proxy on any other
+/// host in the chain is reached from inside the chain, not from this machine. It is
+/// not used and does not stop the connection. Those hosts are listed in `ignored`
+/// so the interface can mention it once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionProxy {
     /// The host whose proxy setting, and proxy password, the connection uses.
     pub owner: Option<HostId>,
     /// The first hop, the one dialled through the proxy.
     pub first_hop: Option<HostId>,
-    /// Hosts in the chain that name a proxy this connection does not use.
-    pub unused: Vec<HostId>,
+    /// Hosts in the chain whose proxy differs from the one used and is ignored.
+    pub ignored: Vec<HostId>,
 }
 
 /// Resolves the proxy a connection to `target` uses, as [`ConnectionProxy`] explains.
@@ -1347,35 +1355,31 @@ fn resolve_connection_proxy(
     by_id: &HashMap<HostId, &HostConfig>,
     order: &[HostId],
 ) -> ConnectionProxy {
-    // The expanded order begins at the end of the first-jump path from the target,
-    // so walking that path visits exactly the hosts whose proxy could carry hop one.
-    let mut owner = None;
-    let mut current = target;
-    let mut seen = Vec::new();
-    while let Some(host) = by_id.get(&current) {
-        if seen.contains(&current) {
-            break;
-        }
-        seen.push(current);
-        if host.proxy().is_some() {
-            owner = Some(current);
-            break;
-        }
-        match host.jumps().first() {
-            Some(next) => current = *next,
-            None => break,
-        }
-    }
-    let unused = order
+    let first_hop = order.first().copied();
+    let has_proxy = |id: &HostId| by_id.get(id).is_some_and(|host| host.proxy().is_some());
+    // The target's own proxy first, then the first hop's (see ConnectionProxy).
+    let owner = [Some(target), first_hop]
+        .into_iter()
+        .flatten()
+        .find(|id| has_proxy(id));
+    let used = owner
+        .and_then(|id| by_id.get(&id))
+        .and_then(|host| host.proxy());
+    let ignored = order
         .iter()
         .copied()
         .filter(|id| Some(*id) != owner)
-        .filter(|id| by_id.get(id).is_some_and(|host| host.proxy().is_some()))
+        .filter(|id| {
+            by_id
+                .get(id)
+                .and_then(|host| host.proxy())
+                .is_some_and(|proxy| Some(proxy) != used)
+        })
         .collect();
     ConnectionProxy {
         owner,
-        first_hop: order.first().copied(),
-        unused,
+        first_hop,
+        ignored,
     }
 }
 
