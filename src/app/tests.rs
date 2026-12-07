@@ -79850,9 +79850,16 @@ async fn a_jump_hosts_unused_proxy_is_told_once_per_target_after_the_attempt_sta
         "no proxy endpoint is shown"
     );
 
-    // The same target dialled again in this window is not told twice.
-    cx.update(|_window, app| view.update(app, |view, cx| view.open_remote(&target, cx)));
-    cx.run_until_parked();
+    // The same target dialled again in this window is not told twice. The second
+    // press does start an attempt of its own, so the rule is checked on a real dial.
+    let attempts = cx.update(|_window, app| view.read(app).pending_attempt_count());
+    let (dialling, _) = connect_remembered(&view, cx, &target);
+    assert!(dialling, "the second attempt started");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).pending_attempt_count()),
+        attempts + 1,
+        "the second press dialled a new attempt"
+    );
     assert_eq!(
         toasts_titled(&view, cx, strings.ignored_title).len(),
         1,
