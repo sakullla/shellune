@@ -133,6 +133,37 @@ pub enum ConnectError {
         /// What the transport reported.
         reason: String,
     },
+    /// The proxy the first hop is dialled through failed before the host was reached (R5).
+    ///
+    /// Kept apart from the target's own failures so the user is sent to the proxy, not
+    /// to a server that was never contacted. Never carries the proxy user's password.
+    Proxy {
+        /// `host:port` of the proxy.
+        proxy: String,
+        /// Which part of using the proxy failed.
+        stage: ProxyStage,
+    },
+}
+
+/// Which part of using a proxy failed (R5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProxyStage {
+    /// The proxy could not be reached, did not answer in time, or did not speak its
+    /// protocol.
+    Connect {
+        /// What the system or the proxy reported.
+        reason: String,
+    },
+    /// The proxy refused the sign-in, or asked for one that was not available.
+    Auth,
+    /// The proxy was reached and signed in to, and would not open the connection to
+    /// the host.
+    Refused {
+        /// The SOCKS5 reply code or the HTTP status code the proxy answered with.
+        code: u16,
+        /// The proxy's own words for the refusal.
+        reason: String,
+    },
 }
 
 impl ConnectError {
@@ -142,8 +173,23 @@ impl ConnectError {
     pub fn is_transport_failure(&self) -> bool {
         matches!(
             self,
-            Self::Refused { .. } | Self::TimedOut { .. } | Self::Unreachable { .. }
+            Self::Refused { .. }
+                | Self::TimedOut { .. }
+                | Self::Unreachable { .. }
+                | Self::Proxy {
+                    stage: ProxyStage::Connect { .. } | ProxyStage::Refused { .. },
+                    ..
+                }
         )
+    }
+
+    /// The proxy stage that failed, when the failure happened at the proxy (R5).
+    #[must_use]
+    pub fn proxy_stage(&self) -> Option<&ProxyStage> {
+        match self {
+            Self::Proxy { stage, .. } => Some(stage),
+            _ => None,
+        }
     }
 
     /// Whether retrying with corrected input can reasonably succeed.
@@ -200,6 +246,17 @@ impl ConnectError {
             Self::AgentIdentityRejected { .. } => "Load an identity the server accepts.",
             Self::PtyRejected { .. } => "The server refused a terminal; use another account.",
             Self::Disconnected { .. } => "Connect again to open a new session.",
+            Self::Proxy { stage, .. } => match stage {
+                ProxyStage::Connect { .. } => {
+                    "Check the proxy address and that the proxy is running, then try again."
+                }
+                ProxyStage::Auth => {
+                    "Check the proxy user and its vault credential, then try again."
+                }
+                ProxyStage::Refused { .. } => {
+                    "The proxy would not reach the host; check the host address and the proxy's rules."
+                }
+            },
         }
     }
 
@@ -278,6 +335,11 @@ impl ConnectError {
                 host: "the server".to_owned(),
                 reason: reason.clone(),
             },
+            // The host was never reached, so neither a refused connection nor a
+            // rejected sign-in is the truth about it; the reason names the proxy.
+            Self::Proxy { .. } => SessionFailure::ConnectionFailed {
+                reason: self.to_string(),
+            },
         }
     }
 
@@ -341,7 +403,21 @@ impl ConnectError {
             | Self::AuthChallengeCancelled
             | Self::AuthChallengeTimedOut
             | Self::PtyRejected { .. }
-            | Self::Disconnected { .. } => None,
+            | Self::Disconnected { .. }
+            | Self::Proxy { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for ProxyStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect { reason } => write!(formatter, "could not be used: {reason}"),
+            Self::Auth => formatter.write_str("did not accept the sign-in"),
+            Self::Refused { code, reason } => write!(
+                formatter,
+                "refused to open the connection (code {code}): {reason}"
+            ),
         }
     }
 }
@@ -439,6 +515,7 @@ impl fmt::Display for ConnectError {
                 write!(formatter, "the server refused a remote terminal: {reason}")
             }
             Self::Disconnected { reason } => write!(formatter, "the session stopped: {reason}"),
+            Self::Proxy { proxy, stage } => write!(formatter, "the proxy {proxy} {stage}"),
         }
     }
 }

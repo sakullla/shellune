@@ -16,6 +16,8 @@
 //! * [session] runs one direct attempt and the remote shell;
 //! * [chain] runs an ordered jump chain, one trust decision and one confirmed
 //!   ProxyCommand per hop, and cleans up from the far end when a hop fails;
+//! * [proxy] dials a first hop through a SOCKS5 or HTTP CONNECT proxy and hands back
+//!   the tunnel as the same kind of byte pipe;
 //! * [transport] is the byte pipe a direct socket, a jump channel and a
 //!   ProxyCommand all become after the chain has decided to open them;
 //! * [sftp] browses directories over the connection the shell already authenticated;
@@ -40,6 +42,7 @@ pub mod keys;
 mod output;
 pub mod platform;
 pub mod pqc;
+pub mod proxy;
 mod scp;
 pub mod security;
 pub mod session;
@@ -61,7 +64,7 @@ pub use session::ScriptedSession;
 
 pub use agent::AgentForwardStatus;
 pub use chain::{ChainEvent, ChainRequest, ChainSession, HopAuth};
-pub use error::{ChainFailure, ConnectError, HopLocation};
+pub use error::{ChainFailure, ConnectError, HopLocation, ProxyStage};
 pub use forwarding::{ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec};
 pub use hostkey::{
     HostKeyPrompt, HostKeyVerdict, KnownHostEntry, KnownHostKey, KnownHostKeys, PresentedKey,

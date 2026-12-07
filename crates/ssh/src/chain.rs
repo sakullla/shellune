@@ -5,7 +5,9 @@
 //! jump list and a ProxyCommand stops the attempt with a message and leaves no
 //! socket and no process behind. Every other hop is opened in order. Its stream
 //! is a direct TCP connection, a direct-tcpip channel through the previous hop,
-//! or a ProxyCommand the user has just confirmed. Trust and authentication
+//! or a ProxyCommand the user has just confirmed. A first hop whose host names a
+//! SOCKS5 or HTTP CONNECT proxy is dialled through that proxy, so a chain runs
+//! "proxy, then each jump, then the target" (R5). Trust and authentication
 //! belong to that hop's host id, address and port, not to the final target.
 //!
 //! Cancelling or failing tears the chain down from the far end: the hop that
@@ -25,8 +27,8 @@ use std::time::Duration;
 use russh::client::{self, Handler};
 use russh::{Channel, ChannelMsg, Disconnect};
 use shellune_core::{
-    AuthMethod, ConnectionPolicy, HostConfig, HostId, SecretString, SshSecurityProfile,
-    X11Forwarding, connection_jump_fault,
+    AuthMethod, ConnectionPolicy, HostConfig, HostId, ProxyConfig, SecretString,
+    SshSecurityProfile, X11Forwarding, connection_jump_fault,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -35,6 +37,7 @@ use crate::agent::{self, AgentForwardGate, AgentForwardStatus};
 use crate::error::{ChainFailure, ConnectError, HopLocation};
 use crate::forwarding::{self, ForwardLink};
 use crate::hostkey::{HostKeyPrompt, HostKeyVerdict, KnownHostKey, KnownHostKeys, PresentedKey};
+use crate::proxy;
 use crate::security::{self, NegotiatedSecurity};
 use crate::session::{
     AUTH_CHALLENGE_TIMEOUT, AuthChallenge, ChallengeContext, ChallengeSlot, Command, DialFailure,
@@ -73,6 +76,8 @@ pub struct HopAuth {
     known_keys: Option<KnownHostKeys>,
     /// Optional per-hop SSH transport security profile override (R2).
     security_profile: Option<SshSecurityProfile>,
+    /// The password of this host's proxy user, read from the vault by the caller (R5).
+    proxy_secret: Option<SecretString>,
 }
 
 impl HopAuth {
@@ -85,7 +90,18 @@ impl HopAuth {
             known,
             known_keys: None,
             security_profile: None,
+            proxy_secret: None,
         }
+    }
+
+    /// The password that signs in to this host's proxy (R5).
+    ///
+    /// It is used only when this host is dialled through its proxy, is offered only
+    /// together with the proxy's user, and never appears in an event or an error.
+    #[must_use]
+    pub fn with_proxy_secret(mut self, secret: SecretString) -> Self {
+        self.proxy_secret = Some(secret);
+        self
     }
 
     /// Attaches a multi-algorithm [`KnownHostKeys`] trust set for this hop (R3).
@@ -771,6 +787,10 @@ struct PlannedHop {
     known: KnownHostKeys,
     security_profile: SshSecurityProfile,
     proxy_template: Option<String>,
+    /// The proxy this hop is dialled through when it is the first hop (R5).
+    proxy: Option<ProxyConfig>,
+    /// The proxy user's password, when the caller supplied one.
+    proxy_secret: Option<SecretString>,
 }
 
 struct LiveHop {
@@ -1226,6 +1246,18 @@ fn plan_chain(
                 ),
             });
         }
+        // A proxy is how this machine reaches a host directly. A host that is reached
+        // through its own jumps has no direct dial for the proxy to apply to, so asking
+        // for both is refused the same way a jump list and a ProxyCommand are (R5).
+        if !host.jumps().is_empty() && host.proxy().is_some() {
+            return Err(ChainFailure::NotDialed {
+                host_id: host.id(),
+                message: format!(
+                    "\"{}\" has both a jump chain and a proxy. Set the proxy on the first jump host instead, or remove the jumps, before connecting. Nothing was connected and no command was run.",
+                    host.name()
+                ),
+            });
+        }
         let Some(entry) = credentials.remove(&id) else {
             return Err(ChainFailure::NotDialed {
                 host_id: host.id(),
@@ -1247,6 +1279,8 @@ fn plan_chain(
             known,
             security_profile,
             proxy_template: host.proxy_command().map(str::to_owned),
+            proxy: host.proxy().cloned(),
+            proxy_secret: entry.proxy_secret,
         });
     }
     Ok(planned)
@@ -1341,6 +1375,8 @@ async fn open_hop(
     let opened = match open_ingress(
         &location,
         expanded.as_deref(),
+        hop.proxy.as_ref(),
+        hop.proxy_secret.as_ref(),
         has_previous,
         previous,
         cancel,
@@ -1560,9 +1596,18 @@ async fn confirm_proxy(
     Ok(())
 }
 
+/// Opens the byte pipe one hop's SSH handshake runs on.
+///
+/// A confirmed ProxyCommand wins; a hop after the first is reached through the
+/// previous hop's direct-tcpip channel; the first hop is dialled directly, or through
+/// its host's proxy when one is set (R5). A proxy on a later hop is not used: that
+/// hop is reached from inside the chain, not from this machine.
+#[allow(clippy::too_many_arguments)]
 async fn open_ingress(
     location: &HopLocation,
     proxy_command: Option<&str>,
+    proxy_config: Option<&ProxyConfig>,
+    proxy_secret: Option<&SecretString>,
     has_previous: bool,
     previous: Option<&mut LiveHop>,
     cancel: &Cancel,
@@ -1631,6 +1676,36 @@ async fn open_ingress(
             }),
         })?;
         let (stream, bridge) = transport::bridge_channel(channel, cancel.clone());
+        return Ok(OpenedIngress {
+            stream,
+            proxy: None,
+            bridge: Some(bridge),
+        });
+    }
+
+    if let Some(config) = proxy_config {
+        let stream = proxy::open_tunnel(
+            config,
+            proxy_secret,
+            &location.address,
+            location.port,
+            timeout,
+            cancel,
+        )
+        .await
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                ChainFailure::Cancelled {
+                    hop: Some(Box::new(location.clone())),
+                }
+            } else {
+                ChainFailure::Hop {
+                    hop: Box::new(location.clone()),
+                    error: Box::new(error),
+                }
+            }
+        })?;
+        let (stream, bridge) = transport::bridge_tcp(stream, cancel.clone());
         return Ok(OpenedIngress {
             stream,
             proxy: None,
@@ -2382,6 +2457,10 @@ async fn release_hop(mut hop: LiveHop) {
         proxy.shutdown().await;
     }
 }
+
+#[cfg(test)]
+#[path = "chain_proxy_tests.rs"]
+mod proxy_tests;
 
 #[cfg(test)]
 mod tests {

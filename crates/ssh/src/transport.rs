@@ -26,30 +26,46 @@ use crate::error::ConnectError;
 /// Firing it wakes every waiter. A waiter that starts afterwards still notices,
 /// because the flag stays set: a permit-style notify alone would lose a fire
 /// that happened before anyone was waiting.
+///
+/// It is public so a caller outside the chain - a Telnet session or the window's
+/// loopback bridge - can stop a [`crate::proxy::dial_via_proxy`] it started (R5).
+/// Clones share one flag.
 #[derive(Clone, Debug)]
-pub(crate) struct Cancel {
+pub struct Cancel {
     flag: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
 
+impl Default for Cancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Cancel {
-    pub(crate) fn new() -> Self {
+    /// A flag that has not fired.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
         }
     }
 
-    pub(crate) fn fire(&self) {
+    /// Fires the flag and wakes everything waiting on it. Firing twice is harmless.
+    pub fn fire(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    /// Whether the flag has fired.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn cancelled(&self) {
+    /// Resolves once the flag has fired, at once when it already has.
+    pub async fn cancelled(&self) {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         loop {
@@ -73,12 +89,22 @@ trait BytePipe: AsyncRead + AsyncWrite + Send {}
 impl<T> BytePipe for T where T: AsyncRead + AsyncWrite + Send {}
 
 /// An owned bidirectional stream the SSH handshake can take.
-pub(crate) struct IoStream {
+///
+/// Public because a proxied stream is also the byte pipe a Telnet session or the
+/// window's loopback bridge runs on (R5, R6); it is any async read/write stream.
+pub struct IoStream {
     inner: Pin<Box<dyn BytePipe>>,
 }
 
+impl std::fmt::Debug for IoStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("IoStream")
+    }
+}
+
 impl IoStream {
-    pub(crate) fn new<T>(stream: T) -> Self
+    /// Wraps any owned async byte stream.
+    pub fn new<T>(stream: T) -> Self
     where
         T: AsyncRead + AsyncWrite + Send + 'static,
     {
