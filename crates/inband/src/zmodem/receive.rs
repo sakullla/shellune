@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::drain::{Drain, is_shell_text};
+use super::drain::{Drain, is_shell_text, is_text_byte};
 use super::frame::{
     Format, Header, HeaderScan, Parsed, ZCRCG, ZCRCQ, ZCRCW, caps, hex_header, kind,
     parse_subpacket, scan_header,
@@ -13,6 +13,11 @@ use crate::{
 
 /// How long to wait for the sender's closing `OO` before finishing anyway.
 const OVER_AND_OUT_WAIT: Duration = Duration::from_secs(1);
+/// How long text that arrived while the user decides may go without a header after it
+/// before the remote program counts as gone.
+const STRAY_TEXT_WAIT: Duration = Duration::from_secs(2);
+/// The most stray text held while waiting for a header.
+const MAX_STRAY_TEXT: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reading {
@@ -42,6 +47,42 @@ enum End {
     Stop(Outcome),
 }
 
+/// Bytes outside headers that arrived while the user decides. The remote program only
+/// repeats its headers then, but text alone does not tell that it gave up: `sz -v`
+/// names the file it is about to send, and a damaged header reads like text too. Once
+/// shell text is among them, only when no header follows within [`STRAY_TEXT_WAIT`] is
+/// the remote program taken to be gone. A header clears them.
+#[derive(Debug, Default)]
+struct Stray {
+    /// Since the last header (line breaks before a prompt included).
+    text: Vec<u8>,
+    /// Shell text is among them: the wait runs.
+    armed: bool,
+    /// The first tick after shell text arrived.
+    since: Option<Instant>,
+}
+
+impl Stray {
+    fn hold(&mut self, mut bytes: &[u8]) {
+        if !self.armed {
+            // Before shell text, only line breaks and the like can belong to it, not
+            // what a split header leaves behind (an XON, a high-bit line end).
+            let first_text = bytes.iter().position(|&b| is_shell_text(&[b]));
+            let before = &bytes[..first_text.unwrap_or(bytes.len())];
+            if let Some(last) = before.iter().rposition(|&b| !is_text_byte(b)) {
+                self.text.clear();
+                bytes = &bytes[last + 1..];
+            }
+            self.armed = first_text.is_some();
+        }
+        self.text.extend_from_slice(bytes);
+        if self.text.len() > MAX_STRAY_TEXT {
+            let excess = self.text.len() - MAX_STRAY_TEXT;
+            self.text.drain(..excess);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Current {
     index: usize,
@@ -64,6 +105,7 @@ pub(super) struct Receiver {
     over_and_out_since: Option<Instant>,
     pending_progress: Option<(usize, u64, Option<u64>)>,
     drain: Option<Drain>,
+    stray: Stray,
 }
 
 fn our_zrinit() -> Vec<u8> {
@@ -90,6 +132,7 @@ impl Receiver {
             over_and_out_since: None,
             pending_progress: None,
             drain: None,
+            stray: Stray::default(),
         };
         let mut events = vec![InbandEvent::ChooseSaveLocation];
         // The handshake itself is a ZRQINIT, which the first pass answers with ZRINIT.
@@ -209,6 +252,19 @@ impl Receiver {
             }
             return events;
         }
+        if self.stray.armed {
+            let since = *self.stray.since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= STRAY_TEXT_WAIT {
+                // No header followed: the remote program is gone, or the line damaged
+                // what it sent. Cancel it (should it still run) and let the drain hand
+                // the shell's text to the terminal once the line is quiet.
+                let events = self.end_with_cancel(Outcome::Failed(InbandError::RemoteAborted));
+                if let Some(drain) = &mut self.drain {
+                    drain.tick(now);
+                }
+                return events;
+            }
+        }
         match self.watchdog.check(now, self.waiting_on_user()) {
             Quiet::No => {}
             Quiet::Expired => {
@@ -244,6 +300,7 @@ impl Receiver {
     fn finish_with(&mut self, outcome: Outcome, leftover: Vec<u8>, events: &mut Vec<InbandEvent>) {
         self.reading = Reading::Done;
         self.buf.clear();
+        self.stray = Stray::default();
         events.push(InbandEvent::Finished { outcome, leftover });
     }
 
@@ -256,8 +313,8 @@ impl Receiver {
     }
 
     /// Ends the transfer early: optionally cancels the remote end, then swallows the
-    /// frames it still sends (the unconsumed buffer first) until it lets go of the
-    /// terminal.
+    /// frames it still sends (held stray text and the unconsumed buffer first) until it
+    /// lets go of the terminal.
     fn stop(&mut self, outcome: Outcome, send_cancel: bool, events: &mut Vec<InbandEvent>) {
         if send_cancel {
             events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
@@ -270,7 +327,10 @@ impl Receiver {
         };
         self.reading = Reading::Draining;
         let mut drain = Drain::new(outcome, data);
-        let pending = std::mem::take(&mut self.buf);
+        // Held bytes count only when they hold shell text: what reads as text is shown.
+        let stray = std::mem::take(&mut self.stray);
+        let mut pending = if stray.armed { stray.text } else { Vec::new() };
+        pending.append(&mut self.buf);
         let done = drain.feed(&pending);
         self.drain = Some(drain);
         if let Some(leftover) = done {
@@ -349,13 +409,10 @@ impl Receiver {
                 }
                 Reading::Headers => match scan_header(rest) {
                     HeaderScan::Incomplete { noise } => {
-                        if self.waiting_on_user() && is_shell_text(&rest[..noise]) {
-                            // While the user decides, the remote program only repeats
-                            // its headers; shell text means it gave up and exited.
-                            self.buf.drain(..at);
-                            at = 0;
-                            self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
-                            continue;
+                        if self.stray.armed || self.waiting_on_user() {
+                            // Held until a header shows the remote program still
+                            // runs, or `tick` finds it gone (see `Stray`).
+                            self.stray.hold(&rest[..noise]);
                         }
                         at += noise;
                         break;
@@ -373,6 +430,8 @@ impl Receiver {
                     } => {
                         at += consumed;
                         self.watchdog.progress();
+                        // A header: the text before it was the remote program's.
+                        self.stray = Stray::default();
                         if let Some(end) = self.on_header(header, format, events) {
                             self.buf.drain(..at);
                             at = 0;

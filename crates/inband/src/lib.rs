@@ -29,6 +29,12 @@
 //! for a second (at most ten seconds in all), and only then returns
 //! [`InbandEvent::Finished`]. Meanwhile [`InbandSession::is_stopping`] is true and the
 //! pane keeps calling [`InbandSession::feed`] and [`InbandSession::tick`].
+//!
+//! Text that reaches a ZMODEM download while the user still chooses does not end it by
+//! itself (`sz -v` prints the name of the file it is about to send). Only when no header
+//! follows within two seconds does the session take the remote `sz` to be gone (or the
+//! line to have damaged its frame): it sends the cancel sequence and stops as above,
+//! so the text reaches the terminal and no protocol byte does.
 
 mod crc;
 pub mod detect;
@@ -180,7 +186,8 @@ pub enum InbandEvent {
     /// The session ended. `leftover` holds the bytes received after the protocol's end
     /// (for a transfer stopped early: after the remote end let go of the terminal);
     /// show them as ordinary output; frames the session recognises are kept out. When the remote
-    /// program exits while the user still chooses, this arrives without an answer:
+    /// program exits while the user still chooses, this arrives without an answer
+    /// (for a ZMODEM download, after a short wait and a cancel; see the crate docs):
     /// close the dialog.
     Finished { outcome: Outcome, leftover: Vec<u8> },
 }
@@ -333,7 +340,8 @@ impl InbandSession {
     /// remote end has gone [`NO_PROGRESS_TIMEOUT_SECS`] without progress, and ends a
     /// stopping ZMODEM session once the line went quiet. Time spent waiting for the user
     /// or for a local read does not count, except that a ZMODEM upload ends when `rz`
-    /// stops repeating its request while the user chooses files.
+    /// stops repeating its request while the user chooses files, and a ZMODEM download
+    /// stops when text arrived while the user chose and no header followed it.
     pub fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
         match self {
             Self::Zmodem(session) => session.tick(now),

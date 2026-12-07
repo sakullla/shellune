@@ -190,9 +190,12 @@ pub(super) fn cancel_run_end(bytes: &[u8]) -> Option<usize> {
 /// Whether bytes read as terminal text: no control bytes but line breaks, tabs, escape
 /// sequences, bell and backspace.
 fn looks_like_text(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| {
-        !(b < 0x20 || b == 0x7f) || matches!(b, b'\r' | b'\n' | b'\t' | 0x1b | 0x07 | BACKSPACE)
-    })
+    bytes.iter().all(|&b| is_text_byte(b))
+}
+
+/// Whether a byte can be part of terminal text (see [`looks_like_text`]).
+pub(super) fn is_text_byte(b: u8) -> bool {
+    !(b < 0x20 || b == 0x7f) || matches!(b, b'\r' | b'\n' | b'\t' | 0x1b | 0x07 | BACKSPACE)
 }
 
 /// Whether bytes that arrived between frames, while the remote program should only

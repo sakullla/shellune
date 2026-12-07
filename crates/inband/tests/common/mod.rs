@@ -19,6 +19,10 @@ pub struct Pane {
     pub downloads: BTreeMap<usize, (Vec<String>, Vec<u8>)>,
     pub decisions: VecDeque<IncomingDecision>,
     pub decline_location: bool,
+    /// Leaves [`InbandEvent::ChooseSaveLocation`] unanswered (the user still chooses)
+    /// until [`Self::confirm_location`].
+    pub hold_location: bool,
+    pub location_pending: bool,
     /// Cancels once this many bytes were received (downloads) or are to be read
     /// (uploads).
     pub cancel_after: Option<u64>,
@@ -57,6 +61,21 @@ impl Pane {
                 events
             }
         };
+        let mut out = Vec::new();
+        self.handle(events, &mut out);
+        out
+    }
+
+    /// The user picks the save location asked for earlier; returns what this end
+    /// writes back.
+    pub fn confirm_location(&mut self) -> Vec<u8> {
+        assert!(self.location_pending, "a save location was asked for");
+        self.location_pending = false;
+        self.hold_location = false;
+        let Some(session) = self.session.as_mut() else {
+            return Vec::new();
+        };
+        let events = session.confirm_save_location();
         let mut out = Vec::new();
         self.handle(events, &mut out);
         out
@@ -102,6 +121,10 @@ impl Pane {
                 InbandEvent::ChooseUpload { .. } => session
                     .choose_upload(self.uploads.iter().map(|(file, _)| file.clone()).collect()),
                 InbandEvent::ChooseSaveLocation if self.decline_location => session.cancel(),
+                InbandEvent::ChooseSaveLocation if self.hold_location => {
+                    self.location_pending = true;
+                    Vec::new()
+                }
                 InbandEvent::ChooseSaveLocation => session.confirm_save_location(),
                 InbandEvent::IncomingFile(file) => {
                     self.downloads
