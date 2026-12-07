@@ -4,7 +4,9 @@
 //! it negotiates the options a terminal server asks for (TERMINAL-TYPE, NAWS, ECHO,
 //! SUPPRESS-GO-AHEAD and BINARY), asks for a login and a password, and then runs a
 //! line shell with a few commands. Everything it learns - the reported terminal
-//! type, each window size, the decoded bytes the client sent - can be read back.
+//! type, each window size, the decoded bytes the client sent, whether BINARY is in
+//! effect each way - can be read back. [`BinaryMode`] picks whether it offers BINARY
+//! itself, only agrees when asked, or refuses it.
 //!
 //! [`TestSocksProxy`] is a SOCKS5 proxy with optional user/password sign-in that
 //! records the targets it was asked for, unresolved, so a test can tell that the
@@ -15,6 +17,8 @@
 //! * `size` prints the last window size as `COLSxROWS`;
 //! * `term` prints the reported terminal type;
 //! * `bytes` prints `<`, 255, 0, 255, `>` - binary data with Telnet escaping;
+//! * `crlf` prints [`CRLF_PAYLOAD`] as it is, without NVT padding, so it arrives
+//!   intact only where the server sends in BINARY;
 //! * `exit` prints `logout` and closes the connection;
 //! * anything else is printed back as `you typed: …`.
 
@@ -45,6 +49,22 @@ pub const WELCOME: &str = "Welcome to the Shellune Telnet test server";
 /// The shell prompt.
 pub const PROMPT: &str = "$ ";
 
+/// What the `crlf` command prints: carriage returns bare, before a NUL and before a
+/// line feed - the bytes the NVT rules rewrite when BINARY is not in effect.
+pub const CRLF_PAYLOAD: &[u8] = b"<\r\0\r\n\r>";
+
+/// How the test server treats BINARY (RFC 856).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BinaryMode {
+    /// Offers `WILL BINARY` and `DO BINARY` itself when the connection opens.
+    #[default]
+    Offer,
+    /// Does not offer BINARY but agrees to it in either direction when asked.
+    Accept,
+    /// Does not offer BINARY and answers a request with `WONT`/`DONT`.
+    Refuse,
+}
+
 /// What the test server has seen so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
@@ -64,6 +84,10 @@ pub struct Observed {
     pub client_do: Vec<u8>,
     /// Options the client sent `WONT` or `DONT` for.
     pub client_refused: Vec<u8>,
+    /// The server sends in BINARY: the client agreed with `DO BINARY`.
+    pub server_binary: bool,
+    /// The client sends in BINARY: it sent `WILL BINARY` and the server agreed.
+    pub client_binary: bool,
 }
 
 impl Observed {
@@ -160,7 +184,7 @@ impl TestServer {
     ///
     /// Returns the error of binding the loopback port or starting the thread.
     pub fn start() -> io::Result<Self> {
-        Self::launch(true)
+        Self::start_with(true, BinaryMode::Offer)
     }
 
     /// A server that opens its shell at once.
@@ -169,14 +193,20 @@ impl TestServer {
     ///
     /// Returns the error of binding the loopback port or starting the thread.
     pub fn start_without_login() -> io::Result<Self> {
-        Self::launch(false)
+        Self::start_with(false, BinaryMode::Offer)
     }
 
-    fn launch(login: bool) -> io::Result<Self> {
+    /// A server that asks for a login first when `login` is set and treats BINARY
+    /// the way `binary` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of binding the loopback port or starting the thread.
+    pub fn start_with(login: bool, binary: BinaryMode) -> io::Result<Self> {
         let observed = Arc::new(Mutex::new(Observed::default()));
         let shared = Arc::clone(&observed);
         let background = Background::start("shellune-telnet-testserver", move |socket| {
-            serve(socket, login, Arc::clone(&shared))
+            serve(socket, login, binary, Arc::clone(&shared))
         })?;
         Ok(Self {
             background,
@@ -255,9 +285,19 @@ struct Connection {
     after_cr: bool,
     asked_terminal_type: bool,
     closing: bool,
+    binary: BinaryMode,
+    /// This connection sends in BINARY.
+    server_binary: bool,
+    /// The client sends in BINARY on this connection.
+    client_binary: bool,
 }
 
-async fn serve(mut socket: TcpStream, login: bool, observed: Arc<Mutex<Observed>>) {
+async fn serve(
+    mut socket: TcpStream,
+    login: bool,
+    binary: BinaryMode,
+    observed: Arc<Mutex<Observed>>,
+) {
     lock(&observed).connections += 1;
     let mut connection = Connection {
         observed,
@@ -269,6 +309,9 @@ async fn serve(mut socket: TcpStream, login: bool, observed: Arc<Mutex<Observed>
         after_cr: false,
         asked_terminal_type: false,
         closing: false,
+        binary,
+        server_binary: false,
+        client_binary: false,
     };
     let mut out = vec![
         IAC,
@@ -286,13 +329,10 @@ async fn serve(mut socket: TcpStream, login: bool, observed: Arc<Mutex<Observed>
         IAC,
         DO,
         SUPPRESS_GO_AHEAD,
-        IAC,
-        WILL,
-        BINARY,
-        IAC,
-        DO,
-        BINARY,
     ];
+    if binary == BinaryMode::Offer {
+        out.extend_from_slice(&[IAC, WILL, BINARY, IAC, DO, BINARY]);
+    }
     out.extend_from_slice(if login { b"login: " } else { PROMPT.as_bytes() });
     let mut buffer = vec![0; 4096];
     loop {
@@ -365,18 +405,53 @@ impl Connection {
     }
 
     fn option(&mut self, verb: u8, option: u8, out: &mut Vec<u8>) {
-        let mut observed = lock(&self.observed);
+        {
+            let mut observed = lock(&self.observed);
+            match verb {
+                WILL => {
+                    observed.client_will.push(option);
+                    if option == TERMINAL_TYPE && !self.asked_terminal_type {
+                        self.asked_terminal_type = true;
+                        out.extend_from_slice(&[IAC, SB, TERMINAL_TYPE, 1, IAC, SE]);
+                    }
+                }
+                DO => observed.client_do.push(option),
+                _ => observed.client_refused.push(option),
+            }
+        }
+        if option == BINARY {
+            self.binary_option(verb, out);
+        }
+    }
+
+    /// The server's side of BINARY. An offer it made is answered by the client's
+    /// `WILL`/`DO`, which it does not acknowledge again; a request it did not offer
+    /// is agreed to or refused once, depending on the mode.
+    fn binary_option(&mut self, verb: u8, out: &mut Vec<u8>) {
+        let refuse = self.binary == BinaryMode::Refuse;
+        let acknowledge = self.binary == BinaryMode::Accept;
         match verb {
-            WILL => {
-                observed.client_will.push(option);
-                if option == TERMINAL_TYPE && !self.asked_terminal_type {
-                    self.asked_terminal_type = true;
-                    out.extend_from_slice(&[IAC, SB, TERMINAL_TYPE, 1, IAC, SE]);
+            WILL if refuse => out.extend_from_slice(&[IAC, DONT, BINARY]),
+            WILL if !self.client_binary => {
+                self.client_binary = true;
+                if acknowledge {
+                    out.extend_from_slice(&[IAC, DO, BINARY]);
                 }
             }
-            DO => observed.client_do.push(option),
-            _ => observed.client_refused.push(option),
+            DO if refuse => out.extend_from_slice(&[IAC, WONT, BINARY]),
+            DO if !self.server_binary => {
+                self.server_binary = true;
+                if acknowledge {
+                    out.extend_from_slice(&[IAC, WILL, BINARY]);
+                }
+            }
+            WONT => self.client_binary = false,
+            DONT => self.server_binary = false,
+            _ => {}
         }
+        let mut observed = lock(&self.observed);
+        observed.server_binary = self.server_binary;
+        observed.client_binary = self.client_binary;
     }
 
     fn subnegotiation(&mut self) {
@@ -399,7 +474,9 @@ impl Connection {
         lock(&self.observed).received.push(byte);
         let after_cr = std::mem::take(&mut self.after_cr);
         match byte {
-            b'\n' | 0 if after_cr => {}
+            b'\n' if after_cr => {}
+            // Without BINARY a NUL after CR is the padding of a bare carriage return.
+            0 if after_cr && !self.client_binary => {}
             b'\r' | b'\n' => {
                 self.after_cr = byte == b'\r';
                 out.extend_from_slice(b"\r\n");
@@ -457,6 +534,10 @@ impl Connection {
             }
             b"bytes" => {
                 out.extend(escape_iac(&[b'<', IAC, 0, IAC, b'>']));
+                out.extend_from_slice(b"\r\n");
+            }
+            b"crlf" => {
+                out.extend_from_slice(CRLF_PAYLOAD);
                 out.extend_from_slice(b"\r\n");
             }
             b"exit" => {

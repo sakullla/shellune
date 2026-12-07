@@ -10,7 +10,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::command::IAC;
 use crate::option::{BINARY, ECHO, NAWS, SUPPRESS_GO_AHEAD, TERMINAL_TYPE};
-use crate::testserver::{PASSWORD, PROMPT, TestServer, TestSocksProxy, USER, WELCOME};
+use crate::testserver::{
+    BinaryMode, CRLF_PAYLOAD, PASSWORD, PROMPT, TestServer, TestSocksProxy, USER, WELCOME,
+};
 use crate::{ConnectRequest, IoStream, PtySize, TelnetEvent, TelnetSession};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -173,6 +175,70 @@ fn byte_255_round_trips_in_both_directions() {
     assert!(contains(&server.observed().received, &[b'x', IAC, b'y']));
     pane.type_line(b"bytes");
     pane.wait_for(&[b'<', IAC, 0, IAC, b'>']);
+}
+
+fn count(options: &[u8], option: u8) -> usize {
+    options.iter().filter(|&&o| o == option).count()
+}
+
+#[test]
+fn binary_is_asked_for_and_cr_lf_payloads_pass_intact_where_the_server_does_not_offer_it() {
+    let server = TestServer::start_with(false, BinaryMode::Accept).unwrap();
+    let mut pane = Pane::open(direct(&server, PtySize::default()));
+    pane.wait_for(PROMPT.as_bytes());
+    assert!(
+        server.wait_until(WAIT, |seen| seen.server_binary && seen.client_binary),
+        "{:?}",
+        server.observed()
+    );
+    // The server's agreement is ahead of this answer on the wire, so once the answer
+    // is read the client sends and reads in BINARY.
+    pane.type_line(b"term");
+    pane.wait_for(b"xterm-256color\r\n");
+    let seen = server.observed();
+    assert_eq!(count(&seen.client_will, BINARY), 1, "{seen:?}");
+    assert_eq!(count(&seen.client_do, BINARY), 1, "{seen:?}");
+    assert!(seen.client_refused.is_empty(), "{seen:?}");
+
+    // Typed: a bare CR, CR NUL, CR LF and a trailing CR, each sent as it is.
+    let typed = b"a\rb\r\0c\r\nd\r";
+    let before = server.observed().received.len();
+    pane.session.write(typed).unwrap();
+    assert!(
+        server.wait_until(WAIT, |seen| seen.received.len() >= before + typed.len()),
+        "{:?}",
+        server.observed()
+    );
+    assert_eq!(&server.observed().received[before..], typed);
+
+    // Received: the same kinds of carriage return reach the terminal unchanged.
+    pane.type_line(b"crlf");
+    pane.wait_for(CRLF_PAYLOAD);
+}
+
+#[test]
+fn a_server_that_refuses_binary_still_logs_in_and_takes_typing() {
+    let server = TestServer::start_with(true, BinaryMode::Refuse).unwrap();
+    let mut pane = Pane::open(direct(&server, PtySize::new(90, 20)));
+    pane.log_in();
+    pane.type_line(b"term");
+    pane.wait_for(b"xterm-256color\r\n");
+    pane.type_line(b"size");
+    pane.wait_for(b"90x20\r\n");
+    let seen = server.observed();
+    assert!(!seen.server_binary && !seen.client_binary, "{seen:?}");
+    // Asked once each way; the refusals are not answered, so nothing loops.
+    assert_eq!(count(&seen.client_will, BINARY), 1, "{seen:?}");
+    assert_eq!(count(&seen.client_do, BINARY), 1, "{seen:?}");
+    assert!(seen.client_refused.is_empty(), "{seen:?}");
+    assert_eq!(seen.logins, 1);
+    // Enter keeps its NVT form, CR NUL, which the server reads as one line end.
+    let mut line = USER.as_bytes().to_vec();
+    line.extend_from_slice(b"\r\0");
+    assert!(contains(&seen.received, &line), "{seen:?}");
+    // The NUL padding after a bare CR is still taken out of what is shown.
+    pane.type_line(b"crlf");
+    pane.wait_for(b"<\r\r\n\r>");
 }
 
 #[test]

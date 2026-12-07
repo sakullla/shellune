@@ -14,8 +14,12 @@
 //!
 //! [`Protocol::start`] also offers TERMINAL-TYPE, NAWS and SUPPRESS-GO-AHEAD and asks
 //! the remote end to echo and suppress go-ahead, the way an interactive client opens a
-//! session. BINARY is accepted in both directions but never asked for, so a device
-//! that does not know it is not confronted with it.
+//! session. It asks for BINARY in both directions too: until it is in effect a bare
+//! carriage return is padded with NUL on the way out and a NUL after a carriage return
+//! is dropped on the way in, which would corrupt a file sent through the terminal
+//! (ZMODEM, trzsz). A remote end that refuses answers `WONT`/`DONT`; the request is
+//! then settled as off and not repeated (RFC 1143), and the session keeps the NVT
+//! rules.
 
 use crate::command::{DO, DONT, IAC, SB, SE, WILL, WONT};
 use crate::option::{BINARY, ECHO, NAWS, SUPPRESS_GO_AHEAD, TERMINAL_TYPE};
@@ -74,6 +78,9 @@ pub struct Protocol {
     parse: Parse,
     sub: Vec<u8>,
     sub_overflow: bool,
+    /// The opening offers were made. They are made once: an option the remote end
+    /// refused is not asked for again.
+    started: bool,
     /// The last data byte from a non-binary remote end was CR, so a NUL after it is
     /// the padding of a bare carriage return, not data.
     after_cr: bool,
@@ -91,6 +98,7 @@ impl Protocol {
             parse: Parse::Data,
             sub: Vec::new(),
             sub_overflow: false,
+            started: false,
             after_cr: false,
             cols,
             rows,
@@ -98,14 +106,20 @@ impl Protocol {
     }
 
     /// The opening offers of an interactive client, to write before anything else.
+    /// Later calls return nothing.
     #[must_use]
     pub fn start(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
+        if std::mem::replace(&mut self.started, true) {
+            return out;
+        }
         self.ask_local(TERMINAL_TYPE, &mut out);
         self.ask_local(NAWS, &mut out);
         self.ask_local(SUPPRESS_GO_AHEAD, &mut out);
         self.ask_remote(SUPPRESS_GO_AHEAD, &mut out);
         self.ask_remote(ECHO, &mut out);
+        self.ask_local(BINARY, &mut out);
+        self.ask_remote(BINARY, &mut out);
         out
     }
 
@@ -411,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn the_opening_offers_terminal_type_window_size_and_asks_for_echo() {
+    fn the_opening_offers_terminal_type_window_size_and_asks_for_echo_and_binary() {
         let mut protocol = Protocol::new(80, 24);
         assert_eq!(
             protocol.start(),
@@ -430,7 +444,13 @@ mod tests {
                 SUPPRESS_GO_AHEAD,
                 IAC,
                 DO,
-                ECHO
+                ECHO,
+                IAC,
+                WILL,
+                BINARY,
+                IAC,
+                DO,
+                BINARY
             ]
         );
         // Asking twice does not repeat an offer that is still waiting for its answer.
@@ -530,6 +550,48 @@ mod tests {
         assert_eq!(reply, vec![IAC, WONT, BINARY, IAC, DONT, BINARY]);
         let (_, reply) = receive(&mut protocol, &[IAC, DONT, BINARY, IAC, WONT, BINARY]);
         assert!(reply.is_empty());
+    }
+
+    #[test]
+    fn requested_binary_takes_effect_when_the_remote_end_agrees() {
+        let mut protocol = Protocol::new(80, 24);
+        let _ = protocol.start();
+        // Asked for but not answered yet: the NVT rules still hold.
+        assert!(!protocol.local_enabled(BINARY) && !protocol.remote_enabled(BINARY));
+        assert_eq!(encode(&protocol, b"a\rb"), b"a\r\0b".to_vec());
+        // The answers are not answered again.
+        let (_, reply) = receive(&mut protocol, &[IAC, DO, BINARY, IAC, WILL, BINARY]);
+        assert!(reply.is_empty(), "{reply:?}");
+        assert!(protocol.local_enabled(BINARY) && protocol.remote_enabled(BINARY));
+        let payload = b"a\rb\r\nc\r\0d\r".to_vec();
+        assert_eq!(encode(&protocol, &payload), payload);
+        let (data, _) = receive(&mut protocol, &payload);
+        assert_eq!(data, payload);
+    }
+
+    #[test]
+    fn refused_binary_is_settled_as_off_and_not_asked_again() {
+        let mut protocol = Protocol::new(80, 24);
+        let _ = protocol.start();
+        let (data, reply) = receive(&mut protocol, &[IAC, DONT, BINARY, IAC, WONT, BINARY]);
+        assert!(data.is_empty());
+        // A refusal of a request is its answer, not a request of its own.
+        assert!(reply.is_empty(), "{reply:?}");
+        assert!(!protocol.local_enabled(BINARY) && !protocol.remote_enabled(BINARY));
+        assert!(
+            protocol.start().is_empty(),
+            "a refused option is not asked again"
+        );
+        let (_, reply) = receive(&mut protocol, &[IAC, DONT, BINARY, IAC, WONT, BINARY]);
+        assert!(reply.is_empty(), "{reply:?}");
+        // The NVT rules stay: typed Enter is padded and the padding is taken out.
+        assert_eq!(encode(&protocol, b"ls\r"), b"ls\r\0".to_vec());
+        let (data, _) = receive(&mut protocol, b"x\r\0y");
+        assert_eq!(data, b"x\ry".to_vec());
+        // The remote end may still change its mind later.
+        let (_, reply) = receive(&mut protocol, &[IAC, WILL, BINARY]);
+        assert_eq!(reply, vec![IAC, DO, BINARY]);
+        assert!(protocol.remote_enabled(BINARY));
     }
 
     #[test]
