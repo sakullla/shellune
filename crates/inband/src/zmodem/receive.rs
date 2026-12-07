@@ -1,0 +1,490 @@
+//! Receiving with ZMODEM: the remote end runs `sz`.
+
+use std::time::{Duration, Instant};
+
+use super::frame::{
+    Format, Header, HeaderScan, Parsed, ZCRCG, ZCRCQ, ZCRCW, caps, hex_header, kind,
+    parse_subpacket, scan_header,
+};
+use crate::{
+    InbandError, InbandEvent, IncomingDecision, IncomingFile, Outcome, Quiet, Watchdog, clean_path,
+};
+
+/// How long to wait for the sender's closing `OO` before finishing anyway.
+const OVER_AND_OUT_WAIT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Headers,
+    Zsinit { crc32: bool },
+    Zfile { crc32: bool },
+    Data { crc32: bool },
+    OverAndOut { seen: u8 },
+    Done,
+}
+
+#[derive(Debug)]
+struct Current {
+    index: usize,
+    received: u64,
+    size: Option<u64>,
+    path: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct Receiver {
+    buf: Vec<u8>,
+    reading: Reading,
+    location_ready: bool,
+    offered: Option<IncomingFile>,
+    offer_shown: bool,
+    current: Option<Current>,
+    next_index: usize,
+    completed: usize,
+    watchdog: Watchdog,
+    over_and_out_since: Option<Instant>,
+    pending_progress: Option<(usize, u64, Option<u64>)>,
+}
+
+fn our_zrinit() -> Vec<u8> {
+    hex_header(Header::with_flags(
+        kind::ZRINIT,
+        caps::CANFDX | caps::CANOVIO | caps::CANFC32,
+    ))
+}
+
+impl Receiver {
+    /// Starts on the sender's `ZRQINIT`: answers `ZRINIT` at once (so `sz` keeps
+    /// waiting) and asks where to save.
+    pub(super) fn start(bytes: &[u8]) -> (Self, Vec<InbandEvent>) {
+        let mut receiver = Self {
+            buf: Vec::new(),
+            reading: Reading::Headers,
+            location_ready: false,
+            offered: None,
+            offer_shown: false,
+            current: None,
+            next_index: 0,
+            completed: 0,
+            watchdog: Watchdog::default(),
+            over_and_out_since: None,
+            pending_progress: None,
+        };
+        let mut events = vec![InbandEvent::ChooseSaveLocation];
+        // The handshake itself is a ZRQINIT, which the first pass answers with ZRINIT.
+        receiver.buf.extend_from_slice(bytes);
+        receiver.process(&mut events);
+        (receiver, events)
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.reading == Reading::Done
+    }
+
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<InbandEvent> {
+        let mut events = Vec::new();
+        if self.is_finished() {
+            return events;
+        }
+        self.buf.extend_from_slice(bytes);
+        self.process(&mut events);
+        events
+    }
+
+    pub(super) fn confirm_save_location(&mut self) -> Vec<InbandEvent> {
+        let mut events = Vec::new();
+        if self.is_finished() || self.location_ready {
+            return events;
+        }
+        self.location_ready = true;
+        self.show_offer(&mut events);
+        events
+    }
+
+    pub(super) fn decide_incoming(&mut self, decision: IncomingDecision) -> Vec<InbandEvent> {
+        let mut events = Vec::new();
+        if self.is_finished() || !self.offer_shown {
+            return events;
+        }
+        let Some(offer) = self.offered.take() else {
+            return events;
+        };
+        self.offer_shown = false;
+        match decision {
+            IncomingDecision::Accept { .. } => {
+                self.current = Some(Current {
+                    index: offer.index,
+                    received: 0,
+                    size: offer.size,
+                    path: offer.path,
+                });
+                events.push(InbandEvent::Write(hex_header(Header::with_position(
+                    kind::ZRPOS,
+                    0,
+                ))));
+            }
+            IncomingDecision::Skip => {
+                events.push(InbandEvent::Write(hex_header(Header::new(kind::ZSKIP))));
+                events.push(InbandEvent::FileSkipped { index: offer.index });
+            }
+        }
+        // Bytes that arrived while the user decided (a repeated ZFILE) are handled now.
+        self.process(&mut events);
+        events
+    }
+
+    pub(super) fn cancel(&mut self) -> Vec<InbandEvent> {
+        self.end_with_cancel(Outcome::Cancelled)
+    }
+
+    pub(super) fn end_with_cancel(&mut self, outcome: Outcome) -> Vec<InbandEvent> {
+        if self.is_finished() {
+            return Vec::new();
+        }
+        let mut events = vec![InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec())];
+        self.finish(outcome, &mut events);
+        events
+    }
+
+    pub(super) fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
+        let mut events = Vec::new();
+        if self.is_finished() {
+            return events;
+        }
+        if let Reading::OverAndOut { .. } = self.reading {
+            let since = *self.over_and_out_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= OVER_AND_OUT_WAIT {
+                self.finish(
+                    Outcome::Completed {
+                        files: self.completed,
+                    },
+                    &mut events,
+                );
+            }
+            return events;
+        }
+        let waiting_locally = self.offer_shown || !self.location_ready;
+        match self.watchdog.check(now, waiting_locally) {
+            Quiet::No => {}
+            Quiet::Expired => return self.end_with_cancel(Outcome::Failed(InbandError::Timeout)),
+            // A frame was lost: ask again for the data after the last byte received, or
+            // for the next file.
+            Quiet::Retry => {
+                if let Some(current) = &self.current {
+                    let received = current.received;
+                    self.reading = Reading::Headers;
+                    Self::write_header(&mut events, Header::with_position(kind::ZRPOS, received));
+                } else if self.offered.is_none() {
+                    events.push(InbandEvent::Write(our_zrinit()));
+                }
+            }
+        }
+        events
+    }
+
+    fn finish(&mut self, outcome: Outcome, events: &mut Vec<InbandEvent>) {
+        self.reading = Reading::Done;
+        events.push(InbandEvent::Finished {
+            outcome,
+            leftover: std::mem::take(&mut self.buf),
+        });
+    }
+
+    fn show_offer(&mut self, events: &mut Vec<InbandEvent>) {
+        if self.location_ready
+            && !self.offer_shown
+            && let Some(offer) = &self.offered
+        {
+            self.offer_shown = true;
+            events.push(InbandEvent::IncomingFile(offer.clone()));
+        }
+    }
+
+    fn write_header(events: &mut Vec<InbandEvent>, header: Header) {
+        events.push(InbandEvent::Write(hex_header(header)));
+    }
+
+    fn process(&mut self, events: &mut Vec<InbandEvent>) {
+        let mut at = 0;
+        loop {
+            let rest = &self.buf[at..];
+            match self.reading {
+                Reading::Done => break,
+                Reading::OverAndOut { seen } => {
+                    // The end of the sender's ZFIN header may arrive late.
+                    if seen == 0
+                        && matches!(rest.first(), Some(&(b'\r' | 0x8d | b'\n' | 0x8a | 0x11)))
+                    {
+                        at += 1;
+                        continue;
+                    }
+                    if rest.first() == Some(&b'O') && seen < 2 {
+                        at += 1;
+                        self.reading = Reading::OverAndOut { seen: seen + 1 };
+                        if seen + 1 == 2 {
+                            self.buf.drain(..at);
+                            at = 0;
+                            self.finish(
+                                Outcome::Completed {
+                                    files: self.completed,
+                                },
+                                events,
+                            );
+                        }
+                        continue;
+                    }
+                    if rest.is_empty() {
+                        break;
+                    }
+                    if seen == 0 && rest.first() == Some(&b'*') {
+                        // The sender repeated its ZFIN before seeing ours.
+                        match scan_header(rest) {
+                            HeaderScan::Found {
+                                header, consumed, ..
+                            } if header.kind == kind::ZFIN => {
+                                at += consumed;
+                                Self::write_header(events, Header::new(kind::ZFIN));
+                                continue;
+                            }
+                            HeaderScan::Incomplete { noise: 0 } => break,
+                            _ => {}
+                        }
+                    }
+                    self.buf.drain(..at);
+                    at = 0;
+                    self.finish(
+                        Outcome::Completed {
+                            files: self.completed,
+                        },
+                        events,
+                    );
+                }
+                Reading::Headers => match scan_header(rest) {
+                    HeaderScan::Incomplete { noise } => {
+                        at += noise;
+                        break;
+                    }
+                    HeaderScan::Cancelled => {
+                        self.buf.drain(..at);
+                        at = 0;
+                        self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                    }
+                    HeaderScan::Found {
+                        header,
+                        format,
+                        consumed,
+                    } => {
+                        at += consumed;
+                        self.watchdog.progress();
+                        if let Some((outcome, cancel)) = self.on_header(header, format, events) {
+                            self.buf.drain(..at);
+                            at = 0;
+                            self.flush_progress(events);
+                            if cancel {
+                                events.push(InbandEvent::Write(crate::ZMODEM_CANCEL.to_vec()));
+                            }
+                            self.finish(outcome, events);
+                        }
+                    }
+                },
+                Reading::Zsinit { crc32 } | Reading::Zfile { crc32 } | Reading::Data { crc32 } => {
+                    match parse_subpacket(rest, crc32) {
+                        Parsed::Incomplete => break,
+                        Parsed::Cancelled => {
+                            self.buf.drain(..at);
+                            at = 0;
+                            self.finish(Outcome::Failed(InbandError::RemoteAborted), events);
+                        }
+                        Parsed::Bad(skip) => {
+                            at += skip;
+                            self.on_damage(events);
+                        }
+                        Parsed::Done(packet, used) => {
+                            at += used;
+                            self.watchdog.progress();
+                            match self.reading {
+                                Reading::Zsinit { .. } => {
+                                    self.reading = Reading::Headers;
+                                    Self::write_header(events, Header::new(kind::ZACK));
+                                }
+                                Reading::Zfile { .. } => {
+                                    self.reading = Reading::Headers;
+                                    self.on_file_info(&packet.data, events);
+                                }
+                                _ => {
+                                    if let Some(current) = &mut self.current {
+                                        let offset = current.received;
+                                        current.received += packet.data.len() as u64;
+                                        self.pending_progress =
+                                            Some((current.index, current.received, current.size));
+                                        if !packet.data.is_empty() {
+                                            events.push(InbandEvent::FileData {
+                                                index: current.index,
+                                                offset,
+                                                data: packet.data,
+                                            });
+                                        }
+                                        let received = current.received;
+                                        match packet.end {
+                                            ZCRCG => {}
+                                            ZCRCQ => Self::write_header(
+                                                events,
+                                                Header::with_position(kind::ZACK, received),
+                                            ),
+                                            ZCRCW => {
+                                                Self::write_header(
+                                                    events,
+                                                    Header::with_position(kind::ZACK, received),
+                                                );
+                                                self.reading = Reading::Headers;
+                                            }
+                                            _ => self.reading = Reading::Headers,
+                                        }
+                                    } else {
+                                        self.reading = Reading::Headers;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.flush_progress(events);
+        if !self.is_finished() {
+            self.buf.drain(..at.min(self.buf.len()));
+        }
+    }
+
+    /// Reports the bytes received since the last report, once per batch of subpackets.
+    fn flush_progress(&mut self, events: &mut Vec<InbandEvent>) {
+        if let Some((index, transferred, total)) = self.pending_progress.take() {
+            events.push(InbandEvent::Progress {
+                index,
+                transferred,
+                total,
+            });
+        }
+    }
+
+    fn on_damage(&mut self, events: &mut Vec<InbandEvent>) {
+        match self.reading {
+            Reading::Data { .. } => {
+                let received = self.current.as_ref().map_or(0, |c| c.received);
+                Self::write_header(events, Header::with_position(kind::ZRPOS, received));
+            }
+            _ => Self::write_header(events, Header::new(kind::ZNAK)),
+        }
+        self.reading = Reading::Headers;
+    }
+
+    /// Handles a header; returns how the session ends (and whether to send the cancel
+    /// sequence) when the header ends it.
+    fn on_header(
+        &mut self,
+        header: Header,
+        format: Format,
+        events: &mut Vec<InbandEvent>,
+    ) -> Option<(Outcome, bool)> {
+        let crc32 = format.crc32();
+        match header.kind {
+            kind::ZRQINIT => {
+                if self.current.is_none() {
+                    events.push(InbandEvent::Write(our_zrinit()));
+                }
+            }
+            kind::ZSINIT => self.reading = Reading::Zsinit { crc32 },
+            kind::ZFILE => self.reading = Reading::Zfile { crc32 },
+            kind::ZDATA => {
+                if let Some(current) = &self.current {
+                    if header.position() == current.received & 0xffff_ffff {
+                        self.reading = Reading::Data { crc32 };
+                    } else {
+                        Self::write_header(
+                            events,
+                            Header::with_position(kind::ZRPOS, current.received),
+                        );
+                    }
+                }
+            }
+            kind::ZEOF => {
+                if let Some(current) = &self.current
+                    && header.position() == current.received & 0xffff_ffff
+                {
+                    let index = current.index;
+                    self.current = None;
+                    self.completed += 1;
+                    self.flush_progress(events);
+                    events.push(InbandEvent::FileCompleted { index });
+                    events.push(InbandEvent::Write(our_zrinit()));
+                }
+            }
+            kind::ZFIN => {
+                Self::write_header(events, Header::new(kind::ZFIN));
+                self.reading = Reading::OverAndOut { seen: 0 };
+            }
+            kind::ZCAN | kind::ZABORT | kind::ZFERR => {
+                return Some((Outcome::Failed(InbandError::RemoteAborted), false));
+            }
+            kind::ZCOMMAND => {
+                // Running commands for the remote end is never allowed.
+                return Some((
+                    Outcome::Failed(InbandError::Protocol(
+                        "the remote end asked to run a command".into(),
+                    )),
+                    true,
+                ));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn on_file_info(&mut self, data: &[u8], events: &mut Vec<InbandEvent>) {
+        let mut fields = data.splitn(2, |&b| b == 0);
+        let name = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
+        let info = fields
+            .next()
+            .map(|rest| {
+                String::from_utf8_lossy(rest.split(|&b| b == 0).next().unwrap_or_default())
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        let mut info = info.split_ascii_whitespace();
+        let size = info.next().and_then(|size| size.parse::<u64>().ok());
+        let modified = info
+            .next()
+            .and_then(|mtime| u64::from_str_radix(mtime, 8).ok())
+            .filter(|&mtime| mtime > 0);
+        // A single file: only the last component of the sender's name counts (`sz -f`
+        // sends full paths), so nothing lands outside the save location's top level.
+        let path: Vec<String> = clean_path([name.as_str()]).pop().into_iter().collect();
+        if let Some(current) = &self.current {
+            // The sender repeated ZFILE for the file being received.
+            if current.path == path {
+                Self::write_header(events, Header::with_position(kind::ZRPOS, current.received));
+            }
+            return;
+        }
+        if self
+            .offered
+            .as_ref()
+            .is_some_and(|offer| offer.path == path)
+        {
+            return;
+        }
+        if path.is_empty() {
+            Self::write_header(events, Header::new(kind::ZSKIP));
+            return;
+        }
+        self.offered = Some(IncomingFile {
+            index: self.next_index,
+            path,
+            is_dir: false,
+            size,
+            modified,
+        });
+        self.next_index += 1;
+        self.show_offer(events);
+    }
+}

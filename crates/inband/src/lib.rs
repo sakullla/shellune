@@ -1,13 +1,36 @@
 //! Files carried inside a terminal stream: ZMODEM and trzsz (R8).
 //!
-//! The crate is pure state machines. A pane hands every chunk of output to a detector;
-//! once a complete handshake is seen, the bytes go to a session of the matching
-//! protocol, which answers with the bytes to write back to the remote end and with the
-//! events the window shows (a file to choose, progress, a finished file, a failure).
-//! Nothing here opens a file, a socket or a window, so every protocol path is tested
-//! without one.
+//! The crate is pure state machines. A pane hands every chunk of output to a
+//! [`Detector`]; once a complete handshake is seen, the bytes from the handshake on go to
+//! an [`InbandSession`] of the matching protocol, which answers with the bytes to write
+//! back to the remote end and with the events the window shows (a file to choose,
+//! progress, a finished file, a failure). Nothing here opens a file, a socket or a
+//! window, so every protocol path is tested without one.
 //!
-//! The protocol layers are added on top of the constants below.
+//! The window drives a session with four kinds of call:
+//!
+//! - [`InbandSession::feed`] with every byte the remote end sent while the session runs;
+//! - the answers to the session's questions: [`InbandSession::choose_upload`],
+//!   [`InbandSession::confirm_save_location`], [`InbandSession::decide_incoming`] and
+//!   [`InbandSession::supply`] (the bytes of a file being sent, read on request);
+//! - [`InbandSession::cancel`] (the user stopped the transfer) and
+//!   [`InbandSession::fail_locally`] (a local file could not be read or written);
+//! - [`InbandSession::tick`], which ends a transfer the remote end stopped answering
+//!   ([`NO_PROGRESS_TIMEOUT_SECS`]).
+//!
+//! Every call returns [`InbandEvent`]s in order. The last one of a session is always
+//! [`InbandEvent::Finished`], which carries the bytes the session received but did not
+//! consume — the terminal shows them as ordinary output.
+
+mod crc;
+pub mod detect;
+pub mod trzsz;
+pub mod zmodem;
+
+use std::time::{Duration, Instant};
+
+pub use crc::crc16;
+pub use detect::{Detector, Handshake, Scan, TrzszHandshake};
 
 /// ZMODEM's data link escape (`ZDLE`, the same byte as CAN).
 pub const ZDLE: u8 = 0x18;
@@ -20,3 +43,386 @@ pub const TRZSZ_MAGIC_PREFIX: &[u8] = b"::TRZSZ:TRANSFER:";
 
 /// How long a transfer may go without progress before it is abandoned, in seconds.
 pub const NO_PROGRESS_TIMEOUT_SECS: u64 = 30;
+
+/// What ZMODEM writes to abort a transfer: eight CANs (five end the remote side's
+/// transfer) followed by as many backspaces, which erase them should the remote shell
+/// echo them back.
+pub const ZMODEM_CANCEL: &[u8] =
+    b"\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\x08\x08\x08";
+
+/// The protocol a handshake started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Zmodem,
+    Trzsz,
+}
+
+/// Which way the files go, seen from this end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// The remote end receives (`rz`, `trz`): the user picks local files to send.
+    Upload,
+    /// The remote end sends (`sz`, `tsz`): the user picks where the files are saved.
+    Download,
+}
+
+/// A local file or directory chosen for an upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingFile {
+    /// The name the remote end sees: the file name alone, or for a directory upload the
+    /// path relative to the chosen directory's parent (`["dir", "sub", "a.txt"]`).
+    pub path: Vec<String>,
+    pub is_dir: bool,
+    /// Bytes in the file (0 for a directory).
+    pub size: u64,
+    /// Modification time in seconds since the Unix epoch, when known.
+    pub modified: Option<u64>,
+    /// For trzsz directory uploads: which of the chosen paths this entry came from.
+    pub path_id: u32,
+}
+
+impl OutgoingFile {
+    /// A regular file sent under `name`.
+    pub fn file(name: impl Into<String>, size: u64) -> Self {
+        Self {
+            path: vec![name.into()],
+            is_dir: false,
+            size,
+            modified: None,
+            path_id: 0,
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.path.last().map(String::as_str).unwrap_or("")
+    }
+}
+
+/// A file or directory the remote end offers, waiting for
+/// [`InbandSession::decide_incoming`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingFile {
+    /// Counts the remote end's entries from 0, in the order they arrive.
+    pub index: usize,
+    /// The path to save under, relative to the chosen save location. Components are
+    /// already cleaned: no empty, `.` or `..` component and no separator inside one.
+    pub path: Vec<String>,
+    pub is_dir: bool,
+    /// Bytes the remote end announced, when it announced any.
+    pub size: Option<u64>,
+    /// Modification time in seconds since the Unix epoch, when announced.
+    pub modified: Option<u64>,
+}
+
+/// What to do with an [`IncomingFile`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IncomingDecision {
+    /// Receive it. `reported_name` is the name trzsz tells the remote end the file was
+    /// saved under (after a rename); `None` reports the offered name.
+    Accept { reported_name: Option<String> },
+    /// Do not save it. ZMODEM tells the remote end to skip the file; trzsz cannot, so
+    /// its bytes are received and dropped.
+    Skip,
+}
+
+impl IncomingDecision {
+    pub const ACCEPT: Self = Self::Accept {
+        reported_name: None,
+    };
+}
+
+/// What a session asks of the window, in the order it must be handled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InbandEvent {
+    /// Write these bytes to the remote end, unmodified and before any later `Write`.
+    Write(Vec<u8>),
+    /// The remote end waits for files: call [`InbandSession::choose_upload`], or
+    /// [`InbandSession::cancel`] when the user declines. `directory` is set when the
+    /// remote end accepts whole directories (`trz -d`).
+    ChooseUpload { directory: bool },
+    /// The remote end is about to send: call [`InbandSession::confirm_save_location`]
+    /// once the user picked where files go, or [`InbandSession::cancel`].
+    ChooseSaveLocation,
+    /// The remote end offers a file: call [`InbandSession::decide_incoming`].
+    IncomingFile(IncomingFile),
+    /// Bytes of incoming file `index`, to be written at `offset`.
+    FileData {
+        index: usize,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Read up to `len` bytes of outgoing file `index` from `offset` and hand them to
+    /// [`InbandSession::supply`]. Fewer bytes mean the file ends there.
+    ReadFile {
+        index: usize,
+        offset: u64,
+        len: usize,
+    },
+    /// Bytes of file `index` transferred so far.
+    Progress {
+        index: usize,
+        transferred: u64,
+        total: Option<u64>,
+    },
+    /// File `index` arrived complete (an upload the remote end acknowledged, or a
+    /// download whose last byte and check value arrived).
+    FileCompleted { index: usize },
+    /// File `index` was skipped (by the remote end, or by the user's decision).
+    FileSkipped { index: usize },
+    /// The session ended. `leftover` holds the bytes received after the protocol's end
+    /// (or not yet consumed when it was cancelled); show them as ordinary output.
+    Finished { outcome: Outcome, leftover: Vec<u8> },
+}
+
+/// How a session ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every offered file was transferred or skipped; `files` counts the transferred.
+    Completed {
+        files: usize,
+    },
+    /// The user cancelled (including declining to choose files or a save location).
+    Cancelled,
+    Failed(InbandError),
+}
+
+/// Why a session failed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InbandError {
+    #[error("the remote end stopped responding for {NO_PROGRESS_TIMEOUT_SECS} s")]
+    Timeout,
+    #[error("the remote end aborted the transfer")]
+    RemoteAborted,
+    #[error("the remote end reported: {0}")]
+    Remote(String),
+    #[error("unexpected protocol data: {0}")]
+    Protocol(String),
+    #[error("file {index} arrived damaged (check value mismatch)")]
+    Checksum { index: usize },
+    #[error("{0}")]
+    Local(String),
+}
+
+/// A running ZMODEM or trzsz transfer.
+#[derive(Debug)]
+pub enum InbandSession {
+    Zmodem(zmodem::ZmodemSession),
+    Trzsz(trzsz::TrzszSession),
+}
+
+impl InbandSession {
+    /// Starts the session a [`Detector`] found, handing it the handshake and every byte
+    /// after it.
+    pub fn start(handshake: Handshake) -> (Self, Vec<InbandEvent>) {
+        match handshake.protocol {
+            Protocol::Zmodem => {
+                let (session, events) = zmodem::ZmodemSession::start(handshake);
+                (Self::Zmodem(session), events)
+            }
+            Protocol::Trzsz => {
+                let (session, events) = trzsz::TrzszSession::start(handshake);
+                (Self::Trzsz(session), events)
+            }
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            Self::Zmodem(_) => Protocol::Zmodem,
+            Self::Trzsz(_) => Protocol::Trzsz,
+        }
+    }
+
+    pub fn direction(&self) -> Direction {
+        match self {
+            Self::Zmodem(session) => session.direction(),
+            Self::Trzsz(session) => session.direction(),
+        }
+    }
+
+    /// Whether [`InbandEvent::Finished`] was already returned.
+    pub fn is_finished(&self) -> bool {
+        match self {
+            Self::Zmodem(session) => session.is_finished(),
+            Self::Trzsz(session) => session.is_finished(),
+        }
+    }
+
+    /// Bytes the remote end sent.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.feed(bytes),
+            Self::Trzsz(session) => session.feed(bytes),
+        }
+    }
+
+    /// The files to upload, answering [`InbandEvent::ChooseUpload`]. An empty list
+    /// declines, like [`Self::cancel`].
+    pub fn choose_upload(&mut self, files: Vec<OutgoingFile>) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.choose_upload(files),
+            Self::Trzsz(session) => session.choose_upload(files),
+        }
+    }
+
+    /// Answers [`InbandEvent::ChooseSaveLocation`].
+    pub fn confirm_save_location(&mut self) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.confirm_save_location(),
+            Self::Trzsz(session) => session.confirm_save_location(),
+        }
+    }
+
+    /// Answers the pending [`InbandEvent::IncomingFile`].
+    pub fn decide_incoming(&mut self, decision: IncomingDecision) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.decide_incoming(decision),
+            Self::Trzsz(session) => session.decide_incoming(decision),
+        }
+    }
+
+    /// Answers [`InbandEvent::ReadFile`] with the bytes read. A reply to an earlier
+    /// request the session no longer waits for (ZMODEM rewound) is ignored.
+    pub fn supply(&mut self, index: usize, offset: u64, data: &[u8]) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.supply(index, offset, data),
+            Self::Trzsz(session) => session.supply(index, offset, data),
+        }
+    }
+
+    /// The user stopped the transfer: tells the remote end and finishes.
+    pub fn cancel(&mut self) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.cancel(),
+            Self::Trzsz(session) => session.cancel(),
+        }
+    }
+
+    /// A local file could not be read or written: tells the remote end and fails.
+    pub fn fail_locally(&mut self, reason: impl Into<String>) -> Vec<InbandEvent> {
+        let reason = reason.into();
+        match self {
+            Self::Zmodem(session) => session.fail_locally(reason),
+            Self::Trzsz(session) => session.fail_locally(reason),
+        }
+    }
+
+    /// Call regularly (a few times a second is plenty). Ends the transfer once the
+    /// remote end has gone [`NO_PROGRESS_TIMEOUT_SECS`] without progress; time spent
+    /// waiting for the user or for a local read does not count.
+    pub fn tick(&mut self, now: Instant) -> Vec<InbandEvent> {
+        match self {
+            Self::Zmodem(session) => session.tick(now),
+            Self::Trzsz(session) => session.tick(now),
+        }
+    }
+}
+
+/// Measures how long a session has waited on the remote end without progress.
+#[derive(Debug, Default)]
+pub(crate) struct Watchdog {
+    since: Option<Instant>,
+    progressed: bool,
+    retries: u32,
+}
+
+/// What a quiet remote end calls for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quiet {
+    No,
+    /// Another [`RETRY_AFTER`] passed: repeat the last frame (ZMODEM's own timeout).
+    Retry,
+    /// [`NO_PROGRESS_TIMEOUT_SECS`] passed: give up.
+    Expired,
+}
+
+/// How long ZMODEM waits before repeating its last frame.
+pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(10);
+
+impl Watchdog {
+    pub(crate) fn progress(&mut self) {
+        self.progressed = true;
+    }
+
+    /// How long the remote end has been silent. While the session waits on the window
+    /// (`waiting_locally`) the clock restarts instead.
+    pub(crate) fn check(&mut self, now: Instant, waiting_locally: bool) -> Quiet {
+        match self.since {
+            Some(since) if !waiting_locally && !self.progressed => {
+                let quiet = now.saturating_duration_since(since);
+                if quiet >= Duration::from_secs(NO_PROGRESS_TIMEOUT_SECS) {
+                    Quiet::Expired
+                } else if quiet >= RETRY_AFTER * (self.retries + 1) {
+                    self.retries += 1;
+                    Quiet::Retry
+                } else {
+                    Quiet::No
+                }
+            }
+            _ => {
+                self.since = Some(now);
+                self.progressed = false;
+                self.retries = 0;
+                Quiet::No
+            }
+        }
+    }
+
+    pub(crate) fn expired(&mut self, now: Instant, waiting_locally: bool) -> bool {
+        self.check(now, waiting_locally) == Quiet::Expired
+    }
+}
+
+/// Cleans a path component the remote end chose so it names one entry inside the
+/// save location: separators split it, `.`, `..` and empty parts are dropped.
+pub(crate) fn clean_path<'a>(parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    parts
+        .into_iter()
+        .flat_map(|part| part.split(['/', '\\']))
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .map(|part| {
+            part.chars()
+                .filter(|c| !c.is_control() && *c != ':')
+                .collect::<String>()
+        })
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_path_cannot_leave_the_save_location() {
+        assert_eq!(clean_path(["../../etc/passwd"]), ["etc", "passwd"]);
+        assert_eq!(clean_path(["C:\\x\\..\\y"]), ["C", "x", "y"]);
+        assert_eq!(clean_path(["dir", ".", "a.txt"]), ["dir", "a.txt"]);
+        assert!(clean_path(["..", ""]).is_empty());
+    }
+
+    #[test]
+    fn the_watchdog_only_counts_silence_from_the_remote_end() {
+        let start = Instant::now();
+        let mut watchdog = Watchdog::default();
+        assert!(!watchdog.expired(start, false));
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(10), false),
+            Quiet::Retry
+        );
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(15), false),
+            Quiet::No
+        );
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(20), false),
+            Quiet::Retry
+        );
+        assert!(!watchdog.expired(start + Duration::from_secs(29), false));
+        watchdog.progress();
+        assert!(!watchdog.expired(start + Duration::from_secs(40), false));
+        assert!(!watchdog.expired(start + Duration::from_secs(60), true));
+        assert!(!watchdog.expired(start + Duration::from_secs(89), false));
+        assert!(watchdog.expired(start + Duration::from_secs(90), false));
+    }
+}
