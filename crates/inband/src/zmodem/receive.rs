@@ -109,10 +109,12 @@ pub(super) struct Receiver {
     /// The user's answer to the shown offer, given while held text waited for a header
     /// (see [`Stray`]): the remote program may be gone, so nothing is written yet. Only
     /// the sender's next `ZFILE` carries the answer: another header just ends the wait
-    /// (a `ZRQINIT` is answered with `ZRINIT`, after which `sz` sends `ZFILE` again),
-    /// and `sz` repeats an unanswered `ZFILE` itself. With no header in time, or no
-    /// `ZFILE` before the watchdog expires, the session ends with a cancel and the
-    /// answer is dropped.
+    /// (a `ZRQINIT` is answered with `ZRINIT`). That a sender then sends `ZFILE` again,
+    /// and repeats an unanswered `ZFILE` by itself, is assumed from the specification
+    /// and has not been checked against a real `sz` (delivery's external checks do).
+    /// Should it not, nothing is written either: with no header in time, or no `ZFILE`
+    /// before the watchdog expires, the session ends with a cancel and the answer is
+    /// dropped.
     decided: Option<IncomingDecision>,
 }
 

@@ -441,6 +441,167 @@ fn a_remote_abort_mid_download_shows_only_what_follows_it() {
     }
 }
 
+/// A download whose pane received the `ZDATA` header and the first subpacket; the
+/// returned read, taken from the line in one go, holds more data, then lrzsz's abort
+/// and the shell prompt after the remote `sz` exited.
+fn download_ending_in_one_read(local: Pane) -> (Pane, Vec<u8>) {
+    let mut local = local;
+    let mut remote = Pane::sending(&[("large.bin", content(200_003, 3))]);
+    let mut start = b"sz *\r\n".to_vec();
+    start.extend(zrqinit());
+    let zrinit = local.receive(&start);
+    let zfile = remote.receive(&zrinit);
+    let zrpos = local.receive(&zfile);
+    let data = remote.receive(&zrpos);
+    assert!(data.len() > 4096, "the sender streams");
+    assert!(local.receive(&data[..1500]).is_empty());
+    let received: Vec<u64> = local
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            InbandEvent::FileData { offset, .. } => Some(*offset),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(received, [0], "the pane reads data subpackets");
+    // The rest of the second subpacket and part of the third, as a read may hold.
+    let mut chunk = data[1500..4000].to_vec();
+    chunk.extend_from_slice(LRZSZ_CANIT);
+    chunk.extend_from_slice(PROMPT);
+    (local, chunk)
+}
+
+#[test]
+fn a_local_failure_after_the_remote_abort_was_queued_still_ends_the_session() {
+    // The batch: file data, then the session's Finished with the prompt as leftover.
+    let (mut local, chunk) = download_ending_in_one_read(Pane::default());
+    let session = local.session.as_mut().expect("downloading");
+    let events = session.feed(&chunk);
+    let first_data = events
+        .iter()
+        .position(|event| matches!(event, InbandEvent::FileData { .. }))
+        .expect("file data in the batch");
+    assert_eq!(
+        events.last(),
+        Some(&InbandEvent::Finished {
+            outcome: Outcome::Failed(InbandError::RemoteAborted),
+            leftover: PROMPT.to_vec(),
+        })
+    );
+    // Writing that data fails: the session already finished, so the failure returns
+    // and writes nothing, and of the unhandled events only the Finished survives.
+    assert!(session.is_finished());
+    assert!(session.fail_locally("disk full").is_empty());
+    assert!(session.cancel().is_empty());
+    let unhandled = events[first_data + 1..].to_vec();
+    assert!(
+        unhandled
+            .iter()
+            .any(|event| matches!(event, InbandEvent::Write(_) | InbandEvent::FileData { .. }))
+    );
+    let kept: Vec<_> = unhandled
+        .iter()
+        .filter(|event| event.outlives_a_cancel())
+        .collect();
+    assert_eq!(kept, [events.last().unwrap()]);
+    assert_eq!(
+        session.fail_locally_dropping("disk full", unhandled),
+        [InbandEvent::Finished {
+            outcome: Outcome::Failed(InbandError::RemoteAborted),
+            leftover: PROMPT.to_vec(),
+        }]
+    );
+
+    // A pane following the contract shows the prompt and is free for later output.
+    let (mut local, chunk) = download_ending_in_one_read(Pane {
+        fail_after: Some(2048),
+        ..Pane::default()
+    });
+    assert!(local.receive(&chunk).is_empty(), "nothing written after");
+    assert_eq!(
+        local.outcome,
+        Some(Outcome::Failed(InbandError::RemoteAborted))
+    );
+    assert!(local.session.is_none());
+    assert_eq!(local.terminal, [b"sz *\r\n".as_slice(), PROMPT].concat());
+    let finished = local
+        .events
+        .iter()
+        .filter(|event| matches!(event, InbandEvent::Finished { .. }))
+        .count();
+    assert_eq!(finished, 1);
+    local.receive(b"ls\r\n");
+    assert!(local.terminal.ends_with(b"$ ls\r\n"));
+}
+
+#[test]
+fn an_upload_whose_read_fails_after_rz_aborted_in_the_same_batch_still_ends() {
+    let (mut session, events) =
+        InbandSession::start(Detector::new().feed(&zrinit_from_rz()).handshake.unwrap());
+    assert_eq!(events, [InbandEvent::ChooseUpload { directory: false }]);
+    let offered = session.choose_upload(vec![OutgoingFile::file("big.bin", 100_000)]);
+    assert!(matches!(&offered[..], [InbandEvent::Write(_)]));
+    // One read: `rz` asks for the data, then reports a file error and exits.
+    let mut read = hex_header(Header::with_position(kind::ZRPOS, 0));
+    read.extend(hex_header(Header::new(kind::ZFERR)));
+    read.extend_from_slice(PROMPT);
+    let events = session.feed(&read);
+    assert!(matches!(
+        events.first(),
+        Some(InbandEvent::ReadFile {
+            index: 0,
+            offset: 0,
+            ..
+        })
+    ));
+    // The line break after the header is the header's; the prompt is the leftover.
+    let finished = InbandEvent::Finished {
+        outcome: Outcome::Failed(InbandError::RemoteAborted),
+        leftover: b"user@host:~$ ".to_vec(),
+    };
+    assert_eq!(events.last(), Some(&finished));
+    // Reading the file fails: no new write, and only the Finished is handled.
+    assert!(session.is_finished());
+    assert!(session.fail_locally("permission denied").is_empty());
+    assert_eq!(
+        session.fail_locally_dropping("permission denied", events[1..].to_vec()),
+        [finished.clone()]
+    );
+    assert_eq!(session.cancel_dropping(events[1..].to_vec()), [finished]);
+    assert!(session.feed(b"ls\r\n").is_empty());
+}
+
+#[test]
+fn a_local_failure_mid_download_cancels_and_keeps_protocol_bytes_off_the_terminal() {
+    for max_piece in [usize::MAX, 1, 700, 4096] {
+        let mut link = Link {
+            max_piece,
+            ..Link::whole()
+        };
+        let mut local = Pane {
+            fail_after: Some(50_000),
+            ..Pane::default()
+        };
+        let mut remote = Pane::sending(&files());
+        let mut start = b"sz *\r\n".to_vec();
+        start.extend(zrqinit());
+        run(&mut local, &mut remote, Side::Local, start, &mut link);
+        let context = format!("pieces of {max_piece}");
+        assert_eq!(
+            local.outcome,
+            Some(Outcome::Failed(InbandError::Local("disk full".into()))),
+            "{context}"
+        );
+        assert_eq!(
+            local.written.last().map(Vec::as_slice),
+            Some(ZMODEM_CANCEL),
+            "{context}"
+        );
+        assert_clean(&local.terminal, &context);
+        assert!(local.terminal.ends_with(PROMPT), "{context}");
+    }
+}
+
 #[test]
 fn cancelling_an_upload_swallows_the_receivers_answers() {
     for max_piece in [usize::MAX, 1, 500] {

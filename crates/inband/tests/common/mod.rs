@@ -30,6 +30,8 @@ pub struct Pane {
     /// Cancels once this many bytes were received (downloads) or are to be read
     /// (uploads).
     pub cancel_after: Option<u64>,
+    /// Writing incoming data fails (`fail_locally`) once this many bytes were received.
+    pub fail_after: Option<u64>,
     pub events: Vec<InbandEvent>,
     pub written: Vec<Vec<u8>>,
 }
@@ -168,12 +170,16 @@ impl Pane {
                     assert_eq!(content.len() as u64, offset, "data arrives in order");
                     content.extend(data);
                     let total: u64 = self.downloads.values().map(|(_, c)| c.len() as u64).sum();
-                    match self.cancel_after {
-                        Some(limit) if total >= limit => {
+                    match (self.cancel_after, self.fail_after) {
+                        (Some(limit), _) if total >= limit => {
                             self.cancel_after = None;
-                            // What the session asked or wrote before the cancel is moot.
-                            queue.clear();
-                            session.cancel()
+                            // What the session asked or wrote before is moot; a
+                            // Finished already queued is still handled.
+                            session.cancel_dropping(std::mem::take(&mut queue))
+                        }
+                        (_, Some(limit)) if total >= limit => {
+                            self.fail_after = None;
+                            session.fail_locally_dropping("disk full", std::mem::take(&mut queue))
                         }
                         _ => Vec::new(),
                     }
@@ -181,8 +187,7 @@ impl Pane {
                 InbandEvent::ReadFile { index, offset, len } => match self.cancel_after {
                     Some(limit) if offset >= limit => {
                         self.cancel_after = None;
-                        queue.clear();
-                        session.cancel()
+                        session.cancel_dropping(std::mem::take(&mut queue))
                     }
                     _ => {
                         let content = &self.uploads[index].1;

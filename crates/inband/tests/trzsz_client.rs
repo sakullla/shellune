@@ -547,3 +547,60 @@ fn a_silent_tsz_times_out_after_the_save_location_is_chosen() {
         }
     );
 }
+
+#[test]
+fn a_failed_write_after_tsz_aborted_in_the_same_batch_still_ends_the_session() {
+    let scan = Detector::new().feed(b"::TRZSZ:TRANSFER:S:1.1.6:0013253960000\r\n");
+    let (mut session, _) = InbandSession::start(scan.handshake.unwrap());
+    assert!(matches!(
+        &session.confirm_save_location()[..],
+        [InbandEvent::Write(line)] if line.starts_with(b"#ACT:")
+    ));
+    let config = json!({"lang": "go", "binary": false, "directory": false, "protocol": 2});
+    let line = |kind: &str, value: &str| format!("#{kind}:{value}\r\n").into_bytes();
+    assert!(
+        session
+            .feed(&line("CFG", &encode(config.to_string().as_bytes())))
+            .is_empty()
+    );
+    assert!(matches!(
+        &session.feed(&line("NUM", "1"))[..],
+        [InbandEvent::Write(_)]
+    ));
+    assert!(matches!(
+        &session.feed(&line("NAME", &encode(b"big")))[..],
+        [InbandEvent::IncomingFile(_)]
+    ));
+    assert!(matches!(
+        &session.decide_incoming(IncomingDecision::ACCEPT)[..],
+        [InbandEvent::Write(_)]
+    ));
+    assert!(matches!(
+        &session.feed(&line("SIZE", "6000"))[..],
+        [InbandEvent::Write(_)]
+    ));
+    // One read: a data chunk, then `tsz` (interrupted) reports a failure and exits.
+    let prompt = b"user@host:~$ ";
+    let mut read = line("DATA", &encode(&content(3000, 1)));
+    read.extend(line("fail", &encode(b"Interrupted")));
+    read.extend_from_slice(prompt);
+    let events = session.feed(&read);
+    assert!(matches!(
+        events.first(),
+        Some(InbandEvent::FileData { offset: 0, .. })
+    ));
+    assert!(matches!(events[1], InbandEvent::Write(ref line) if line.starts_with(b"#SUCC:")));
+    let finished = InbandEvent::Finished {
+        outcome: Outcome::Failed(InbandError::Remote("Interrupted".into())),
+        leftover: prompt.to_vec(),
+    };
+    assert_eq!(events.last(), Some(&finished));
+    // Saving that chunk fails: no new write, and only the Finished is handled.
+    assert!(session.is_finished());
+    assert!(session.fail_locally("disk full").is_empty());
+    assert!(session.cancel().is_empty());
+    assert_eq!(
+        session.fail_locally_dropping("disk full", events[1..].to_vec()),
+        [finished]
+    );
+}
