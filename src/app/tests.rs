@@ -60291,10 +60291,27 @@ async fn t6_remote_files_display_permissions_and_symlink_targets_and_chmod_valid
         });
     pump_files(cx, &view);
 
+    // At the default narrow docked rail width, POSIX permissions yield to file names so
+    // names are never crushed; widening the remote column >= 520px reveals permissions.
+    assert!(
+        cx.debug_bounds("files.header.permissions").is_none(),
+        "narrow docked SFTP hides permissions column to keep file names legible"
+    );
+    assert!(
+        f32::from(bounds_of(cx, "files.entry.2").size.width) >= 180.0,
+        "docked remote entry keeps ample width for file names"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_files_dock_width_for_test(Some(560.0), cx);
+        });
+    });
+    cx.run_until_parked();
+
     // Permissions header, per-row permissions cells, and symlink target indicator are rendered.
     assert!(
         cx.debug_bounds("files.header.permissions").is_some(),
-        "remote file header renders the POSIX permissions column"
+        "wide remote file header renders the POSIX permissions column"
     );
     assert!(cx.debug_bounds("files.perms.0").is_some());
     assert!(cx.debug_bounds("files.perms.1").is_some());
@@ -78310,5 +78327,213 @@ async fn t7_a6_topbar_pill_prefers_higher_priority_sibling_over_local_failed(
         vcx1.update(|_window, app| view1.read(app).tool_for_test()),
         Some(crate::app::view::Tool::Transfers),
         "after higher-priority sibling closes, Window 1 opens its own Transfers modal locally"
+    );
+}
+
+#[gpui::test]
+async fn docked_sftp_draws_single_session_bar_and_keeps_filenames_readable(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let answers = FileAnswers::accepting();
+    let channel = answers.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "root@212.60.153.19:22", Box::new(channel), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "session.files");
+    answers
+        .0
+        .lock()
+        .expect("free lock")
+        .answers
+        .push(shellune_core::BrowseResponse::Listed {
+            request: 1,
+            path: "/root".to_owned(),
+            entries: vec![
+                shellune_core::DirEntry::new(
+                    "docker-compose.yml",
+                    shellune_core::FileKind::File,
+                    Some(795),
+                )
+                .expect("compose")
+                .with_permissions(Some(0o644)),
+            ],
+        });
+    pump_files(cx, &view);
+
+    assert!(
+        cx.update(|_window, app| view.read(app).files_docked_for_test()),
+        "SFTP should dock beside the terminal at design window width"
+    );
+    // Standalone bottom bar must NOT appear when docked (the terminal pane already carries its own bar).
+    assert!(
+        cx.debug_bounds("session.bar").is_none(),
+        "docked SFTP must not draw a duplicate standalone session.bar beneath the split"
+    );
+    // File name must not be crushed into a single dot/ellipsis at default docked width.
+    let name_bounds = bounds_of(cx, "files.name.0");
+    assert!(
+        f32::from(name_bounds.size.width) >= 80.0,
+        "docked SFTP file name must remain legible, got {:?}",
+        name_bounds.size.width
+    );
+    assert!(cx.debug_bounds("files.header.permissions").is_none());
+}
+
+#[gpui::test]
+async fn terminal_settings_preview_and_swatch_grid_fit_regular_and_narrow_windows(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    go(cx, GoToSettings);
+    click(cx, "settings.category.terminal");
+    cx.run_until_parked();
+
+    let viewport = gpui::Bounds::new(
+        gpui::Point::default(),
+        cx.update(|window, _app| window.viewport_size()),
+    );
+    assert!(
+        cx.debug_bounds("settings.terminal.preview").is_some(),
+        "redesigned terminal settings must render the live terminal preview"
+    );
+    assert_inside_horizontally(
+        bounds_of(cx, "settings.terminal.preview"),
+        viewport,
+        "terminal preview regular",
+    );
+    for selector in [
+        "settings.scheme.0",
+        "settings.scheme.1",
+        "settings.scheme.2",
+        "settings.scheme.3",
+        "settings.scheme.4",
+        "settings.scheme.5",
+        "settings.scheme.6",
+        "settings.scheme.7",
+        "settings.scheme.8",
+        "settings.scheme.9",
+        "settings.scheme.10",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "missing scheme swatch card {selector}"
+        );
+        assert_inside_horizontally(bounds_of(cx, selector), viewport, selector);
+    }
+
+    // Clicking a built-in swatch updates the active terminal scheme immediately.
+    click(cx, "settings.scheme.5");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).terminal_scheme()),
+        crate::app::theme::TerminalScheme::TokyoNight
+    );
+
+    // Narrow 720x480 window keeps preview and swatches inside viewport without horizontal overflow.
+    cx.simulate_resize(gpui::size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    let narrow = gpui::Bounds::new(
+        gpui::Point::default(),
+        cx.update(|window, _app| window.viewport_size()),
+    );
+    assert_inside_horizontally(
+        bounds_of(cx, "settings.terminal.preview"),
+        narrow,
+        "terminal preview narrow",
+    );
+    assert_inside_horizontally(
+        bounds_of(cx, "settings.scheme.3"),
+        narrow,
+        "terminal swatch narrow",
+    );
+}
+
+#[gpui::test]
+async fn settings_scroll_virtualizes_far_offscreen_sections_and_hydrates_on_scroll(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    go(cx, GoToSettings);
+    cx.run_until_parked();
+
+    // Enable virtualization after initial layout has measured every section's height.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_settings_virtualize_for_test(true);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Far-below sections (Keys, About) keep their exact placeholder section bounds while
+    // skipping heavy inner DOM (such as the 50+ shortcut search/rows).
+    assert!(
+        cx.debug_bounds("settings.section.keys").is_some(),
+        "virtualized Keys section preserves its section placeholder"
+    );
+    assert!(
+        cx.debug_bounds("settings.keys.search").is_none(),
+        "far off-screen Keys section skips building inner shortcut rows while at top of Settings"
+    );
+    assert!(
+        cx.debug_bounds("settings.section.appearance").is_some(),
+        "top visible Appearance section remains hydrated"
+    );
+
+    // Navigating to Keys hydrates it immediately.
+    click(cx, "settings.category.keys");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.keys.search").is_some(),
+        "Keys section hydrates immediately when brought into view"
+    );
+}
+
+#[gpui::test]
+async fn shift_insert_pastes_in_terminal_and_text_area(cx: &mut TestAppContext) {
+    // 1. TextArea Shift+Insert paste
+    {
+        let (area, acx) = cx
+            .add_window_view(|_window, cx| crate::app::text_area::TextArea::new("", px(120.0), cx));
+        acx.run_until_parked();
+        acx.update(|window, app| {
+            app.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "pasted-via-shift-insert".to_owned(),
+            ));
+            let focus = area.read(app).focus_handle().clone();
+            window.focus(&focus);
+        });
+        acx.run_until_parked();
+        acx.simulate_keystrokes("shift-insert");
+        acx.run_until_parked();
+        assert_eq!(
+            acx.update(|_window, app| area.read(app).text().to_owned()),
+            "pasted-via-shift-insert",
+            "Shift+Insert must paste clipboard text into TextArea"
+        );
+    }
+
+    // 2. TerminalPane Shift+Insert paste
+    let (pane, pcx) = pane_with("", cx);
+    pcx.update(|_window, app| {
+        app.write_to_clipboard(gpui::ClipboardItem::new_string("echo hi".to_owned()));
+    });
+    pcx.run_until_parked();
+    pcx.simulate_keystrokes("shift-insert");
+    pcx.run_until_parked();
+    let written = pcx.update(|_window, app| pane.read(app).sent().to_vec());
+    assert!(
+        String::from_utf8_lossy(&written).contains("echo hi"),
+        "Shift+Insert must paste clipboard text into TerminalPane, got {:?}",
+        String::from_utf8_lossy(&written)
     );
 }

@@ -658,13 +658,17 @@ const FILES_TRANSFER_DETAILS_CAP_SHARE: f32 = 0.58;
 const FILES_LOADING_ROWS: usize = 3;
 
 /// The width of a file listing's size column, before text scale.
-const FILES_SIZE_WIDTH: f32 = 80.0;
+const FILES_SIZE_WIDTH: f32 = 64.0;
 
 /// The width of a file listing's modified column, before text scale.
 const FILES_MODIFIED_WIDTH: f32 = 96.0;
 
 /// The width of a remote file listing's POSIX permissions column, before text scale.
 const FILES_PERMISSIONS_WIDTH: f32 = 84.0;
+
+/// The narrowest a remote column is when it still has room for the POSIX permissions
+/// column beside file names, before text scale.
+const FILES_PERMISSIONS_MIN_COLUMN: f32 = 520.0;
 
 /// The narrowest one column of the file view is when it still has room for the
 /// modified time beside the names, before text scale.
@@ -1331,6 +1335,12 @@ pub struct ShelluneView {
     /// Measured content-space Y offsets of each settings item inside `settings.scroll`.
     settings_item_offsets:
         std::rc::Rc<std::cell::RefCell<HashMap<self::settings::Item, gpui::Pixels>>>,
+    /// Last `(viewport_width, zoom, locale)` measured by `settings.scroll`, used to
+    /// re-measure all category heights cleanly when layout metrics change.
+    settings_layout_signature: std::cell::Cell<Option<(gpui::Pixels, theme::Zoom, Locale)>>,
+    /// Enables off-screen category virtualization inside unit tests that verify it explicitly.
+    #[cfg(test)]
+    settings_virtualize_in_test: bool,
     /// The tab whose menu is open, and where the pointer opened it.
     tab_menu: Option<(TabMenuTarget, gpui::Point<gpui::Pixels>)>,
     /// The tab whose name is being edited, while that dialog is open.
@@ -3874,6 +3884,9 @@ impl ShelluneView {
             settings_pending_reveal: std::cell::Cell::new(false),
             settings_pending_reveal_item: std::cell::Cell::new(None),
             settings_item_offsets: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            settings_layout_signature: std::cell::Cell::new(None),
+            #[cfg(test)]
+            settings_virtualize_in_test: false,
             tab_menu: None,
             tab_rename: None,
             accent_hover: None,
@@ -21684,6 +21697,21 @@ impl ShelluneView {
         column >= self.metrics().scale(FILES_MODIFIED_MIN_COLUMN)
     }
 
+    /// Whether a remote column is wide enough for the POSIX permissions column without
+    /// crushing file names in narrow docked panels.
+    fn files_permissions_shown(&self, source: FileSource) -> bool {
+        if source != FileSource::Remote {
+            return false;
+        }
+        let area = self.files_area_width();
+        let column = if self.files_side_by_side() {
+            area * 0.5
+        } else {
+            area
+        };
+        column >= self.metrics().scale(FILES_PERMISSIONS_MIN_COLUMN)
+    }
+
     fn files_show(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
         self.files.show(id, source);
         cx.notify();
@@ -21775,7 +21803,7 @@ impl ShelluneView {
     /// are stored in logical pixels and clamped to current viewport bounds.
     fn files_area_width(&self) -> gpui::Pixels {
         const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
-        const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 420.0;
+        const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 460.0;
         if self.files_docked() {
             let (min_files, max_files) = self.files_dock_bounds();
             let width = match self.files_dock_width {
@@ -26727,7 +26755,7 @@ impl ShelluneView {
             .text_color(theme::swatch(palette::TEXT_MUTED))
             .child(div().flex_none().w(metrics.hit_target()))
             .child(self.files_sort_cell(id, source, SortKey::Name, cx))
-            .when(source == FileSource::Remote, |header| {
+            .when(self.files_permissions_shown(source), |header| {
                 header.child(
                     div()
                         .flex_none()
@@ -27154,7 +27182,7 @@ impl ShelluneView {
                         )
                     }),
             )
-            .when(source == FileSource::Remote, |row| {
+            .when(self.files_permissions_shown(source), |row| {
                 let mut cell = div()
                     .id(SharedString::from(perms_selector.clone()))
                     .flex_none()

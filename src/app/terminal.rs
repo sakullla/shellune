@@ -4814,6 +4814,11 @@ impl TerminalPane {
         if modifiers.shift {
             let page = i32::try_from(self.grid.rows).unwrap_or(24);
             match keystroke.key.as_str() {
+                "insert" if !modifiers.control && !modifiers.alt => {
+                    self.paste(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 "pageup" => {
                     self.core.scroll(page);
                     cx.stop_propagation();

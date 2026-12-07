@@ -511,6 +511,9 @@ impl TextArea {
             }
             "x" if command => self.cut(cx),
             "v" if command => self.paste(cx),
+            "insert" if shift && !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                self.paste(cx)
+            }
             _ => return,
         }
         cx.stop_propagation();

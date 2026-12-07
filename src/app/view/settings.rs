@@ -140,8 +140,8 @@ const TERMINAL: [Item; 9] = [
     Item::Cursor,
     Item::Scrollback,
     Item::Clipboard,
-    Item::DefaultShell,
     Item::Highlight,
+    Item::DefaultShell,
 ];
 const CONNECTION: [Item; 1] = [Item::Policy];
 const SECURITY: [Item; 3] = [Item::KeysAndPassword, Item::HostTrust, Item::Lock];
@@ -545,8 +545,34 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::LOOSE + spacing::BASE))
             .pt(metrics.scale(spacing::LOOSE))
             .pr(metrics.scale(spacing::HAIRLINE));
-        for category in Category::ALL {
-            sections = sections.child(self.settings_section(category, in_view, cx));
+        let layout_sig = (
+            self.viewport_width,
+            self.workspace.zoom(),
+            self.workspace.locale(),
+        );
+        let layout_changed =
+            self.settings_layout_signature.replace(Some(layout_sig)) != Some(layout_sig);
+        let can_virtualize = !layout_changed
+            && !self.settings_pending_reveal.get()
+            && self.settings_nav.search.is_none()
+            && self.settings_virtualization_enabled();
+        for (index, category) in Category::ALL.iter().copied().enumerate() {
+            if can_virtualize
+                && let Some(height) =
+                    self.settings_offscreen_placeholder_height(index, category, in_view, cx)
+            {
+                let selector = format!("settings.section.{}", category.id());
+                sections = sections.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .h(height)
+                        .debug_selector(move || selector.clone()),
+                );
+            } else {
+                sections = sections.child(self.settings_section(category, in_view, cx));
+            }
         }
         // Room after the last section, so a press on any category - the last ones too -
         // can bring its heading to the top instead of stopping at the end of the page.
@@ -642,6 +668,65 @@ impl ShelluneView {
             .overflow_hidden()
             .bg(theme::swatch(palette::CANVAS))
             .child(page)
+    }
+
+    /// Whether off-screen settings category virtualization is active on this frame.
+    fn settings_virtualization_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.settings_virtualize_in_test
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    /// Enables or disables off-screen settings category virtualization in GPUI tests.
+    #[cfg(test)]
+    pub fn set_settings_virtualize_for_test(&mut self, enabled: bool) {
+        self.settings_virtualize_in_test = enabled;
+    }
+
+    /// Returns a measured placeholder height when `category` is far outside the visible
+    /// scroll viewport and carries no active editor/dialog, skipping hundreds of off-screen
+    /// DOM nodes, text shapes, and hitboxes per scroll frame without altering scroll height.
+    fn settings_offscreen_placeholder_height(
+        &self,
+        index: usize,
+        category: Category,
+        in_view: Category,
+        cx: &App,
+    ) -> Option<gpui::Pixels> {
+        if category == in_view {
+            return None;
+        }
+        let has_active_state = match category {
+            Category::Keys => {
+                self.key_capture.is_some() || !self.keys_search.read(cx).text().is_empty()
+            }
+            Category::Security => self.security_dialog_open(),
+            Category::Workspace => self.ai_provider_editor.is_some(),
+            _ => false,
+        };
+        if has_active_state {
+            return None;
+        }
+        let area = self.settings_scroll.bounds();
+        if area.size.height <= px(0.0) {
+            return None;
+        }
+        let bounds = self.settings_scroll.bounds_for_item(index)?;
+        if bounds.size.height <= px(0.0) {
+            return None;
+        }
+        let offset_y = self.settings_scroll.offset().y;
+        let vis_top = bounds.origin.y + offset_y;
+        let vis_bottom = vis_top + bounds.size.height;
+        let overscan = px(320.0);
+        let offscreen = vis_bottom < area.origin.y - overscan
+            || vis_top > area.origin.y + area.size.height + overscan;
+        offscreen.then_some(bounds.size.height)
     }
 
     /// The category the reader is in: the last section whose heading has passed the top
@@ -792,6 +877,12 @@ impl ShelluneView {
                             .child(category.label(locale)),
                     ),
             );
+        if category == Category::Terminal {
+            section = section
+                .child(self.settings_terminal_preview())
+                .child(self.settings_terminal_groups(shown, cx));
+            return section;
+        }
         // The settings that are one control each share one card, one labelled row per
         // setting, like a system settings panel: a category reads as one block instead
         // of a heading and a card for every switch. The pages with lists of their own
@@ -1251,13 +1342,13 @@ impl ShelluneView {
                 ux.settings_motion_hint,
                 self.settings_motion_control(cx),
             ),
-            Item::Scheme => self.settings_row(
+            Item::Scheme => self.settings_stacked_row(
                 "scheme",
                 label,
                 ux.settings_scheme_hint,
                 self.settings_scheme_control(cx),
             ),
-            Item::FontFamily => self.settings_row(
+            Item::FontFamily => self.settings_stacked_row(
                 "font-family",
                 label,
                 ux.settings_terminal_font_hint,
@@ -1275,19 +1366,19 @@ impl ShelluneView {
                 ux.settings_line_height_hint,
                 self.settings_line_height_control(cx),
             ),
-            Item::Cursor => self.settings_row(
+            Item::Cursor => self.settings_stacked_row(
                 "cursor",
                 label,
                 ux.settings_cursor_hint,
                 self.settings_cursor_control(cx),
             ),
-            Item::Scrollback => self.settings_row(
+            Item::Scrollback => self.settings_stacked_row(
                 "scrollback",
                 label,
                 ux.settings_scrollback_hint,
                 self.settings_scrollback_control(cx),
             ),
-            Item::Clipboard => self.settings_row(
+            Item::Clipboard => self.settings_stacked_row(
                 "clipboard",
                 label,
                 ux.settings_clipboard_hint,
@@ -1571,36 +1662,526 @@ impl ShelluneView {
         )
     }
 
-    /// The terminal's own palette: FollowApp, Dark, Light, plus built-in themes (R7).
-    fn settings_scheme_control(&self, cx: &mut Context<Self>) -> Div {
+    /// Live miniature terminal preview reflecting the current palette, font, size, line
+    /// height, and cursor shape so terminal settings changes are immediately legible.
+    fn settings_terminal_preview(&self) -> Div {
+        let metrics = self.metrics();
         let ux = copy::ux();
         let strings = self.strings();
         let scheme = self.terminal_scheme();
-        self.segments(
-            "settings.scheme",
-            crate::app::theme::TerminalScheme::ALL
-                .iter()
-                .map(|candidate| {
-                    let label = match candidate {
-                        crate::app::theme::TerminalScheme::FollowApp => ux.settings_scheme_app,
-                        crate::app::theme::TerminalScheme::Dark => strings.theme_dark,
-                        crate::app::theme::TerminalScheme::Light => strings.theme_light,
-                        other => other.theme_name().unwrap_or(strings.theme_dark),
-                    };
-                    (label.to_owned(), *candidate == scheme)
-                })
-                .collect(),
-            cx,
-            |view, index, cx| {
-                view.set_terminal_scheme(crate::app::theme::TerminalScheme::ALL[index], cx);
-            },
-        )
+        let app_appearance = theme::appearance();
+        let pal = scheme.palette(app_appearance);
+        let resolved = terminal::resolve_terminal_font(
+            self.terminal_font_family.as_deref(),
+            self.terminal_cjk_font_family.as_deref(),
+            &self.installed_fonts,
+        );
+        let font_size = self.workspace.local_font_size();
+        let preview_font_px = font_size.clamp(11.0, 20.0);
+        let line_height_px = (preview_font_px * self.terminal_line_height).round();
+        let scheme_label = match scheme {
+            crate::app::theme::TerminalScheme::FollowApp => ux.settings_scheme_app,
+            crate::app::theme::TerminalScheme::Dark => strings.theme_dark,
+            crate::app::theme::TerminalScheme::Light => strings.theme_light,
+            other => other.theme_name().unwrap_or(strings.theme_dark),
+        };
+        let meta = format!(
+            "{} · {:.0} px · {:.2}×",
+            resolved.primary, font_size, self.terminal_line_height
+        );
+
+        let bg = gpui::rgb(pal.background);
+        let fg = gpui::rgb(pal.foreground);
+        let green = gpui::rgb(pal.ansi[2]);
+        let yellow = gpui::rgb(pal.ansi[3]);
+        let blue = gpui::rgb(pal.ansi[4]);
+        let cyan = gpui::rgb(pal.ansi[6]);
+        let red = gpui::rgb(pal.ansi[1]);
+        let muted = gpui::rgb(pal.ansi[8]);
+        let selection_bg = gpui::rgb(pal.selection);
+        let cursor_color = gpui::rgb(pal.cursor);
+
+        let cursor_el = match self.terminal_cursor_shape {
+            shellune_terminal::CursorShape::Block => div()
+                .flex_none()
+                .w(px((preview_font_px * 0.6).round().max(6.0)))
+                .h(px(preview_font_px.round()))
+                .rounded(px(1.0))
+                .bg(cursor_color),
+            shellune_terminal::CursorShape::Beam => div()
+                .flex_none()
+                .w(px(2.0))
+                .h(px(preview_font_px.round()))
+                .rounded(px(1.0))
+                .bg(cursor_color),
+            shellune_terminal::CursorShape::Underline => div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .w(px((preview_font_px * 0.65).round().max(7.0)))
+                .h(px(preview_font_px.round()))
+                .child(div().w_full().h(px(2.0)).bg(cursor_color)),
+            shellune_terminal::CursorShape::HollowBlock => div()
+                .flex_none()
+                .w(px((preview_font_px * 0.6).round().max(6.0)))
+                .h(px(preview_font_px.round()))
+                .rounded(px(1.0))
+                .border_1()
+                .border_color(cursor_color),
+            shellune_terminal::CursorShape::Hidden => div().flex_none().size_0(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::CARD))
+            .overflow_hidden()
+            .debug_selector(|| "settings.terminal.preview".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::TIGHT))
+                    .bg(theme::swatch(palette::CHROME))
+                    .border_b_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.scale(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(ux.settings_terminal_preview_label),
+                            )
+                            .child(
+                                div()
+                                    .px(metrics.scale(spacing::TIGHT))
+                                    .py(px(1.0))
+                                    .rounded(px(radius::SMALL))
+                                    .bg(theme::swatch(palette::ACCENT_TINT))
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                                    .child(SharedString::from(scheme_label)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(terminal::monospace_family())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(meta)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::BASE))
+                    .py(metrics.scale(spacing::SNUG))
+                    .bg(bg)
+                    .font_family(SharedString::from(resolved.primary))
+                    .text_size(px(preview_font_px))
+                    .line_height(px(line_height_px))
+                    .text_color(fg)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(div().text_color(green).child("deploy@prod"))
+                            .child(div().text_color(muted).child(":"))
+                            .child(div().text_color(blue).child("~/shellune"))
+                            .child(div().text_color(fg).child(" $ git status -sb")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(div().text_color(yellow).child(" M "))
+                            .child(div().text_color(fg).child("src/app/terminal.rs  "))
+                            .child(div().text_color(green).child("+42"))
+                            .child(div().text_color(muted).child(" / "))
+                            .child(div().text_color(red).child("-8")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(div().text_color(cyan).child("$ "))
+                            .child(div().text_color(fg).child("ssh "))
+                            .child(
+                                div()
+                                    .px(px(3.0))
+                                    .rounded(px(2.0))
+                                    .bg(selection_bg)
+                                    .text_color(fg)
+                                    .child("prod-eu-1"),
+                            )
+                            .child(div().pl(px(2.0)).child(cursor_el)),
+                    ),
+            )
     }
 
-    /// Custom terminal monospace / Nerd Font and CJK fallback configuration with missing-font warning (R7).
+    /// Renders the Terminal category as four focused, clearly titled setting cards while
+    /// preserving every per-item scroll anchor, focus accent mark, and debug selector.
+    fn settings_terminal_groups(&self, shown: Item, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let groups: [(&'static str, &[Item]); 4] = [
+            (ux.settings_terminal_group_appearance, &[Item::Scheme]),
+            (
+                ux.settings_terminal_group_typography,
+                &[Item::FontSize, Item::FontFamily, Item::LineHeight],
+            ),
+            (
+                ux.settings_terminal_group_cursor_buffer,
+                &[Item::Cursor, Item::Scrollback],
+            ),
+            (
+                ux.settings_terminal_group_behavior,
+                &[Item::Clipboard, Item::Highlight, Item::DefaultShell],
+            ),
+        ];
+
+        let mut stack = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::BASE))
+            .debug_selector(|| "settings.group.terminal".to_owned());
+
+        for (heading, items) in groups {
+            let count = items.len();
+            let mut card = components::card(metrics).w_full().p(px(0.0)).gap(px(0.0));
+            for (index, &item) in items.iter().enumerate() {
+                let chosen = item == shown;
+                let page = format!("settings.page.{}", item.id());
+                let card_id = format!("settings.card.{}", item.id());
+                card = card.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .debug_selector(move || page.clone())
+                        .when(index + 1 < count, |row| {
+                            row.border_b_1()
+                                .border_color(theme::swatch(palette::BORDER))
+                        })
+                        .child(self.settings_item_anchor(item))
+                        .child(
+                            components::accent_mark(chosen, metrics)
+                                .h_auto()
+                                .my(metrics.scale(spacing::SNUG)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(move || card_id.clone())
+                                .child(self.settings_item_row(item, cx)),
+                        ),
+                );
+            }
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .px(metrics.scale(spacing::HAIRLINE))
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(heading),
+                    )
+                    .child(card),
+            );
+        }
+
+        stack
+    }
+
+    /// The terminal's own palette: visual swatch cards grouped into base modes and built-in
+    /// themes so every scheme's dark/light polarity and ANSI mood are legible at a glance (R7).
+    fn settings_scheme_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let strings = self.strings();
+        let current = self.terminal_scheme();
+        let app_appearance = theme::appearance();
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+
+        let build_card = |index: usize,
+                          candidate: crate::app::theme::TerminalScheme,
+                          compact_base: bool| {
+            let active = candidate == current;
+            let selector = format!("settings.scheme.{index}");
+            let label = match candidate {
+                crate::app::theme::TerminalScheme::FollowApp => ux.settings_scheme_app,
+                crate::app::theme::TerminalScheme::Dark => strings.theme_dark,
+                crate::app::theme::TerminalScheme::Light => strings.theme_light,
+                other => other.theme_name().unwrap_or(strings.theme_dark),
+            };
+            let pal = candidate.palette(app_appearance);
+            let polarity = match candidate.appearance(app_appearance) {
+                theme::Appearance::Dark => strings.theme_dark,
+                theme::Appearance::Light => strings.theme_light,
+            };
+
+            let swatch = if candidate == crate::app::theme::TerminalScheme::FollowApp {
+                let dark_pal = crate::app::theme::TerminalScheme::Dark.palette(app_appearance);
+                let light_pal = crate::app::theme::TerminalScheme::Light.palette(app_appearance);
+                div()
+                    .flex()
+                    .w_full()
+                    .h(metrics.scale(26.0))
+                    .rounded(px(radius::SMALL))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::rgb(dark_pal.background))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_family(terminal::monospace_family())
+                                    .text_color(gpui::rgb(dark_pal.ansi[2]))
+                                    .child(">_"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::rgb(light_pal.background))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_family(terminal::monospace_family())
+                                    .text_color(gpui::rgb(light_pal.ansi[4]))
+                                    .child(">_"),
+                            ),
+                    )
+            } else {
+                let dots = [
+                    pal.ansi[1],
+                    pal.ansi[2],
+                    pal.ansi[3],
+                    pal.ansi[4],
+                    pal.ansi[5],
+                ];
+                let mut dot_row = div().flex().items_center().gap(px(3.0));
+                for color in dots {
+                    dot_row =
+                        dot_row.child(div().size(px(6.0)).rounded_full().bg(gpui::rgb(color)));
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .h(metrics.scale(26.0))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .rounded(px(radius::SMALL))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(gpui::rgb(pal.background))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_family(terminal::monospace_family())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(pal.foreground))
+                            .child(">_"),
+                    )
+                    .child(dot_row)
+            };
+
+            let mut tile = div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector.clone()
+                })
+                .when_some(self.settings_target_focus(&selector), |button, focus| {
+                    button.track_focus(&focus).focus(super::files_focus_ring)
+                })
+                .flex()
+                .flex_col()
+                .min_w(metrics.scale(if compact_base { 132.0 } else { 142.0 }))
+                .when(compact_base, |tile| tile.flex_1())
+                .when(!compact_base, |tile| tile.w(metrics.scale(152.0)))
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .p(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::SMALL))
+                .border_1()
+                .border_color(theme::swatch(if active {
+                    palette::ACCENT
+                } else {
+                    palette::BORDER
+                }))
+                .bg(theme::swatch(if active {
+                    palette::ACCENT_TINT
+                } else {
+                    palette::SURFACE
+                }))
+                .cursor_pointer()
+                .when(!active, |tile| tile.hover(move |style| style.bg(hover)))
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    view.set_terminal_scheme(candidate, cx);
+                }))
+                .child(swatch)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(theme::swatch(if active {
+                                    palette::ACCENT_ON_TINT
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }))
+                                .child(SharedString::from(label)),
+                        )
+                        .when(!compact_base, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.0))
+                                    .text_color(theme::swatch(if active {
+                                        palette::ACCENT_ON_TINT
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    }))
+                                    .child(SharedString::from(polarity)),
+                            )
+                        }),
+                );
+
+            if active {
+                tile = tile.shadow_xs();
+            }
+            tile
+        };
+
+        let mut base_row = div()
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT));
+        for (index, &candidate) in crate::app::theme::TerminalScheme::ALL[..3]
+            .iter()
+            .enumerate()
+        {
+            base_row = base_row.child(build_card(index, candidate, true));
+        }
+
+        let mut themes_grid = div()
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT));
+        for (offset, &candidate) in crate::app::theme::TerminalScheme::ALL[3..]
+            .iter()
+            .enumerate()
+        {
+            themes_grid = themes_grid.child(build_card(offset + 3, candidate, false));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_scheme_base),
+                    )
+                    .child(base_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_scheme_themes),
+                    )
+                    .child(themes_grid),
+            )
+    }
+
+    /// Custom terminal monospace / Nerd Font and CJK fallback configuration with missing-font
+    /// warning and bordered clickable preset chips (R7).
     fn settings_terminal_font_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
+        let hover = theme::swatch(palette::SURFACE_HOVER);
         let resolved = terminal::resolve_terminal_font(
             self.terminal_font_family.as_deref(),
             self.terminal_cjk_font_family.as_deref(),
@@ -1612,69 +2193,59 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "settings.terminal.font.presets".to_owned());
         for (idx, preset) in terminal::TERMINAL_FONT_PRESETS.iter().enumerate() {
             let active = current_primary.eq_ignore_ascii_case(preset);
             let name = (*preset).to_owned();
             presets = presets.child(
-                components::segment(*preset, active, metrics)
+                div()
                     .id(SharedString::from(format!(
                         "settings.terminal.font.preset.{idx}"
                     )))
                     .debug_selector(move || format!("settings.terminal.font.preset.{idx}"))
+                    .flex()
+                    .items_center()
+                    .px(metrics.scale(spacing::SNUG))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .border_1()
+                    .border_color(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
+                    .bg(theme::swatch(if active {
+                        palette::ACCENT_TINT
+                    } else {
+                        palette::SURFACE
+                    }))
+                    .text_size(metrics.caption_size())
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(theme::swatch(if active {
+                        palette::ACCENT_ON_TINT
+                    } else {
+                        palette::TEXT_PRIMARY
+                    }))
+                    .cursor_pointer()
+                    .when(!active, |chip| chip.hover(move |style| style.bg(hover)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.set_terminal_font_family(Some(name.clone()), cx);
-                    })),
-            );
-        }
-        if self.terminal_font_family.is_some() {
-            presets = presets.child(
-                components::compact_button(
-                    ux.settings_terminal_font_clear,
-                    components::Variant::Ghost,
-                    metrics,
-                )
-                .id("settings.terminal.font.reset")
-                .debug_selector(|| "settings.terminal.font.reset".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.set_terminal_font_family(None, cx);
-                })),
+                    }))
+                    .child(*preset),
             );
         }
 
-        let mut column = div()
+        let mut primary_col = div()
             .flex()
             .flex_col()
-            .w_full()
-            .max_w(components::settings_row_content_cap(metrics))
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(|| "settings.terminal.font".to_owned())
-                    .child(self.terminal_font_field.clone()),
-            )
-            .child(presets);
-
-        if resolved.primary_missing
-            && let Some(requested) = self.terminal_font_family.as_deref()
-        {
-            let msg = copy::fill(
-                ux.settings_terminal_font_missing,
-                &[("font", requested), ("fallback", &resolved.primary)],
-            );
-            column = column.child(
-                components::banner(theme::Tone::Warning, metrics)
-                    .debug_selector(|| "settings.terminal.font.missing".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(msg)),
-            );
-        }
-
-        column = column
+            .flex_1()
+            .min_w(metrics.scale(220.0))
+            .gap(metrics.scale(spacing::HAIRLINE))
             .child(
                 div()
                     .flex()
@@ -1684,6 +2255,66 @@ impl ShelluneView {
                     .child(
                         div()
                             .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_font_primary_label),
+                    )
+                    .when(self.terminal_font_family.is_some(), |row| {
+                        row.child(
+                            components::compact_button(
+                                ux.settings_terminal_font_clear,
+                                components::Variant::Ghost,
+                                metrics,
+                            )
+                            .id("settings.terminal.font.reset")
+                            .debug_selector(|| "settings.terminal.font.reset".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.set_terminal_font_family(None, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.terminal.font".to_owned())
+                    .child(self.terminal_font_field.clone()),
+            );
+
+        if resolved.primary_missing
+            && let Some(requested) = self.terminal_font_family.as_deref()
+        {
+            let msg = copy::fill(
+                ux.settings_terminal_font_missing,
+                &[("font", requested), ("fallback", &resolved.primary)],
+            );
+            primary_col = primary_col.child(
+                components::banner(theme::Tone::Warning, metrics)
+                    .debug_selector(|| "settings.terminal.font.missing".to_owned())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(SharedString::from(msg)),
+            );
+        }
+
+        let mut cjk_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(metrics.scale(220.0))
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(ux.settings_terminal_cjk_font_label),
                     )
@@ -1716,7 +2347,7 @@ impl ShelluneView {
             && let Some(requested) = self.terminal_cjk_font_family.as_deref()
         {
             let msg = copy::fill(ux.settings_terminal_cjk_missing, &[("font", requested)]);
-            column = column.child(
+            cjk_col = cjk_col.child(
                 components::banner(theme::Tone::Warning, metrics)
                     .debug_selector(|| "settings.terminal.cjk_font.missing".to_owned())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -1724,10 +2355,40 @@ impl ShelluneView {
             );
         }
 
-        column
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::SNUG))
+                    .child(primary_col)
+                    .child(cjk_col),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(ux.settings_terminal_font_presets_label),
+                    )
+                    .child(presets),
+            )
     }
 
-    /// Terminal line-height ratio stepper (`1.00..=1.80`, step `0.05`, default `1.25`) (R7).
+    /// Terminal line-height ratio bordered stepper (`1.00..=1.80`, step `0.05`, default `1.25`) (R7).
     fn settings_line_height_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ratio = self.terminal_line_height;
@@ -1735,11 +2396,13 @@ impl ShelluneView {
         let hover = theme::swatch(palette::SURFACE_HOVER);
         div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .min_w_0()
-            .max_w_full()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .flex_none()
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::SURFACE))
+            .overflow_hidden()
             .child(
                 components::icon_button("-", metrics)
                     .id("settings.line_height.less")
@@ -1755,11 +2418,14 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .min_w(metrics.scale(FONT_VALUE_WIDTH + 8.0))
+                    .min_w(metrics.scale(FONT_VALUE_WIDTH + 12.0))
                     .min_h(metrics.hit_target())
-                    .px(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme::swatch(palette::BORDER))
                     .text_size(metrics.label_size())
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .when(changed, |badge| {
                         badge
@@ -1788,50 +2454,78 @@ impl ShelluneView {
             )
     }
 
-    /// Terminal cursor shape and blink toggle (R7).
+    /// Terminal cursor shape and blink toggle with aligned sub-rows (R7).
     fn settings_cursor_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
         let shapes = [
             (
                 shellune_terminal::CursorShape::Block,
-                ux.settings_cursor_block,
+                format!("▮ {}", ux.settings_cursor_block),
             ),
             (
                 shellune_terminal::CursorShape::Beam,
-                ux.settings_cursor_beam,
+                format!("▏ {}", ux.settings_cursor_beam),
             ),
             (
                 shellune_terminal::CursorShape::Underline,
-                ux.settings_cursor_underline,
+                format!("▁ {}", ux.settings_cursor_underline),
             ),
         ];
         let shape_picker = self.segments(
             "settings.cursor.shape",
             shapes
                 .iter()
-                .map(|(shape, label)| ((*label).to_owned(), *shape == self.terminal_cursor_shape))
+                .map(|(shape, label)| (label.clone(), *shape == self.terminal_cursor_shape))
                 .collect(),
             cx,
             move |view, index, cx| {
-                if let Some((shape, _)) = shapes.get(index) {
-                    view.set_terminal_cursor_shape(*shape, cx);
+                let choices = [
+                    shellune_terminal::CursorShape::Block,
+                    shellune_terminal::CursorShape::Beam,
+                    shellune_terminal::CursorShape::Underline,
+                ];
+                if let Some(&shape) = choices.get(index) {
+                    view.set_terminal_cursor_shape(shape, cx);
                 }
             },
         );
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .child(shape_picker)
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.scale(spacing::SNUG))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_cursor_shape_label),
+                    )
+                    .child(shape_picker),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(metrics.scale(spacing::SNUG))
+                    .w_full()
+                    .min_w_0()
+                    .pt(metrics.scale(spacing::HAIRLINE))
                     .child(
                         div()
-                            .text_size(metrics.caption_size())
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(ux.settings_cursor_blink),
                     )
                     .child(self.switch_control(
@@ -1843,37 +2537,97 @@ impl ShelluneView {
             )
     }
 
-    /// Terminal scrollback line limit field + presets (`1_000..=100_000`) (R7).
+    /// Terminal scrollback line limit field + bordered preset chips (`1_000..=100_000`) (R7).
     fn settings_scrollback_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let presets: [u32; 5] = [2_000, 10_000, 25_000, 50_000, 100_000];
-        let options = presets
-            .iter()
-            .map(|&lines| (lines.to_string(), lines == self.terminal_scrollback))
-            .collect();
+        let ux = copy::ux();
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        let presets: [(u32, &'static str); 5] = [
+            (2_000, "2,000"),
+            (10_000, "10,000"),
+            (25_000, "25,000"),
+            (50_000, "50,000"),
+            (100_000, "100,000"),
+        ];
+        let mut preset_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE));
+        for (index, &(lines, label)) in presets.iter().enumerate() {
+            let active = lines == self.terminal_scrollback;
+            let selector = format!("settings.scrollback.preset.{index}");
+            preset_row = preset_row.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_center()
+                    .px(metrics.scale(spacing::TIGHT))
+                    .py(metrics.scale(spacing::HAIRLINE))
+                    .rounded(px(radius::SMALL))
+                    .border_1()
+                    .border_color(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
+                    .bg(theme::swatch(if active {
+                        palette::ACCENT_TINT
+                    } else {
+                        palette::SURFACE
+                    }))
+                    .text_size(metrics.caption_size())
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(theme::swatch(if active {
+                        palette::ACCENT_ON_TINT
+                    } else {
+                        palette::TEXT_PRIMARY
+                    }))
+                    .cursor_pointer()
+                    .when(!active, |chip| chip.hover(move |style| style.bg(hover)))
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.set_terminal_scrollback(lines, cx);
+                    }))
+                    .child(label),
+            );
+        }
+
         div()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
             .gap(metrics.scale(spacing::SNUG))
+            .w_full()
+            .min_w_0()
             .child(
                 div()
-                    .w(metrics.scale(NUMBER_FIELD_WIDTH + 36.0))
-                    .debug_selector(|| "settings.scrollback.input".to_owned())
-                    .child(self.terminal_scrollback_field.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(
+                        div()
+                            .w(metrics.scale(NUMBER_FIELD_WIDTH + 32.0))
+                            .debug_selector(|| "settings.scrollback.input".to_owned())
+                            .child(self.terminal_scrollback_field.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(ux.settings_terminal_scrollback_unit),
+                    ),
             )
-            .child(self.segments(
-                "settings.scrollback.preset",
-                options,
-                cx,
-                move |view, index, cx| {
-                    if let Some(&lines) = presets.get(index) {
-                        view.set_terminal_scrollback(lines, cx);
-                    }
-                },
-            ))
+            .child(preset_row)
     }
 
-    /// Opt-in Copy-on-Select toggle (default false) and right-click behaviour selector (R7).
+    /// Opt-in Copy-on-Select toggle (default false) and right-click behaviour selector with
+    /// aligned sub-rows (R7).
     fn settings_clipboard_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -1899,15 +2653,21 @@ impl ShelluneView {
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(metrics.scale(spacing::SNUG))
+                    .w_full()
+                    .min_w_0()
                     .child(
                         div()
-                            .text_size(metrics.caption_size())
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(ux.settings_copy_on_select),
                     )
                     .child(self.switch_control(
@@ -1922,17 +2682,22 @@ impl ShelluneView {
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(metrics.scale(spacing::SNUG))
+                    .w_full()
+                    .min_w_0()
+                    .pt(metrics.scale(spacing::HAIRLINE))
                     .child(
                         div()
-                            .text_size(metrics.caption_size())
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(ux.settings_right_click_label),
                     )
                     .child(right_click_picker),
             )
     }
 
-    /// The terminal font size: two buttons and the value between them.
+    /// The terminal font size: bordered stepper with click-to-reset center value.
     fn settings_font_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let font = self.workspace.local_font_size();
@@ -1947,11 +2712,13 @@ impl ShelluneView {
         );
         div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .min_w_0()
-            .max_w_full()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .flex_none()
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::SURFACE))
+            .overflow_hidden()
             .child(
                 components::icon_button("A-", metrics)
                     .id("settings.font.less")
@@ -1967,11 +2734,14 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .min_w(metrics.scale(FONT_VALUE_WIDTH))
+                    .min_w(metrics.scale(FONT_VALUE_WIDTH + 12.0))
                     .min_h(metrics.hit_target())
-                    .px(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .px(metrics.scale(spacing::TIGHT))
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme::swatch(palette::BORDER))
                     .text_size(metrics.label_size())
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .when(changed, |badge| {
                         badge
@@ -2463,6 +3233,57 @@ impl ShelluneView {
             }));
         }
         card
+    }
+
+    /// A full-width stacked settings row: title and description on top, full-width control
+    /// surface underneath (used for multi-option grids, font pickers, and compound controls).
+    fn settings_stacked_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        control: impl IntoElement,
+    ) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .px(metrics.scale(spacing::BASE))
+            .py(metrics.scale(spacing::SNUG))
+            .debug_selector(move || format!("settings.row.{id}"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .when(!label.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(metrics.body_size())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(label),
+                        )
+                    })
+                    .when(!hint.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(hint),
+                        )
+                    }),
+            )
+            .child(div().flex().flex_col().w_full().min_w_0().child(control))
     }
 
     /// One settings row: the label and its sentence on the left, the control on the right.

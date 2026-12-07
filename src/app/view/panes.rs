@@ -1042,13 +1042,19 @@ impl ShelluneView {
                 .files_docked()
                 .then(|| self.active_tab_tree(cx))
                 .flatten();
-            let area: gpui::AnyElement = match docked {
-                Some(tree) => self
-                    .files_with_terminal(id, tree, window, cx)
-                    .into_any_element(),
-                None => self.files_view(id, window, cx).into_any_element(),
-            };
-            column = column.child(area).children(self.standalone_session_bar(cx));
+            match docked {
+                Some(tree) => {
+                    // When docked beside the terminal, the terminal tree already carries the
+                    // session bar at the bottom of its pane; adding a standalone bar would
+                    // duplicate the entire status/action bar across the bottom of the window.
+                    column = column.child(self.files_with_terminal(id, tree, window, cx));
+                }
+                None => {
+                    column = column
+                        .child(self.files_view(id, window, cx))
+                        .children(self.standalone_session_bar(cx));
+                }
+            }
         } else if let Some(tree) = self.active_tab_tree(cx) {
             let side = match self.session_side_panel {
                 Some(super::SessionSidePanel::Notes) if self.notes_enabled => {
