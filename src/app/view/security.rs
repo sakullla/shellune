@@ -6884,19 +6884,21 @@ impl ShelluneView {
         #[cfg(target_os = "macos")]
         let mut macos_restored_plain = false;
         #[cfg(target_os = "macos")]
-        if !on && !cfg!(test) && !self.security.lock.local_master_configured {
-            if let Some(secret) = self.security.local_unseal_secret.clone() {
-                if let Err(error) = self.secrets.save_app(AppSecret::VaultLocalUnseal, &secret) {
-                    self.security_set_notice(
-                        Tone::Danger,
-                        format!("{}: {error}", self.security_strings().vault_failed),
-                        cx,
-                    );
-                    cx.notify();
-                    return;
-                }
-                macos_restored_plain = true;
+        if !on
+            && !cfg!(test)
+            && !self.security.lock.local_master_configured
+            && let Some(secret) = self.security.local_unseal_secret.clone()
+        {
+            if let Err(error) = self.secrets.save_app(AppSecret::VaultLocalUnseal, &secret) {
+                self.security_set_notice(
+                    Tone::Danger,
+                    format!("{}: {error}", self.security_strings().vault_failed),
+                    cx,
+                );
+                cx.notify();
+                return;
             }
+            macos_restored_plain = true;
         }
         self.security.lock.settings.biometric_unlock = Some(on);
         let store = SecurityStore::at(self.store.root());
@@ -6918,11 +6920,10 @@ impl ShelluneView {
                         .load_app(AppSecret::VaultLocalUnseal)
                         .ok()
                         .flatten()
-                }) {
-                    if entry.save(&secret).is_ok() {
-                        let _ = self.secrets.forget_app(AppSecret::VaultLocalUnseal);
-                        self.security.local_unseal_secret = Some(secret);
-                    }
+                }) && entry.save(&secret).is_ok()
+                {
+                    let _ = self.secrets.forget_app(AppSecret::VaultLocalUnseal);
+                    self.security.local_unseal_secret = Some(secret);
                 }
             } else {
                 let plain_present = macos_restored_plain
@@ -11758,11 +11759,9 @@ fn replace_file_safely(temp: &std::path::Path, target: &std::path::Path) -> Resu
                 .unwrap_or_default(),
         ));
         let had_existing = target.exists();
-        if had_existing {
-            if let Err(error) = std::fs::rename(target, &backup) {
-                let _ = std::fs::remove_file(temp);
-                return Err(error.to_string());
-            }
+        if had_existing && let Err(error) = std::fs::rename(target, &backup) {
+            let _ = std::fs::remove_file(temp);
+            return Err(error.to_string());
         }
         match std::fs::rename(temp, target) {
             Ok(()) => {
