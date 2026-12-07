@@ -5,9 +5,10 @@
 //! jump list and a ProxyCommand stops the attempt with a message and leaves no
 //! socket and no process behind. Every other hop is opened in order. Its stream
 //! is a direct TCP connection, a direct-tcpip channel through the previous hop,
-//! or a ProxyCommand the user has just confirmed. A first hop whose host names a
-//! SOCKS5 or HTTP CONNECT proxy is dialled through that proxy, so a chain runs
-//! "proxy, then each jump, then the target" (R5). Trust and authentication
+//! or a ProxyCommand the user has just confirmed. When the target, or the host its
+//! first jump path leads through, names a SOCKS5 or HTTP CONNECT proxy, the first
+//! hop is dialled through that proxy, so a chain runs "proxy, then each jump, then
+//! the target" (R5, see [`ConnectionProxy`]). Trust and authentication
 //! belong to that hop's host id, address and port, not to the final target.
 //!
 //! Cancelling or failing tears the chain down from the far end: the hop that
@@ -96,8 +97,10 @@ impl HopAuth {
 
     /// The password that signs in to this host's proxy (R5).
     ///
-    /// It is used only when this host is dialled through its proxy, is offered only
-    /// together with the proxy's user, and never appears in an event or an error.
+    /// It is used only when this host's proxy is the one the connection leaves
+    /// through (see [`ConnectionProxy`]), which signs in for the first hop even
+    /// when that hop is a jump host. It is offered only together with the proxy's
+    /// user, and never appears in an event or an error.
     #[must_use]
     pub fn with_proxy_secret(mut self, secret: SecretString) -> Self {
         self.proxy_secret = Some(secret);
@@ -787,7 +790,7 @@ struct PlannedHop {
     known: KnownHostKeys,
     security_profile: SshSecurityProfile,
     proxy_template: Option<String>,
-    /// The proxy this hop is dialled through when it is the first hop (R5).
+    /// The connection's proxy, set on the first hop only (R5, [`ConnectionProxy`]).
     proxy: Option<ProxyConfig>,
     /// The proxy user's password, when the caller supplied one.
     proxy_secret: Option<SecretString>,
@@ -1213,6 +1216,21 @@ fn plan_chain(
         }
     })?;
 
+    let route = resolve_connection_proxy(target, &by_id, &order);
+    if let (Some(owner), Some(first)) = (route.owner, order.first().copied())
+        && let (Some(owner_host), Some(first_host)) = (by_id.get(&owner), by_id.get(&first))
+        && first_host.proxy_command().is_some()
+    {
+        return Err(ChainFailure::NotDialed {
+            host_id: owner,
+            message: format!(
+                "\"{}\" leaves this machine through a proxy, but its first hop \"{}\" uses a ProxyCommand. Keep one way to reach the first hop and remove the other before connecting. Nothing was connected and no command was run.",
+                owner_host.name(),
+                first_host.name()
+            ),
+        });
+    }
+
     let mut credentials = HashMap::new();
     for entry in auth {
         if credentials.contains_key(&entry.host_id) {
@@ -1226,6 +1244,17 @@ fn plan_chain(
         }
         credentials.insert(entry.host_id, entry);
     }
+    // The proxy password belongs to the host whose proxy is used; it signs in for the
+    // first hop, whichever host that is. Every other proxy password is dropped unused.
+    let owner_secret = route
+        .owner
+        .and_then(|owner| credentials.get_mut(&owner))
+        .and_then(|entry| entry.proxy_secret.take());
+    let owner_proxy = route
+        .owner
+        .and_then(|owner| by_id.get(&owner))
+        .and_then(|host| host.proxy().cloned());
+    let mut first_hop_proxy = Some((owner_proxy, owner_secret));
 
     let mut planned = Vec::with_capacity(order.len());
     for (index, id) in order.into_iter().enumerate() {
@@ -1246,18 +1275,6 @@ fn plan_chain(
                 ),
             });
         }
-        // A proxy is how this machine reaches a host directly. A host that is reached
-        // through its own jumps has no direct dial for the proxy to apply to, so asking
-        // for both is refused the same way a jump list and a ProxyCommand are (R5).
-        if !host.jumps().is_empty() && host.proxy().is_some() {
-            return Err(ChainFailure::NotDialed {
-                host_id: host.id(),
-                message: format!(
-                    "\"{}\" has both a jump chain and a proxy. Set the proxy on the first jump host instead, or remove the jumps, before connecting. Nothing was connected and no command was run.",
-                    host.name()
-                ),
-            });
-        }
         let Some(entry) = credentials.remove(&id) else {
             return Err(ChainFailure::NotDialed {
                 host_id: host.id(),
@@ -1273,17 +1290,93 @@ fn plan_chain(
             .security_profile
             .or_else(|| host.security_profile())
             .unwrap_or(default_profile);
+        // Only the first hop is dialled from this machine, so only it carries a proxy.
+        let (proxy, proxy_secret) = first_hop_proxy.take().unwrap_or((None, None));
         planned.push(PlannedHop {
             location: locate(host, index),
             auth: entry.auth,
             known,
             security_profile,
             proxy_template: host.proxy_command().map(str::to_owned),
-            proxy: host.proxy().cloned(),
-            proxy_secret: entry.proxy_secret,
+            proxy,
+            proxy_secret,
         });
     }
     Ok(planned)
+}
+
+/// Which saved proxy a connection to one host leaves this machine through (R5).
+///
+/// Only the first hop of a connection is dialled from this machine, so a
+/// connection uses at most one proxy. It is found by walking from the target
+/// towards the first hop along each host's first jump: the target's own proxy
+/// wins, then its first jump's, and so on down to the first hop itself. With
+/// target `web` (proxy P, jumps `[bastion]`), the path is P, then `bastion`,
+/// then `web`, even when `bastion` names a proxy of its own.
+///
+/// The password for that proxy is the `proxy_secret` of the owner's
+/// [`HopAuth`]. A proxy on any other host in the chain is reached from inside the
+/// chain, not from this machine, so it is not used and is listed in `unused`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionProxy {
+    /// The host whose proxy setting, and proxy password, the connection uses.
+    pub owner: Option<HostId>,
+    /// The first hop, the one dialled through the proxy.
+    pub first_hop: Option<HostId>,
+    /// Hosts in the chain that name a proxy this connection does not use.
+    pub unused: Vec<HostId>,
+}
+
+/// Resolves the proxy a connection to `target` uses, as [`ConnectionProxy`] explains.
+///
+/// A chain that cannot be built (a loop or a missing host) has no proxy; the
+/// connection itself is refused before anything is dialled.
+#[must_use]
+pub fn connection_proxy(hosts: &[HostConfig], target: HostId) -> ConnectionProxy {
+    let by_id: HashMap<HostId, &HostConfig> = hosts.iter().map(|host| (host.id(), host)).collect();
+    let mut order = Vec::new();
+    let mut stack = Vec::new();
+    if expand_chain(target, &by_id, &mut order, &mut stack).is_err() {
+        return ConnectionProxy::default();
+    }
+    resolve_connection_proxy(target, &by_id, &order)
+}
+
+fn resolve_connection_proxy(
+    target: HostId,
+    by_id: &HashMap<HostId, &HostConfig>,
+    order: &[HostId],
+) -> ConnectionProxy {
+    // The expanded order begins at the end of the first-jump path from the target,
+    // so walking that path visits exactly the hosts whose proxy could carry hop one.
+    let mut owner = None;
+    let mut current = target;
+    let mut seen = Vec::new();
+    while let Some(host) = by_id.get(&current) {
+        if seen.contains(&current) {
+            break;
+        }
+        seen.push(current);
+        if host.proxy().is_some() {
+            owner = Some(current);
+            break;
+        }
+        match host.jumps().first() {
+            Some(next) => current = *next,
+            None => break,
+        }
+    }
+    let unused = order
+        .iter()
+        .copied()
+        .filter(|id| Some(*id) != owner)
+        .filter(|id| by_id.get(id).is_some_and(|host| host.proxy().is_some()))
+        .collect();
+    ConnectionProxy {
+        owner,
+        first_hop: order.first().copied(),
+        unused,
+    }
 }
 
 fn expand_chain(
@@ -1600,8 +1693,8 @@ async fn confirm_proxy(
 ///
 /// A confirmed ProxyCommand wins; a hop after the first is reached through the
 /// previous hop's direct-tcpip channel; the first hop is dialled directly, or through
-/// its host's proxy when one is set (R5). A proxy on a later hop is not used: that
-/// hop is reached from inside the chain, not from this machine.
+/// the connection's proxy when one applies (R5). The plan gives that proxy to the
+/// first hop only: later hops are reached from inside the chain.
 #[allow(clippy::too_many_arguments)]
 async fn open_ingress(
     location: &HopLocation,

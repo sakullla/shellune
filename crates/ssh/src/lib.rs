@@ -63,7 +63,9 @@ pub mod testserver;
 pub use session::ScriptedSession;
 
 pub use agent::AgentForwardStatus;
-pub use chain::{ChainEvent, ChainRequest, ChainSession, HopAuth};
+pub use chain::{
+    ChainEvent, ChainRequest, ChainSession, ConnectionProxy, HopAuth, connection_proxy,
+};
 pub use error::{ChainFailure, ConnectError, HopLocation, ProxyStage};
 pub use forwarding::{ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec};
 pub use hostkey::{
