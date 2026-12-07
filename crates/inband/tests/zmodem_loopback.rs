@@ -762,6 +762,69 @@ fn a_cancel_sequence_queued_by_a_stopping_download_still_goes_out() {
 }
 
 #[test]
+fn a_download_this_end_stopped_keeps_its_cancel_after_the_remote_abort_finished_it() {
+    let scan = Detector::new().feed(&zrqinit());
+    let (mut session, _) = InbandSession::start(scan.handshake.unwrap());
+    assert!(session.confirm_save_location().is_empty());
+    let mut escaper = Escaper::new(false);
+    let mut zfile = bin_header(Header::new(kind::ZFILE), Format::Bin32, &mut escaper);
+    subpacket(
+        &mut zfile,
+        b"a.bin\x003000 0 0\x00",
+        ZCRCW,
+        true,
+        &mut escaper,
+    );
+    assert!(matches!(
+        &session.feed(&zfile)[..],
+        [InbandEvent::IncomingFile(_)]
+    ));
+    assert!(matches!(
+        &session.decide_incoming(IncomingDecision::ACCEPT)[..],
+        [InbandEvent::Write(_)]
+    ));
+    // One read: a data subpacket, then a header that makes this end stop and queue
+    // its cancel sequence.
+    let mut read = bin_header(
+        Header::with_position(kind::ZDATA, 0),
+        Format::Bin32,
+        &mut escaper,
+    );
+    subpacket(&mut read, &content(1000, 2), ZCRCW, true, &mut escaper);
+    read.extend(hex_header(Header::new(kind::ZCOMMAND)));
+    let mut unhandled = session.feed(&read);
+    assert!(matches!(
+        unhandled.first(),
+        Some(InbandEvent::FileData { offset: 0, .. })
+    ));
+    let cancel = InbandEvent::Write(ZMODEM_CANCEL.to_vec());
+    assert_eq!(unhandled.last(), Some(&cancel));
+    assert!(session.is_stopping());
+    // The next read holds the remote end's own cancel sequence and its prompt, which
+    // finish the session, before the window handled the first batch.
+    let mut exit = LRZSZ_CANIT.to_vec();
+    exit.extend_from_slice(PROMPT);
+    let finished = InbandEvent::Finished {
+        outcome: Outcome::Failed(InbandError::Protocol(
+            "the remote end asked to run a command".into(),
+        )),
+        leftover: PROMPT.to_vec(),
+    };
+    assert_eq!(session.feed(&exit), std::slice::from_ref(&finished));
+    assert!(session.is_finished());
+    unhandled.push(finished.clone());
+    // This end began stopping first, so its queued cancel sequence is kept with the
+    // Finished although the remote end's cancel sequence ended the session (see the
+    // crate docs); the ZACK is dropped.
+    let kept = [cancel, finished];
+    assert_eq!(session.cancel_dropping(unhandled[1..].to_vec()), kept);
+    assert_eq!(
+        session.fail_locally_dropping("disk full", unhandled[1..].to_vec()),
+        kept
+    );
+}
+
+#[test]
 fn a_stop_with_the_last_upload_batch_queued_still_sends_over_and_out() {
     let zrinit = zrinit_from_rz();
     let (mut session, _) = InbandSession::start(Detector::new().feed(&zrinit).handshake.unwrap());

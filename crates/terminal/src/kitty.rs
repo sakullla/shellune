@@ -756,8 +756,8 @@ fn map_range(descriptor: libc::c_int, size: usize, offset: usize) -> Result<Vec<
 fn read_shared_memory(name: &str, size: usize, offset: usize) -> Result<Vec<u8>, KittyError> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Memory::{
-        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
-        VirtualQuery,
+        FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW,
+        UnmapViewOfFile, VirtualQuery,
     };
 
     if name.contains('\0') {
@@ -798,7 +798,14 @@ fn read_shared_memory(name: &str, size: usize, offset: usize) -> Result<Vec<u8>,
                 std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        let total = if written == 0 { 0 } else { info.RegionSize };
+        // Only committed pages may be read: a mapping created with SEC_RESERVE maps
+        // reserved pages, and touching them faults. VirtualQuery reports the run of
+        // pages sharing the first page's state, so a committed run bounds the read.
+        let total = if written == 0 || info.State != MEM_COMMIT {
+            0
+        } else {
+            info.RegionSize
+        };
         let copied = copy_range(total, size, offset, |start, length| {
             // SAFETY: `start + length <= total`, inside the committed view.
             unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>().add(start), length) }
@@ -1262,6 +1269,48 @@ mod tests {
         let missing = b64(format!("{name}-missing").as_bytes());
         let command = parse(format!("t=s,f=32,s=1,v=1;{missing}").as_bytes()).expect("valid");
         assert_eq!(load(&command, true).expect_err("missing").code(), "ENOENT");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reserved_but_uncommitted_file_mapping_is_enodata_and_never_read() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE, SEC_RESERVE};
+
+        let name = format!("shellune-kitty-shm-reserved-{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: a page-file-backed mapping of 64 KiB whose pages are only reserved,
+        // under a NUL-terminated name. Nothing commits them.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                64 * 1024,
+                wide.as_ptr(),
+            )
+        };
+        assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+
+        // Reading a reserved page would fault the process; reaching the asserts at
+        // all shows the pages were not touched.
+        let encoded = b64(name.as_bytes());
+        let command = parse(format!("t=s,f=32,s=2,v=1;{encoded}").as_bytes()).expect("valid");
+        assert_eq!(
+            load(&command, true).expect_err("reserved").code(),
+            "ENODATA"
+        );
+        let command =
+            parse(format!("t=s,f=32,s=1,v=1,S=4,O=4;{encoded}").as_bytes()).expect("valid");
+        assert_eq!(
+            load(&command, true).expect_err("reserved").code(),
+            "ENODATA"
+        );
+        // SAFETY: closing the creator's handle once.
+        unsafe {
+            CloseHandle(handle);
+        }
     }
 
     #[test]

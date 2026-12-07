@@ -46,8 +46,14 @@
 //!   exit, or the `#fail:` that tells it why the transfer stopped), and ZMODEM's
 //!   cancel sequence or the `OO` that closes a completed upload. Dropping them
 //!   would leave the remote program waiting in protocol mode while the pane is back to
-//!   normal input. When the remote end ended the session (a `#fail:` it sent, its
-//!   cancel sequence), no queued write is kept: its shell would read them.
+//!   normal input. When the remote end ended the session first (a `#fail:` it sent,
+//!   its cancel sequence before ours), no queued write is kept: its shell would read
+//!   them. A ZMODEM session that began stopping on its own side first keeps its
+//!   queued cancel sequence even once the remote end's cancel sequence finished it,
+//!   in the same batch or a later one: the unhandled events then end
+//!   `[.., Write(cancel), .., Finished]`, and the window writes the cancel sequence
+//!   as it would have with no Stop. Should `sz`/`rz` have exited already, its CANs
+//!   and backspaces reach a shell line, where they do no harm.
 //! - Questions, `ReadFile`, `FileData`, `Progress`, `FileCompleted` and `FileSkipped`
 //!   are dropped.
 //!
