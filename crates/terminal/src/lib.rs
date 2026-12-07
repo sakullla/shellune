@@ -8,12 +8,16 @@
 //! * [`core`] owns the grid and turns bytes into a snapshot a view can draw;
 //! * [`blocks`] records command blocks from OSC 133 / OSC 633 markers only;
 //! * [`input`] turns keys and pasted text into the bytes a program reads;
+//! * [`kitty`] reads Kitty graphics commands and the images they carry;
 //! * [`mouse`] turns pointer events into the reports a program asked for;
+//! * [`output_lines`] keeps the recent output as plain text lines for login scripts
+//!   and triggers;
 //! * [`metrics`] decides how many cells fit in an area and how large the font may be;
 //! * [`palette`] resolves named, indexed and direct colours;
 //! * [`pty`] starts a real shell and reports its output, its size changes and its
 //!   exit status;
-//! * [`session_log`] writes a terminal's output to a file while it runs;
+//! * [`session_log`] writes a terminal's output to a file while it runs, with the
+//!   session's secrets masked;
 //! * [`shell`] lists the shells that actually exist on this machine.
 //!
 //! Nothing here depends on GPUI, so a failure in this crate is a terminal problem
@@ -23,8 +27,10 @@ pub mod blocks;
 pub mod core;
 pub mod highlight;
 pub mod input;
+pub mod kitty;
 pub mod metrics;
 pub mod mouse;
+pub mod output_lines;
 pub mod palette;
 pub mod pty;
 pub mod session_log;
@@ -36,8 +42,9 @@ pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
 pub use blocks::{
-    BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart, MAX_NOTICE_BODY,
-    MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, ProgramNotice, RerunCheck, WorkingDirectory,
+    BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart, MAX_KITTY_COMMAND_BYTES,
+    MAX_NOTICE_BODY, MAX_NOTICE_TITLE, MAX_SIXEL_BYTES, ProgramNotice, RerunCheck,
+    WorkingDirectory,
 };
 pub use core::{
     BoundedTerminalText, CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand,
@@ -45,11 +52,12 @@ pub use core::{
     RenderedCell, RenderedCursor, RenderedRow, RowLink, SIXEL_DA1, ShownPalette, Snapshot,
     TerminalCore, TerminalEffects, VisibleImage, parse_cursor_shape, sanitize_scrollback,
 };
-pub use highlight::{LinkRefusal, osc8_target_allowed};
+pub use highlight::{LinkRefusal, UserHighlight, osc8_target_allowed, trigger_colour};
 pub use input::{
     Key, KeyModifiers, encode_key, encode_paste, encode_text, paste_needs_confirmation,
     paste_preview,
 };
+pub use kitty::{KittyError, MAX_KITTY_SIDE, MAX_KITTY_TRANSFER_BYTES};
 pub use metrics::{
     CellSize, DEFAULT_FONT_SIZE, FONT_SIZE_STEP, GridSize, LINE_HEIGHT_RATIO, MAX_FONT_SIZE,
     MAX_LINE_HEIGHT_RATIO, MIN_FONT_SIZE, MIN_LINE_HEIGHT_RATIO, MONOSPACE_ADVANCE_RATIO, grid_for,
@@ -59,6 +67,7 @@ pub use mouse::{
     MouseAction, MouseButton, MouseModifiers, encode_alternate_scroll, encode_mouse,
     mouse_reporting,
 };
+pub use output_lines::{DEFAULT_OUTPUT_LINES_BYTES, OutputLines, OutputUpdate};
 pub use palette::{
     ANSI, BACKGROUND, CURSOR, FOREGROUND, dim, from_rgb_u32, indexed, indexed_in, named_color,
     named_color_in, resolve, resolve_in, to_hex, to_rgb_u32,
@@ -67,5 +76,8 @@ pub use pty::{
     ExitReport, LocalSession, OutputReady as LocalOutputReady, PtyEvent, ShellLaunchError,
     TERM_VALUE,
 };
-pub use session_log::{LogFormat, LogReport, PlainText, SessionLog};
-pub use shell::{discover, discover_with, platform_default, program_exists};
+pub use session_log::{LogFormat, LogMask, LogReport, MASK, PlainText, SessionLog};
+pub use shell::{
+    ShellProbe, WslDistribution, discover, discover_from, discover_with, platform_default,
+    program_exists, windows_extra_shells,
+};

@@ -231,21 +231,56 @@ pub(crate) enum Segment {
     },
     /// A Sixel image that was longer than [`MAX_SIXEL_BYTES`] and was dropped (R4).
     SixelDropped,
+    /// A complete Kitty graphics command (R10): everything between `ESC _ G` and the
+    /// string terminator. Never given to the grid parser.
+    Kitty(Vec<u8>),
+    /// A Kitty graphics command longer than [`MAX_KITTY_COMMAND_BYTES`] (R10). Only
+    /// its control keys are kept, so the program can be told it was refused.
+    KittyDropped {
+        /// The bytes before the payload: `a=T,i=1,...`.
+        control: Vec<u8>,
+    },
+    /// `CSI 16 t`: a program asking for the size of one cell in pixels (R10). The
+    /// grid parser does not answer it.
+    CellSizeQuery,
 }
+
+/// Longest Kitty graphics command, in bytes, a terminal collects (R10). Past it
+/// the rest of the command is skipped up to its terminator and an error is answered.
+pub const MAX_KITTY_COMMAND_BYTES: usize = 32 * 1024 * 1024;
+
+/// Longest control part of a dropped Kitty command that is kept for the answer.
+const MAX_KITTY_CONTROL: usize = 1024;
+
+/// The cell-size query the grid parser leaves unanswered (R10).
+const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t";
 
 /// Longest Sixel data, in bytes, a terminal collects for one image (R4). Past it
 /// the rest of the image is skipped up to its terminator and nothing is drawn.
 pub const MAX_SIXEL_BYTES: usize = 32 * 1024 * 1024;
 
-/// A Sixel image being collected across reads.
+/// What a string being collected is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Collecting {
+    /// A Sixel image: `ESC P <params> q ... ESC \` (R4).
+    #[default]
+    Sixel,
+    /// A Kitty graphics command: `ESC _ G ... ESC \` (R10).
+    Kitty,
+}
+
+/// A Sixel image or a Kitty graphics command being collected across reads.
 #[derive(Debug, Default)]
 struct SixelCollect {
+    kind: Collecting,
     params: Vec<u8>,
     data: Vec<u8>,
     /// The last byte seen was ESC: it ends the image if `\\` follows.
     pending_escape: bool,
     /// Over the limit: bytes are skipped until the terminator.
     discarding: bool,
+    /// The control keys of a Kitty command that went over the limit.
+    control: Vec<u8>,
 }
 
 /// How a Sixel image's data ended.
@@ -315,7 +350,22 @@ impl SixelCollect {
         if self.discarding || bytes.is_empty() {
             return;
         }
-        if self.data.len() + bytes.len() > MAX_SIXEL_BYTES {
+        let limit = match self.kind {
+            Collecting::Sixel => MAX_SIXEL_BYTES,
+            Collecting::Kitty => MAX_KITTY_COMMAND_BYTES,
+        };
+        if self.data.len() + bytes.len() > limit {
+            if self.kind == Collecting::Kitty {
+                let mut whole = std::mem::take(&mut self.data);
+                whole.extend_from_slice(&bytes[..bytes.len().min(MAX_KITTY_CONTROL)]);
+                let end = whole
+                    .iter()
+                    .position(|byte| *byte == b';')
+                    .unwrap_or(whole.len())
+                    .min(MAX_KITTY_CONTROL);
+                whole.truncate(end);
+                self.control = whole;
+            }
             self.discarding = true;
             self.data = Vec::new();
             return;
@@ -324,13 +374,33 @@ impl SixelCollect {
     }
 
     fn finish(self) -> Segment {
-        if self.discarding {
-            Segment::SixelDropped
-        } else {
-            Segment::Sixel {
+        match (self.kind, self.discarding) {
+            (Collecting::Sixel, true) => Segment::SixelDropped,
+            (Collecting::Sixel, false) => Segment::Sixel {
                 params: self.params,
                 data: self.data,
-            }
+            },
+            (Collecting::Kitty, true) => Segment::KittyDropped {
+                control: self.control,
+            },
+            (Collecting::Kitty, false) => Segment::Kitty(self.data),
+        }
+    }
+
+    /// What an image that another escape sequence cut short leaves: the Sixel data
+    /// so far is drawn, but a Kitty command without its end is not one (R10).
+    fn interrupted(self) -> Option<Segment> {
+        match self.kind {
+            Collecting::Sixel => Some(self.finish()),
+            Collecting::Kitty => None,
+        }
+    }
+
+    /// What a CAN or SUB leaves: nothing to draw.
+    fn cancelled(self) -> Option<Segment> {
+        match self.kind {
+            Collecting::Sixel => Some(Segment::SixelDropped),
+            Collecting::Kitty => None,
         }
     }
 }
@@ -541,15 +611,31 @@ impl IntegrationSplitter {
         }
     }
 
-    /// Only OSC and DCS need splitting. Keep a trailing escape until we know its
-    /// introducer.
+    /// Only OSC, DCS, APC and the cell-size query need splitting. Keep a trailing
+    /// escape until we know its introducer, and a trailing start of the query until
+    /// we know it is one.
     pub(crate) fn can_pass_through(&self, input: &[u8]) -> bool {
-        self.held.is_empty()
-            && self.sixel.is_none()
-            && !input.ends_with(b"\x1b")
-            && !input
-                .windows(2)
-                .any(|pair| pair == b"\x1b]" || pair == b"\x1bP")
+        if !self.held.is_empty() || self.sixel.is_some() {
+            return false;
+        }
+        let mut rest = input;
+        while let Some(at) = rest.iter().position(|byte| *byte == 0x1b) {
+            let sequence = &rest[at..];
+            match sequence.get(1) {
+                None | Some(b']' | b'P' | b'_') => return false,
+                Some(b'[') => {
+                    // The query itself, or what may be its start at the end of the
+                    // chunk. Every other CSI goes straight to the grid parser.
+                    let known = sequence.len().min(CELL_SIZE_QUERY.len());
+                    if sequence[..known] == CELL_SIZE_QUERY[..known] {
+                        return false;
+                    }
+                }
+                Some(_) => {}
+            }
+            rest = &rest[at + 1..];
+        }
+        true
     }
 
     /// Appends `input` and returns every complete segment it now contains.
@@ -572,14 +658,14 @@ impl IntegrationSplitter {
                     // Whatever was drawn before the interruption is the image; the
                     // rest is output the terminal must show (R4).
                     SixelEnd::Interrupted { at, escape_before } => {
-                        out.push(done.finish());
+                        out.extend(done.interrupted());
                         rest.drain(..at);
                         if escape_before {
                             rest.insert(0, 0x1b);
                         }
                     }
                     SixelEnd::Cancelled(used) => {
-                        out.push(Segment::SixelDropped);
+                        out.extend(done.cancelled());
                         rest.drain(..used);
                     }
                 }
@@ -642,6 +728,28 @@ impl IntegrationSplitter {
                     consumed = self.held.len();
                     break;
                 }
+                Take::KittyStart(n) => {
+                    if !plain.is_empty() {
+                        out.push(Segment::Bytes(std::mem::take(&mut plain)));
+                    }
+                    let n = n.min(self.held.len() - consumed);
+                    consumed += n;
+                    self.sixel = Some(SixelCollect {
+                        kind: Collecting::Kitty,
+                        ..SixelCollect::default()
+                    });
+                    started = Some(self.held[consumed..].to_vec());
+                    consumed = self.held.len();
+                    break;
+                }
+                Take::CellSizeQuery(n) => {
+                    if !plain.is_empty() {
+                        out.push(Segment::Bytes(std::mem::take(&mut plain)));
+                    }
+                    let n = n.min(self.held.len() - consumed);
+                    consumed += n;
+                    out.push(Segment::CellSizeQuery);
+                }
             }
         }
         self.held.drain(..consumed);
@@ -660,6 +768,10 @@ enum Take {
     Notice(usize, ProgramNotice),
     /// `ESC P <params> q`: a Sixel image starts after this many bytes (R4).
     SixelStart(usize, Vec<u8>),
+    /// `ESC _ G`: a Kitty graphics command starts after this many bytes (R10).
+    KittyStart(usize),
+    /// `CSI 16 t`, this many bytes long (R10).
+    CellSizeQuery(usize),
 }
 
 /// Longest `P1;P2;P3` run accepted before a Sixel `q`.
@@ -700,6 +812,27 @@ fn take_one(data: &[u8]) -> Take {
             Some(b'q') => Take::SixelStart(3 + params, data[2..2 + params].to_vec()),
             Some(_) => Take::Plain(1),
         };
+    }
+    if data[1] == b'_' {
+        // APC. Only a Kitty graphics command (`ESC _ G`) is taken out; any other
+        // application program command goes on to the grid parser as before (R10).
+        return match data.get(2) {
+            None => Take::NeedMore,
+            Some(b'G') => Take::KittyStart(3),
+            Some(_) => Take::Plain(1),
+        };
+    }
+    if data[1] == b'[' {
+        // Only the cell-size query is answered here; the grid parser does not
+        // know it (R10). Every other CSI is ordinary output.
+        let known = data.len().min(CELL_SIZE_QUERY.len());
+        if data[..known] != CELL_SIZE_QUERY[..known] {
+            return Take::Plain(1);
+        }
+        if known < CELL_SIZE_QUERY.len() {
+            return Take::NeedMore;
+        }
+        return Take::CellSizeQuery(CELL_SIZE_QUERY.len());
     }
     if data[1] != b']' {
         return Take::Plain(1);
@@ -1893,8 +2026,97 @@ mod tests {
             Segment::Event(_) => panic!("a title OSC is not a command marker"),
             Segment::Directory(_) => panic!("a title OSC is not a working directory"),
             Segment::Notice(_) => panic!("a title OSC is not a notification"),
-            Segment::Sixel { .. } | Segment::SixelDropped => panic!("a title OSC is not an image"),
+            Segment::Sixel { .. }
+            | Segment::SixelDropped
+            | Segment::Kitty(_)
+            | Segment::KittyDropped { .. } => panic!("a title OSC is not an image"),
+            Segment::CellSizeQuery => panic!("a title OSC is not a size query"),
         }
+    }
+
+    #[test]
+    fn a_kitty_command_is_taken_out_whole_even_when_cut_between_reads() {
+        let mut splitter = IntegrationSplitter::new();
+        let stream = b"before\x1b_Ga=T,i=1;AAAA\x1b\\after";
+        let mut segments = Vec::new();
+        for chunk in stream.chunks(3) {
+            segments.extend(splitter.push(chunk));
+        }
+        let mut bytes = Vec::new();
+        let mut commands = Vec::new();
+        for segment in segments {
+            match segment {
+                Segment::Bytes(chunk) => bytes.extend(chunk),
+                Segment::Kitty(command) => commands.push(command),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(bytes, b"beforeafter");
+        assert_eq!(commands, vec![b"a=T,i=1;AAAA".to_vec()]);
+    }
+
+    #[test]
+    fn other_apc_strings_and_csi_sequences_are_left_to_the_grid() {
+        for bytes in [
+            &b"\x1b_other apc\x1b\\"[..],
+            b"\x1b[1;31mred\x1b[0m",
+            b"\x1b[161t",
+        ] {
+            let joined: Vec<u8> = events(bytes)
+                .into_iter()
+                .flat_map(|segment| match segment {
+                    Segment::Bytes(chunk) => chunk,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            assert_eq!(joined, bytes);
+        }
+    }
+
+    #[test]
+    fn a_kitty_command_cut_by_another_escape_or_cancelled_is_dropped_silently() {
+        let segments = events(b"\x1b_Ga=T,i=1;AAAA\x1b[31mred");
+        assert_eq!(segments, vec![Segment::Bytes(b"\x1b[31mred".to_vec())]);
+        let segments = events(b"\x1b_Ga=T,i=1;AA\x18after");
+        assert_eq!(segments, vec![Segment::Bytes(b"after".to_vec())]);
+    }
+
+    #[test]
+    fn an_oversized_kitty_command_keeps_only_its_control_keys() {
+        let mut splitter = IntegrationSplitter::new();
+        assert!(splitter.push(b"\x1b_Ga=T,i=9,f=32;").is_empty());
+        let block = vec![b'A'; 1024 * 1024];
+        for _ in 0..(MAX_KITTY_COMMAND_BYTES / block.len()) + 1 {
+            assert!(splitter.push(&block).is_empty());
+        }
+        let segments = splitter.push(b"\x1b\\tail");
+        assert_eq!(
+            segments,
+            vec![
+                Segment::KittyDropped {
+                    control: b"a=T,i=9,f=32".to_vec()
+                },
+                Segment::Bytes(b"tail".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cell_size_query_is_taken_out_even_when_cut() {
+        let mut splitter = IntegrationSplitter::new();
+        assert!(!splitter.can_pass_through(b"a\x1b[16t"));
+        assert!(!splitter.can_pass_through(b"a\x1b[1"));
+        assert!(splitter.can_pass_through(b"a\x1b[1m\x1b[16;1H"));
+        let mut segments = splitter.push(b"a\x1b[1");
+        segments.extend(splitter.push(b"6tb"));
+        assert_eq!(
+            segments,
+            vec![
+                Segment::Bytes(b"a".to_vec()),
+                Segment::CellSizeQuery,
+                Segment::Bytes(b"b".to_vec()),
+            ]
+        );
     }
 
     #[test]

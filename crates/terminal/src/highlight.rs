@@ -367,6 +367,93 @@ fn is_mixed_hex_hash(token: &str) -> bool {
     false
 }
 
+/// The palette slot a trigger colour paints with (R3).
+///
+/// Taken from the ANSI palette, like the built-in highlights, so a light theme maps
+/// it the same way and the match stays readable.
+#[must_use]
+pub fn trigger_colour(color: shellune_core::TriggerColor) -> Rgb {
+    use shellune_core::TriggerColor;
+    match color {
+        TriggerColor::Red => ANSI[1],
+        TriggerColor::Yellow => ANSI[3],
+        TriggerColor::Green => ANSI[2],
+        TriggerColor::Blue => ANSI[4],
+        TriggerColor::Magenta => ANSI[5],
+        TriggerColor::Cyan => ANSI[6],
+    }
+}
+
+/// A highlight the user asked for with a trigger (R3).
+///
+/// It is drawn in the snapshot together with the built-in highlights and wins over
+/// them where both match. Unlike those it does not depend on the "highlight
+/// output" switch and paints text a program coloured itself too — the user named
+/// this pattern on purpose. Like them, it never touches the alternate screen.
+#[derive(Clone, Debug)]
+pub struct UserHighlight {
+    regex: Regex,
+    colour: Rgb,
+}
+
+/// The longest compiled size a trigger pattern may have, so one rule cannot make
+/// every frame slow.
+const USER_PATTERN_SIZE_LIMIT: usize = 1 << 20;
+
+impl UserHighlight {
+    /// A highlight of `pattern` in `color`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the regex error, for the trigger editor to show next to the pattern.
+    pub fn new(pattern: &str, color: shellune_core::TriggerColor) -> Result<Self, regex::Error> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .size_limit(USER_PATTERN_SIZE_LIMIT)
+            .build()?;
+        Ok(Self {
+            regex,
+            colour: trigger_colour(color),
+        })
+    }
+
+    /// The highlights among `triggers`: enabled ones whose action is to highlight,
+    /// in list order. A pattern that does not compile is skipped and returned with
+    /// its trigger, so the list can mark it.
+    pub fn from_triggers<'a>(
+        triggers: impl IntoIterator<Item = &'a shellune_core::Trigger>,
+    ) -> (Vec<Self>, Vec<(shellune_core::TriggerId, regex::Error)>) {
+        let mut highlights = Vec::new();
+        let mut failed = Vec::new();
+        for trigger in triggers {
+            let shellune_core::TriggerAction::Highlight { color } = trigger.action() else {
+                continue;
+            };
+            if !trigger.enabled() {
+                continue;
+            }
+            match Self::new(trigger.pattern(), *color) {
+                Ok(highlight) => highlights.push(highlight),
+                Err(error) => failed.push((trigger.id(), error)),
+            }
+        }
+        (highlights, failed)
+    }
+
+    /// The colour the match is drawn in.
+    #[must_use]
+    pub fn colour(&self) -> Rgb {
+        self.colour
+    }
+
+    /// The byte ranges of `line` this highlight paints, in order.
+    pub fn matches<'a>(&'a self, line: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        self.regex
+            .find_iter(line)
+            .map(|hit| hit.range())
+            .filter(|range| !range.is_empty())
+    }
+}
+
 /// The highlighted spans of one line, as byte ranges, in order and without overlap.
 ///
 /// Higher-priority categories win over inner tokens: a link wins over its host address

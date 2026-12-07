@@ -389,6 +389,22 @@ impl LocalSession {
         grid: GridSize,
         cwd: Option<&Path>,
     ) -> Result<Self, ShellLaunchError> {
+        // A working directory the user configured for this shell has to exist: the
+        // PTY layer would otherwise start the shell in the home directory without a
+        // word, and the user would never learn the setting is wrong (R6). A directory
+        // the caller passes keeps the old behaviour.
+        if cwd.is_none()
+            && let Some(directory) = shell.cwd()
+            && !directory.is_dir()
+        {
+            return Err(ShellLaunchError::Failed {
+                program: shell.program().to_owned(),
+                reason: format!(
+                    "the working directory {} does not exist",
+                    directory.display()
+                ),
+            });
+        }
         let (command, environment) = shell_command(shell, cwd, cfg!(target_os = "macos"));
         let mut session = Self::spawn_command(command, grid, shell.program())?;
         session.environment = environment;
@@ -1010,10 +1026,25 @@ fn shell_command(
     // A login shell reads the user's own profile, which is what makes tools the user
     // installed visible. A shell that is not known to accept the flag is started
     // exactly as configured instead, and no platform other than macOS is given it.
-    if let Some(flag) = shell::login_flag_on(shell.program(), macos) {
+    if let Some(flag) = shell::login_flag_on(shell.program(), macos)
+        && !shell
+            .args()
+            .iter()
+            .any(|arg| arg == flag || arg == "--login")
+    {
         command.arg(flag);
     }
-    if let Some(directory) = cwd {
+    // The arguments, directory and variables a shell entry carries (R6): a WSL
+    // distribution is `wsl.exe -d <name>`, Git Bash is `bash.exe --login -i`, and a
+    // shell the user configured has whatever they typed. The entry's variables come
+    // after the terminal's own, so a user who sets one on purpose gets it.
+    for argument in shell.args() {
+        command.arg(argument);
+    }
+    for variable in shell.env() {
+        command.env(&variable.name, &variable.value);
+    }
+    if let Some(directory) = cwd.or_else(|| shell.cwd()) {
         command.cwd(directory);
     }
     (command, environment)
@@ -1585,6 +1616,73 @@ mod tests {
         assert!(
             environment.contains(&("TERM", TERM_VALUE)),
             "{environment:?}"
+        );
+    }
+
+    #[test]
+    fn a_shell_entry_starts_with_its_arguments_directory_and_variables() {
+        let directory = std::env::temp_dir();
+        let entry = LocalShell::new("Ubuntu", "wsl.exe")
+            .with_args(["-d", "Ubuntu"])
+            .with_cwd(Some(directory.clone()))
+            .with_env([
+                shellune_core::ShellEnvVar::new("EDITOR", "vim"),
+                shellune_core::ShellEnvVar::new("TERM", "xterm"),
+            ]);
+        let (command, _) = shell_command(&entry, None, false);
+        assert_eq!(
+            argv(&command),
+            vec!["wsl.exe".to_owned(), "-d".to_owned(), "Ubuntu".to_owned()]
+        );
+        assert_eq!(
+            command.get_cwd().map(std::path::PathBuf::from),
+            Some(directory),
+            "the configured directory is where the shell starts"
+        );
+        let environment: Vec<(&str, &str)> = command.iter_extra_env_as_str().collect();
+        assert!(environment.contains(&("EDITOR", "vim")), "{environment:?}");
+        assert!(
+            environment.contains(&("TERM", "xterm")),
+            "a variable the user set wins over the terminal's own: {environment:?}"
+        );
+    }
+
+    #[test]
+    fn a_directory_the_caller_passes_wins_over_the_configured_one() {
+        let configured = std::env::temp_dir().join("configured");
+        let asked = std::env::temp_dir().join("asked");
+        let entry = shell("/bin/bash").with_cwd(Some(configured));
+        let (command, _) = shell_command(&entry, Some(&asked), false);
+        assert_eq!(command.get_cwd().map(std::path::PathBuf::from), Some(asked));
+    }
+
+    #[test]
+    fn a_login_flag_the_entry_already_has_is_not_added_twice() {
+        let entry = shell("/bin/bash").with_args(["--login", "-i"]);
+        assert_eq!(
+            argv(&shell_command(&entry, None, true).0),
+            vec![
+                "/bin/bash".to_owned(),
+                "--login".to_owned(),
+                "-i".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_configured_directory_that_does_not_exist_fails_with_the_path() {
+        let missing = std::env::temp_dir().join("shellune-no-such-directory-7f3");
+        let entry = LocalShell::new("Custom", if cfg!(windows) { "cmd.exe" } else { "sh" })
+            .with_cwd(Some(missing.clone()));
+        let Err(error) = LocalSession::spawn(&entry, GridSize::new(40, 10), None) else {
+            panic!("a missing working directory must not start the shell elsewhere");
+        };
+        let ShellLaunchError::Failed { reason, .. } = &error else {
+            panic!("not reported as a missing program: {error:?}");
+        };
+        assert!(
+            reason.contains(&missing.display().to_string()),
+            "the reason names the directory: {reason}"
         );
     }
 

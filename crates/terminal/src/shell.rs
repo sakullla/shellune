@@ -515,9 +515,218 @@ fn capitalize(name: &str) -> String {
 }
 
 /// Shells that exist on this machine, in preference order.
+///
+/// On Windows the list goes on with the WSL distributions and Git Bash the machine
+/// has (R6); a lookup that fails leaves those out and never the built-in shells.
 #[must_use]
 pub fn discover() -> Vec<LocalShell> {
-    discover_with(&program_exists)
+    discover_from(&SystemProbe)
+}
+
+/// What shell discovery asks the machine (R6).
+///
+/// The registry and the file system are behind this trait so the rules — a
+/// distribution that is not installed is not offered, a Git Bash whose `bash.exe` is
+/// gone is not offered — can be tested on any machine, without owning its WSL or
+/// Git installation.
+pub trait ShellProbe {
+    /// Whether `program`, exactly as it would be spawned, can be started.
+    fn exists(&self, program: &str) -> bool;
+
+    /// The WSL distributions registered for this user, default first.
+    fn wsl_distributions(&self) -> Vec<WslDistribution>;
+
+    /// Where Git for Windows says it is installed, strongest source first.
+    fn git_install_paths(&self) -> Vec<PathBuf>;
+
+    /// The Windows directory (`%SystemRoot%`).
+    fn system_root(&self) -> String {
+        std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned())
+    }
+}
+
+/// One distribution under `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss` (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WslDistribution {
+    /// `DistributionName`: what `wsl.exe -d` takes.
+    pub name: String,
+    /// `State`: 1 is installed; a distribution being installed or removed has
+    /// another value. `None` when the value is missing.
+    pub state: Option<u32>,
+}
+
+/// The `State` value of a distribution that can be started.
+const WSL_INSTALLED: u32 = 1;
+
+/// The probe that asks this machine.
+struct SystemProbe;
+
+impl ShellProbe for SystemProbe {
+    fn exists(&self, program: &str) -> bool {
+        program_exists(program)
+    }
+
+    fn wsl_distributions(&self) -> Vec<WslDistribution> {
+        #[cfg(windows)]
+        {
+            registry::wsl_distributions()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn git_install_paths(&self) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        {
+            let mut paths = registry::git_install_paths();
+            // A portable or per-user installation writes no registry value; these
+            // are the places the installer puts it by default.
+            for variable in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+                if let Some(root) = std::env::var_os(variable) {
+                    paths.push(PathBuf::from(root).join("Git"));
+                }
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                paths.push(PathBuf::from(local).join("Programs").join("Git"));
+            }
+            paths
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(windows)]
+mod registry {
+    //! The registry reads behind [`super::SystemProbe`]. A key or value that cannot
+    //! be read is skipped: discovery never fails, it only finds less (R6).
+
+    use std::path::PathBuf;
+
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    use super::WslDistribution;
+
+    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+    const GIT_FOR_WINDOWS: &str = r"SOFTWARE\GitForWindows";
+
+    pub(super) fn wsl_distributions() -> Vec<WslDistribution> {
+        let Ok(lxss) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(LXSS, KEY_READ)
+        else {
+            return Vec::new();
+        };
+        let default: Option<String> = lxss.get_value("DefaultDistribution").ok();
+        let mut found: Vec<(bool, WslDistribution)> = Vec::new();
+        for guid in lxss.enum_keys().filter_map(Result::ok) {
+            let Ok(key) = lxss.open_subkey_with_flags(&guid, KEY_READ) else {
+                continue;
+            };
+            let Ok(name) = key.get_value::<String, _>("DistributionName") else {
+                continue;
+            };
+            let state = key.get_value::<u32, _>("State").ok();
+            let is_default = default
+                .as_deref()
+                .is_some_and(|default| default.eq_ignore_ascii_case(&guid));
+            found.push((is_default, WslDistribution { name, state }));
+        }
+        // The default distribution first, the rest in registry order.
+        found.sort_by_key(|(is_default, _)| !*is_default);
+        found.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    pub(super) fn git_install_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let Ok(key) = RegKey::predef(root).open_subkey_with_flags(GIT_FOR_WINDOWS, KEY_READ)
+            else {
+                continue;
+            };
+            if let Ok(path) = key.get_value::<String, _>("InstallPath")
+                && !path.trim().is_empty()
+            {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        paths
+    }
+}
+
+/// The shells a probe reports, built-in ones first (R6).
+///
+/// After the platform's own shells come, on Windows, one entry per installed WSL
+/// distribution (started as `wsl.exe -d <name>`) and Git Bash (started as
+/// `<InstallPath>\bin\bash.exe --login -i`). An entry whose program does not exist
+/// is not offered.
+#[must_use]
+pub fn discover_from(probe: &dyn ShellProbe) -> Vec<LocalShell> {
+    let mut shells = discover_with(&|program| probe.exists(program));
+    if cfg!(windows) {
+        for shell in windows_extra_shells(probe) {
+            if !shells.iter().any(|existing| {
+                existing.program() == shell.program() && existing.args() == shell.args()
+            }) {
+                shells.push(shell);
+            }
+        }
+    }
+    shells
+}
+
+/// The WSL distributions and Git Bash a probe reports, each checked to exist (R6).
+///
+/// Kept apart from the platform check so the rules are tested on every platform.
+#[must_use]
+pub fn windows_extra_shells(probe: &dyn ShellProbe) -> Vec<LocalShell> {
+    use shellune_core::LocalShellKind;
+
+    let mut shells = Vec::new();
+    let wsl = format!("{}\\System32\\wsl.exe", probe.system_root());
+    let distributions = probe.wsl_distributions();
+    if !distributions.is_empty() && probe.exists(&wsl) {
+        let mut seen: Vec<String> = Vec::new();
+        for distribution in distributions {
+            let name = distribution.name.trim();
+            if name.is_empty()
+                || distribution
+                    .state
+                    .is_some_and(|state| state != WSL_INSTALLED)
+                // Docker Desktop registers its own engine distributions; they are
+                // not shells, and Windows Terminal hides them for the same reason.
+                || name.to_ascii_lowercase().starts_with("docker-desktop")
+                || seen.iter().any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            seen.push(name.to_owned());
+            shells.push(
+                LocalShell::new(format!("{name} (WSL)"), wsl.clone())
+                    .with_args(["-d", name])
+                    .with_kind(LocalShellKind::Wsl {
+                        distro: name.to_owned(),
+                    }),
+            );
+        }
+    }
+    for install in probe.git_install_paths() {
+        let bash = install.join("bin").join("bash.exe");
+        let program = bash.to_string_lossy().into_owned();
+        if probe.exists(&program) {
+            shells.push(
+                LocalShell::new("Git Bash", program)
+                    .with_args(["--login", "-i"])
+                    .with_kind(LocalShellKind::GitBash),
+            );
+            // One Git Bash: the first source that names an existing one wins.
+            break;
+        }
+    }
+    shells
 }
 
 /// Shells that exist according to a caller-supplied probe.
@@ -654,6 +863,157 @@ mod tests {
         for shell in discover_with(&|_| true) {
             assert!(!shell.name().trim().is_empty());
             assert!(!shell.program().trim().is_empty());
+        }
+    }
+
+    /// A machine described in full: which programs exist and what the registry says.
+    struct FakeMachine {
+        programs: Vec<String>,
+        distributions: Vec<WslDistribution>,
+        git: Vec<PathBuf>,
+    }
+
+    impl ShellProbe for FakeMachine {
+        fn exists(&self, program: &str) -> bool {
+            self.programs.iter().any(|existing| existing == program)
+        }
+
+        fn wsl_distributions(&self) -> Vec<WslDistribution> {
+            self.distributions.clone()
+        }
+
+        fn git_install_paths(&self) -> Vec<PathBuf> {
+            self.git.clone()
+        }
+
+        fn system_root(&self) -> String {
+            "C:\\Windows".to_owned()
+        }
+    }
+
+    const WSL: &str = "C:\\Windows\\System32\\wsl.exe";
+
+    fn distribution(name: &str, state: Option<u32>) -> WslDistribution {
+        WslDistribution {
+            name: name.to_owned(),
+            state,
+        }
+    }
+
+    fn bash_in(install: &str) -> String {
+        PathBuf::from(install)
+            .join("bin")
+            .join("bash.exe")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn installed_wsl_distributions_are_offered_with_their_launch_arguments() {
+        let machine = FakeMachine {
+            programs: vec![WSL.to_owned()],
+            distributions: vec![
+                distribution("Ubuntu-22.04", Some(1)),
+                distribution("Debian", None),
+                distribution("Installing", Some(3)),
+                distribution("docker-desktop", Some(1)),
+                distribution("docker-desktop-data", Some(1)),
+                distribution("  ", Some(1)),
+                distribution("ubuntu-22.04", Some(1)),
+            ],
+            git: Vec::new(),
+        };
+        let shells = windows_extra_shells(&machine);
+        let described: Vec<(&str, &str, Vec<&str>)> = shells
+            .iter()
+            .map(|shell| {
+                (
+                    shell.name(),
+                    shell.program(),
+                    shell.args().iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            vec![
+                ("Ubuntu-22.04 (WSL)", WSL, vec!["-d", "Ubuntu-22.04"]),
+                ("Debian (WSL)", WSL, vec!["-d", "Debian"]),
+            ],
+            "an installing, an engine, a nameless and a repeated distribution are not shells"
+        );
+        assert_eq!(
+            shells[0].kind(),
+            &shellune_core::LocalShellKind::Wsl {
+                distro: "Ubuntu-22.04".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn no_distribution_is_offered_when_wsl_exe_is_missing() {
+        let machine = FakeMachine {
+            programs: Vec::new(),
+            distributions: vec![distribution("Ubuntu", Some(1))],
+            git: Vec::new(),
+        };
+        assert!(windows_extra_shells(&machine).is_empty());
+    }
+
+    #[test]
+    fn git_bash_is_offered_from_the_first_install_path_that_has_bash() {
+        let registry = "C:\\Tools\\Git";
+        let fallback = "C:\\Program Files\\Git";
+        let machine = FakeMachine {
+            programs: vec![bash_in(fallback)],
+            distributions: Vec::new(),
+            git: vec![PathBuf::from(registry), PathBuf::from(fallback)],
+        };
+        let shells = windows_extra_shells(&machine);
+        assert_eq!(shells.len(), 1, "{shells:?}");
+        assert_eq!(shells[0].name(), "Git Bash");
+        assert_eq!(shells[0].program(), bash_in(fallback));
+        assert_eq!(shells[0].args(), ["--login", "-i"]);
+        assert_eq!(shells[0].kind(), &shellune_core::LocalShellKind::GitBash);
+
+        let both = FakeMachine {
+            programs: vec![bash_in(registry), bash_in(fallback)],
+            ..machine
+        };
+        let shells = windows_extra_shells(&both);
+        assert_eq!(shells.len(), 1, "one Git Bash, however many places name it");
+        assert_eq!(shells[0].program(), bash_in(registry));
+    }
+
+    #[test]
+    fn git_bash_whose_executable_is_gone_is_not_offered() {
+        let machine = FakeMachine {
+            programs: Vec::new(),
+            distributions: Vec::new(),
+            git: vec![PathBuf::from("C:\\Program Files\\Git")],
+        };
+        assert!(windows_extra_shells(&machine).is_empty());
+    }
+
+    #[test]
+    fn discovery_keeps_the_built_in_shells_first() {
+        let machine = FakeMachine {
+            programs: vec![
+                WSL.to_owned(),
+                "pwsh.exe".to_owned(),
+                "/bin/bash".to_owned(),
+            ],
+            distributions: vec![distribution("Ubuntu", Some(1))],
+            git: Vec::new(),
+        };
+        let shells = discover_from(&machine);
+        let built_in = discover_with(&|program| machine.exists(program));
+        assert_eq!(shells[..built_in.len()], built_in[..]);
+        if cfg!(windows) {
+            assert_eq!(shells.len(), built_in.len() + 1, "{shells:?}");
+            assert_eq!(shells.last().map(LocalShell::name), Some("Ubuntu (WSL)"));
+        } else {
+            assert_eq!(shells, built_in, "other platforms have no WSL or Git Bash");
         }
     }
 

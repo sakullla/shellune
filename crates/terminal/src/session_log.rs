@@ -15,6 +15,11 @@
 //! Only what the terminal received is written. Keys the user typed reach the file
 //! only when the program echoed them back, the same as on screen.
 //!
+//! A session can hold a [`LogMask`]: the secrets a login script sent (R3). When one
+//! comes back in the output — a device that echoes the password, a `history` that
+//! lists it — the log gets [`MASK`] in its place, in either format, even when the
+//! secret arrives split over two reads.
+//!
 //! A write that fails stops the log: later bytes are not written, the failure is kept
 //! for [`SessionLog::poll_error`], and the terminal goes on as before. The channel
 //! to the writer is bounded; when it is full (the disk cannot keep up) bytes are
@@ -29,6 +34,143 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use alacritty_terminal::vte::{Parser, Perform};
+use shellune_core::SecretString;
+
+/// What a masked secret is written as (R3).
+pub const MASK: &[u8] = b"******";
+
+/// The secrets one session's log must never contain (R3).
+///
+/// A cheap handle: the pane keeps one per session and hands a clone to every log it
+/// starts, so a secret sent before the log was started is still masked in it. The
+/// values are held as [`SecretString`], zeroed when the last handle goes.
+#[derive(Clone, Default)]
+pub struct LogMask {
+    secrets: Arc<Mutex<Vec<SecretString>>>,
+}
+
+impl LogMask {
+    /// An empty table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a secret; an empty one, or one already in the table, changes nothing.
+    pub fn add(&self, secret: &SecretString) {
+        if secret.is_empty() {
+            return;
+        }
+        let Ok(mut secrets) = self.secrets.lock() else {
+            return;
+        };
+        if secrets
+            .iter()
+            .any(|existing| existing.expose() == secret.expose())
+        {
+            return;
+        }
+        secrets.push(secret.clone());
+    }
+
+    /// How many secrets are masked.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.secrets.lock().map_or(0, |secrets| secrets.len())
+    }
+
+    /// Whether nothing is masked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `bytes` with every whole secret replaced by [`MASK`], for text that is
+    /// complete in itself (a notification, a local echo).
+    #[must_use]
+    pub fn redact(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut masker = Masker::default();
+        let mut out = masker.feed(self, bytes);
+        out.extend(masker.finish());
+        out
+    }
+
+    /// Runs `with` over the secrets' bytes, longest first.
+    fn with_secrets<T>(&self, with: impl FnOnce(&[&[u8]]) -> T) -> T {
+        let secrets = self.secrets.lock();
+        let mut bytes: Vec<&[u8]> = match &secrets {
+            Ok(secrets) => secrets
+                .iter()
+                .map(|secret| secret.expose().as_bytes())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        // The longest secret wins where two start at the same byte, so no part of
+        // it is left readable.
+        bytes.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        with(&bytes)
+    }
+}
+
+impl std::fmt::Debug for LogMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogMask")
+            .field("secrets", &self.len())
+            .finish()
+    }
+}
+
+/// Replaces secrets in a stream that arrives in pieces (R3).
+///
+/// The end of a piece that could be the start of a secret is held back until the
+/// next piece says whether it is one, so a secret split between two reads is still
+/// masked whole. What is held is never more than the longest secret.
+#[derive(Default)]
+struct Masker {
+    pending: Vec<u8>,
+}
+
+impl Masker {
+    fn feed(&mut self, mask: &LogMask, bytes: &[u8]) -> Vec<u8> {
+        mask.with_secrets(|secrets| {
+            if secrets.is_empty() && self.pending.is_empty() {
+                return bytes.to_vec();
+            }
+            let mut input = std::mem::take(&mut self.pending);
+            input.extend_from_slice(bytes);
+            if secrets.is_empty() {
+                return input;
+            }
+            let mut out = Vec::with_capacity(input.len());
+            let mut at = 0;
+            'scan: while at < input.len() {
+                let rest = &input[at..];
+                for secret in secrets {
+                    if rest.starts_with(secret) {
+                        out.extend_from_slice(MASK);
+                        at += secret.len();
+                        continue 'scan;
+                    }
+                }
+                if secrets
+                    .iter()
+                    .any(|secret| secret.len() > rest.len() && secret.starts_with(rest))
+                {
+                    self.pending = rest.to_vec();
+                    break;
+                }
+                out.push(input[at]);
+                at += 1;
+            }
+            out
+        })
+    }
+
+    /// What is still held: the stream ended, so it was not a secret.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
 
 /// How the log keeps the output (R3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +216,8 @@ struct Shared {
 pub struct SessionLog {
     path: PathBuf,
     format: LogFormat,
+    /// The secrets written as [`MASK`] (R3).
+    mask: LogMask,
     sender: Option<SyncSender<Message>>,
     writer: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -88,17 +232,40 @@ impl SessionLog {
     ///
     /// Returns why the file could not be created; nothing is started then.
     pub fn start(path: &Path, format: LogFormat) -> std::io::Result<Self> {
+        Self::start_masked(path, format, LogMask::new())
+    }
+
+    /// [`SessionLog::start`], writing every secret in `mask` as [`MASK`] (R3).
+    ///
+    /// The table is read as output arrives, so a secret added to it after the log
+    /// started is masked from then on.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionLog::start`].
+    pub fn start_masked(path: &Path, format: LogFormat, mask: LogMask) -> std::io::Result<Self> {
         let file = File::create(path)?;
         let (sender, receiver) = sync_channel(QUEUE);
         let shared = Arc::new(Shared::default());
         let thread_shared = shared.clone();
         let target = Target::of(path, &file)?;
+        let thread_mask = mask.clone();
         let writer = std::thread::Builder::new()
             .name("session-log".to_owned())
-            .spawn(move || write_loop(file, format, &target, &receiver, &thread_shared))?;
+            .spawn(move || {
+                write_loop(
+                    file,
+                    format,
+                    &target,
+                    &receiver,
+                    &thread_shared,
+                    &thread_mask,
+                );
+            })?;
         Ok(Self {
             path: path.to_owned(),
             format,
+            mask,
             sender: Some(sender),
             writer: Some(writer),
             shared,
@@ -116,6 +283,12 @@ impl SessionLog {
     #[must_use]
     pub fn format(&self) -> LogFormat {
         self.format
+    }
+
+    /// The secrets this log masks; adding to it masks from the next output on.
+    #[must_use]
+    pub fn mask(&self) -> &LogMask {
+        &self.mask
     }
 
     /// Hands one chunk of terminal output to the writer without waiting.
@@ -296,9 +469,11 @@ fn write_loop(
     target: &Target,
     receiver: &Receiver<Message>,
     shared: &Shared,
+    mask: &LogMask,
 ) {
     let mut out = BufWriter::new(file);
     let mut plain = PlainText::default();
+    let mut masker = Masker::default();
     let fail = |reason: String| {
         if let Ok(mut slot) = shared.error.lock() {
             *slot = Some(reason);
@@ -314,11 +489,13 @@ fn write_loop(
         if shared.failed.load(Ordering::Acquire) {
             continue;
         }
+        // The secrets are looked for in what is written: the raw bytes, or the text
+        // once the escape sequences are gone (R3).
         let written = match format {
-            LogFormat::Raw => out.write_all(&bytes),
+            LogFormat::Raw => out.write_all(&masker.feed(mask, &bytes)),
             LogFormat::Plain => {
                 let text = plain.feed(&bytes);
-                out.write_all(text.as_bytes())
+                out.write_all(&masker.feed(mask, text.as_bytes()))
             }
         };
         if let Err(error) = written {
@@ -333,6 +510,10 @@ fn write_loop(
         }
     }
     if shared.failed.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(error) = out.write_all(&masker.finish()) {
+        fail(error.to_string());
         return;
     }
     if let Some(reason) = target.problem() {
@@ -419,6 +600,79 @@ mod tests {
         let mut text = plain.feed("é".as_bytes().split_at(1).0);
         text.push_str(&plain.feed("é".as_bytes().split_at(1).1));
         assert_eq!(text, "é");
+    }
+
+    fn mask_of(secrets: &[&str]) -> LogMask {
+        let mask = LogMask::new();
+        for secret in secrets {
+            mask.add(&SecretString::new(*secret));
+        }
+        mask
+    }
+
+    #[test]
+    fn a_masked_secret_is_written_as_stars_in_both_formats() {
+        let dir = scratch("masked");
+        for (format, name) in [(LogFormat::Raw, "out.raw"), (LogFormat::Plain, "out.log")] {
+            let path = dir.join(name);
+            let mask = mask_of(&["hunter2"]);
+            let log = SessionLog::start_masked(&path, format, mask).expect("starts");
+            // The secret split between two reads, and once more whole.
+            log.write(b"Password: hun");
+            log.write(b"ter2\r\necho hunter2 done\r\n");
+            let report = log.stop();
+            assert_eq!(report.error, None);
+            let written = std::fs::read_to_string(&path).expect("reads");
+            assert!(!written.contains("hunter2"), "{format:?}: {written:?}");
+            assert!(!written.contains("hun\n"), "{format:?}: {written:?}");
+            assert_eq!(
+                written.replace('\r', ""),
+                "Password: ******\necho ****** done\n",
+                "{format:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_secret_added_after_the_log_started_is_masked_from_then_on() {
+        let dir = scratch("masked-later");
+        let path = dir.join("out.log");
+        let log = SessionLog::start(&path, LogFormat::Plain).expect("starts");
+        log.write(b"before s3cret\r\n");
+        // Give the writer the first chunk before the table changes.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        log.mask().add(&SecretString::new("s3cret"));
+        log.write(b"after s3cret\r\n");
+        drop(log.stop());
+        let written = std::fs::read_to_string(&path).expect("reads");
+        assert!(written.ends_with("after ******\n"), "{written:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_held_back_prefix_that_was_not_a_secret_is_written_when_the_log_stops() {
+        let dir = scratch("masked-tail");
+        let path = dir.join("out.raw");
+        let log =
+            SessionLog::start_masked(&path, LogFormat::Raw, mask_of(&["secret"])).expect("starts");
+        log.write(b"a sec");
+        drop(log.stop());
+        assert_eq!(std::fs::read(&path).expect("reads"), b"a sec");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_mask_table_redacts_complete_text_and_ignores_empty_secrets() {
+        let mask = mask_of(&["", "pass", "password", "pass"]);
+        assert_eq!(mask.len(), 2, "empty and repeated secrets are not added");
+        assert_eq!(
+            mask.redact(b"password pass passwor"),
+            b"****** ****** ******wor",
+            "the longest secret wins where both start"
+        );
+        assert_eq!(LogMask::new().redact(b"plain"), b"plain");
+        assert!(!format!("{mask:?}").contains("pass"), "{mask:?}");
     }
 
     #[test]

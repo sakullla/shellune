@@ -288,6 +288,26 @@ struct ColorQuery {
 struct SinkState {
     effects: TerminalEffects,
     queries: Vec<ColorQuery>,
+    /// What `CSI 14 t` reports (R10).
+    text_area: TextArea,
+}
+
+/// The grid and cell size a text-area size query is answered from (R10).
+#[derive(Clone, Copy, Debug, Default)]
+struct TextArea {
+    rows: usize,
+    cols: usize,
+    /// One cell, in the pixels images are measured in.
+    cell: (f32, f32),
+}
+
+impl TextArea {
+    /// `CSI 4 ; height ; width t`: the text area in pixels.
+    fn report(self) -> String {
+        let height = (self.rows as f32 * self.cell.1).round() as u32;
+        let width = (self.cols as f32 * self.cell.0).round() as u32;
+        format!("\x1b[4;{height};{width}t")
+    }
 }
 
 /// Event sink that records what the terminal asked for.
@@ -314,6 +334,12 @@ impl EventListener for EffectSink {
             Event::Title(title) => state.effects.title = Some(title),
             Event::ClipboardStore(_, text) => state.effects.clipboard = Some(text),
             Event::Bell => state.effects.bell = true,
+            // `CSI 14 t`: answered in place from the size the core keeps here, so a
+            // program that sizes an image by it gets the area it is drawn in (R10).
+            Event::TextAreaSizeRequest(_) => {
+                let report = state.text_area.report();
+                state.effects.writes.extend_from_slice(report.as_bytes());
+            }
             // Answered once the chunk is parsed, from the colours really on screen;
             // a program left without an answer guesses a dark background (R8).
             Event::ColorRequest(index, format) => {
@@ -435,6 +461,15 @@ pub struct VisibleImage {
     pub column: usize,
     /// The pixels.
     pub image: Arc<crate::sixel::SixelImage>,
+    /// The size to draw it at, in the pixels a cell is measured in. A Sixel image
+    /// and a Kitty image placed without `c`/`r` are drawn at their own size; a Kitty
+    /// image placed over a number of cells is scaled to them (R10).
+    pub display_size: (u32, u32),
+    /// Where inside its first cell the image starts, in pixels (Kitty `X`/`Y`).
+    pub cell_offset: (u32, u32),
+    /// Drawn under the text when negative, over it otherwise (Kitty `z`). Images
+    /// with a larger value are drawn over those with a smaller one.
+    pub z_index: i32,
 }
 
 /// An image a program placed on the grid (R4).
@@ -451,9 +486,21 @@ struct PlacedImage {
     alternate: bool,
     /// The text of each covered row when it was placed: a row that changes means
     /// text was written over the image, which then goes, as in other terminals.
+    /// Empty for a Kitty image, which shares its cells with text by design.
     covered: Vec<u64>,
+    /// Columns it covers.
+    cols: usize,
+    /// See [`VisibleImage::display_size`].
+    display: (u32, u32),
+    /// See [`VisibleImage::cell_offset`].
+    offset: (u32, u32),
+    /// See [`VisibleImage::z_index`].
+    z: i32,
+    /// The Kitty image id and placement id, for a Kitty placement (R10).
+    kitty: Option<(u32, u32)>,
 }
 
+#[cfg(test)]
 impl PlacedImage {
     fn bytes(&self) -> usize {
         self.image.rgba.len()
@@ -1384,6 +1431,8 @@ pub struct TerminalCore {
     /// Whether plain output has its addresses, links and failures coloured
     /// (see [`crate::highlight`]).
     highlight: bool,
+    /// The highlights the user's triggers ask for (R3).
+    user_highlights: Vec<crate::highlight::UserHighlight>,
     /// Lines dropped from the front of history, so anchors survive a full scrollback.
     ///
     /// A shrink of `history_size` is one way lines leave. A full ring also rotates
@@ -1406,8 +1455,12 @@ pub struct TerminalCore {
     shown: ShownPalette,
     /// How long a command must run for its end to be reported with its text (R2).
     long_command: Option<std::time::Duration>,
-    /// Images programs placed, oldest first (R4).
+    /// Images programs placed, oldest first (R4, R10).
     images: Vec<PlacedImage>,
+    /// Kitty images programs transmitted, and a transfer in progress (R10).
+    kitty: crate::kitty::KittyImages,
+    /// Whether a Kitty image may come from a local file or shared memory (R10).
+    allow_local_media: bool,
     next_image: u64,
     /// The size of one cell in the pixels images are measured in (R4).
     cell_pixels: (f32, f32),
@@ -1459,7 +1512,7 @@ impl TerminalCore {
             ..Config::default()
         };
         let term = Term::new(config, &grid, sink.clone());
-        Self {
+        let core = Self {
             term,
             parser: Processor::new(),
             sink,
@@ -1474,6 +1527,7 @@ impl TerminalCore {
             completion_echo: CompletionEcho::Ready,
             presentation: TerminalMode::Classic,
             highlight: true,
+            user_highlights: Vec::new(),
             lines_dropped: 0,
             last_history: 0,
             scrollback,
@@ -1482,6 +1536,8 @@ impl TerminalCore {
             shown: ShownPalette::default(),
             long_command: None,
             images: Vec::new(),
+            kitty: crate::kitty::KittyImages::default(),
+            allow_local_media: false,
             next_image: 1,
             cell_pixels: (8.0, 16.0),
             last_alternate: false,
@@ -1496,7 +1552,9 @@ impl TerminalCore {
             alt_advance_calls: 0,
             #[cfg(test)]
             running_output_refreshes: std::sync::atomic::AtomicUsize::new(0),
-        }
+        };
+        core.sync_text_area();
+        core
     }
 
     fn current_config(&self) -> Config {
@@ -1679,6 +1737,16 @@ impl TerminalCore {
                 }
                 // Too large to keep: nothing is drawn and the grid is untouched (R4).
                 Segment::SixelDropped => {}
+                Segment::Kitty(command) => {
+                    self.note_history();
+                    merge_effects(&mut effects, self.kitty_command(&command));
+                }
+                Segment::KittyDropped { control } => {
+                    merge_effects(&mut effects, self.kitty_dropped(&control));
+                }
+                Segment::CellSizeQuery => {
+                    effects.writes.extend(self.cell_size_report());
+                }
                 Segment::Directory(directory) => {
                     // The shell stated where it is. The report replaces the previous
                     // one and is never drawn: the grid has already received nothing
@@ -1722,9 +1790,12 @@ impl TerminalCore {
 
     /// Tells the terminal how large one cell is, in the pixels images are measured
     /// in, so an image covers the right number of rows and columns (R4).
+    ///
+    /// The same size answers `CSI 14 t` and `CSI 16 t` (R10).
     pub fn set_cell_pixels(&mut self, width: f32, height: f32) {
         if width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0 {
             self.cell_pixels = (width, height);
+            self.sync_text_area();
         }
     }
 
@@ -1761,6 +1832,12 @@ impl TerminalCore {
             .collect();
         let id = self.next_image;
         self.next_image += 1;
+        let (cell_width, _) = self.cell_pixels;
+        let cols = ((image.width as f32) / cell_width).ceil().max(1.0) as usize;
+        let display = (
+            u32::try_from(image.width).unwrap_or(u32::MAX),
+            u32::try_from(image.height).unwrap_or(u32::MAX),
+        );
         self.images.push(PlacedImage {
             id,
             stable,
@@ -1769,13 +1846,421 @@ impl TerminalCore {
             image: Arc::new(image),
             alternate,
             covered,
+            cols,
+            display,
+            offset: (0, 0),
+            z: 0,
+            kitty: None,
         });
-        let mut total: usize = self.images.iter().map(PlacedImage::bytes).sum();
-        while (total > MAX_IMAGE_BYTES || self.images.len() > MAX_IMAGES) && !self.images.is_empty()
-        {
-            total -= self.images.remove(0).bytes();
+        self.enforce_image_limits();
+        effects
+    }
+
+    /// Drops the oldest images until what is kept fits [`MAX_IMAGE_BYTES`] and
+    /// [`MAX_IMAGES`] (R4, R10).
+    ///
+    /// Sixel images, Kitty placements and Kitty images a program transmitted
+    /// without placing share the limits. Pixels shared by several placements are
+    /// counted once. Whatever arrived first goes first: a placement, or a
+    /// transmitted image nothing shows; an image whose last placement went is then
+    /// the next candidate.
+    fn enforce_image_limits(&mut self) {
+        loop {
+            let mut seen = std::collections::HashSet::new();
+            let mut bytes = 0usize;
+            for image in &self.images {
+                if seen.insert(Arc::as_ptr(&image.image)) {
+                    bytes += image.image.rgba.len();
+                }
+            }
+            let placed: std::collections::HashSet<u32> = self
+                .images
+                .iter()
+                .filter_map(|image| image.kitty.map(|(id, _)| id))
+                .collect();
+            let mut oldest_unplaced: Option<(u64, u32)> = None;
+            let mut unplaced = 0usize;
+            for (id, stored) in self.kitty.iter() {
+                if seen.insert(Arc::as_ptr(&stored.image)) {
+                    bytes += stored.image.rgba.len();
+                }
+                if !placed.contains(&id) {
+                    unplaced += 1;
+                    if oldest_unplaced.is_none_or(|(seq, _)| stored.seq < seq) {
+                        oldest_unplaced = Some((stored.seq, id));
+                    }
+                }
+            }
+            if bytes <= MAX_IMAGE_BYTES && self.images.len() + unplaced <= MAX_IMAGES {
+                return;
+            }
+            match (self.images.first().map(|image| image.id), oldest_unplaced) {
+                (Some(placement), Some((seq, id))) if seq < placement => {
+                    self.kitty.remove(id);
+                }
+                (Some(_), _) => {
+                    self.images.remove(0);
+                }
+                (None, Some((_, id))) => {
+                    self.kitty.remove(id);
+                }
+                (None, None) => return,
+            }
+        }
+    }
+
+    /// Tells the terminal whether the session runs on this machine, so a Kitty image
+    /// may be sent as a local file or shared memory (R10).
+    ///
+    /// Off by default: a remote program naming a file is answered `EBADF` and the
+    /// file is never read. Only a local shell turns it on.
+    pub fn set_allow_local_media(&mut self, allow: bool) {
+        self.allow_local_media = allow;
+    }
+
+    /// Whether Kitty images may be read from local files and shared memory.
+    #[must_use]
+    pub fn allows_local_media(&self) -> bool {
+        self.allow_local_media
+    }
+
+    /// How many Kitty images programs transmitted and the terminal still keeps,
+    /// placed or not (R10).
+    #[must_use]
+    pub fn kitty_image_count(&self) -> usize {
+        self.kitty.len()
+    }
+
+    /// Carries out one Kitty graphics command and returns its answer (R10).
+    fn kitty_command(&mut self, bytes: &[u8]) -> TerminalEffects {
+        use crate::kitty::{Chunk, KittyError, answer};
+        let Ok(command) = crate::kitty::parse(bytes) else {
+            // Without readable keys there is no id to answer to.
+            return TerminalEffects::default();
+        };
+        let command = match self.kitty.chunk(command) {
+            Chunk::Incomplete => return TerminalEffects::default(),
+            Chunk::Refused(command, error) => {
+                let mut effects = TerminalEffects::default();
+                if let Some(reply) = answer(command.answer_ids(), command.quiet, &Err(error)) {
+                    effects.writes = reply;
+                }
+                return effects;
+            }
+            Chunk::Complete(command) => command,
+        };
+        let mut effects = TerminalEffects::default();
+        let mut ids = command.answer_ids();
+        let result = match command.action {
+            b't' | b'T' | b'q' => self.kitty_transmit(&command, &mut ids, &mut effects),
+            b'p' => self.kitty_put(&command, &mut ids, &mut effects),
+            b'd' => {
+                // A delete is not answered.
+                self.kitty_delete(&command);
+                return effects;
+            }
+            b'f' | b'a' | b'c' => Err(KittyError::new(
+                "ENOTSUPPORTED",
+                "animation is not supported",
+            )),
+            other => Err(KittyError::new(
+                "EINVAL",
+                format!("unknown action {}", other as char),
+            )),
+        };
+        if let Some(reply) = answer(ids, command.quiet, &result) {
+            effects.writes.extend(reply);
         }
         effects
+    }
+
+    /// Answers a Kitty command that was too long to keep (R10).
+    fn kitty_dropped(&mut self, control: &[u8]) -> TerminalEffects {
+        use crate::kitty::{KittyError, MAX_KITTY_TRANSFER_BYTES, answer, answer_dropped};
+        let pending = self.kitty.abandon();
+        let continues = crate::kitty::parse(control).is_ok_and(|command| command.continues());
+        let reply = match pending {
+            Some(first) if continues => answer(
+                first.answer_ids(),
+                first.quiet,
+                &Err(KittyError::new(
+                    "EFBIG",
+                    format!("a transfer may carry at most {MAX_KITTY_TRANSFER_BYTES} bytes"),
+                )),
+            ),
+            _ => answer_dropped(control),
+        };
+        TerminalEffects {
+            writes: reply.unwrap_or_default(),
+            ..TerminalEffects::default()
+        }
+    }
+
+    /// `a=t`, `a=T` and `a=q`: reads the image; keeps it unless it was a query, and
+    /// places it for `a=T`.
+    fn kitty_transmit(
+        &mut self,
+        command: &crate::kitty::Command,
+        ids: &mut crate::kitty::AnswerIds,
+        effects: &mut TerminalEffects,
+    ) -> Result<(), crate::kitty::KittyError> {
+        use crate::kitty::KittyError;
+        if command.action == b'T' && command.virtual_placement {
+            return Err(KittyError::new(
+                "ENOTSUPPORTED",
+                "Unicode placeholders are not supported",
+            ));
+        }
+        let image = crate::kitty::load(command, self.allow_local_media)?;
+        if command.action == b'q' {
+            return Ok(());
+        }
+        let image = Arc::new(image);
+        if command.id != 0 {
+            // A new image under an id replaces the old one, and what showed it.
+            self.images
+                .retain(|placed| placed.kitty.is_none_or(|(id, _)| id != command.id));
+        }
+        let seq = self.next_image;
+        self.next_image += 1;
+        let id = self.kitty.store(command, image.clone(), seq);
+        // An image sent with neither an id nor a number is never answered; one
+        // sent with a number learns the id it was given.
+        if command.number != 0 {
+            ids.id = id;
+        }
+        let placed = if command.action == b'T' {
+            self.kitty_place(id, &image, command, effects)
+        } else {
+            Ok(())
+        };
+        self.enforce_image_limits();
+        placed
+    }
+
+    /// `a=p`: places an image transmitted before.
+    fn kitty_put(
+        &mut self,
+        command: &crate::kitty::Command,
+        ids: &mut crate::kitty::AnswerIds,
+        effects: &mut TerminalEffects,
+    ) -> Result<(), crate::kitty::KittyError> {
+        use crate::kitty::KittyError;
+        if command.virtual_placement {
+            return Err(KittyError::new(
+                "ENOTSUPPORTED",
+                "Unicode placeholders are not supported",
+            ));
+        }
+        let id = if command.id != 0 {
+            command.id
+        } else if command.number != 0 {
+            self.kitty
+                .newest_with_number(command.number)
+                .ok_or_else(|| {
+                    KittyError::new("ENOENT", format!("no image with number {}", command.number))
+                })?
+        } else {
+            return Err(KittyError::new("EINVAL", "no image id or number"));
+        };
+        ids.id = id;
+        let image = self
+            .kitty
+            .get(id)
+            .ok_or_else(|| KittyError::new("ENOENT", format!("no image with id {id}")))?
+            .image
+            .clone();
+        self.kitty_place(id, &image, command, effects)?;
+        self.enforce_image_limits();
+        Ok(())
+    }
+
+    /// Places a Kitty image at the cursor and, unless `C=1`, moves the cursor to the
+    /// cell after the image's last column on its last row, as Kitty does (R10).
+    fn kitty_place(
+        &mut self,
+        image_id: u32,
+        image: &Arc<crate::sixel::SixelImage>,
+        command: &crate::kitty::Command,
+        effects: &mut TerminalEffects,
+    ) -> Result<(), crate::kitty::KittyError> {
+        /// Most rows or columns one placement may cover.
+        const MAX_CELLS: usize = 1000;
+        let shown = crate::kitty::crop(image, command.crop)?;
+        let (cell_width, cell_height) = self.cell_pixels;
+        let offset_x = (command.cell_offset[0] as f32)
+            .min(cell_width - 1.0)
+            .max(0.0);
+        let offset_y = (command.cell_offset[1] as f32)
+            .min(cell_height - 1.0)
+            .max(0.0);
+        let (source_width, source_height) = (shown.width as f32, shown.height as f32);
+        let cells =
+            |pixels: f32, cell: f32| ((pixels / cell).ceil().max(1.0) as usize).min(MAX_CELLS);
+        let (width, height, cols, rows) = match (command.cols as usize, command.rows as usize) {
+            (0, 0) => (
+                source_width,
+                source_height,
+                cells(source_width + offset_x, cell_width),
+                cells(source_height + offset_y, cell_height),
+            ),
+            (cols, 0) => {
+                let cols = cols.min(MAX_CELLS);
+                let width = (cols as f32 * cell_width - offset_x).max(1.0);
+                let height = width * source_height / source_width;
+                (width, height, cols, cells(height + offset_y, cell_height))
+            }
+            (0, rows) => {
+                let rows = rows.min(MAX_CELLS);
+                let height = (rows as f32 * cell_height - offset_y).max(1.0);
+                let width = height * source_width / source_height;
+                (width, height, cells(width + offset_x, cell_width), rows)
+            }
+            (cols, rows) => {
+                let (cols, rows) = (cols.min(MAX_CELLS), rows.min(MAX_CELLS));
+                (
+                    (cols as f32 * cell_width - offset_x).max(1.0),
+                    (rows as f32 * cell_height - offset_y).max(1.0),
+                    cols,
+                    rows,
+                )
+            }
+        };
+        if command.placement != 0 {
+            // The same placement id moves the placement rather than adding one.
+            self.images
+                .retain(|placed| placed.kitty != Some((image_id, command.placement)));
+        }
+        let alternate = self.on_alternate_screen();
+        let cursor = self.term.grid().cursor.point;
+        let column = cursor.column.0;
+        let (top, kept_rows) = if command.keep_cursor {
+            // Nothing scrolls; the rows below the screen's bottom are not kept.
+            let below = (self.grid.rows as i32 - cursor.line.0).max(1) as usize;
+            (cursor.line.0, rows.min(below))
+        } else {
+            if rows > 1 {
+                merge_effects(effects, self.feed_grid(&vec![b'\n'; rows - 1], false));
+            }
+            let bottom = self.term.grid().cursor.point.line.0;
+            (bottom - i32::try_from(rows - 1).unwrap_or(i32::MAX), rows)
+        };
+        let stable = self.stable_line(top);
+        if !command.keep_cursor {
+            let next = column + cols;
+            let movement = if next >= self.grid.cols {
+                b"\r\n".to_vec()
+            } else {
+                format!("\x1b[{}G", next + 1).into_bytes()
+            };
+            merge_effects(effects, self.feed_grid(&movement, false));
+        }
+        let id = self.next_image;
+        self.next_image += 1;
+        self.images.push(PlacedImage {
+            id,
+            stable,
+            column,
+            rows: kept_rows,
+            image: shown,
+            alternate,
+            covered: Vec::new(),
+            cols,
+            display: (width.round() as u32, height.round() as u32),
+            offset: (offset_x as u32, offset_y as u32),
+            z: command.z,
+            kitty: Some((image_id, command.placement)),
+        });
+        Ok(())
+    }
+
+    /// `a=d`: deletes Kitty placements, and with an upper-case `d` the images that
+    /// are no longer shown (R10).
+    fn kitty_delete(&mut self, command: &crate::kitty::Command) {
+        let free = command.delete.is_ascii_uppercase();
+        let which = command.delete.to_ascii_lowercase();
+        let alternate = self.on_alternate_screen();
+        let history = self.term.grid().history_size() as i64;
+        let first_on_screen = history + self.lines_dropped;
+        let screen_rows = self.grid.rows as i64;
+        let cursor = self.term.grid().cursor.point;
+        let cursor_cell = (cursor.column.0 as i64, i64::from(cursor.line.0));
+        // Cells are 1-based in the protocol.
+        let asked_cell = (
+            i64::from(command.crop[0]) - 1,
+            i64::from(command.crop[1]) - 1,
+        );
+        let mut affected: Vec<u32> = Vec::new();
+        let numbered = match which {
+            b'n' => self.kitty.newest_with_number(command.number),
+            _ => None,
+        };
+        match which {
+            b'i' => affected.push(command.id),
+            b'n' => affected.extend(numbered),
+            _ => {}
+        }
+        let placement_matches =
+            |placement: u32| command.placement == 0 || placement == command.placement;
+        self.images.retain(|image| {
+            let Some((image_id, placement)) = image.kitty else {
+                return true;
+            };
+            if image.alternate != alternate {
+                return true;
+            }
+            let top = image.stable - first_on_screen;
+            let bottom = top + image.rows as i64;
+            let left = image.column as i64;
+            let right = left + image.cols as i64;
+            let covers =
+                |(x, y): (i64, i64)| (left..right).contains(&x) && (top..bottom).contains(&y);
+            let delete = match which {
+                b'a' => bottom > 0 && top < screen_rows,
+                b'i' => image_id == command.id && placement_matches(placement),
+                b'n' => Some(image_id) == numbered && placement_matches(placement),
+                b'c' => covers(cursor_cell),
+                b'p' => covers(asked_cell),
+                b'q' => covers(asked_cell) && image.z == command.z,
+                b'x' => (left..right).contains(&asked_cell.0),
+                b'y' => (top..bottom).contains(&asked_cell.1),
+                b'z' => image.z == command.z,
+                b'r' => (command.crop[0]..=command.crop[1]).contains(&image_id),
+                _ => false,
+            };
+            if delete {
+                affected.push(image_id);
+            }
+            !delete
+        });
+        if free {
+            for id in affected {
+                let shown = self
+                    .images
+                    .iter()
+                    .any(|image| image.kitty.is_some_and(|(image_id, _)| image_id == id));
+                if !shown {
+                    self.kitty.remove(id);
+                }
+            }
+        }
+    }
+
+    /// The answer to `CSI 16 t`: one cell's size in pixels (R10).
+    fn cell_size_report(&self) -> Vec<u8> {
+        let (width, height) = self.cell_pixels;
+        format!("\x1b[6;{};{}t", height.round() as u32, width.round() as u32).into_bytes()
+    }
+
+    /// Tells the effect sink the size `CSI 14 t` reports (R10).
+    fn sync_text_area(&self) {
+        if let Ok(mut state) = self.sink.state.lock() {
+            state.text_area = TextArea {
+                rows: self.grid.rows,
+                cols: self.grid.cols,
+                cell: self.cell_pixels,
+            };
+        }
     }
 
     /// Drops the images on the current screen (and, with `scrollback`, in its
@@ -1783,6 +2268,8 @@ impl TerminalCore {
     fn clear_images(&mut self, alternate: bool, clear: ImageClear) {
         if clear == ImageClear::Reset {
             self.images.clear();
+            // A reset forgets the transmitted Kitty images too, as Kitty does.
+            self.kitty.clear();
             return;
         }
         if alternate != self.on_alternate_screen() {
@@ -1886,6 +2373,7 @@ impl TerminalCore {
         let before = (!self.on_alternate_screen()).then(|| self.logical_lines());
         self.term.resize(grid);
         self.grid = grid;
+        self.sync_text_area();
         match before {
             Some(before) => {
                 self.last_history = self.history();
@@ -2473,7 +2961,16 @@ impl TerminalCore {
             .collect();
         // Which cells the program left in the default ink: only those may be
         // highlighted, so a program's own colours always win.
-        let highlight = self.highlight && !content.mode.contains(TermMode::ALT_SCREEN);
+        let alternate = content.mode.contains(TermMode::ALT_SCREEN);
+        let builtin = self.highlight && !alternate;
+        // The user's own highlights (R3) do not follow the switch, and like the
+        // built-in ones never recolour a full-screen program.
+        let user: &[crate::highlight::UserHighlight] = if alternate {
+            &[]
+        } else {
+            &self.user_highlights
+        };
+        let highlight = builtin || !user.is_empty();
         let mut ink = RowHighlighter::default();
         let mut current_row = 0;
 
@@ -2487,7 +2984,7 @@ impl TerminalCore {
                 continue;
             }
             if highlight && viewport.line != current_row {
-                ink.finish(&mut rows[current_row]);
+                ink.finish(&mut rows[current_row], builtin, user);
                 current_row = viewport.line;
             }
             let row = &mut rows[viewport.line];
@@ -2564,7 +3061,7 @@ impl TerminalCore {
         }
 
         if highlight {
-            ink.finish(&mut rows[current_row]);
+            ink.finish(&mut rows[current_row], builtin, user);
         }
 
         let images = self.visible_images(display_offset);
@@ -2603,6 +3100,9 @@ impl TerminalCore {
                     row: i32::try_from(row).ok()?,
                     column: image.column,
                     image: image.image.clone(),
+                    display_size: image.display,
+                    cell_offset: image.offset,
+                    z_index: image.z,
                 })
             })
             .collect()
@@ -2632,6 +3132,13 @@ impl TerminalCore {
     /// Turns the colouring of addresses, links and failures in plain output on or off.
     pub fn set_highlight(&mut self, on: bool) {
         self.highlight = on;
+    }
+
+    /// Sets the highlights the user's triggers ask for (R3), replacing the previous
+    /// ones. They are drawn whatever [`Self::set_highlight`] says, never on the
+    /// alternate screen, and win over the built-in colours where both match.
+    pub fn set_user_highlights(&mut self, highlights: Vec<crate::highlight::UserHighlight>) {
+        self.user_highlights = highlights;
     }
 
     /// Chooses classic or command-block presentation.
@@ -3852,13 +4359,43 @@ struct RowHighlighter {
     spans: Vec<(Range<usize>, crate::highlight::Kind)>,
 }
 
+/// The cells `[first..=last]` that hold the bytes `range` of a row's text, walking
+/// on from `at` (a cell index and the byte it starts at), which moves with it.
+fn cells_of_range(
+    cells: &[RenderedCell],
+    range: &Range<usize>,
+    at: &mut (usize, usize),
+) -> Option<(usize, usize)> {
+    let (col, byte) = at;
+    while *col < cells.len() && *byte + cells[*col].text.len() <= range.start {
+        *byte += cells[*col].text.len();
+        *col += 1;
+    }
+    let first = *col;
+    while *col < cells.len() && *byte + cells[*col].text.len() < range.end {
+        *byte += cells[*col].text.len();
+        *col += 1;
+    }
+    (*col < cells.len()).then_some((first, *col))
+}
+
 impl RowHighlighter {
-    fn finish(&mut self, row: &mut RenderedRow) {
-        if self.has_plain && self.text_cells > 0 {
+    /// Paints one finished row: the built-in highlights on text in the default ink
+    /// when `builtin`, then every user highlight on any text (R3).
+    fn finish(
+        &mut self,
+        row: &mut RenderedRow,
+        builtin: bool,
+        user: &[crate::highlight::UserHighlight],
+    ) {
+        let builtin = builtin && self.has_plain;
+        if self.text_cells > 0 && (builtin || !user.is_empty()) {
             self.line.clear();
             for cell in &row.cells[..self.text_cells] {
                 self.line.push_str(&cell.text);
             }
+        }
+        if builtin && self.text_cells > 0 {
             crate::highlight::spans_into(&self.line, &mut self.spans);
             // Walk the ordered UTF-8 spans and rendered cells together. Keep the
             // last cell available in case two matches touch the same grapheme.
@@ -3877,6 +4414,21 @@ impl RowHighlighter {
                 if self.plain[first..=col].iter().all(|plain| *plain) {
                     for cell in &mut row.cells[first..=col] {
                         cell.foreground = kind.colour();
+                    }
+                }
+            }
+        }
+        if self.text_cells > 0 {
+            let cells = self.text_cells;
+            for rule in user {
+                let mut at = (0, 0);
+                for range in rule.matches(&self.line) {
+                    if let Some((first, last)) =
+                        cells_of_range(&row.cells[..cells], &range, &mut at)
+                    {
+                        for cell in &mut row.cells[first..=last] {
+                            cell.foreground = rule.colour();
+                        }
                     }
                 }
             }
@@ -3954,6 +4506,119 @@ mod tests {
                 .all(|colour| *colour == palette::FOREGROUND),
             "an editor's or a pager's screen is the program's"
         );
+    }
+
+    fn user_highlight(pattern: &str, color: shellune_core::TriggerColor) -> UserHighlightRule {
+        UserHighlightRule::new(pattern, color).expect("a valid pattern")
+    }
+
+    type UserHighlightRule = crate::highlight::UserHighlight;
+
+    #[test]
+    fn a_user_highlight_is_drawn_and_wins_over_the_built_in_colours() {
+        use shellune_core::TriggerColor;
+        let mut core = core();
+        core.set_user_highlights(vec![
+            user_highlight("ERROR", TriggerColor::Magenta),
+            user_highlight(r"10\.0\.\d+\.\d+", TriggerColor::Yellow),
+        ]);
+        core.feed(b"ERROR \x1b[32mERROR\x1b[0m 10.0.0.5 ok \xe4\xb8\xad ERROR");
+        let colours = colours_of(&core, "ERROR");
+        assert!(
+            colours.iter().all(|c| *c == palette::ANSI[5]),
+            "{colours:?}"
+        );
+        let snapshot = core.snapshot();
+        let row = &snapshot.rows[0];
+        // The second ERROR was coloured by the program and is painted anyway: the
+        // user named this pattern on purpose.
+        assert!(
+            row.cells[6..11]
+                .iter()
+                .all(|cell| cell.foreground == palette::ANSI[5])
+        );
+        // After a wide character the bytes and the cells part ways; the match is
+        // still painted on its own cells.
+        assert_eq!(row.cells[24].text.as_str(), "中");
+        assert_eq!(row.cells[25].foreground, palette::FOREGROUND);
+        assert!(
+            row.cells[26..31]
+                .iter()
+                .all(|cell| cell.foreground == palette::ANSI[5]),
+            "{:?}",
+            &row.cells[24..31]
+        );
+        assert!(
+            colours_of(&core, "10.0.0.5")
+                .iter()
+                .all(|c| *c == palette::ANSI[3]),
+            "the user's colour wins over the address colour"
+        );
+        assert!(
+            colours_of(&core, "ok")
+                .iter()
+                .all(|c| *c == crate::highlight::Kind::Success.colour()),
+            "the built-in highlights still apply elsewhere"
+        );
+    }
+
+    #[test]
+    fn user_highlights_ignore_the_switch_but_skip_the_alternate_screen() {
+        use shellune_core::TriggerColor;
+        let mut core = core();
+        core.set_highlight(false);
+        core.set_user_highlights(vec![user_highlight("fail", TriggerColor::Red)]);
+        core.feed(b"it did fail");
+        assert!(
+            colours_of(&core, "fail")
+                .iter()
+                .all(|c| *c == palette::ANSI[1])
+        );
+        let mut full_screen = self::core();
+        full_screen.set_user_highlights(vec![user_highlight("fail", TriggerColor::Red)]);
+        full_screen.feed(b"\x1b[?1049hit did fail");
+        assert!(
+            colours_of(&full_screen, "fail")
+                .iter()
+                .all(|c| *c == palette::FOREGROUND)
+        );
+        core.set_user_highlights(Vec::new());
+        assert!(
+            colours_of(&core, "fail")
+                .iter()
+                .all(|c| *c == palette::FOREGROUND),
+            "removing the rules removes the colour"
+        );
+    }
+
+    #[test]
+    fn only_enabled_highlight_triggers_become_highlights_and_bad_patterns_are_named() {
+        use shellune_core::{Trigger, TriggerAction, TriggerColor};
+        let paint = Trigger::new(
+            "errors",
+            "ERROR",
+            TriggerAction::Highlight {
+                color: TriggerColor::Red,
+            },
+        )
+        .expect("valid");
+        let mut off = paint.clone();
+        off.set_enabled(false);
+        let notify = Trigger::new("notify", "done", TriggerAction::Notify).expect("valid");
+        let broken = Trigger::new(
+            "broken",
+            "(unclosed",
+            TriggerAction::Highlight {
+                color: TriggerColor::Blue,
+            },
+        )
+        .expect("valid");
+        let (highlights, failed) =
+            UserHighlightRule::from_triggers([&paint, &off, &notify, &broken]);
+        assert_eq!(highlights.len(), 1);
+        assert_eq!(highlights[0].colour(), palette::ANSI[1]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, broken.id());
     }
 
     #[test]
@@ -5976,6 +6641,315 @@ mod tests {
         assert!(kept <= MAX_IMAGE_BYTES, "{kept}");
         assert_eq!(terminal.image_count(), 8);
         assert_eq!(terminal.images[0].id, 2, "the first image went first");
+    }
+
+    /// `ESC _ G <control> ; <base64 of pixels> ESC \`.
+    fn kitty(control: &str, pixels: &[u8]) -> Vec<u8> {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::STANDARD.encode(pixels);
+        format!("\x1b_G{control};{payload}\x1b\\").into_bytes()
+    }
+
+    /// A `width` x `height` RGBA image sent with `a=T` and the extra keys.
+    fn kitty_rgba(width: usize, height: usize, keys: &str) -> Vec<u8> {
+        let control = if keys.is_empty() {
+            format!("a=T,f=32,s={width},v={height}")
+        } else {
+            format!("a=T,f=32,s={width},v={height},{keys}")
+        };
+        kitty(&control, &vec![200; width * height * 4])
+    }
+
+    #[test]
+    fn a_kitty_image_is_placed_at_the_cursor_and_the_cursor_moves_past_it() {
+        let mut terminal = core_with_cells();
+        terminal.feed(b"top\r\n  ");
+        // 24 x 32 px at 8 x 16 px a cell: three columns, two rows.
+        let effects = terminal.feed(&kitty_rgba(24, 32, "i=1"));
+        assert_eq!(effects.writes, b"\x1b_Gi=1;OK\x1b\\");
+        terminal.feed(b"after");
+        let snapshot = terminal.snapshot();
+        assert_eq!(snapshot.images.len(), 1);
+        let image = &snapshot.images[0];
+        assert_eq!((image.row, image.column), (1, 2));
+        assert_eq!(image.display_size, (24, 32));
+        assert_eq!(image.z_index, 0);
+        // The cursor is on the image's last row, after its last column.
+        assert_eq!(snapshot.row_text(2).as_deref(), Some("     after"));
+        assert!(
+            snapshot.text().iter().all(|row| !row.contains('G')),
+            "the command never reaches the grid"
+        );
+    }
+
+    #[test]
+    fn a_kitty_image_with_c1_leaves_the_cursor_and_shares_its_cells_with_text() {
+        let mut terminal = core_with_cells();
+        terminal.feed(b"ab");
+        terminal.feed(&kitty_rgba(16, 32, "C=1,z=-1"));
+        terminal.feed(b"cd");
+        let snapshot = terminal.snapshot();
+        assert_eq!(snapshot.row_text(0).as_deref(), Some("abcd"));
+        assert_eq!(snapshot.images.len(), 1);
+        assert_eq!(snapshot.images[0].z_index, -1, "drawn under the text");
+        // Text written over a Kitty image does not remove it, unlike Sixel.
+        terminal.feed(b"\x1b[1;1Hover\x1b[2;1Hmore");
+        assert_eq!(terminal.image_count(), 1);
+    }
+
+    #[test]
+    fn a_kitty_image_scales_to_the_cells_asked_for_and_can_be_cropped() {
+        let mut terminal = core_with_cells();
+        terminal.feed(&kitty_rgba(100, 50, "c=10,C=1"));
+        let image = terminal.snapshot().images[0].clone();
+        assert_eq!(image.display_size, (80, 40), "10 columns wide, aspect kept");
+        terminal.feed(b"\x1b_Ga=d,d=A\x1b\\");
+
+        terminal.feed(&kitty_rgba(100, 50, "c=4,r=3,C=1"));
+        assert_eq!(terminal.snapshot().images[0].display_size, (32, 48));
+        terminal.feed(b"\x1b_Ga=d,d=A\x1b\\");
+
+        terminal.feed(&kitty_rgba(100, 50, "x=10,y=5,w=20,h=10,X=2,Y=3,C=1"));
+        let image = terminal.snapshot().images[0].clone();
+        assert_eq!((image.image.width, image.image.height), (20, 10));
+        assert_eq!(image.display_size, (20, 10));
+        assert_eq!(image.cell_offset, (2, 3));
+    }
+
+    #[test]
+    fn a_transmitted_kitty_image_is_placed_later_and_a_placement_id_moves_it() {
+        let mut terminal = core_with_cells();
+        let effects = terminal.feed(&kitty("a=t,f=32,s=1,v=1,i=7", &[1, 2, 3, 4]));
+        assert_eq!(effects.writes, b"\x1b_Gi=7;OK\x1b\\");
+        assert_eq!(terminal.image_count(), 0, "transmitting shows nothing");
+        assert_eq!(terminal.kitty_image_count(), 1);
+
+        let effects = terminal.feed(b"\x1b_Ga=p,i=7,p=1,C=1\x1b\\");
+        assert_eq!(effects.writes, b"\x1b_Gi=7,p=1;OK\x1b\\");
+        terminal.feed(b"\x1b[3;5H\x1b_Ga=p,i=7,p=1,C=1,q=1\x1b\\");
+        let images = terminal.snapshot().images;
+        assert_eq!(images.len(), 1, "the same placement id moves the placement");
+        assert_eq!((images[0].row, images[0].column), (2, 4));
+        terminal.feed(b"\x1b_Ga=p,i=7,p=2,C=1,q=2\x1b\\");
+        assert_eq!(terminal.image_count(), 2, "another placement id adds one");
+
+        let effects = terminal.feed(b"\x1b_Ga=p,i=99\x1b\\");
+        assert!(
+            String::from_utf8_lossy(&effects.writes).starts_with("\x1b_Gi=99;ENOENT:"),
+            "{:?}",
+            String::from_utf8_lossy(&effects.writes)
+        );
+    }
+
+    #[test]
+    fn a_kitty_image_sent_in_chunks_across_reads_is_one_image() {
+        use base64::Engine;
+        let mut terminal = core_with_cells();
+        let payload = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 4 * 4 * 4]);
+        let (first, rest) = payload.split_at(32);
+        let mut stream = format!("\x1b_Ga=T,f=32,s=4,v=4,i=3,m=1;{first}\x1b\\").into_bytes();
+        stream.extend_from_slice(format!("\x1b_Gm=0;{rest}\x1b\\").as_bytes());
+        let mut writes = Vec::new();
+        for chunk in stream.chunks(5) {
+            writes.extend(terminal.feed(chunk).writes);
+        }
+        assert_eq!(writes, b"\x1b_Gi=3;OK\x1b\\");
+        assert_eq!(terminal.image_count(), 1);
+        assert_eq!(
+            terminal.snapshot().row_text(0).as_deref(),
+            Some(""),
+            "nothing of the command reaches the grid"
+        );
+    }
+
+    #[test]
+    fn a_remote_session_is_refused_local_files_and_a_local_one_reads_them() {
+        let mut terminal = core_with_cells();
+        let path =
+            std::env::temp_dir().join(format!("shellune-core-kitty-{}.rgba", std::process::id()));
+        std::fs::write(&path, [1, 2, 3, 4]).expect("written");
+        let command = kitty(
+            "a=T,t=f,f=32,s=1,v=1,i=4",
+            path.to_string_lossy().as_bytes(),
+        );
+        assert!(!terminal.allows_local_media(), "off by default");
+        let effects = terminal.feed(&command);
+        assert!(
+            String::from_utf8_lossy(&effects.writes).starts_with("\x1b_Gi=4;EBADF:"),
+            "{:?}",
+            String::from_utf8_lossy(&effects.writes)
+        );
+        assert_eq!(terminal.image_count(), 0);
+
+        terminal.set_allow_local_media(true);
+        let effects = terminal.feed(&command);
+        assert_eq!(effects.writes, b"\x1b_Gi=4;OK\x1b\\");
+        assert_eq!(terminal.image_count(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn kitty_queries_animation_and_quiet_levels_are_answered_as_asked() {
+        let mut terminal = core_with_cells();
+        // The probe programs send before drawing anything.
+        let effects = terminal.feed(&kitty("a=q,i=31,s=1,v=1,t=d,f=24", &[0, 0, 0]));
+        assert_eq!(effects.writes, b"\x1b_Gi=31;OK\x1b\\");
+        assert_eq!(terminal.kitty_image_count(), 0, "a query keeps nothing");
+        let effects = terminal.feed(b"\x1b_Ga=f,i=31\x1b\\");
+        assert!(
+            String::from_utf8_lossy(&effects.writes).contains("ENOTSUPPORTED"),
+            "{:?}",
+            String::from_utf8_lossy(&effects.writes)
+        );
+        let effects = terminal.feed(&kitty_rgba(1, 1, "i=2,q=1"));
+        assert!(effects.writes.is_empty(), "q=1 suppresses OK");
+        let effects = terminal.feed(b"\x1b_Ga=p,i=404,q=1\x1b\\");
+        assert!(!effects.writes.is_empty(), "q=1 still reports errors");
+        let effects = terminal.feed(b"\x1b_Ga=p,i=404,q=2\x1b\\");
+        assert!(effects.writes.is_empty(), "q=2 suppresses errors");
+        let effects = terminal.feed(&kitty_rgba(1, 1, "I=5"));
+        let answer = String::from_utf8_lossy(&effects.writes).into_owned();
+        assert!(
+            answer.starts_with("\x1b_Gi=") && answer.ends_with(",I=5;OK\x1b\\"),
+            "a numbered image learns the id it was given: {answer:?}"
+        );
+        let effects = terminal.feed(b"\x1b_Ga=p,I=5,C=1\x1b\\");
+        assert!(String::from_utf8_lossy(&effects.writes).ends_with(",I=5;OK\x1b\\"));
+        let effects = terminal.feed(&kitty_rgba(1, 1, ""));
+        assert!(
+            effects.writes.is_empty(),
+            "no id, no answer: {:?}",
+            String::from_utf8_lossy(&effects.writes)
+        );
+    }
+
+    #[test]
+    fn kitty_deletes_follow_the_selector_and_upper_case_frees_the_image() {
+        let mut terminal = core_with_cells();
+        terminal.feed(&kitty("a=t,f=32,s=8,v=16,i=1", &[0; 8 * 16 * 4]));
+        terminal.feed(&kitty("a=t,f=32,s=8,v=16,i=2", &[0; 8 * 16 * 4]));
+        // Image 1 at (1,1) and (3,5); image 2 at (1,10) with z=5.
+        terminal.feed(b"\x1b[1;1H\x1b_Ga=p,i=1,p=1,C=1\x1b\\");
+        terminal.feed(b"\x1b[5;3H\x1b_Ga=p,i=1,p=2,C=1\x1b\\");
+        terminal.feed(b"\x1b[1;10H\x1b_Ga=p,i=2,C=1,z=5\x1b\\");
+        assert_eq!(terminal.image_count(), 3);
+
+        terminal.feed(b"\x1b_Ga=d,d=p,x=3,y=5\x1b\\");
+        assert_eq!(terminal.image_count(), 2, "the placement under cell 3,5");
+        terminal.feed(b"\x1b_Ga=d,d=z,z=5\x1b\\");
+        assert_eq!(terminal.image_count(), 1, "the one at z=5");
+        assert_eq!(terminal.kitty_image_count(), 2, "lower case keeps the data");
+        terminal.feed(b"\x1b_Ga=d,d=I,i=1\x1b\\");
+        assert_eq!(terminal.image_count(), 0);
+        assert_eq!(terminal.kitty_image_count(), 1, "upper case frees image 1");
+        terminal.feed(b"\x1b_Ga=p,i=2,C=1\x1b\\\x1b_Ga=d\x1b\\");
+        assert_eq!(
+            terminal.image_count(),
+            0,
+            "d=a, the default, clears the screen"
+        );
+        assert_eq!(terminal.kitty_image_count(), 1);
+        terminal.feed(b"\x1b_Ga=d,d=I,i=2\x1b\\");
+        assert_eq!(terminal.kitty_image_count(), 0);
+    }
+
+    #[test]
+    fn kitty_images_are_cleared_like_sixel_and_live_beside_it() {
+        let mut terminal = core_with_cells();
+        terminal.feed(&sixel(8, 8));
+        terminal.feed(&kitty_rgba(8, 8, "i=1"));
+        assert_eq!(
+            terminal.snapshot().images.len(),
+            2,
+            "Sixel and Kitty together"
+        );
+        terminal.feed(b"\x1b[2J");
+        assert_eq!(terminal.image_count(), 0, "ED 2");
+        assert_eq!(terminal.kitty_image_count(), 1, "the data outlives a clear");
+
+        terminal.feed(b"\x1b_Ga=p,i=1\x1b\\");
+        terminal.feed(b"\x1bc");
+        assert_eq!(terminal.image_count(), 0, "RIS");
+        assert_eq!(terminal.kitty_image_count(), 0, "a reset forgets the data");
+
+        terminal.feed(&kitty_rgba(8, 8, "i=1"));
+        terminal.feed(b"\x1b[?1049h");
+        assert!(terminal.snapshot().images.is_empty());
+        terminal.feed(&kitty_rgba(8, 8, "i=2"));
+        assert_eq!(terminal.snapshot().images.len(), 1);
+        terminal.feed(b"\x1b[?1049l");
+        assert_eq!(terminal.image_count(), 1, "the alternate placement is gone");
+
+        terminal.resize(GridSize::new(30, 10));
+        assert_eq!(terminal.image_count(), 0, "a new width");
+    }
+
+    #[test]
+    fn a_kitty_image_scrolls_away_with_its_rows() {
+        let mut terminal = TerminalCore::new(20, 4, 5);
+        terminal.set_cell_pixels(8.0, 16.0);
+        terminal.feed(&kitty_rgba(8, 16, "i=1"));
+        terminal.feed(b"\r\n");
+        for _ in 0..20 {
+            terminal.feed(b"more\r\n");
+        }
+        assert_eq!(terminal.image_count(), 0);
+    }
+
+    #[test]
+    fn kitty_and_sixel_images_share_the_memory_limit_and_the_oldest_goes() {
+        let mut terminal = TerminalCore::new(40, 10, 10_000);
+        terminal.set_cell_pixels(8.0, 16.0);
+        // 2048 x 1024 RGBA is 8 MiB: a stored Kitty image and eight more exceed 64 MiB.
+        let big = vec![1u8; 2048 * 1024 * 4];
+        terminal.feed(&kitty("a=t,f=32,s=2048,v=1024,i=1", &big));
+        for _ in 0..4 {
+            terminal.feed(&sixel(2048, 1024));
+        }
+        for id in 2..6 {
+            terminal.feed(&kitty(&format!("a=T,f=32,s=2048,v=1024,i={id}"), &big));
+        }
+        assert_eq!(
+            terminal.kitty.get(1).map(|stored| stored.seq),
+            None,
+            "the unplaced image that came first went first"
+        );
+        let placed = terminal.image_count();
+        assert_eq!(placed, 8, "four Sixel and four Kitty images fit");
+        assert_eq!(terminal.kitty_image_count(), 4);
+
+        let mut terminal = TerminalCore::new(40, 10, 10_000);
+        for id in 0..(MAX_IMAGES as u32 + 10) {
+            terminal.feed(&kitty(&format!("a=t,f=32,s=1,v=1,i={}", id + 1), &[0; 4]));
+        }
+        assert_eq!(terminal.kitty_image_count(), MAX_IMAGES);
+    }
+
+    #[test]
+    fn other_application_program_commands_still_reach_the_grid_parser() {
+        let mut terminal = core();
+        terminal.feed(b"a\x1b_not kitty\x1b\\b");
+        assert_eq!(terminal.snapshot().row_text(0).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn text_area_and_cell_size_queries_are_answered_in_pixels() {
+        let mut terminal = TerminalCore::new(80, 24, 100);
+        terminal.set_cell_pixels(9.0, 18.0);
+        let effects = terminal.feed(b"\x1b[14t");
+        assert_eq!(effects.writes, b"\x1b[4;432;720t");
+        let effects = terminal.feed(b"\x1b[16t");
+        assert_eq!(effects.writes, b"\x1b[6;18;9t");
+        // Cut between reads, and in order with other answers.
+        terminal.feed(b"x\x1b[1");
+        let effects = terminal.feed(b"6t\x1b[18t");
+        assert_eq!(effects.writes, b"\x1b[6;18;9t\x1b[8;24;80t");
+        terminal.resize(GridSize::new(40, 10));
+        let effects = terminal.feed(b"\x1b[14t");
+        assert_eq!(effects.writes, b"\x1b[4;180;360t");
+        // A CSI that only starts like the query is ordinary output.
+        terminal.feed(b"\x1b[2J\x1b[H\x1b[1mbold\x1b[0m");
+        assert_eq!(terminal.snapshot().row_text(0).as_deref(), Some("bold"));
     }
 
     #[test]
