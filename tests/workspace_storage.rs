@@ -349,7 +349,8 @@ fn restore_after_a_restart_is_pending_and_starts_nothing() {
     let gone = HostId::new();
 
     let mut host = saved_host.clone();
-    host.set_proxy_command(Some(script.display().to_string()));
+    host.set_proxy_command(Some(script.display().to_string()))
+        .expect("no proxy is set");
     host.set_startup_command(Some(secret));
 
     let root = PaneNode::split(

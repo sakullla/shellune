@@ -62,6 +62,16 @@ shellune-desktop = { path = "crates/desktop" }
 # session over an in-memory port; that half is behind the crate's test-support
 # feature and stays in the dev-dependencies below.
 shellune-serial = { path = "crates/serial" }
+# Telnet sessions (R6): the protocol and the session the window drives like an SSH
+# one. The crate links nothing beyond what the SSH crate already brings.
+shellune-telnet = { path = "crates/telnet" }
+# ZMODEM and trzsz inside a terminal stream (R8): pure state machines without IO,
+# which the window feeds with the bytes every pane already receives.
+shellune-inband = { path = "crates/inband" }
+# The RDP/VNC proxy bridge (R5) listens on a loopback port and carries the bytes to
+# the proxied stream on a runtime of its own. The version and features are the
+# workspace's, so no new package enters the graph.
+tokio = { workspace = true }
 # A rendered frame is handed to GPUI as an image, which is the only way a window
 # draws a framebuffer pixel by pixel. The version is the one GPUI itself uses, so
 # there is one image crate in the graph.
@@ -113,6 +123,9 @@ shellune-desktop = { path = "crates/desktop" }
 # The serial tests drive a real SerialSession - reader, writer, bounded queue, close -
 # over the in-memory port pair the crate only builds for tests.
 shellune-serial = { path = "crates/serial", features = ["test-support"] }
+# The window's Telnet tests drive a real TelnetSession against the crate's
+# in-process Telnet server, which it only builds for tests.
+shellune-telnet = { path = "crates/telnet", features = ["test-support"] }
 # The window's sync tests run against the crate's in-process WebDAV server.
 shellune-sync = { path = "crates/sync", features = ["test-support"] }
 # The window's update tests run against the crate's loopback HTTP server and sign
@@ -127,11 +140,13 @@ members = [
     "crates/ai",
     "crates/core",
     "crates/desktop",
+    "crates/inband",
     "crates/mcp",
     "crates/serial",
     "crates/ssh",
     "crates/storage",
     "crates/sync",
+    "crates/telnet",
     "crates/terminal",
     "crates/update",
 ]

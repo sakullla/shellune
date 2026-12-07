@@ -606,6 +606,7 @@ impl ShelluneView {
             ProtocolKind::Ssh => {
                 self.connect_saved_host(id, cx);
             }
+            ProtocolKind::Telnet => self.refuse_telnet_for_now(cx),
         }
     }
 
@@ -2656,7 +2657,12 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let mut choices = components::segmented(metrics);
-        for protocol in ProtocolKind::ALL {
+        // Telnet joins the chooser together with its form (R6); until then a Telnet
+        // record can be listed but not created here.
+        for protocol in ProtocolKind::ALL
+            .into_iter()
+            .filter(|protocol| *protocol != ProtocolKind::Telnet)
+        {
             // The track spans the form, so its four choices share it equally rather
             // than bunching at its left end beside an empty groove.
             choices = choices.child(

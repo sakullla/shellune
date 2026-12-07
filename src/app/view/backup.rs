@@ -429,13 +429,20 @@ fn backup_error_text(error: &PortableError, strings: &BackupStrings) -> String {
         PortableError::NotShelluneData { reason } => {
             format!("{} {}", strings.error_not_backup, detail(reason))
         }
-        PortableError::UnsupportedVersion { found, supported } => copy::fill(
+        PortableError::UnsupportedVersion {
+            found, supported, ..
+        } => copy::fill(
             strings.error_newer,
             &[
                 ("found", &found.to_string()),
                 ("supported", &supported.to_string()),
             ],
         ),
+        // A data file on this machine is newer than this build: the same words a
+        // local file that cannot be read gets, with the domain's own sentence (R7).
+        PortableError::LocalNewer { .. } => {
+            format!("{} {}", strings.error_local, detail(&error.to_string()))
+        }
         PortableError::Corrupt { reason } => {
             format!("{} {}", strings.error_corrupt, detail(reason))
         }

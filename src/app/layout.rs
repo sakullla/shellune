@@ -1516,6 +1516,7 @@ fn node_from_restored(
                 PendingConnection::Rdp { host } => (PaneTarget::rdp(*host), mark(*host)),
                 PendingConnection::Vnc { host } => (PaneTarget::vnc(*host), mark(*host)),
                 PendingConnection::Serial { host } => (PaneTarget::serial(*host), mark(*host)),
+                PendingConnection::Telnet { host } => (PaneTarget::telnet(*host), mark(*host)),
             };
             // A restored leaf has no session. `is_started` on the connection is
             // always false; this tree does not grow a process to disagree with it.

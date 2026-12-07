@@ -357,7 +357,9 @@ impl ShelluneView {
                 continue;
             }
             match session.kind() {
-                SessionKind::Local { .. } | SessionKind::Remote { .. } => work.terminals += 1,
+                SessionKind::Local { .. }
+                | SessionKind::Remote { .. }
+                | SessionKind::Telnet { .. } => work.terminals += 1,
                 SessionKind::Rdp { .. } | SessionKind::Vnc { .. } => work.desktops += 1,
                 SessionKind::Serial { .. } => work.serials += 1,
             }

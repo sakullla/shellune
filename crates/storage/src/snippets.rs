@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use shellune_core::{SNIPPETS_FORMAT_VERSION, SnippetBook};
+use shellune_core::{SNIPPETS_MAX_FORMAT_VERSION, SnippetBook};
 
 use crate::error::PersistError;
 use crate::store::{load_versioned, save_versioned};
@@ -67,7 +67,7 @@ impl SnippetStore {
         load_versioned(
             &self.root,
             FILE_NAME,
-            SNIPPETS_FORMAT_VERSION,
+            SNIPPETS_MAX_FORMAT_VERSION,
             LABEL,
             |book: &SnippetBook| book.validate(),
         )
@@ -91,7 +91,7 @@ impl SnippetStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shellune_core::SnippetId;
+    use shellune_core::{SNIPPETS_FORMAT_VERSION, SnippetId};
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -234,6 +234,84 @@ mod tests {
             "an atomic save leaves no temporary file behind: {leftovers:?}"
         );
         assert_eq!(store.load().expect("loads").snippets()[0].id(), id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A library exactly as a format 1 build writes it.
+    const FORMAT_1_LIBRARY: &str = r#"{
+  "version": 1,
+  "snippets": [
+    {
+      "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+      "name": "deploy",
+      "body": "make deploy\nmake verify"
+    }
+  ]
+}"#;
+
+    #[test]
+    fn a_format_1_library_reads_and_writes_back_byte_for_byte() {
+        let dir = scratch("v1-bytes");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = SnippetStore::at(&dir);
+        std::fs::write(store.path(), FORMAT_1_LIBRARY).expect("write");
+        let book = store.load().expect("a format 1 library reads");
+        assert_eq!(book.version(), SNIPPETS_FORMAT_VERSION);
+        store.save(&book).expect("saves");
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("written"),
+            FORMAT_1_LIBRARY
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tags_or_a_folder_write_format_2_which_a_format_1_reader_refuses_untouched() {
+        let dir = scratch("v2");
+        let store = SnippetStore::at(&dir);
+        let mut book = SnippetBook::new();
+        let id = book.create("deploy", "make deploy").expect("created");
+        book.set_labels(id, ["ops"], None).expect("tagged");
+        store.save(&book).expect("saves");
+        let text = std::fs::read_to_string(store.path()).expect("written");
+        assert!(text.contains("\"version\": 2"), "{text}");
+        assert_eq!(store.load().expect("format 2 reads"), book);
+
+        // The fixed `supported = 1` path is how a format 1 build reads the file.
+        let error = load_versioned(&dir, FILE_NAME, 1, LABEL, |book: &SnippetBook| {
+            book.validate()
+        })
+        .expect_err("a format 1 reader refuses it");
+        assert!(
+            matches!(
+                error,
+                PersistError::UnsupportedVersion {
+                    found: 2,
+                    supported: 1,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("still there"),
+            text,
+            "a refused library is left as it was"
+        );
+
+        let folder = shellune_core::GroupPath::parse("ops/deploy").expect("path");
+        book.set_labels(id, Vec::<String>::new(), Some(folder))
+            .expect("filed");
+        store.save(&book).expect("saves");
+        assert_eq!(store.load().expect("reads"), book);
+        book.set_labels(id, Vec::<String>::new(), None)
+            .expect("cleared");
+        store.save(&book).expect("saves");
+        assert!(
+            std::fs::read_to_string(store.path())
+                .expect("written")
+                .contains("\"version\": 1")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

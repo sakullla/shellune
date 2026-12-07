@@ -400,7 +400,7 @@ fn a_file_from_a_newer_build_is_named_instead_of_called_damaged() {
             error,
             StorageError::UnsupportedVersion {
                 found: 99,
-                supported: FORMAT_VERSION,
+                supported: shellune_storage::MAX_FORMAT_VERSION,
                 ..
             }
         ),
@@ -818,7 +818,8 @@ fn jump_references_and_a_proxy_command_survive_a_restart_and_are_not_executed() 
     let bastion = saved(&store, host("bastion", "10.0.0.2", 22, "jump", None));
     let mut web = host("web", "10.0.0.5", 2222, "deploy", Some("Prod"));
     web.set_jumps([bastion.id()]);
-    web.set_proxy_command(Some(format!("  {}  ", script.display())));
+    web.set_proxy_command(Some(format!("  {}  ", script.display())))
+        .expect("no proxy is set");
     let web = saved(&store, web);
 
     assert!(!marker.exists(), "saving a ProxyCommand must not run it");
@@ -1935,7 +1936,7 @@ fn an_unknown_protocol_is_reported_instead_of_becoming_an_empty_book() {
     let wall = VncConfig::new("wall", "10.0.0.7").expect("valid");
     let wall_id = wall.id();
     let text = format!(
-        r#"{{"version":{FORMAT_VERSION},"hosts":[],"connections":[{{"protocol":"telnet","id":"{id}","name":"old switch","address":"10.0.0.2","port":23}},{{"protocol":"vnc","id":"{wall_id}","name":"wall","address":"10.0.0.7","port":5900}}],"recents":[],"favorites":["{id}"]}}"#
+        r#"{{"version":{FORMAT_VERSION},"hosts":[],"connections":[{{"protocol":"kermit","id":"{id}","name":"old switch","address":"10.0.0.2","port":23}},{{"protocol":"vnc","id":"{wall_id}","name":"wall","address":"10.0.0.7","port":5900}}],"recents":[],"favorites":["{id}"]}}"#
     );
     dir.write_file(&text);
 
@@ -1958,9 +1959,9 @@ fn an_unknown_protocol_is_reported_instead_of_becoming_an_empty_book() {
     };
     assert_eq!(unreadable.id(), Some(id));
     assert_eq!(unreadable.name(), Some("old switch"));
-    assert_eq!(unreadable.protocol(), Some("telnet"));
+    assert_eq!(unreadable.protocol(), Some("kermit"));
     assert!(
-        unreadable.reason().contains("telnet"),
+        unreadable.reason().contains("kermit"),
         "the report names the protocol it found: {}",
         unreadable.reason()
     );

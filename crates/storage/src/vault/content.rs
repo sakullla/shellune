@@ -234,6 +234,13 @@ impl HostReference {
                 managed_key_id: None,
                 credential_id: None,
             },
+            // A Telnet endpoint signs in with terminal text, never a credential of
+            // its own; a login script's vault reference is checked with the record.
+            ConnectionRecord::Telnet(config) => Self {
+                host: config.id(),
+                managed_key_id: None,
+                credential_id: None,
+            },
         }
     }
 

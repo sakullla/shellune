@@ -735,7 +735,9 @@ impl VaultCatalog {
             if let Some(key_id) = host.managed_key_id() {
                 self.check_key_reference(key_id)?;
             }
-            if let Some(credential_id) = host.credential_id() {
+            // The host's own credential first, then its proxy's and its login
+            // script's (R3, R5): every one is read at connect time.
+            for credential_id in host.vault_credentials() {
                 self.check_credential_reference(credential_id)?;
             }
         }
@@ -744,8 +746,9 @@ impl VaultCatalog {
 
     /// Checks that every vault reference across all connection records resolves to a live record.
     ///
-    /// Covers SSH managed keys and shared credentials as well as RDP and VNC shared
-    /// credentials. Serial connections carry no vault references.
+    /// Covers SSH managed keys and every shared credential a record reads: the sign-in
+    /// credential of SSH, RDP and VNC, a proxy's credential (R5) and a login script's
+    /// (R3), whatever the protocol.
     ///
     /// # Errors
     ///
@@ -756,26 +759,11 @@ impl VaultCatalog {
         records: &[ConnectionRecord],
     ) -> Result<(), VaultError> {
         for record in records {
-            match record {
-                ConnectionRecord::Ssh(host) => {
-                    if let Some(key_id) = host.managed_key_id() {
-                        self.check_key_reference(key_id)?;
-                    }
-                    if let Some(credential_id) = host.credential_id() {
-                        self.check_credential_reference(credential_id)?;
-                    }
-                }
-                ConnectionRecord::Rdp(config) => {
-                    if let Some(credential_id) = config.credential_id() {
-                        self.check_credential_reference(credential_id)?;
-                    }
-                }
-                ConnectionRecord::Vnc(config) => {
-                    if let Some(credential_id) = config.credential_id() {
-                        self.check_credential_reference(credential_id)?;
-                    }
-                }
-                ConnectionRecord::Serial(_) => {}
+            if let Some(key_id) = record.as_ssh().and_then(HostConfig::managed_key_id) {
+                self.check_key_reference(key_id)?;
+            }
+            for credential_id in record.vault_credentials() {
+                self.check_credential_reference(credential_id)?;
             }
         }
         Ok(())
@@ -1470,6 +1458,54 @@ mod tests {
         assert_eq!(
             revised_cred.version(),
             &VaultRecordVersion::new(3, "device-c")
+        );
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    use crate::automation::{LoginStep, SendText};
+    use crate::host::TelnetConfig;
+    use crate::proxy::{ProxyConfig, ProxyKind};
+
+    #[test]
+    fn a_proxy_or_login_script_credential_must_resolve_like_a_sign_in_one() {
+        let catalog = VaultCatalog::default();
+        let missing = CredentialId::new();
+        let mut host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
+        host.set_proxy(Some(
+            ProxyConfig::new(ProxyKind::Socks5, "p", 1080)
+                .expect("proxy")
+                .with_sign_in("u", Some(missing))
+                .expect("user"),
+        ))
+        .expect("proxy");
+        assert_eq!(
+            catalog.validate_references(&[host.clone()]),
+            Err(VaultError::MissingCredential(missing))
+        );
+        assert_eq!(
+            catalog.validate_record_references(&[ConnectionRecord::Ssh(host)]),
+            Err(VaultError::MissingCredential(missing))
+        );
+
+        let mut telnet = TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
+        telnet
+            .set_login_script(vec![
+                LoginStep::new(
+                    "Password:",
+                    SendText::VaultSecret {
+                        credential_id: missing,
+                    },
+                    10,
+                )
+                .expect("step"),
+            ])
+            .expect("script");
+        assert_eq!(
+            catalog.validate_record_references(&[ConnectionRecord::Telnet(telnet)]),
+            Err(VaultError::MissingCredential(missing))
         );
     }
 }

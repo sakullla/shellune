@@ -2523,7 +2523,8 @@ mod tests {
         let bastion = host("bastion", "10.0.0.2", 22);
         let mut web = host("web", "10.0.0.3", 22);
         web.set_jumps([bastion.id()]);
-        web.set_proxy_command(Some("nc %h %p"));
+        web.set_proxy_command(Some("nc %h %p"))
+            .expect("no proxy is set");
         let error = plan_chain(
             &[bastion.clone(), web.clone()],
             web.id(),

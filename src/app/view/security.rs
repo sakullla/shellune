@@ -10891,7 +10891,7 @@ pub(super) fn records_for_vault_mirror(
                         cfg.set_credential_id(None);
                     }
                 }
-                ConnectionRecord::Serial(_) => {}
+                ConnectionRecord::Serial(_) | ConnectionRecord::Telnet(_) => {}
             }
             record
         })

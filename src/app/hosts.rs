@@ -1272,7 +1272,7 @@ impl HostDraft {
                 // the value is only ever the path to the key.
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
-                self.apply_route(&mut host);
+                self.apply_route(&mut host)?;
                 self.apply_connection(&mut host)?;
                 Ok(HostEdit::replace(host))
             }
@@ -1287,7 +1287,7 @@ impl HostDraft {
                 self.apply_group(&mut host)?;
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
-                self.apply_route(&mut host);
+                self.apply_route(&mut host)?;
                 self.apply_connection(&mut host)?;
                 Ok(HostEdit::create(host))
             }
@@ -1380,14 +1380,19 @@ impl HostDraft {
     ///
     /// A blank command clears it, and the SFTP default is stored as no choice at all, so
     /// a host that was never changed around these fields keeps the record it had.
-    fn apply_route(&self, host: &mut HostConfig) {
+    ///
+    /// A ProxyCommand on a host that already has a proxy is refused (R5), with the
+    /// reason the form shows.
+    fn apply_route(&self, host: &mut HostConfig) -> Result<(), String> {
         host.set_jumps(self.jumps.iter().copied());
-        host.set_proxy_command(Some(self.proxy.clone()));
+        host.set_proxy_command(Some(self.proxy.clone()))
+            .map_err(|error| localized_host_error(&error))?;
         host.set_transfer_protocol(self.protocol);
         host.set_x11(self.x11);
         host.set_forward_agent(self.forward_agent);
         host.set_security_profile(self.security_profile);
         host.set_auto_reconnect(self.auto_reconnect);
+        Ok(())
     }
 
     /// Writes this host's own keepalive numbers, or clears them when it inherits.
@@ -1445,6 +1450,30 @@ fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
         shellune_core::HostValidationError::PortOutOfRange { value } => {
             crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())])
         }
+        shellune_core::HostValidationError::ProxyConflict => proxy_conflict_text(),
+        // The form has no login script or trigger editor yet (R3); the domain's own
+        // sentence is shown if a saved record ever carries an unusable one.
+        shellune_core::HostValidationError::Automation(problem) => problem.to_string(),
+    }
+}
+
+/// Why a host cannot keep both a proxy and a ProxyCommand (R5), in the window's language.
+fn proxy_conflict_text() -> String {
+    match crate::app::copy::Locale::current() {
+        crate::app::copy::Locale::English => {
+            "A host cannot use both a proxy and a ProxyCommand. Remove one of them.".to_owned()
+        }
+        crate::app::copy::Locale::Chinese => {
+            "代理与 ProxyCommand 不能同时使用，请删除其中一项。".to_owned()
+        }
+    }
+}
+
+/// Why a Telnet record cannot be saved by this build yet (R6).
+fn telnet_unsupported_text() -> String {
+    match crate::app::copy::Locale::current() {
+        crate::app::copy::Locale::English => "Telnet connections are not supported yet.".to_owned(),
+        crate::app::copy::Locale::Chinese => "暂不支持 Telnet 连接。".to_owned(),
     }
 }
 
@@ -3805,6 +3834,15 @@ impl ConnectionFormField {
                 Self::Name,
                 Self::Group,
             ],
+            // What a Telnet record shows while it cannot be saved here yet (R6): the
+            // fields it holds, so an opened record reads as itself.
+            ProtocolKind::Telnet => &[
+                Self::Address,
+                Self::Port,
+                Self::User,
+                Self::Name,
+                Self::Group,
+            ],
         }
     }
 
@@ -4048,6 +4086,20 @@ impl ProtocolDraft {
                 draft.stop_bits = config.stop_bits();
                 draft.flow = config.flow();
                 draft.local_echo = config.local_echo();
+                draft
+            }
+            ConnectionRecord::Telnet(config) => {
+                let mut draft = Self::create(ProtocolKind::Telnet);
+                draft.editing = Some(config.id());
+                draft.name = config.name().to_owned();
+                draft.group = config
+                    .group_path()
+                    .map(|path| path.to_string())
+                    .or_else(|| config.group().map(str::to_owned))
+                    .unwrap_or_default();
+                draft.address = config.address().to_owned();
+                draft.port = config.port().to_string();
+                draft.user = config.user().unwrap_or_default().to_owned();
                 draft
             }
             ConnectionRecord::Ssh(host) => {
@@ -4484,6 +4536,14 @@ impl ProtocolDraft {
                     "an SSH connection is edited as a host",
                 ));
             }
+            // Saving a Telnet record arrives with its form (R6): refusing here keeps a
+            // record this build cannot fully edit exactly as it was saved.
+            ProtocolKind::Telnet => {
+                return Err(ConnectionProblem::new(
+                    ConnectionFormField::Address,
+                    telnet_unsupported_text(),
+                ));
+            }
         };
         let record = match group {
             Some(path) => match record {
@@ -4618,6 +4678,8 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
             ConnectionFormField::DataBits,
             ux.validation_serial_framing.to_owned(),
         ),
+        Refusal::ProxyConflict => (ConnectionFormField::Address, proxy_conflict_text()),
+        Refusal::Automation(problem) => (ConnectionFormField::Name, problem.to_string()),
     };
     ConnectionProblem::new(field, reason)
 }

@@ -903,7 +903,14 @@ impl ImportPreview {
                 }
             };
             record.set_identity_file(host.identity_file());
-            record.set_proxy_command(host.proxy_command());
+            // A freshly built record has no proxy, so the command cannot conflict.
+            if let Err(error) = record.set_proxy_command(host.proxy_command()) {
+                skipped.push(SkippedHost {
+                    alias: alias.to_owned(),
+                    reason: error.to_string(),
+                });
+                continue;
+            }
             if let Some(mode) = host.x11() {
                 record.set_x11(mode);
             }

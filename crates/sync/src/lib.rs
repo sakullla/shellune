@@ -38,9 +38,9 @@ pub use config::{
     trust_baseline_key,
 };
 pub use engine::{
-    ConflictReport, PullReport, Resolution, SyncError, SyncOutcome, SyncService, TrustIdentity,
-    UploadReport, VaultChoice, VaultChoiceKey, VaultChoiceSide, VaultConflict, VaultRecordKind,
-    VaultRecordSide, VaultRestored,
+    ConflictReport, FormatSide, PullReport, Resolution, SyncError, SyncOutcome, SyncService,
+    TrustIdentity, UploadReport, VaultChoice, VaultChoiceKey, VaultChoiceSide, VaultConflict,
+    VaultRecordKind, VaultRecordSide, VaultRestored,
 };
 pub use webdav::{
     Download, Precondition, REMOTE_FILE_NAME, RemoteFile, WebDavClient, WebDavError,

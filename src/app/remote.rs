@@ -1745,7 +1745,8 @@ mod tests {
         let bastion = HostConfig::new("bastion", "10.0.0.1", 22, "jump").expect("a hop");
         let mut web = HostConfig::new("web", "10.0.0.2", 22, "deploy").expect("a target");
         web.set_jumps([bastion.id()]);
-        web.set_proxy_command(Some("nc %h %p"));
+        web.set_proxy_command(Some("nc %h %p"))
+            .expect("no proxy is set");
         let draft = ChainDraft::prepare(&[bastion, web.clone()], &web);
         let fault = draft.fault().expect("both routes are refused");
         assert!(fault.contains("Nothing was connected"), "{fault}");

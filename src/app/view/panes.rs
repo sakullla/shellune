@@ -359,6 +359,13 @@ impl ShelluneView {
                     self.present_active_pane(window, cx);
                     self.checkpoint_layout();
                 }
+                SessionKind::Telnet { host } => {
+                    self.workspace
+                        .layout_mut()
+                        .split_pending(axis, PaneTarget::telnet(host));
+                    self.present_active_pane(window, cx);
+                    self.checkpoint_layout();
+                }
             }
             return;
         }
@@ -445,6 +452,21 @@ impl ShelluneView {
                 self.workspace
                     .layout_mut()
                     .split_pending(axis, PaneTarget::serial(host));
+                self.sync_layout_focus(cx);
+                self.focus_return = None;
+                self.restore_focus_pending = true;
+                self.checkpoint_layout();
+                cx.notify();
+            }
+            SessionKind::Telnet { host } => {
+                if self.form_session.is_some() {
+                    self.park_focused_form();
+                    self.form_session = None;
+                }
+                self.showing_connection_form = false;
+                self.workspace
+                    .layout_mut()
+                    .split_pending(axis, PaneTarget::telnet(host));
                 self.sync_layout_focus(cx);
                 self.focus_return = None;
                 self.restore_focus_pending = true;
@@ -846,9 +868,10 @@ impl ShelluneView {
         match leaf.target() {
             PaneTarget::Local { shell } => self.shell_for_split(shell.clone()).is_some(),
             PaneTarget::Remote { host } => self.book.host(*host).is_some(),
-            PaneTarget::Rdp { host } | PaneTarget::Vnc { host } | PaneTarget::Serial { host } => {
-                self.book.connection(*host).is_some()
-            }
+            PaneTarget::Rdp { host }
+            | PaneTarget::Vnc { host }
+            | PaneTarget::Serial { host }
+            | PaneTarget::Telnet { host } => self.book.connection(*host).is_some(),
         }
     }
 
@@ -884,7 +907,10 @@ impl ShelluneView {
                     self.open_remote_duplicate(&saved, false, cx);
                 }
             }
-            PaneTarget::Rdp { host } | PaneTarget::Vnc { host } | PaneTarget::Serial { host } => {
+            PaneTarget::Rdp { host }
+            | PaneTarget::Vnc { host }
+            | PaneTarget::Serial { host }
+            | PaneTarget::Telnet { host } => {
                 if self.book.connection(host).is_some() {
                     self.connect_saved_connection(host, cx);
                 }
@@ -2052,12 +2078,13 @@ impl ShelluneView {
                 Some(saved) => (saved.name().to_owned(), Some(saved.target())),
                 None => (strings.pane_missing_host.to_owned(), None),
             },
-            PaneTarget::Rdp { host } | PaneTarget::Vnc { host } | PaneTarget::Serial { host } => {
-                match self.book.connection(*host) {
-                    Some(record) => (record.name().to_owned(), Some(record.target())),
-                    None => (strings.pane_missing_host.to_owned(), None),
-                }
-            }
+            PaneTarget::Rdp { host }
+            | PaneTarget::Vnc { host }
+            | PaneTarget::Serial { host }
+            | PaneTarget::Telnet { host } => match self.book.connection(*host) {
+                Some(record) => (record.name().to_owned(), Some(record.target())),
+                None => (strings.pane_missing_host.to_owned(), None),
+            },
         };
         let state = if leaf.mark().is_some() {
             strings.pane_missing_host
@@ -2621,6 +2648,8 @@ impl ShelluneView {
             PaneTarget::Serial { host } => {
                 self.open_serial_leaf(pane, host, cx);
             }
+            // A waiting Telnet pane stays waiting until this build can start one (R6).
+            PaneTarget::Telnet { .. } => self.refuse_telnet_for_now(cx),
         }
     }
 

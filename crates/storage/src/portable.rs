@@ -50,7 +50,8 @@ use shellune_core::{
 };
 
 use crate::ai_providers::AiProviderStore;
-use crate::book::{FORMAT_VERSION, HostBook, RecentConnection};
+use crate::book::{HostBook, MAX_FORMAT_VERSION, RecentConnection};
+use crate::error::{PersistError, StorageError};
 use crate::forwarding::ForwardStore;
 use crate::group::GroupStore;
 use crate::notes::NoteStore;
@@ -235,8 +236,24 @@ pub enum PortableError {
         reason: String,
     },
     /// A newer build wrote the file (or one of the documents inside it).
-    #[error("the data file uses format {found}, but this build reads up to {supported}")]
+    #[error("{}", newer_sentence(*dataset, *found, *supported))]
     UnsupportedVersion {
+        /// Which document inside the file is newer (`hosts`, `snippets`...), or
+        /// `None` when the file itself is (R7).
+        dataset: Option<&'static str>,
+        /// The version found.
+        found: u32,
+        /// The newest this build reads.
+        supported: u32,
+    },
+    /// A data file on this machine was written by a newer build (R7), so nothing is
+    /// exported from it, planned against it or synced. The file was left as it was.
+    #[error(
+        "the {dataset} on this machine use format {found}, but this build reads up to {supported}; the file was left unchanged"
+    )]
+    LocalNewer {
+        /// Which data set (`hosts`, `snippets`...).
+        dataset: &'static str,
         /// The version found.
         found: u32,
         /// The newest this build reads.
@@ -306,6 +323,41 @@ pub enum PortableError {
         /// The snapshot that holds the previous files.
         snapshot: PathBuf,
     },
+}
+
+fn newer_sentence(dataset: Option<&'static str>, found: u32, supported: u32) -> String {
+    match dataset {
+        Some(dataset) => format!(
+            "the {dataset} in the data file use format {found}, but this build reads up to {supported}"
+        ),
+        None => {
+            format!("the data file uses format {found}, but this build reads up to {supported}")
+        }
+    }
+}
+
+impl PortableError {
+    /// Whether the failure is data written by a newer build, here or in the file (R7).
+    ///
+    /// Such data is never overwritten: the caller pauses and asks for an upgrade
+    /// instead of retrying.
+    #[must_use]
+    pub fn is_newer_format(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedVersion { .. } | Self::LocalNewer { .. }
+        )
+    }
+
+    /// The data set a newer-format failure names, when it names one.
+    #[must_use]
+    pub fn dataset(&self) -> Option<&'static str> {
+        match self {
+            Self::UnsupportedVersion { dataset, .. } => *dataset,
+            Self::LocalNewer { dataset, .. } => Some(dataset),
+            _ => None,
+        }
+    }
 }
 
 fn restored_sentence(restored: bool) -> &'static str {
@@ -448,6 +500,9 @@ pub struct SharedPreferences {
     /// Terminal right-click action (R7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_right_click: Option<String>,
+    /// Whether the terminal font shows programming ligatures (R9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_ligatures: Option<bool>,
 }
 
 impl SharedPreferences {
@@ -473,6 +528,7 @@ impl SharedPreferences {
             terminal_scrollback: preferences.terminal_scrollback,
             terminal_copy_on_select: preferences.terminal_copy_on_select,
             terminal_right_click: preferences.terminal_right_click.clone(),
+            terminal_ligatures: preferences.terminal_ligatures,
         }
     }
 
@@ -554,6 +610,11 @@ impl SharedPreferences {
         put(
             &mut preferences.terminal_right_click,
             &self.terminal_right_click,
+            only_set,
+        );
+        put(
+            &mut preferences.terminal_ligatures,
+            &self.terminal_ligatures,
             only_set,
         );
     }
@@ -851,6 +912,7 @@ impl ShelluneData {
             })?;
         if version > PORTABLE_VAULT_VERSION {
             return Err(PortableError::UnsupportedVersion {
+                dataset: None,
                 found: version,
                 supported: PORTABLE_VAULT_VERSION,
             });
@@ -881,10 +943,10 @@ impl ShelluneData {
         // such rather than reported as an unknown field.
         if let Some(shared) = object.get("shared").and_then(serde_json::Value::as_object) {
             for (key, supported) in [
-                ("hosts", FORMAT_VERSION),
+                ("hosts", MAX_FORMAT_VERSION),
                 ("groups", GROUPS_FORMAT_VERSION),
                 ("forwards", shellune_core::FORWARD_FORMAT_VERSION),
-                ("snippets", shellune_core::SNIPPETS_FORMAT_VERSION),
+                ("snippets", shellune_core::SNIPPETS_MAX_FORMAT_VERSION),
                 ("known_hosts", crate::trust::TRUST_FORMAT_VERSION),
                 ("notes", NOTES_FORMAT_VERSION),
                 ("ai_providers", AI_PROVIDERS_FORMAT_VERSION),
@@ -897,7 +959,11 @@ impl ShelluneData {
                 if let Some(found) = found
                     && found > supported
                 {
-                    return Err(PortableError::UnsupportedVersion { found, supported });
+                    return Err(PortableError::UnsupportedVersion {
+                        dataset: Some(key),
+                        found,
+                        supported,
+                    });
                 }
             }
         }
@@ -1266,7 +1332,7 @@ impl PlatformData {
                     drive_folder: rdp.drive_folder().map(str::to_owned),
                     ..HostOverlay::default()
                 },
-                ConnectionRecord::Vnc(_) => continue,
+                ConnectionRecord::Vnc(_) | ConnectionRecord::Telnet(_) => continue,
             };
             hosts.insert(record.id(), overlay);
         }
@@ -1317,38 +1383,81 @@ impl LocalData {
     ///
     /// # Errors
     ///
-    /// Returns [`PortableError::Local`] naming the first file that is damaged,
-    /// unreadable or from a newer build.
+    /// Returns [`PortableError::LocalNewer`] naming the data set of the first file a
+    /// newer build wrote, and [`PortableError::Local`] naming the first file that is
+    /// damaged or unreadable.
     pub fn load(&self) -> Result<LocalState, PortableError> {
-        fn local(label: &'static str, error: &dyn std::fmt::Display) -> PortableError {
-            PortableError::Local {
-                label,
-                reason: error.to_string(),
+        /// A newer file is named as such, with its data set, so a sync can pause
+        /// instead of retrying (R7); every other failure keeps its own words.
+        fn local(
+            label: &'static str,
+            dataset: &'static str,
+            error: &dyn std::fmt::Display,
+            newer: Option<(u32, u32)>,
+        ) -> PortableError {
+            match newer {
+                Some((found, supported)) => PortableError::LocalNewer {
+                    dataset,
+                    found,
+                    supported,
+                },
+                None => PortableError::Local {
+                    label,
+                    reason: error.to_string(),
+                },
+            }
+        }
+        fn persisted(
+            label: &'static str,
+            dataset: &'static str,
+        ) -> impl Fn(PersistError) -> PortableError {
+            move |error| {
+                let newer = match &error {
+                    PersistError::UnsupportedVersion {
+                        found, supported, ..
+                    } => Some((*found, *supported)),
+                    _ => None,
+                };
+                local(label, dataset, &error, newer)
+            }
+        }
+        fn stored(
+            label: &'static str,
+            dataset: &'static str,
+        ) -> impl Fn(StorageError) -> PortableError {
+            move |error| {
+                let newer = match &error {
+                    StorageError::UnsupportedVersion {
+                        found, supported, ..
+                    } => Some((*found, *supported)),
+                    _ => None,
+                };
+                local(label, dataset, &error, newer)
             }
         }
         Ok(LocalState {
             hosts: HostStore::at(&self.root)
                 .load()
-                .map_err(|error| local("saved hosts", &error))?,
+                .map_err(stored("saved hosts", "hosts"))?,
             groups: GroupStore::at(&self.root)
                 .load()
-                .map_err(|error| local("host groups", &error))?,
+                .map_err(persisted("host groups", "groups"))?,
             forwards: ForwardStore::at(&self.root)
                 .load()
-                .map_err(|error| local("forwarding rules", &error))?,
+                .map_err(persisted("forwarding rules", "forwards"))?,
             snippets: SnippetStore::at(&self.root)
                 .load()
-                .map_err(|error| local("saved commands", &error))?,
+                .map_err(persisted("saved commands", "snippets"))?,
             known_hosts: TrustStore::at(&self.root)
                 .load()
-                .map_err(|error| local("trusted server identities", &error))?,
+                .map_err(stored("trusted server identities", "known_hosts"))?,
             preferences: PreferencesStore::at(&self.root).load(),
             notes: NoteStore::at(&self.root)
                 .load()
-                .map_err(|error| local("runbook notes", &error))?,
+                .map_err(persisted("runbook notes", "notes"))?,
             ai_providers: AiProviderStore::at(&self.root)
                 .load()
-                .map_err(|error| local("AI providers", &error))?,
+                .map_err(persisted("AI providers", "ai_providers"))?,
         })
     }
 }

@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shellune_core::{AutoReconnectConfig, ConnectionDefaults, SshSecurityProfile};
+use shellune_core::{AutoReconnectConfig, ConnectionDefaults, LocalShell, SshSecurityProfile};
 
 use crate::error::PersistError;
 use crate::store::save_versioned;
@@ -281,6 +281,30 @@ pub struct Preferences {
     /// Local to this computer: excluded from portable backups and WebDAV sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_show_hidden: Option<bool>,
+    /// Whether the terminal font shows programming ligatures (`liga`/`calt`) (R9).
+    /// Absent means `false`: ligatures are explicitly off. Shared across devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_ligatures: Option<bool>,
+    /// The shells the user configured in Settings, with their arguments, working
+    /// directory and environment (R6). Absent means none.
+    ///
+    /// Local to this computer: a program path only means something on the machine
+    /// that chose it, so the list is in neither part of a backup or sync document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_shells: Option<Vec<LocalShell>>,
+    /// The name of the shell a new local tab starts (R6). Absent, or a name no
+    /// discovered or configured shell has, means the platform default. Local to this
+    /// computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_shell: Option<String>,
+    /// The local directory the last in-band upload (ZMODEM/trzsz) picked files from
+    /// (R8). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_upload_dir: Option<String>,
+    /// The local directory the last in-band download saved into (R8). Local to this
+    /// computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_download_dir: Option<String>,
 }
 
 impl Preferences {
@@ -380,6 +404,18 @@ impl Preferences {
     #[must_use]
     pub fn remote_show_hidden(&self) -> bool {
         self.remote_show_hidden.unwrap_or(true)
+    }
+
+    /// Whether the terminal font shows ligatures (defaults to `false`).
+    #[must_use]
+    pub fn terminal_ligatures(&self) -> bool {
+        self.terminal_ligatures.unwrap_or(false)
+    }
+
+    /// The shells the user configured (defaults to none).
+    #[must_use]
+    pub fn local_shells(&self) -> &[LocalShell] {
+        self.local_shells.as_deref().unwrap_or_default()
     }
 }
 
@@ -520,6 +556,15 @@ mod tests {
             files_dual_pane: Some(false),
             local_show_hidden: Some(false),
             remote_show_hidden: Some(false),
+            terminal_ligatures: Some(true),
+            local_shells: Some(vec![
+                LocalShell::new("Git Bash", r"C:\Program Files\Git\bin\bash.exe")
+                    .with_args(["--login", "-i"])
+                    .with_kind(shellune_core::LocalShellKind::GitBash),
+            ]),
+            default_shell: Some("Git Bash".to_owned()),
+            last_upload_dir: Some("/home/me/up".to_owned()),
+            last_download_dir: Some("/home/me/down".to_owned()),
         };
         store.save(&preferences).expect("saves");
         assert_eq!(store.load(), preferences);

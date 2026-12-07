@@ -14,6 +14,7 @@
 
 mod ai;
 mod auth;
+mod automation;
 mod batch;
 mod connection;
 mod error;
@@ -26,6 +27,7 @@ mod ids;
 pub mod io_budget;
 mod markdown;
 mod note;
+mod proxy;
 mod session;
 mod shell;
 mod snippet;
@@ -42,6 +44,13 @@ pub use ai::{
     is_loopback_host as is_ai_loopback_host,
 };
 pub use auth::{AuthMethod, AuthMethodKind};
+pub use automation::{
+    AutomationProblem, DEFAULT_LOGIN_STEP_TIMEOUT_SECS, DEFAULT_TRIGGER_MIN_INTERVAL_MS, LoginStep,
+    MAX_AUTOMATION_SEND_CHARS, MAX_LOGIN_EXPECT_CHARS, MAX_LOGIN_STEP_TIMEOUT_SECS,
+    MAX_LOGIN_STEPS, MAX_TRIGGER_MIN_INTERVAL_MS, MAX_TRIGGER_NAME_CHARS,
+    MAX_TRIGGER_PATTERN_CHARS, MAX_TRIGGERS, MIN_TRIGGER_MIN_INTERVAL_MS, SendText, Trigger,
+    TriggerAction, TriggerColor, TriggerId, check_login_script, check_triggers,
+};
 pub use batch::{
     BATCH_FORMAT_VERSION, BatchBook, BatchEvent, BatchEventKind, BatchProblem, BatchRun,
     BatchRunId, BatchStep, BatchTarget, BatchTask, BatchTaskId, ConfirmedBatch,
@@ -73,12 +82,12 @@ pub use host::{
     AutoReconnectConfig, ConnectionRecord, ConnectionValidationError,
     DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_SECS, DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
     DEFAULT_AUTO_RECONNECT_MAX_DELAY_SECS, DEFAULT_RDP_PORT, DEFAULT_SERIAL_BAUD, DEFAULT_SSH_PORT,
-    DEFAULT_VNC_PORT, HostConfig, HostValidationError, JumpFault,
+    DEFAULT_TELNET_PORT, DEFAULT_VNC_PORT, HostConfig, HostValidationError, JumpFault,
     MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS, MAX_AUTO_RECONNECT_MAX_ATTEMPTS,
     MAX_AUTO_RECONNECT_MAX_DELAY_SECS, MAX_SERIAL_BAUD, MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD,
     MIN_SERIAL_DATA_BITS, Port, ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig,
-    SerialFlow, SerialNewline, SerialParity, SerialStopBits, SshSecurityProfile, VncConfig,
-    VncSecurity, X11Forwarding, connection_jump_fault, jump_faults,
+    SerialFlow, SerialNewline, SerialParity, SerialStopBits, SshSecurityProfile, TelnetConfig,
+    VncConfig, VncSecurity, X11Forwarding, connection_jump_fault, jump_faults,
 };
 pub use ids::{
     AiProviderId, CredentialId, ForwardId, HostId, KeyId, NoteId, PaneId, SessionId, TabId,
@@ -94,20 +103,24 @@ pub use note::{
     extract_code_blocks, extract_template_vars, substitute_template_vars,
     toggle_markdown_task_line,
 };
+pub use proxy::{ProxyConfig, ProxyKind, ProxyProblem};
 pub use session::{
     Capability, EventTag, Session, SessionCapabilities, SessionFailure, SessionKind, SessionState,
     SessionTransitionError,
 };
-pub use shell::LocalShell;
+pub use shell::{LocalShell, LocalShellKind, ShellEnvVar};
 pub use snippet::{
-    MAX_SNIPPET_BODY_CHARS, MAX_SNIPPET_NAME_CHARS, SNIPPETS_FORMAT_VERSION, Snippet, SnippetBook,
-    SnippetId, SnippetProblem, check_body as check_snippet_body, check_name as check_snippet_name,
+    MAX_SNIPPET_BODY_CHARS, MAX_SNIPPET_NAME_CHARS, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS,
+    SNIPPETS_FORMAT_VERSION, SNIPPETS_MAX_FORMAT_VERSION, Snippet, SnippetBook, SnippetId,
+    SnippetProblem, Template, TemplateError, TemplateErrorKind, TemplatePart, TemplateVariable,
+    check_body as check_snippet_body, check_name as check_snippet_name,
+    normalize_tags as normalize_snippet_tags, parse_template,
 };
 pub use syntax::{SyntaxKind, SyntaxSpan, highlight_code};
 pub use task::{
     OverwriteChoice, PARTIAL_PREFIX, PartialRecord, ResumeHint, ResumeRefusal, Transfer,
     TransferDirection, TransferEvent, TransferFailure, TransferProtocol, TransferQueue,
-    TransferState, TransferUpdate, TransferUpdateError, partial_path,
+    TransferState, TransferUpdate, TransferUpdateError, partial_path, renamed_target,
 };
 pub use vault::{
     AiSecretMeta, CredentialMeta, HostSecretMeta, KeyRotation, ManagedKeyMeta, VaultCatalog,

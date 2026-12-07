@@ -1,0 +1,25 @@
+[package]
+name = "shellune-telnet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Telnet for Shellune: option negotiation and a terminal session over any byte stream."
+publish = false
+
+[features]
+# The in-process Telnet server the tests (this crate's and the window's) connect to.
+# Behind a feature so a release build carries none of it.
+test-support = []
+
+[dependencies]
+shellune-core = { path = "../core" }
+# The byte stream a session runs over (direct TCP, a proxy or an SSH channel) and the
+# proxy dialler are the SSH crate's, so Telnet reaches a host exactly the way SSH does.
+shellune-ssh = { path = "../ssh" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+# The proxy and jump tests reuse the SSH crate's test doubles.
+shellune-ssh = { path = "../ssh", features = ["test-support"] }

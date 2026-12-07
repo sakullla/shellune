@@ -437,7 +437,9 @@ fn a_cycle_or_a_missing_hop_is_rejected_before_a_dial_or_a_command() {
     let mut right = host("right", port, "deploy");
     left.set_jumps([right.id()]);
     right.set_jumps([left.id()]);
-    right.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    right
+        .set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
 
     let mut session = chain(
         vec![left.clone(), right.clone()],
@@ -476,7 +478,8 @@ fn a_cycle_or_a_missing_hop_is_rejected_before_a_dial_or_a_command() {
     let missing = HostId::new();
     let mut web = host("web", port, "deploy");
     web.set_jumps([missing]);
-    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![web.clone()],
         web.id(),
@@ -508,7 +511,8 @@ fn a_host_that_has_both_a_jump_and_a_proxy_command_runs_neither() {
     let bastion = host("bastion", port, "deploy");
     let mut web = host("web", port, "deploy");
     web.set_jumps([bastion.id()]);
-    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![bastion.clone(), web.clone()],
         web.id(),
@@ -542,7 +546,8 @@ fn a_proxy_command_does_not_run_until_it_is_confirmed_and_a_refusal_starts_nothi
     let pid_file = scratch("ask-pid");
     let done_file = scratch("ask-done");
     let mut web = host("web", 1, "deploy");
-    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![web.clone()],
         web.id(),
@@ -585,7 +590,8 @@ fn cancelling_before_confirmation_never_starts_the_command() {
     let pid_file = scratch("cancel-ask-pid");
     let done_file = scratch("cancel-ask-done");
     let mut web = host("web", 9, "deploy");
-    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![web.clone()],
         web.id(),
@@ -619,7 +625,8 @@ fn a_confirmed_command_is_stopped_when_the_attempt_is_cancelled_or_fails() {
     let pid_file = scratch("live-pid");
     let done_file = scratch("live-done");
     let mut web = host("web", 1, "deploy");
-    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![web.clone()],
         web.id(),
@@ -649,7 +656,8 @@ fn a_confirmed_command_is_stopped_when_the_attempt_is_cancelled_or_fails() {
     let pid_file = scratch("fail-pid");
     let done_file = scratch("fail-done");
     let mut web = host("web", 1, "deploy");
-    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)));
+    web.set_proxy_command(Some(sleep_command(&pid_file, &done_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![web.clone()],
         web.id(),
@@ -1164,7 +1172,8 @@ fn dial_through_the_proxy(server: &Harness) -> (ChainSession, u32) {
 fn try_dialling(server: &Harness) -> Result<(ChainSession, u32), String> {
     let pid_file = scratch("proxy-pid");
     let mut web = host("web", server.port(), server.user());
-    web.set_proxy_command(Some(bridge_command(&pid_file)));
+    web.set_proxy_command(Some(bridge_command(&pid_file)))
+        .expect("no proxy is set");
     let mut session = chain(
         vec![web.clone()],
         web.id(),

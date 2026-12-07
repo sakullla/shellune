@@ -41,6 +41,11 @@ pub enum SessionKind {
         /// The saved connection whose device the session opened.
         host: HostId,
     },
+    /// An unencrypted character session over Telnet (R6).
+    Telnet {
+        /// The saved connection the session was started from.
+        host: HostId,
+    },
 }
 
 impl SessionKind {
@@ -53,6 +58,7 @@ impl SessionKind {
             Self::Rdp { .. } => "RDP",
             Self::Vnc { .. } => "VNC",
             Self::Serial { .. } => "Serial",
+            Self::Telnet { .. } => "Telnet",
         }
     }
 
@@ -61,7 +67,8 @@ impl SessionKind {
     /// True for the protocols that reach a server over the network, including the two
     /// desktop ones, whose certificate and credential decisions happen before a
     /// session can be reported as live. A serial device authenticates nothing, so it
-    /// is not a remote session even though it is not local either.
+    /// is not a remote session even though it is not local either; neither does a
+    /// Telnet endpoint, whose sign-in (if any) is ordinary terminal text.
     #[must_use]
     pub fn is_remote(&self) -> bool {
         matches!(
@@ -79,6 +86,7 @@ impl SessionKind {
             Self::Rdp { .. } => Some(ProtocolKind::Rdp),
             Self::Vnc { .. } => Some(ProtocolKind::Vnc),
             Self::Serial { .. } => Some(ProtocolKind::Serial),
+            Self::Telnet { .. } => Some(ProtocolKind::Telnet),
         }
     }
 }
@@ -453,6 +461,7 @@ impl Session {
             SessionKind::Rdp { .. } => "RDP desktop".to_owned(),
             SessionKind::Vnc { .. } => "VNC desktop".to_owned(),
             SessionKind::Serial { .. } => "Serial session".to_owned(),
+            SessionKind::Telnet { .. } => "Telnet session".to_owned(),
         };
         let title = if title.trim().is_empty() {
             fallback
@@ -586,6 +595,9 @@ impl Session {
             SessionKind::Remote { .. } | SessionKind::Rdp { .. } | SessionKind::Vnc { .. } => {
                 &[SessionState::Authenticating]
             }
+            // Telnet authenticates nothing itself, but a connection through SSH jumps
+            // verifies and signs in to those first; either path may end live.
+            SessionKind::Telnet { .. } => &[SessionState::Connecting, SessionState::Authenticating],
         };
         self.advance(SessionState::Connected, allowed_from)
     }
@@ -801,7 +813,9 @@ impl SessionCapabilities {
             ProtocolKind::Rdp | ProtocolKind::Vnc => {
                 Capability::Desktop.bit() | Capability::Clipboard.bit()
             }
-            ProtocolKind::Serial => Capability::Terminal.bit() | Capability::Clipboard.bit(),
+            ProtocolKind::Serial | ProtocolKind::Telnet => {
+                Capability::Terminal.bit() | Capability::Clipboard.bit()
+            }
         };
         Self { mask }
     }
@@ -851,6 +865,22 @@ mod tests {
         );
         assert!(capabilities.allows(Capability::Terminal));
         assert!(!capabilities.allows(Capability::Desktop));
+    }
+
+    #[test]
+    fn a_telnet_session_offers_a_terminal_and_the_clipboard_and_nothing_else() {
+        let kind = SessionKind::Telnet {
+            host: HostId::new(),
+        };
+        assert_eq!(kind.label(), "Telnet");
+        assert_eq!(kind.protocol(), Some(ProtocolKind::Telnet));
+        assert!(!kind.is_remote(), "Telnet verifies no host identity");
+        assert_eq!(
+            SessionCapabilities::of_kind(&kind)
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Capability::Terminal, Capability::Clipboard]
+        );
     }
 
     #[test]

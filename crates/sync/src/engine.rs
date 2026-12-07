@@ -153,6 +153,91 @@ pub enum SyncError {
     /// The cloud or the local data kept changing during the sync.
     #[error("the data kept changing during the sync; it will be tried again")]
     Busy,
+    /// A newer Shellune wrote the data in the cloud or on this machine (R7).
+    ///
+    /// Nothing was applied and nothing was overwritten. Retrying cannot help until
+    /// this build is updated, so the application pauses automatic sync on this
+    /// error instead of scheduling another attempt.
+    #[error("{}", newer_format_sentence(*side, *dataset, *found, *supported))]
+    NewerFormat {
+        /// Where the newer data is.
+        side: FormatSide,
+        /// Which data set is newer (`hosts`, `snippets`...), or `None` when the
+        /// data file itself is.
+        dataset: Option<&'static str>,
+        /// The version found.
+        found: u32,
+        /// The newest this build reads.
+        supported: u32,
+    },
+}
+
+/// Where data written by a newer build was found (R7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatSide {
+    /// The data file in the cloud.
+    Remote,
+    /// A data file on this machine.
+    Local,
+}
+
+fn newer_format_sentence(
+    side: FormatSide,
+    dataset: Option<&'static str>,
+    found: u32,
+    supported: u32,
+) -> String {
+    let place = match side {
+        FormatSide::Remote => "in the cloud",
+        FormatSide::Local => "on this machine",
+    };
+    let what = dataset.map_or_else(|| "the data file".to_owned(), |name| format!("the {name}"));
+    format!(
+        "{what} {place} was written by a newer Shellune (format {found}; this build reads up to {supported}). \
+         Nothing was changed; update Shellune to sync again"
+    )
+}
+
+impl SyncError {
+    /// Whether the failure is data written by a newer build (R7): the sync is paused
+    /// rather than retried.
+    #[must_use]
+    pub fn is_newer_format(&self) -> bool {
+        matches!(self, Self::NewerFormat { .. })
+    }
+
+    /// A remote document or local data error that is really a newer format becomes
+    /// [`Self::NewerFormat`]; every other error is kept as it was.
+    fn classified(self) -> Self {
+        let (side, error) = match &self {
+            Self::RemoteDocument(error) => (FormatSide::Remote, error),
+            Self::Local(error) => (FormatSide::Local, error),
+            _ => return self,
+        };
+        match error {
+            PortableError::UnsupportedVersion {
+                dataset,
+                found,
+                supported,
+            } => Self::NewerFormat {
+                side,
+                dataset: *dataset,
+                found: *found,
+                supported: *supported,
+            },
+            PortableError::LocalNewer {
+                dataset,
+                found,
+                supported,
+            } => Self::NewerFormat {
+                side,
+                dataset: Some(dataset),
+                found: *found,
+                supported: *supported,
+            },
+            _ => self,
+        }
+    }
 }
 
 /// The user's answer to a conflict.
@@ -837,6 +922,9 @@ impl SyncService {
 
     /// Writes how the attempt ended into the state.
     fn record(&self, outcome: Result<SyncOutcome, SyncError>) -> Result<SyncOutcome, SyncError> {
+        // Data from a newer build is reported as such, whichever step met it, so the
+        // caller can pause instead of retrying (R7).
+        let outcome = outcome.map_err(SyncError::classified);
         if matches!(outcome, Err(SyncError::NotConfigured)) {
             return outcome;
         }
@@ -2104,6 +2192,14 @@ impl SyncService {
     fn use_local(&self, config: &SyncConfig, client: &WebDavClient) -> Result<Step, SyncError> {
         let local = self.data.load().map_err(SyncError::Local)?;
         let remote = self.fetch(client)?;
+        // A cloud file a newer build wrote is not "damaged": it holds data this
+        // build cannot read, and replacing it would destroy that data for the
+        // machines that can (R7). Only a file no build can read may be replaced.
+        if let Some(Err(error)) = remote.as_ref().map(|remote| &remote.document)
+            && error.is_newer_format()
+        {
+            return Err(SyncError::RemoteDocument(error.clone()));
+        }
         let remote_snapshot = match &remote {
             Some(remote) => Some(
                 SnapshotStore::at(self.data.root())

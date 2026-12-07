@@ -13,9 +13,13 @@ use std::collections::HashMap;
 use crate::auth::AuthMethodKind;
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{
+    AutomationProblem, LoginStep, Trigger, check_login_script, check_triggers,
+};
 use crate::connection::{ConnectionDefaults, ConnectionPolicy, HostConnection};
 use crate::group::GroupPath;
 use crate::ids::{CredentialId, HostId, KeyId};
+use crate::proxy::ProxyConfig;
 use crate::session::SessionCapabilities;
 use crate::task::TransferProtocol;
 
@@ -260,6 +264,15 @@ pub enum HostValidationError {
         /// The rejected value, kept as an integer so the message is exact.
         value: u32,
     },
+    /// A proxy and a ProxyCommand were both set (R5).
+    ///
+    /// Both decide how the first hop is reached, so a record with both would dial one
+    /// and silently ignore the other. The host is refused instead.
+    #[error("a host cannot use both a proxy and a ProxyCommand; remove one of them")]
+    ProxyConflict,
+    /// The login script or the trigger list is not usable (R3).
+    #[error(transparent)]
+    Automation(#[from] AutomationProblem),
 }
 
 /// A saved SSH host.
@@ -384,6 +397,21 @@ pub struct HostConfig {
     /// keeping older host records byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_reconnect: Option<AutoReconnectConfig>,
+    /// The proxy the first hop of a connection to this host is dialled through (R5).
+    ///
+    /// Never set together with [`Self::proxy_command`]. Absent on every record that
+    /// does not use one, so a file without proxies stays byte-identical; a record that
+    /// names one makes the host file a format 2 document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyConfig>,
+    /// Text to wait for and answers to send once the session is live (R3).
+    ///
+    /// A secret answer names a vault credential; the record never holds a password.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    login_script: Vec<LoginStep>,
+    /// Output patterns watched in sessions to this host only (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    triggers: Vec<Trigger>,
 }
 
 /// The stored shape of a host.
@@ -444,6 +472,15 @@ struct HostConfigWire {
     /// Absent in files written before per-host auto-reconnect overrides were stored.
     #[serde(default)]
     auto_reconnect: Option<AutoReconnectConfig>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    proxy: Option<ProxyConfig>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    login_script: Vec<LoginStep>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    triggers: Vec<Trigger>,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -456,6 +493,12 @@ impl TryFrom<HostConfigWire> for HostConfig {
         // The port deserializes as a bare integer, so the range check has to be
         // repeated here; otherwise a stored `port: 0` would become a connectable host.
         let port = Port::new(u32::from(wire.port.get()))?;
+        let proxy_command = normalize_proxy_command(wire.proxy_command);
+        if wire.proxy.is_some() && proxy_command.is_some() {
+            return Err(HostValidationError::ProxyConflict);
+        }
+        check_login_script(&wire.login_script)?;
+        check_triggers(&wire.triggers)?;
         // One place, never two: a stored hierarchy wins, and the label is the
         // one-segment path an earlier build wrote. Reading does not guess a
         // hierarchy out of a label that contains the separator.
@@ -483,7 +526,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
             remember_secret: wire.remember_secret,
             startup_command: normalize_command(wire.startup_command),
             jumps: wire.jumps,
-            proxy_command: normalize_proxy_command(wire.proxy_command),
+            proxy_command,
             transfer_protocol: wire
                 .transfer_protocol
                 .filter(|protocol| *protocol != TransferProtocol::Sftp),
@@ -496,6 +539,9 @@ impl TryFrom<HostConfigWire> for HostConfig {
             connection: wire.connection.filter(|connection| !connection.is_empty()),
             security_profile: wire.security_profile,
             auto_reconnect: wire.auto_reconnect.map(AutoReconnectConfig::normalized),
+            proxy: wire.proxy,
+            login_script: wire.login_script,
+            triggers: wire.triggers,
         })
     }
 }
@@ -562,6 +608,9 @@ impl HostConfig {
             connection: None,
             security_profile: None,
             auto_reconnect: None,
+            proxy: None,
+            login_script: Vec::new(),
+            triggers: Vec::new(),
         })
     }
 
@@ -928,8 +977,107 @@ impl HostConfig {
     }
 
     /// Sets or clears the ProxyCommand. A blank command clears it and nothing is run.
-    pub fn set_proxy_command(&mut self, command: Option<impl Into<String>>) {
-        self.proxy_command = normalize_proxy_command(command.map(Into::into));
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError::ProxyConflict`] when a non-blank command is set
+    /// while the host has a proxy (R5); the host is left as it was.
+    pub fn set_proxy_command(
+        &mut self,
+        command: Option<impl Into<String>>,
+    ) -> Result<(), HostValidationError> {
+        let command = normalize_proxy_command(command.map(Into::into));
+        if command.is_some() && self.proxy.is_some() {
+            return Err(HostValidationError::ProxyConflict);
+        }
+        self.proxy_command = command;
+        Ok(())
+    }
+
+    /// The proxy the first hop is dialled through, when one is set (R5).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyConfig> {
+        self.proxy.as_ref()
+    }
+
+    /// Sets or clears the proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError::ProxyConflict`] when a proxy is set while the host
+    /// has a ProxyCommand; the host is left as it was.
+    pub fn set_proxy(&mut self, proxy: Option<ProxyConfig>) -> Result<(), HostValidationError> {
+        if proxy.is_some() && self.proxy_command.is_some() {
+            return Err(HostValidationError::ProxyConflict);
+        }
+        self.proxy = proxy;
+        Ok(())
+    }
+
+    /// The login script run once a session to this host is live (R3).
+    #[must_use]
+    pub fn login_script(&self) -> &[LoginStep] {
+        &self.login_script
+    }
+
+    /// Replaces the login script.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for a script that is too long; nothing changes.
+    pub fn set_login_script(&mut self, steps: Vec<LoginStep>) -> Result<(), AutomationProblem> {
+        check_login_script(&steps)?;
+        self.login_script = steps;
+        Ok(())
+    }
+
+    /// The triggers watched in sessions to this host only (R3).
+    #[must_use]
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// Replaces this host's own triggers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for too many triggers or a repeated id.
+    pub fn set_triggers(&mut self, triggers: Vec<Trigger>) -> Result<(), AutomationProblem> {
+        check_triggers(&triggers)?;
+        self.triggers = triggers;
+        Ok(())
+    }
+
+    /// Every vault credential this host reads, in sign-in order: its own credential,
+    /// the proxy's and the login script's.
+    ///
+    /// The list is what a connection checks against a locked vault and what a
+    /// credential deletion checks for users.
+    #[must_use]
+    pub fn vault_credentials(&self) -> Vec<CredentialId> {
+        let mut ids: Vec<CredentialId> = Vec::new();
+        let extra = self
+            .proxy
+            .as_ref()
+            .and_then(ProxyConfig::credential_id)
+            .into_iter()
+            .chain(
+                self.login_script
+                    .iter()
+                    .filter_map(|step| step.send().credential_id()),
+            );
+        for id in self.credential_id().into_iter().chain(extra) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Whether the record uses anything only a format 2 host file can hold.
+    #[must_use]
+    pub fn needs_format_v2(&self) -> bool {
+        self.proxy.is_some() || !self.login_script.is_empty() || !self.triggers.is_empty()
     }
 
     /// Chooses the protocol this host's transfers start with.
@@ -1038,11 +1186,13 @@ pub enum ProtocolKind {
     Vnc,
     /// A serial device: a character session over a local port (R21).
     Serial,
+    /// Telnet: an unencrypted character session over TCP (R6).
+    Telnet,
 }
 
 impl ProtocolKind {
     /// Every protocol, in the order a chooser shows them.
-    pub const ALL: [Self; 4] = [Self::Ssh, Self::Rdp, Self::Vnc, Self::Serial];
+    pub const ALL: [Self; 5] = [Self::Ssh, Self::Rdp, Self::Vnc, Self::Serial, Self::Telnet];
 
     /// What the tag says in a stored record.
     ///
@@ -1055,6 +1205,7 @@ impl ProtocolKind {
             Self::Rdp => "rdp",
             Self::Vnc => "vnc",
             Self::Serial => "serial",
+            Self::Telnet => "telnet",
         }
     }
 
@@ -1066,6 +1217,7 @@ impl ProtocolKind {
             Self::Rdp => "RDP",
             Self::Vnc => "VNC",
             Self::Serial => "Serial",
+            Self::Telnet => "Telnet",
         }
     }
 
@@ -1080,6 +1232,7 @@ impl ProtocolKind {
             Self::Rdp => Some(Port(DEFAULT_RDP_PORT)),
             Self::Vnc => Some(Port(DEFAULT_VNC_PORT)),
             Self::Serial => None,
+            Self::Telnet => Some(Port(DEFAULT_TELNET_PORT)),
         }
     }
 
@@ -1095,13 +1248,13 @@ impl ProtocolKind {
     /// Whether the connection is reached over the network.
     #[must_use]
     pub fn is_network(self) -> bool {
-        matches!(self, Self::Ssh | Self::Rdp | Self::Vnc)
+        matches!(self, Self::Ssh | Self::Rdp | Self::Vnc | Self::Telnet)
     }
 
     /// Whether the session is drawn as a character grid.
     #[must_use]
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Ssh | Self::Serial)
+        matches!(self, Self::Ssh | Self::Serial | Self::Telnet)
     }
 
     /// Whether the session is drawn as a framebuffer.
@@ -1121,6 +1274,7 @@ impl ProtocolKind {
             "rdp" => Some(Self::Rdp),
             "vnc" => Some(Self::Vnc),
             "serial" => Some(Self::Serial),
+            "telnet" => Some(Self::Telnet),
             _ => None,
         }
     }
@@ -1137,6 +1291,9 @@ pub const DEFAULT_RDP_PORT: u16 = 3389;
 
 /// Port a VNC connection uses when the user does not choose one.
 pub const DEFAULT_VNC_PORT: u16 = 5900;
+
+/// Port a Telnet connection uses when the user does not choose one (R6).
+pub const DEFAULT_TELNET_PORT: u16 = 23;
 
 /// Line speed a serial connection starts with when the user does not choose one.
 pub const DEFAULT_SERIAL_BAUD: u32 = 115_200;
@@ -1330,6 +1487,12 @@ pub enum ConnectionValidationError {
     /// Five data bits cannot be combined with two stop bits.
     #[error("five data bits cannot be paired with two stop bits")]
     InvalidSerialFraming,
+    /// A proxy and a ProxyCommand were both set (R5).
+    #[error("a connection cannot use both a proxy and a ProxyCommand; remove one of them")]
+    ProxyConflict,
+    /// The login script or the trigger list is not usable (R3).
+    #[error(transparent)]
+    Automation(#[from] AutomationProblem),
 }
 
 /// How much a VNC connection insists on encryption (R18, R20 in the wider sense).
@@ -1486,6 +1649,13 @@ pub struct RdpConfig {
     /// in the section of the platform that chose it, never in the shared record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     drive_folder: Option<String>,
+    /// The proxy the connection is dialled through, when one is set (R5).
+    ///
+    /// Only the dialled address changes: the certificate, the sign-in and the name
+    /// shown still use [`Self::address`]. A record that names one makes the host file
+    /// a format 2 document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyConfig>,
 }
 
 /// The stored shape of an RDP connection.
@@ -1515,6 +1685,9 @@ struct RdpConfigWire {
     clipboard: bool,
     #[serde(default)]
     drive_folder: Option<String>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    proxy: Option<ProxyConfig>,
 }
 
 impl TryFrom<RdpConfigWire> for RdpConfig {
@@ -1538,6 +1711,7 @@ impl TryFrom<RdpConfigWire> for RdpConfig {
             credential_id: wire.credential_id,
             clipboard: wire.clipboard,
             drive_folder: connection_drive_folder(wire.drive_folder)?,
+            proxy: wire.proxy,
         })
     }
 }
@@ -1568,6 +1742,7 @@ impl RdpConfig {
             credential_id: None,
             clipboard: true,
             drive_folder: None,
+            proxy: None,
         })
     }
 
@@ -1767,6 +1942,18 @@ impl RdpConfig {
     pub fn set_credential_id(&mut self, id: Option<CredentialId>) {
         self.credential_id = id;
     }
+
+    /// The proxy the connection is dialled through, when one is set (R5).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyConfig> {
+        self.proxy.as_ref()
+    }
+
+    /// Sets or clears the proxy. Only the dialled address changes; the certificate,
+    /// the sign-in and the name still use the saved address.
+    pub fn set_proxy(&mut self, proxy: Option<ProxyConfig>) {
+        self.proxy = proxy;
+    }
 }
 
 /// A saved VNC connection (R18).
@@ -1807,6 +1994,9 @@ pub struct VncConfig {
         skip_serializing_if = "clipboard_is_default"
     )]
     clipboard: bool,
+    /// The proxy the connection is dialled through, when one is set (R5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyConfig>,
 }
 
 /// The stored shape of a VNC connection.
@@ -1832,6 +2022,9 @@ struct VncConfigWire {
     credential_id: Option<CredentialId>,
     #[serde(default = "clipboard_default")]
     clipboard: bool,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    proxy: Option<ProxyConfig>,
 }
 
 impl TryFrom<VncConfigWire> for VncConfig {
@@ -1851,6 +2044,7 @@ impl TryFrom<VncConfigWire> for VncConfig {
             remember_secret: wire.remember_secret,
             credential_id: wire.credential_id,
             clipboard: wire.clipboard,
+            proxy: wire.proxy,
         })
     }
 }
@@ -1878,6 +2072,7 @@ impl VncConfig {
             remember_secret: false,
             credential_id: None,
             clipboard: true,
+            proxy: None,
         })
     }
 
@@ -2044,6 +2239,17 @@ impl VncConfig {
     pub fn set_credential_id(&mut self, id: Option<CredentialId>) {
         self.credential_id = id;
     }
+
+    /// The proxy the connection is dialled through, when one is set (R5).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyConfig> {
+        self.proxy.as_ref()
+    }
+
+    /// Sets or clears the proxy. Only the dialled address changes.
+    pub fn set_proxy(&mut self, proxy: Option<ProxyConfig>) {
+        self.proxy = proxy;
+    }
 }
 
 /// A saved serial connection (R18, R21).
@@ -2080,6 +2286,12 @@ pub struct SerialConfig {
     /// builds byte-identical on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     newline: Option<SerialNewline>,
+    /// Text to wait for and answers to send once the port is open (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    login_script: Vec<LoginStep>,
+    /// Output patterns watched in sessions on this port only (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    triggers: Vec<Trigger>,
 }
 
 /// The stored shape of a serial connection.
@@ -2111,6 +2323,12 @@ struct SerialConfigWire {
     local_echo: bool,
     #[serde(default)]
     newline: Option<SerialNewline>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    login_script: Vec<LoginStep>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    triggers: Vec<Trigger>,
 }
 
 fn default_baud() -> u32 {
@@ -2128,6 +2346,8 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
         let (group, group_path) = split_group(wire.group, wire.group_path);
         let data_bits = connection_data_bits(wire.data_bits)?;
         validate_serial_framing(data_bits, wire.stop_bits)?;
+        check_login_script(&wire.login_script)?;
+        check_triggers(&wire.triggers)?;
         Ok(Self {
             id: wire.id,
             name: connection_name(wire.name)?,
@@ -2141,6 +2361,8 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
             flow: wire.flow,
             local_echo: wire.local_echo,
             newline: wire.newline.filter(|mode| *mode != SerialNewline::AsTyped),
+            login_script: wire.login_script,
+            triggers: wire.triggers,
         })
     }
 }
@@ -2169,6 +2391,8 @@ impl SerialConfig {
             flow: SerialFlow::None,
             local_echo: false,
             newline: None,
+            login_script: Vec::new(),
+            triggers: Vec::new(),
         })
     }
 
@@ -2371,6 +2595,372 @@ impl SerialConfig {
         self.group = None;
         self.group_path = path;
     }
+
+    /// The login script run once the port is open (R3).
+    #[must_use]
+    pub fn login_script(&self) -> &[LoginStep] {
+        &self.login_script
+    }
+
+    /// Replaces the login script.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for a script that is too long; nothing changes.
+    pub fn set_login_script(&mut self, steps: Vec<LoginStep>) -> Result<(), AutomationProblem> {
+        check_login_script(&steps)?;
+        self.login_script = steps;
+        Ok(())
+    }
+
+    /// The triggers watched in sessions on this port only (R3).
+    #[must_use]
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// Replaces this connection's own triggers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for too many triggers or a repeated id.
+    pub fn set_triggers(&mut self, triggers: Vec<Trigger>) -> Result<(), AutomationProblem> {
+        check_triggers(&triggers)?;
+        self.triggers = triggers;
+        Ok(())
+    }
+}
+
+/// A saved Telnet connection (R6).
+///
+/// Telnet carries everything, including what the login script types, in clear text.
+/// The record says so by what it holds: a password has nowhere to live here, a login
+/// script names a vault credential instead, and [`Self::plaintext_confirmed`] only
+/// records that the user acknowledged the clear-text warning once.
+///
+/// The jump list names saved SSH hosts. With jumps, the Telnet stream is a forwarded
+/// channel of the last one, and the proxy that applies is the first jump's own; this
+/// record's [`Self::proxy`] is used only for a direct connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TelnetConfigWire")]
+pub struct TelnetConfig {
+    id: HostId,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_path: Option<GroupPath>,
+    address: String,
+    port: Port,
+    /// The user a login script or the title shows, when one was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    /// Saved SSH hosts visited before the Telnet endpoint, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    jumps: Vec<HostId>,
+    /// The proxy a direct connection is dialled through (R5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyConfig>,
+    /// Text to wait for and answers to send once the session is live (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    login_script: Vec<LoginStep>,
+    /// Output patterns watched in sessions to this endpoint only (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    triggers: Vec<Trigger>,
+    /// Automatic reconnect override, or absent to inherit the global policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_reconnect: Option<AutoReconnectConfig>,
+    /// Whether the user acknowledged the clear-text warning for this endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plaintext_confirmed: bool,
+}
+
+/// The stored shape of a Telnet connection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelnetConfigWire {
+    id: HostId,
+    name: String,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    group_path: Option<GroupPath>,
+    address: String,
+    #[serde(default = "default_telnet_port")]
+    port: Port,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    jumps: Vec<HostId>,
+    #[serde(default)]
+    proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    login_script: Vec<LoginStep>,
+    #[serde(default)]
+    triggers: Vec<Trigger>,
+    #[serde(default)]
+    auto_reconnect: Option<AutoReconnectConfig>,
+    #[serde(default)]
+    plaintext_confirmed: bool,
+}
+
+fn default_telnet_port() -> Port {
+    Port(DEFAULT_TELNET_PORT)
+}
+
+impl TryFrom<TelnetConfigWire> for TelnetConfig {
+    type Error = ConnectionValidationError;
+
+    fn try_from(wire: TelnetConfigWire) -> Result<Self, Self::Error> {
+        let (group, group_path) = split_group(wire.group, wire.group_path);
+        check_login_script(&wire.login_script)?;
+        check_triggers(&wire.triggers)?;
+        Ok(Self {
+            id: wire.id,
+            name: connection_name(wire.name)?,
+            group,
+            group_path,
+            address: connection_address(wire.address)?,
+            port: connection_port(u32::from(wire.port.get()))?,
+            user: connection_user(wire.user)?,
+            jumps: wire.jumps,
+            proxy: wire.proxy,
+            login_script: wire.login_script,
+            triggers: wire.triggers,
+            auto_reconnect: wire.auto_reconnect.map(AutoReconnectConfig::normalized),
+            plaintext_confirmed: wire.plaintext_confirmed,
+        })
+    }
+}
+
+impl TelnetConfig {
+    /// A new Telnet connection on port 23.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConnectionValidationError` when the name or address is empty or the
+    /// address contains whitespace.
+    pub fn new(
+        name: impl Into<String>,
+        address: impl Into<String>,
+    ) -> Result<Self, ConnectionValidationError> {
+        Ok(Self {
+            id: HostId::new(),
+            name: connection_name(name.into())?,
+            group: None,
+            group_path: None,
+            address: connection_address(address.into())?,
+            port: Port(DEFAULT_TELNET_PORT),
+            user: None,
+            jumps: Vec::new(),
+            proxy: None,
+            login_script: Vec::new(),
+            triggers: Vec::new(),
+            auto_reconnect: None,
+            plaintext_confirmed: false,
+        })
+    }
+
+    /// Stable identifier, shared with the workspace.
+    #[must_use]
+    pub fn id(&self) -> HostId {
+        self.id
+    }
+
+    /// User-visible name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Host name or address.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// TCP port.
+    #[must_use]
+    pub fn port(&self) -> Port {
+        self.port
+    }
+
+    /// The user, when one was chosen.
+    #[must_use]
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+
+    /// The single grouping label an earlier build would have written.
+    #[must_use]
+    pub fn group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
+
+    /// The hierarchy path of the group this connection is in.
+    #[must_use]
+    pub fn group_path(&self) -> Option<&GroupPath> {
+        self.group_path.as_ref()
+    }
+
+    /// Saved SSH hosts visited before the endpoint, in order.
+    #[must_use]
+    pub fn jumps(&self) -> &[HostId] {
+        &self.jumps
+    }
+
+    /// The proxy a direct connection is dialled through, when one is set.
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyConfig> {
+        self.proxy.as_ref()
+    }
+
+    /// The login script run once the session is live.
+    #[must_use]
+    pub fn login_script(&self) -> &[LoginStep] {
+        &self.login_script
+    }
+
+    /// The triggers watched in sessions to this endpoint only.
+    #[must_use]
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// Automatic reconnect override, or `None` to inherit the global policy.
+    #[must_use]
+    pub fn auto_reconnect(&self) -> Option<AutoReconnectConfig> {
+        self.auto_reconnect
+    }
+
+    /// Effective automatic reconnect policy combining the override with `global`.
+    #[must_use]
+    pub fn effective_auto_reconnect(&self, global: AutoReconnectConfig) -> AutoReconnectConfig {
+        self.auto_reconnect.unwrap_or(global).normalized()
+    }
+
+    /// Whether the clear-text warning was acknowledged for this endpoint.
+    #[must_use]
+    pub fn plaintext_confirmed(&self) -> bool {
+        self.plaintext_confirmed
+    }
+
+    /// What the connection would dial, as one line for the list.
+    #[must_use]
+    pub fn target(&self) -> String {
+        let host = if self.address.contains(':') {
+            format!("[{}]", self.address)
+        } else {
+            self.address.clone()
+        };
+        match &self.user {
+            Some(user) => format!("{user}@{host}:{}", self.port),
+            None => format!("{host}:{}", self.port),
+        }
+    }
+
+    /// Renames the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError::EmptyName`] for a blank name.
+    pub fn set_name(&mut self, name: impl Into<String>) -> Result<(), ConnectionValidationError> {
+        self.name = connection_name(name.into())?;
+        Ok(())
+    }
+
+    /// Changes the address.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConnectionValidationError` for a blank or whitespace-containing address.
+    pub fn set_address(
+        &mut self,
+        address: impl Into<String>,
+    ) -> Result<(), ConnectionValidationError> {
+        self.address = connection_address(address.into())?;
+        Ok(())
+    }
+
+    /// Changes the port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError::PortOutOfRange`] for `0` or above `65535`.
+    pub fn set_port(&mut self, port: u32) -> Result<(), ConnectionValidationError> {
+        self.port = connection_port(port)?;
+        Ok(())
+    }
+
+    /// Sets or clears the user. A blank user clears it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError::UserContainsWhitespace`].
+    pub fn set_user(
+        &mut self,
+        user: Option<impl Into<String>>,
+    ) -> Result<(), ConnectionValidationError> {
+        self.user = connection_user(user.map(Into::into))?;
+        Ok(())
+    }
+
+    /// Assigns or clears the single grouping label; see [`HostConfig::set_group`].
+    pub fn set_group(&mut self, group: Option<impl Into<String>>) {
+        let group = normalize_optional_text(group.map(Into::into));
+        if group.is_some() {
+            self.group_path = None;
+        }
+        self.group = group;
+    }
+
+    /// Moves this connection into a group path, or out of every group.
+    pub fn set_group_path(&mut self, path: Option<GroupPath>) {
+        self.group = None;
+        self.group_path = path;
+    }
+
+    /// Replaces the jump list.
+    pub fn set_jumps(&mut self, jumps: impl IntoIterator<Item = HostId>) {
+        self.jumps = jumps.into_iter().collect();
+    }
+
+    /// Sets or clears the proxy.
+    pub fn set_proxy(&mut self, proxy: Option<ProxyConfig>) {
+        self.proxy = proxy;
+    }
+
+    /// Replaces the login script.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for a script that is too long; nothing changes.
+    pub fn set_login_script(&mut self, steps: Vec<LoginStep>) -> Result<(), AutomationProblem> {
+        check_login_script(&steps)?;
+        self.login_script = steps;
+        Ok(())
+    }
+
+    /// Replaces this endpoint's own triggers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for too many triggers or a repeated id.
+    pub fn set_triggers(&mut self, triggers: Vec<Trigger>) -> Result<(), AutomationProblem> {
+        check_triggers(&triggers)?;
+        self.triggers = triggers;
+        Ok(())
+    }
+
+    /// Sets or clears the automatic reconnect override.
+    pub fn set_auto_reconnect(&mut self, config: Option<AutoReconnectConfig>) {
+        self.auto_reconnect = config.map(AutoReconnectConfig::normalized);
+    }
+
+    /// Records whether the clear-text warning was acknowledged.
+    pub fn set_plaintext_confirmed(&mut self, confirmed: bool) {
+        self.plaintext_confirmed = confirmed;
+    }
 }
 
 /// One saved connection of any protocol (R2, R18).
@@ -2393,6 +2983,8 @@ pub enum ConnectionRecord {
     Vnc(VncConfig),
     /// A saved serial device.
     Serial(SerialConfig),
+    /// A saved Telnet endpoint (R6).
+    Telnet(TelnetConfig),
 }
 
 impl ConnectionRecord {
@@ -2404,6 +2996,7 @@ impl ConnectionRecord {
             Self::Rdp(config) => config.id(),
             Self::Vnc(config) => config.id(),
             Self::Serial(config) => config.id(),
+            Self::Telnet(config) => config.id(),
         }
     }
 
@@ -2415,6 +3008,7 @@ impl ConnectionRecord {
             Self::Rdp(config) => config.name(),
             Self::Vnc(config) => config.name(),
             Self::Serial(config) => config.name(),
+            Self::Telnet(config) => config.name(),
         }
     }
 
@@ -2426,6 +3020,7 @@ impl ConnectionRecord {
             Self::Rdp(_) => ProtocolKind::Rdp,
             Self::Vnc(_) => ProtocolKind::Vnc,
             Self::Serial(_) => ProtocolKind::Serial,
+            Self::Telnet(_) => ProtocolKind::Telnet,
         }
     }
 
@@ -2437,6 +3032,7 @@ impl ConnectionRecord {
             Self::Rdp(config) => config.group(),
             Self::Vnc(config) => config.group(),
             Self::Serial(config) => config.group(),
+            Self::Telnet(config) => config.group(),
         }
     }
 
@@ -2451,6 +3047,7 @@ impl ConnectionRecord {
             Self::Rdp(config) => config.group_path().cloned(),
             Self::Vnc(config) => config.group_path().cloned(),
             Self::Serial(config) => config.group_path().cloned(),
+            Self::Telnet(config) => config.group_path().cloned(),
         }
     }
 
@@ -2470,6 +3067,7 @@ impl ConnectionRecord {
             Self::Rdp(config) => config.target(),
             Self::Vnc(config) => config.target(),
             Self::Serial(config) => config.target(),
+            Self::Telnet(config) => config.target(),
         }
     }
 
@@ -2483,7 +3081,7 @@ impl ConnectionRecord {
             Self::Ssh(host) => host.remembers_secret(),
             Self::Rdp(config) => config.remembers_secret(),
             Self::Vnc(config) => config.remembers_secret(),
-            Self::Serial(_) => false,
+            Self::Serial(_) | Self::Telnet(_) => false,
         }
     }
 
@@ -2499,8 +3097,79 @@ impl ConnectionRecord {
             Self::Ssh(host) => host.credential_id(),
             Self::Rdp(config) => config.credential_id(),
             Self::Vnc(config) => config.credential_id(),
+            Self::Serial(_) | Self::Telnet(_) => None,
+        }
+    }
+
+    /// The proxy this record's first hop is dialled through, when one is set (R5).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyConfig> {
+        match self {
+            Self::Ssh(host) => host.proxy(),
+            Self::Rdp(config) => config.proxy(),
+            Self::Vnc(config) => config.proxy(),
+            Self::Telnet(config) => config.proxy(),
             Self::Serial(_) => None,
         }
+    }
+
+    /// The login script this record runs once its session is live (R3).
+    #[must_use]
+    pub fn login_script(&self) -> &[LoginStep] {
+        match self {
+            Self::Ssh(host) => host.login_script(),
+            Self::Serial(config) => config.login_script(),
+            Self::Telnet(config) => config.login_script(),
+            Self::Rdp(_) | Self::Vnc(_) => &[],
+        }
+    }
+
+    /// The triggers this record watches in its own sessions (R3).
+    #[must_use]
+    pub fn triggers(&self) -> &[Trigger] {
+        match self {
+            Self::Ssh(host) => host.triggers(),
+            Self::Serial(config) => config.triggers(),
+            Self::Telnet(config) => config.triggers(),
+            Self::Rdp(_) | Self::Vnc(_) => &[],
+        }
+    }
+
+    /// Every vault credential this record reads: its own sign-in, its proxy's and its
+    /// login script's, without repeats.
+    #[must_use]
+    pub fn vault_credentials(&self) -> Vec<CredentialId> {
+        if let Self::Ssh(host) = self {
+            return host.vault_credentials();
+        }
+        let mut ids: Vec<CredentialId> = Vec::new();
+        let all = self
+            .credential_id()
+            .into_iter()
+            .chain(self.proxy().and_then(ProxyConfig::credential_id))
+            .chain(
+                self.login_script()
+                    .iter()
+                    .filter_map(|step| step.send().credential_id()),
+            );
+        for id in all {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Whether the record uses anything only a format 2 host file can hold (R7).
+    ///
+    /// A Telnet record always does: an older build would set it aside as a record it
+    /// cannot read, so the whole file is marked newer instead.
+    #[must_use]
+    pub fn needs_format_v2(&self) -> bool {
+        matches!(self, Self::Telnet(_))
+            || self.proxy().is_some()
+            || !self.login_script().is_empty()
+            || !self.triggers().is_empty()
     }
 
     /// The SSH record, when this connection is one.
@@ -2512,7 +3181,7 @@ impl ConnectionRecord {
     pub fn as_ssh(&self) -> Option<&HostConfig> {
         match self {
             Self::Ssh(host) => Some(host),
-            Self::Rdp(_) | Self::Vnc(_) | Self::Serial(_) => None,
+            Self::Rdp(_) | Self::Vnc(_) | Self::Serial(_) | Self::Telnet(_) => None,
         }
     }
 
@@ -2565,6 +3234,11 @@ impl ConnectionRecord {
                 copy.id = HostId::new();
                 Self::Serial(copy)
             }
+            Self::Telnet(config) => {
+                let mut copy = config.clone();
+                copy.id = HostId::new();
+                Self::Telnet(copy)
+            }
         }
     }
 
@@ -2593,6 +3267,10 @@ impl ConnectionRecord {
                 config.id = id;
                 Self::Serial(config)
             }
+            Self::Telnet(mut config) => {
+                config.id = id;
+                Self::Telnet(config)
+            }
         }
     }
 
@@ -2620,6 +3298,10 @@ impl ConnectionRecord {
                 config.set_group_path(path);
                 Self::Serial(config)
             }
+            Self::Telnet(mut config) => {
+                config.set_group_path(path);
+                Self::Telnet(config)
+            }
         }
     }
 
@@ -2635,6 +3317,7 @@ impl ConnectionRecord {
             Self::Rdp(config) => config.set_name(name),
             Self::Vnc(config) => config.set_name(name),
             Self::Serial(config) => config.set_name(name),
+            Self::Telnet(config) => config.set_name(name),
         }
     }
 
@@ -2678,6 +3361,8 @@ fn host_error(error: HostValidationError) -> ConnectionValidationError {
         HostValidationError::PortOutOfRange { value } => {
             ConnectionValidationError::PortOutOfRange { value }
         }
+        HostValidationError::ProxyConflict => ConnectionValidationError::ProxyConflict,
+        HostValidationError::Automation(problem) => ConnectionValidationError::Automation(problem),
     }
 }
 
@@ -3494,10 +4179,14 @@ mod jump_tests {
         let mut target = named("web");
         let secret = "hunter2-not-a-field";
         target.set_jumps([bastion.id()]);
-        target.set_proxy_command(Some("  ssh -W %h:%p bastion  "));
-        target.set_proxy_command(Some("   "));
+        target
+            .set_proxy_command(Some("  ssh -W %h:%p bastion  "))
+            .expect("no proxy");
+        target.set_proxy_command(Some("   ")).expect("no proxy");
         assert_eq!(target.proxy_command(), None, "a blank command clears it");
-        target.set_proxy_command(Some(" ssh -W %h:%p bastion "));
+        target
+            .set_proxy_command(Some(" ssh -W %h:%p bastion "))
+            .expect("no proxy");
 
         let json = serde_json::to_string(&target).expect("serializes");
         assert!(!json.contains(secret), "{json}");
@@ -3573,7 +4262,7 @@ mod connection_tests {
 
     #[test]
     fn every_protocol_names_itself_the_same_way_in_a_file_and_in_the_list() {
-        assert_eq!(ProtocolKind::ALL.len(), 4);
+        assert_eq!(ProtocolKind::ALL.len(), 5);
         for protocol in ProtocolKind::ALL {
             let value = serde_json::to_value(protocol).expect("a protocol serializes");
             assert_eq!(
@@ -3586,7 +4275,7 @@ mod connection_tests {
                 Some(protocol)
             );
         }
-        assert_eq!(ProtocolKind::from_wire_name("telnet"), None);
+        assert_eq!(ProtocolKind::from_wire_name("kermit"), None);
         assert_eq!(
             ProtocolKind::from_wire_name("  RDP "),
             Some(ProtocolKind::Rdp)
@@ -3663,7 +4352,7 @@ mod connection_tests {
     #[test]
     fn an_unknown_protocol_is_refused_instead_of_becoming_a_connection() {
         let text = json!({
-            "protocol": "telnet",
+            "protocol": "kermit",
             "id": HostId::new(),
             "name": "old switch",
             "address": "10.0.0.2",
@@ -3672,7 +4361,7 @@ mod connection_tests {
         let error = serde_json::from_value::<ConnectionRecord>(text)
             .expect_err("a protocol this build does not know cannot become a connection");
         assert!(
-            error.to_string().contains("telnet"),
+            error.to_string().contains("kermit"),
             "the refusal names the protocol it found: {error}"
         );
     }
@@ -4414,5 +5103,222 @@ mod connection_tests {
         assert!(json.contains("\"auto_reconnect\""), "{json}");
         let back: HostConfig = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, host);
+    }
+}
+
+#[cfg(test)]
+mod v2_record_tests {
+    //! The fields a format 2 host file carries (R3, R5, R6).
+
+    use super::*;
+    use crate::automation::{SendText, TriggerAction};
+    use crate::proxy::ProxyKind;
+    use crate::session::Capability;
+
+    fn proxy(credential: Option<CredentialId>) -> ProxyConfig {
+        let proxy = ProxyConfig::new(ProxyKind::HttpConnect, "proxy.corp", 3128).expect("proxy");
+        match credential {
+            Some(id) => proxy.with_sign_in("alice", Some(id)).expect("user"),
+            None => proxy,
+        }
+    }
+
+    fn secret_step(credential: CredentialId) -> LoginStep {
+        LoginStep::new(
+            "Password:",
+            SendText::VaultSecret {
+                credential_id: credential,
+            },
+            10,
+        )
+        .expect("step")
+    }
+
+    #[test]
+    fn a_host_cannot_keep_both_a_proxy_and_a_proxy_command() {
+        let mut host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
+        host.set_proxy(Some(proxy(None)))
+            .expect("no ProxyCommand yet");
+        assert_eq!(
+            host.set_proxy_command(Some("nc %h %p")),
+            Err(HostValidationError::ProxyConflict)
+        );
+        assert_eq!(
+            host.proxy_command(),
+            None,
+            "the refused command is not kept"
+        );
+        host.set_proxy_command(Some("  "))
+            .expect("a blank command is no conflict");
+
+        let mut other = HostConfig::new("db", "10.0.0.6", 22, "me").expect("host");
+        other
+            .set_proxy_command(Some("nc %h %p"))
+            .expect("no proxy yet");
+        assert_eq!(
+            other.set_proxy(Some(proxy(None))),
+            Err(HostValidationError::ProxyConflict)
+        );
+        assert!(other.proxy().is_none());
+        assert_eq!(
+            ConnectionValidationError::from(AutomationProblem::EmptyPattern),
+            ConnectionValidationError::Automation(AutomationProblem::EmptyPattern)
+        );
+    }
+
+    #[test]
+    fn a_stored_host_with_both_a_proxy_and_a_proxy_command_is_refused() {
+        let mut host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
+        host.set_proxy(Some(proxy(None))).expect("proxy");
+        let mut value = serde_json::to_value(&host).expect("encodes");
+        value["proxy_command"] = serde_json::json!("nc %h %p");
+        let error = serde_json::from_value::<HostConfig>(value).expect_err("refused");
+        assert!(error.to_string().contains("ProxyCommand"), "{error}");
+    }
+
+    #[test]
+    fn a_host_without_new_fields_is_stored_exactly_as_before() {
+        let host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
+        let text = serde_json::to_string(&host).expect("encodes");
+        for key in ["proxy", "login_script", "triggers"] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+        assert!(!host.needs_format_v2());
+        assert!(!ConnectionRecord::Ssh(host).needs_format_v2());
+    }
+
+    #[test]
+    fn every_vault_credential_a_record_reads_is_listed_once() {
+        let sign_in = CredentialId::new();
+        let proxy_secret = CredentialId::new();
+        let mut host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
+        host.set_auth(Some(AuthMethodKind::Password));
+        host.set_credential_id(Some(sign_in));
+        host.set_proxy(Some(proxy(Some(proxy_secret))))
+            .expect("proxy");
+        host.set_login_script(vec![secret_step(sign_in), secret_step(proxy_secret)])
+            .expect("script");
+        assert_eq!(host.vault_credentials(), vec![sign_in, proxy_secret]);
+        assert!(host.needs_format_v2());
+
+        let mut telnet = TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
+        telnet
+            .set_login_script(vec![secret_step(sign_in)])
+            .expect("script");
+        let record = ConnectionRecord::Telnet(telnet);
+        assert_eq!(record.vault_credentials(), vec![sign_in]);
+        assert_eq!(
+            record.credential_id(),
+            None,
+            "Telnet has no sign-in credential"
+        );
+    }
+
+    #[test]
+    fn a_telnet_record_is_a_terminal_on_port_23_and_round_trips() {
+        assert_eq!(ProtocolKind::Telnet.default_port().map(Port::get), Some(23));
+        assert_eq!(
+            ProtocolKind::from_wire_name("TELNET"),
+            Some(ProtocolKind::Telnet)
+        );
+        assert!(ProtocolKind::Telnet.is_terminal());
+        assert!(ProtocolKind::Telnet.is_network());
+        assert!(!ProtocolKind::Telnet.is_ssh());
+        assert!(ProtocolKind::ALL.contains(&ProtocolKind::Telnet));
+
+        let bastion = HostId::new();
+        let mut telnet = TelnetConfig::new(" switch ", "10.0.0.1").expect("telnet");
+        assert_eq!(telnet.name(), "switch");
+        assert_eq!(telnet.port().get(), 23);
+        telnet.set_user(Some("admin")).expect("user");
+        telnet.set_jumps([bastion]);
+        telnet
+            .set_triggers(vec![
+                Trigger::new("bell", "ALARM", TriggerAction::Notify).expect("trigger"),
+            ])
+            .expect("triggers");
+        telnet.set_plaintext_confirmed(true);
+        assert_eq!(telnet.target(), "admin@10.0.0.1:23");
+
+        let record = ConnectionRecord::Telnet(telnet.clone());
+        assert_eq!(record.protocol(), ProtocolKind::Telnet);
+        assert!(
+            record.needs_format_v2(),
+            "a Telnet record always needs format 2"
+        );
+        assert!(record.as_ssh().is_none());
+        assert!(!record.remembers_secret());
+        assert_eq!(
+            record.capabilities().iter().collect::<Vec<_>>(),
+            vec![Capability::Terminal, Capability::Clipboard]
+        );
+        let text = serde_json::to_string(&record).expect("encodes");
+        assert!(text.starts_with(r#"{"protocol":"telnet""#), "{text}");
+        let back: ConnectionRecord = serde_json::from_str(&text).expect("decodes");
+        assert_eq!(back, record);
+
+        let copy = record.duplicated();
+        assert_ne!(copy.id(), record.id());
+        assert_eq!(copy.name(), "switch");
+        let moved = record.clone().reidentified(HostId::new());
+        assert_eq!(moved.protocol(), ProtocolKind::Telnet);
+    }
+
+    #[test]
+    fn a_stored_telnet_record_refuses_unknown_fields_and_bad_values() {
+        let id = HostId::new();
+        let with_password = serde_json::json!({
+            "protocol": "telnet", "id": id, "name": "s", "address": "a", "password": "x"
+        });
+        assert!(serde_json::from_value::<ConnectionRecord>(with_password).is_err());
+        let port_zero = serde_json::json!({
+            "protocol": "telnet", "id": id, "name": "s", "address": "a", "port": 0
+        });
+        assert!(serde_json::from_value::<ConnectionRecord>(port_zero).is_err());
+        let minimal = serde_json::json!({
+            "protocol": "telnet", "id": id, "name": "s", "address": "a"
+        });
+        let record: ConnectionRecord = serde_json::from_value(minimal).expect("defaults");
+        assert_eq!(record.target(), "a:23");
+    }
+
+    #[test]
+    fn desktop_and_serial_records_carry_their_new_fields() {
+        let mut rdp = RdpConfig::new("desk", "10.0.0.7", None::<String>).expect("rdp");
+        assert!(!ConnectionRecord::Rdp(rdp.clone()).needs_format_v2());
+        rdp.set_proxy(Some(proxy(None)));
+        let record = ConnectionRecord::Rdp(rdp);
+        assert!(record.needs_format_v2());
+        assert_eq!(
+            record.proxy().map(ProxyConfig::port).map(Port::get),
+            Some(3128)
+        );
+        let back: ConnectionRecord =
+            serde_json::from_str(&serde_json::to_string(&record).expect("encodes"))
+                .expect("decodes");
+        assert_eq!(back, record);
+
+        let mut vnc = VncConfig::new("vnc", "10.0.0.8").expect("vnc");
+        vnc.set_proxy(Some(proxy(None)));
+        assert!(ConnectionRecord::Vnc(vnc).needs_format_v2());
+
+        let mut serial = SerialConfig::new("console", "COM3").expect("serial");
+        assert!(!ConnectionRecord::Serial(serial.clone()).needs_format_v2());
+        serial
+            .set_login_script(vec![
+                LoginStep::new(
+                    "login:",
+                    SendText::Text {
+                        text: "root".into(),
+                    },
+                    5,
+                )
+                .expect("step"),
+            ])
+            .expect("script");
+        let record = ConnectionRecord::Serial(serial);
+        assert!(record.needs_format_v2());
+        assert_eq!(record.login_script().len(), 1);
+        assert!(record.proxy().is_none());
     }
 }

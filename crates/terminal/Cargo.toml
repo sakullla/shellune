@@ -16,8 +16,17 @@ smol_str = { version = "0.2.2", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# Kitty graphics (R10): the payload of an image command is base64, a PNG image is
+# decoded with the same png release the image crate already locks, and a payload
+# compressed with `o=z` is zlib, read with flate2's pure-Rust backend.
+base64 = "0.22.1"
+png = "0.18.1"
+flate2 = "1.1.10"
 
 [target.'cfg(windows)'.dependencies]
+# Shell discovery (R6) reads the WSL distributions under Lxss and Git for Windows'
+# InstallPath from the registry. The release is the one on windows-sys 0.61, which
+# the workspace already locks.
 # The shell is put into a kill-on-close Job Object so that closing a session
 # ends the whole process tree, which TerminateProcess on the shell alone does
 # not. The version is the one the other workspace crates already use.
@@ -27,6 +36,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+winreg = "0.56.0"
 
 [target.'cfg(unix)'.dependencies]
 # Closing a session signals the shell's process group; the version is the one

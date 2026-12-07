@@ -22,8 +22,9 @@ use shellune_storage::{
 
 use crate::testing::WebDavServer;
 use crate::{
-    LastResult, REMOTE_FILE_NAME, Resolution, SyncConfig, SyncError, SyncOutcome, SyncService,
-    VaultChoice, VaultChoiceKey, VaultChoiceSide, VaultConflict, VaultRecordKind, WebDavError,
+    FormatSide, LastResult, REMOTE_FILE_NAME, Resolution, SyncConfig, SyncError, SyncOutcome,
+    SyncService, VaultChoice, VaultChoiceKey, VaultChoiceSide, VaultConflict, VaultRecordKind,
+    WebDavError,
 };
 
 const USER: &str = "alice";
@@ -1022,16 +1023,35 @@ fn a_damaged_or_newer_cloud_file_is_never_applied_or_overwritten() {
         add_host(state, "more");
     });
     let files = data_files(&a.root);
-    assert!(matches!(
-        a.service.sync().unwrap_err(),
-        SyncError::RemoteDocument(PortableError::UnsupportedVersion { found: 99, .. })
-    ));
+    let error = a.service.sync().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SyncError::NewerFormat {
+                side: FormatSide::Remote,
+                dataset: None,
+                found: 99,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.is_newer_format());
     assert_eq!(data_files(&a.root), files);
     assert_eq!(
         remote_text(&server),
         newer,
         "a newer file is not overwritten"
     );
+    // Choosing this machine's data does not overwrite it either (R7): the file is
+    // not damaged, it holds data this build cannot read.
+    let error = a
+        .service
+        .resolve(Resolution::UseLocal)
+        .expect_err("a newer cloud file is never replaced");
+    assert!(error.is_newer_format(), "{error}");
+    assert_eq!(remote_text(&server), newer, "the cloud file is unchanged");
+    assert_eq!(data_files(&a.root), files);
 
     server.put_file(REMOTE_PATH, b"{ not json");
     assert!(matches!(
@@ -1052,6 +1072,96 @@ fn a_damaged_or_newer_cloud_file_is_never_applied_or_overwritten() {
         2
     );
     assert!(!a.files().is_empty());
+}
+
+#[test]
+fn a_newer_data_set_in_the_cloud_pauses_with_its_name_and_changes_nothing() {
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("newer-set", Platform::Linux);
+    a.connect(&server);
+    a.edit(|state| {
+        add_host(state, "mine");
+    });
+    expect_uploaded(a.service.sync());
+
+    let mut value: serde_json::Value =
+        serde_json::from_str(&remote_text(&server)).expect("the cloud file is JSON");
+    value["shared"]["hosts"]["version"] = serde_json::json!(3);
+    value["shared"]["hosts"]["a_later_field"] = serde_json::json!(true);
+    let newer = serde_json::to_string_pretty(&value).expect("encodes");
+    server.put_file(REMOTE_PATH, newer.as_bytes());
+    a.edit(|state| {
+        add_host(state, "more");
+    });
+    let files = data_files(&a.root);
+
+    for attempt in [a.service.sync(), a.service.upload(), a.service.pull()] {
+        let error = attempt.expect_err("nothing is synced");
+        assert!(
+            matches!(
+                error,
+                SyncError::NewerFormat {
+                    side: FormatSide::Remote,
+                    dataset: Some("hosts"),
+                    found: 3,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("hosts"), "{error}");
+        assert!(error.to_string().contains("update Shellune"), "{error}");
+    }
+    assert!(
+        a.service
+            .resolve(Resolution::UseLocal)
+            .expect_err("refused")
+            .is_newer_format()
+    );
+    assert_eq!(remote_text(&server), newer, "the cloud file is unchanged");
+    assert_eq!(data_files(&a.root), files, "nothing here is changed");
+}
+
+#[test]
+fn a_newer_data_file_on_this_machine_pauses_and_uploads_nothing() {
+    let server = WebDavServer::start(USER, DAV_PASSWORD);
+    let a = Machine::new("newer-local", Platform::Linux);
+    a.connect(&server);
+    a.edit(|state| {
+        add_host(state, "mine");
+    });
+    expect_uploaded(a.service.sync());
+    let cloud = remote_text(&server);
+
+    let newer = r#"{"version":7,"snippets":[],"something_new":true}"#;
+    std::fs::write(a.root.join(shellune_storage::SNIPPETS_FILE_NAME), newer).expect("write");
+    let error = a.service.sync().expect_err("nothing is synced");
+    assert!(
+        matches!(
+            error,
+            SyncError::NewerFormat {
+                side: FormatSide::Local,
+                dataset: Some("snippets"),
+                found: 7,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("on this machine"), "{error}");
+    assert!(
+        a.service
+            .resolve(Resolution::UseLocal)
+            .expect_err("refused")
+            .is_newer_format()
+    );
+    assert_eq!(remote_text(&server), cloud, "the cloud file is unchanged");
+    assert_eq!(
+        std::fs::read_to_string(a.root.join(shellune_storage::SNIPPETS_FILE_NAME))
+            .expect("still there"),
+        newer,
+        "the newer file is left as it was"
+    );
 }
 
 // ---------------------------------------------------------------------------

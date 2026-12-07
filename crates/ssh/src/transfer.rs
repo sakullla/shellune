@@ -433,6 +433,18 @@ async fn run(
     let end = match request.protocol {
         TransferProtocol::Scp => scp_transfer(&commands, &request, &mut job).await,
         TransferProtocol::Sftp => sftp_transfer(&commands, &request, &mut job).await,
+        // ZMODEM and trzsz travel inside the terminal stream and are run by the pane
+        // that saw their handshake (R8); the SSH file channel never carries them.
+        TransferProtocol::Zmodem | TransferProtocol::Trzsz => End::Failed(
+            TransferFailure::Refused {
+                reason: format!(
+                    "{} runs inside the terminal, not over the SSH file channel",
+                    request.protocol
+                ),
+            },
+            None,
+            None,
+        ),
     };
     match end {
         End::Completed(bytes) => job.report(TransferUpdate::Completed { bytes }),

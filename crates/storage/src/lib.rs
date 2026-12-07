@@ -104,8 +104,8 @@ pub use biometric::{
     ScriptedAuthenticator, SystemAuthenticator, VerificationPrompt,
 };
 pub use book::{
-    FORMAT_VERSION, Group, HostBook, HostEdit, LegacyGroupLabel, RecentConnection, RecentHost,
-    UnreadableConnection, host_matches,
+    FORMAT_VERSION, Group, HostBook, HostEdit, LegacyGroupLabel, MAX_FORMAT_VERSION,
+    RecentConnection, RecentHost, UnreadableConnection, host_matches,
 };
 pub use credentials::{
     AppSecret, CachedSecrets, MemorySecrets, SERVICE, SecretAccess, SecretError, SecretOp,

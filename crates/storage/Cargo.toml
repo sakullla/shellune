@@ -26,6 +26,11 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 # Wipes the derived key and the decrypted passwords once they are used.
 zeroize = { workspace = true }
+# Importing other clients' sessions (R4): Xshell and exported .reg files are often
+# UTF-16, and SecureCRT exports XML. Both crates are already in the lock file and
+# are pure Rust; neither is asked for an optional feature.
+encoding_rs = "0.8.44"
+quick-xml = "0.41.0"
 
 # Device-local biometric and system user verification (R3, R4). Every crate
 # below is already in the lock file through the GPUI and keyring dependency
@@ -57,3 +62,6 @@ windows = { version = "0.62.2", features = [
 # The async operation type those calls return, so the prompt can be waited
 # for on the calling thread.
 windows-future = "0.3.2"
+# PuTTY keeps its saved sessions in the registry (R4); the release is the one on
+# windows-sys 0.61, which the workspace already locks.
+winreg = "0.56.0"

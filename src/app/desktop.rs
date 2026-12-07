@@ -154,7 +154,9 @@ impl DesktopTarget {
                 // A VNC server has no drive channel to offer a folder on.
                 drive_folder: None,
             }),
-            ConnectionRecord::Ssh(_) | ConnectionRecord::Serial(_) => None,
+            ConnectionRecord::Ssh(_)
+            | ConnectionRecord::Serial(_)
+            | ConnectionRecord::Telnet(_) => None,
         }
     }
 
@@ -248,7 +250,7 @@ pub fn availability(protocol: ProtocolKind) -> Availability {
         ProtocolKind::Rdp => shellune_desktop::Protocol::Rdp,
         ProtocolKind::Vnc => shellune_desktop::Protocol::Vnc,
         // A local, SSH or serial session has no desktop backend to ask about.
-        ProtocolKind::Ssh | ProtocolKind::Serial => {
+        ProtocolKind::Ssh | ProtocolKind::Serial | ProtocolKind::Telnet => {
             return Availability::Missing("this protocol has no desktop backend".to_owned());
         }
     };

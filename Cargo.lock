@@ -6550,13 +6550,16 @@ dependencies = [
  "shellune-ai",
  "shellune-core",
  "shellune-desktop",
+ "shellune-inband",
  "shellune-mcp",
  "shellune-serial",
  "shellune-ssh",
  "shellune-storage",
  "shellune-sync",
+ "shellune-telnet",
  "shellune-terminal",
  "shellune-update",
+ "tokio",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6603,6 +6606,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellune-inband"
+version = "0.5.1"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "flate2",
+ "md-5 0.10.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "shellune-mcp"
 version = "0.5.1"
 dependencies = [
@@ -6631,6 +6648,7 @@ dependencies = [
 name = "shellune-ssh"
 version = "0.5.1"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek",
  "ml-dsa",
  "p384",
@@ -6643,6 +6661,7 @@ dependencies = [
  "ssh-encoding",
  "ssh-key",
  "tokio",
+ "tokio-socks",
  "uuid",
  "zeroize",
 ]
@@ -6655,10 +6674,12 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "block2",
+ "encoding_rs",
  "getrandom 0.4.3",
  "keyring",
  "objc2",
  "objc2-foundation",
+ "quick-xml",
  "security-framework",
  "serde",
  "serde_json",
@@ -6667,6 +6688,7 @@ dependencies = [
  "thiserror 2.0.21",
  "windows 0.62.2",
  "windows-future 0.3.2",
+ "winreg 0.56.0",
  "zeroize",
 ]
 
@@ -6686,11 +6708,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellune-telnet"
+version = "0.5.1"
+dependencies = [
+ "shellune-core",
+ "shellune-ssh",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "shellune-terminal"
 version = "0.5.1"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
+ "flate2",
  "libc",
+ "png 0.18.1",
  "portable-pty",
  "regex",
  "serde",
@@ -6699,6 +6734,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.61.2",
+ "winreg 0.56.0",
 ]
 
 [[package]]

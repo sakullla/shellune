@@ -1459,6 +1459,7 @@ impl ShelluneView {
                     SessionKind::Serial { host } => ("serial", Some(*host)),
                     SessionKind::Rdp { host } => ("rdp", Some(*host)),
                     SessionKind::Vnc { host } => ("vnc", Some(*host)),
+                    SessionKind::Telnet { host } => ("telnet", Some(*host)),
                 };
                 let host_name = host_id
                     .and_then(|id| self.book.connection(id))

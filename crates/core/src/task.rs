@@ -81,6 +81,11 @@ pub enum TransferProtocol {
     Sftp,
     /// The traditional SCP protocol: copy files and, when chosen, whole directories.
     Scp,
+    /// ZMODEM inside the terminal stream (`rz`/`sz`, R8): files only, no resume.
+    Zmodem,
+    /// trzsz inside the terminal stream (`trz`/`tsz`, R8): files and, with `-d`,
+    /// directories; no resume.
+    Trzsz,
 }
 
 impl TransferProtocol {
@@ -90,6 +95,8 @@ impl TransferProtocol {
         match self {
             Self::Sftp => "SFTP",
             Self::Scp => "SCP",
+            Self::Zmodem => "ZMODEM",
+            Self::Trzsz => "trzsz",
         }
     }
 
@@ -108,7 +115,14 @@ impl TransferProtocol {
     /// Whether a directory can be copied as a whole, and only when asked.
     #[must_use]
     pub fn copies_directories(self) -> bool {
-        matches!(self, Self::Sftp | Self::Scp)
+        matches!(self, Self::Sftp | Self::Scp | Self::Trzsz)
+    }
+
+    /// Whether the bytes travel inside the terminal stream rather than a channel of
+    /// their own (R8). Such a transfer belongs to the pane that detected it.
+    #[must_use]
+    pub fn is_inband(self) -> bool {
+        matches!(self, Self::Zmodem | Self::Trzsz)
     }
 }
 
@@ -164,6 +178,9 @@ pub enum OverwriteChoice {
     KeepExisting,
     /// Replace the existing target with the transferred content.
     Replace,
+    /// Keep the existing target and write the transferred content beside it under a
+    /// free name such as `name (1).ext` (R8). Offered only where the protocol can.
+    Rename,
 }
 
 impl OverwriteChoice {
@@ -171,6 +188,32 @@ impl OverwriteChoice {
     #[must_use]
     pub fn replaces(self) -> bool {
         matches!(self, Self::Replace)
+    }
+
+    /// Whether the transfer still writes, under another name.
+    #[must_use]
+    pub fn renames(self) -> bool {
+        matches!(self, Self::Rename)
+    }
+}
+
+/// The first free name beside `name` in the form `stem (n).ext`, checked by `taken`.
+///
+/// `n` starts at 1. A name without an extension gets the number at its end; a name
+/// that starts with a dot keeps it as part of the stem.
+#[must_use]
+pub fn renamed_target(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    let mut number: u64 = 1;
+    loop {
+        let candidate = format!("{stem} ({number}){extension}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        number += 1;
     }
 }
 
@@ -292,6 +335,9 @@ pub enum TransferFailure {
         /// Why the partial file was not continued.
         reason: ResumeRefusal,
     },
+    /// The remote program cancelled or aborted the transfer (an in-band `rz`/`sz`
+    /// or `trz`/`tsz` that stopped, R8).
+    RemoteAborted,
 }
 
 impl std::fmt::Display for TransferFailure {
@@ -313,6 +359,7 @@ impl std::fmt::Display for TransferFailure {
                 return write!(formatter, "the server refused the transfer: {reason}");
             }
             Self::ResumeRefused { reason } => return write!(formatter, "{reason}"),
+            Self::RemoteAborted => "the remote program stopped the transfer",
         };
         formatter.write_str(message)
     }

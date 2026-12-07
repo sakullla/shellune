@@ -1,0 +1,28 @@
+[package]
+name = "shellune-inband"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ZMODEM and trzsz state machines for files carried inside a terminal stream."
+publish = false
+# The crate does no IO: a session is fed the bytes a pane received and answers with the
+# bytes to write back and the events to show. That is what lets every protocol path be
+# tested without a terminal, a network or a file system.
+
+[dependencies]
+# ZMODEM's 32-bit frame check; CRC-16 is written out in the crate.
+crc32fast = "1.5.4"
+# trzsz carries its frames and configuration as base64 text, optionally zlib-compressed,
+# with a JSON configuration and an MD5 digest per file. Every crate below is already in
+# the lock file at this version.
+base64 = "0.22.1"
+flate2 = "1.1.10"
+md-5 = "0.10.6"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The state machine tests compare the content hash of what was sent and received.
+sha2 = { workspace = true }

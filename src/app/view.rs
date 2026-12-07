@@ -171,7 +171,9 @@ impl PaneKind {
             SessionKind::Local { .. } => Self::Local,
             SessionKind::Remote { .. } => Self::Remote,
             SessionKind::Rdp { .. } | SessionKind::Vnc { .. } => Self::Desktop,
-            SessionKind::Serial { .. } => Self::Serial,
+            // Until Telnet panes exist (R6), a Telnet session is a character session
+            // without files or forwarding, which is what a serial pane is.
+            SessionKind::Serial { .. } | SessionKind::Telnet { .. } => Self::Serial,
         }
     }
 }
@@ -4320,6 +4322,29 @@ impl ShelluneView {
                     .as_ref()
                     .and_then(|saved| saved.auto_reconnect)
             }),
+            // The window has no control for these yet (R6, R8, R9): what the file
+            // holds is carried through every other edit unchanged, so a save never
+            // drops a choice another build or a sync made.
+            terminal_ligatures: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.terminal_ligatures),
+            local_shells: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.local_shells.clone()),
+            default_shell: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.default_shell.clone()),
+            last_upload_dir: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.last_upload_dir.clone()),
+            last_download_dir: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.last_download_dir.clone()),
         }
     }
 
@@ -5240,7 +5265,20 @@ impl ShelluneView {
             ProtocolKind::Ssh => self.connect_saved_host(id, cx),
             ProtocolKind::Rdp | ProtocolKind::Vnc => self.open_desktop_connection(id, cx),
             ProtocolKind::Serial => self.open_serial_connection(id, cx),
+            ProtocolKind::Telnet => self.refuse_telnet_for_now(cx),
         }
+    }
+
+    /// Says that a Telnet record cannot be opened by this build yet (R6).
+    ///
+    /// The record is kept and listed; only connecting is refused, with a notice
+    /// instead of a tab that would fail on its first byte.
+    pub(super) fn refuse_telnet_for_now(&mut self, cx: &mut Context<Self>) {
+        let text = match Locale::current() {
+            Locale::English => "Telnet connections are not supported yet.",
+            Locale::Chinese => "暂不支持 Telnet 连接。",
+        };
+        self.toast(Tone::Warning, text, None, cx);
     }
 
     /// Starts a saved RDP or VNC record in a tab of its own (R2, R18).
@@ -8447,7 +8485,8 @@ impl ShelluneView {
                 SessionKind::Local { .. }
                 | SessionKind::Rdp { .. }
                 | SessionKind::Vnc { .. }
-                | SessionKind::Serial { .. } => None,
+                | SessionKind::Serial { .. }
+                | SessionKind::Telnet { .. } => None,
             })
             .unwrap_or_default()
     }
@@ -10181,6 +10220,10 @@ impl ShelluneView {
                 }
                 self.start_serial_session(id, cx);
             }
+            // No Telnet session is started by this build yet (R6), so there is
+            // nothing to restart; the request is refused with the same notice a
+            // connect gets.
+            SessionKind::Telnet { .. } => self.refuse_telnet_for_now(cx),
         }
     }
 
@@ -10619,7 +10662,8 @@ impl ShelluneView {
             SessionKind::Remote { host }
             | SessionKind::Rdp { host }
             | SessionKind::Vnc { host }
-            | SessionKind::Serial { host } => *host,
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host } => *host,
             SessionKind::Local { .. } => return None,
         };
         self.book.contains_connection(id).then_some(id)
@@ -11979,6 +12023,7 @@ impl ShelluneView {
             }
             ProtocolKind::Serial => self.open_serial_connection(id, cx),
             ProtocolKind::Ssh => self.connect_saved_host(id, cx),
+            ProtocolKind::Telnet => self.refuse_telnet_for_now(cx),
         }
     }
 
@@ -19737,7 +19782,7 @@ impl ShelluneView {
                 };
                 let (icon, detail) = match record.protocol() {
                     ProtocolKind::Ssh => (Icon::Server, record.target()),
-                    ProtocolKind::Serial => (
+                    ProtocolKind::Serial | ProtocolKind::Telnet => (
                         Icon::Terminal,
                         format!("{} · {}", record.protocol().label(), record.target()),
                     ),
@@ -26106,13 +26151,17 @@ impl ShelluneView {
             (TransferProtocol::Sftp, strings.transfers_protocol_sftp),
             (TransferProtocol::Scp, strings.transfers_protocol_scp),
         ] {
-            let selector = match protocol {
-                TransferProtocol::Sftp => "files.question.protocol.sftp",
-                TransferProtocol::Scp => "files.question.protocol.scp",
-            };
-            let focus = match protocol {
-                TransferProtocol::Sftp => &self.files_question_sftp_focus,
-                TransferProtocol::Scp => &self.files_question_scp_focus,
+            // Only the two file-channel protocols are offered here; ZMODEM and trzsz
+            // start from the terminal stream (R8), never from this question.
+            let (selector, focus) = match protocol {
+                TransferProtocol::Scp => (
+                    "files.question.protocol.scp",
+                    &self.files_question_scp_focus,
+                ),
+                TransferProtocol::Sftp | TransferProtocol::Zmodem | TransferProtocol::Trzsz => (
+                    "files.question.protocol.sftp",
+                    &self.files_question_sftp_focus,
+                ),
             };
             row = row.child(
                 components::segment(label, protocol == chosen, metrics)
@@ -28268,7 +28317,8 @@ impl ShelluneView {
             SessionKind::Remote { host }
             | SessionKind::Rdp { host }
             | SessionKind::Vnc { host }
-            | SessionKind::Serial { host } => *host,
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host } => *host,
             SessionKind::Local { .. } => return None,
         };
         let name = self
@@ -31378,6 +31428,11 @@ fn quick_host_reason(error: &HostValidationError, strings: &Strings) -> String {
                 strings.quick_port_invalid, value, strings.quick_fix_port
             )
         }
+        // The quick form sets neither a proxy nor a script, so these cannot come from
+        // it; the domain's own sentence is shown if one ever does.
+        HostValidationError::ProxyConflict | HostValidationError::Automation(_) => {
+            error.to_string()
+        }
     }
 }
 
@@ -31565,10 +31620,12 @@ fn session_target(book: &HostBook, session: &Session) -> String {
             .host(*host)
             .map_or_else(|| session.title().to_owned(), HostConfig::target),
         // A desktop or serial session names what its saved connection would reach.
-        SessionKind::Rdp { host } | SessionKind::Vnc { host } | SessionKind::Serial { host } => {
-            book.connection(*host)
-                .map_or_else(|| session.title().to_owned(), |record| record.target())
-        }
+        SessionKind::Rdp { host }
+        | SessionKind::Vnc { host }
+        | SessionKind::Serial { host }
+        | SessionKind::Telnet { host } => book
+            .connection(*host)
+            .map_or_else(|| session.title().to_owned(), |record| record.target()),
     }
 }
 

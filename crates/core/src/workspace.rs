@@ -196,6 +196,11 @@ pub enum PaneTarget {
         /// The saved connection whose device the pane would open.
         host: HostId,
     },
+    /// A saved Telnet connection that has not been dialed (R6).
+    Telnet {
+        /// The saved connection the pane belongs to.
+        host: HostId,
+    },
 }
 
 impl PaneTarget {
@@ -219,7 +224,11 @@ impl PaneTarget {
     pub fn shell(&self) -> Option<&str> {
         match self {
             Self::Local { shell } => shell.as_deref(),
-            Self::Remote { .. } | Self::Rdp { .. } | Self::Vnc { .. } | Self::Serial { .. } => None,
+            Self::Remote { .. }
+            | Self::Rdp { .. }
+            | Self::Vnc { .. }
+            | Self::Serial { .. }
+            | Self::Telnet { .. } => None,
         }
     }
 
@@ -241,6 +250,12 @@ impl PaneTarget {
         Self::Serial { host }
     }
 
+    /// A saved Telnet connection. The id is stored; no connection is opened.
+    #[must_use]
+    pub fn telnet(host: HostId) -> Self {
+        Self::Telnet { host }
+    }
+
     /// The saved connection id when this pane is not a local shell.
     ///
     /// Every protocol keeps the same identity it has in the host book, which is what
@@ -251,7 +266,8 @@ impl PaneTarget {
             Self::Remote { host }
             | Self::Rdp { host }
             | Self::Vnc { host }
-            | Self::Serial { host } => Some(*host),
+            | Self::Serial { host }
+            | Self::Telnet { host } => Some(*host),
             Self::Local { .. } => None,
         }
     }
@@ -265,6 +281,7 @@ impl PaneTarget {
             Self::Rdp { .. } => Some(ProtocolKind::Rdp),
             Self::Vnc { .. } => Some(ProtocolKind::Vnc),
             Self::Serial { .. } => Some(ProtocolKind::Serial),
+            Self::Telnet { .. } => Some(ProtocolKind::Telnet),
         }
     }
 }
@@ -1127,6 +1144,10 @@ fn restore_node(
                     note_missing_connection(pane.id, *host, tab, host_exists, issues);
                     PendingConnection::Serial { host: *host }
                 }
+                PaneTarget::Telnet { host } => {
+                    note_missing_connection(pane.id, *host, tab, host_exists, issues);
+                    PendingConnection::Telnet { host: *host }
+                }
             };
             RestoredNode::Leaf(PendingPane {
                 id: pane.id,
@@ -1469,6 +1490,11 @@ pub enum PendingConnection {
     },
     /// A saved serial connection whose device has not been opened (R21).
     Serial {
+        /// The saved connection the pane belongs to, even when it is no longer saved.
+        host: HostId,
+    },
+    /// A saved Telnet connection that has not been dialed (R6).
+    Telnet {
         /// The saved connection the pane belongs to, even when it is no longer saved.
         host: HostId,
     },

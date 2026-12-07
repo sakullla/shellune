@@ -2772,7 +2772,10 @@ impl ShelluneView {
                         | shellune_core::SnippetProblem::BodyTooLong { .. } => {
                             body_field.update(cx, |area, cx| area.set_invalid(true, cx));
                         }
-                        shellune_core::SnippetProblem::Unknown { .. } => {}
+                        shellune_core::SnippetProblem::Unknown { .. }
+                        | shellune_core::SnippetProblem::TagTooLong { .. }
+                        | shellune_core::SnippetProblem::InvalidTag
+                        | shellune_core::SnippetProblem::TooManyTags { .. } => {}
                     }
                 }
                 if let Some(editor) = self.snippet_panel.editor_mut() {

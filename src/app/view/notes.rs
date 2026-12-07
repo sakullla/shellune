@@ -630,7 +630,8 @@ impl ShelluneView {
             SessionKind::Remote { host }
             | SessionKind::Rdp { host }
             | SessionKind::Vnc { host }
-            | SessionKind::Serial { host } => Some(*host),
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host } => Some(*host),
             SessionKind::Local { .. } => None,
         };
         let Some(host_id) = host_id else {

@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::audit::StoreEvent;
-use crate::book::{FORMAT_VERSION, HostBook};
+use crate::book::{HostBook, MAX_FORMAT_VERSION};
 use crate::error::{PersistError, StorageError};
 
 /// Name of the file inside the data directory.
@@ -626,6 +626,18 @@ fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> Result<(), Stora
 
 /// Reads a document, refusing anything this build does not recognise.
 fn read_book(path: &Path, text: &str) -> Result<HostBook, StorageError> {
+    read_book_supporting(path, text, MAX_FORMAT_VERSION)
+}
+
+/// Reads a document whose version is at most `supported`.
+///
+/// Taking the limit as an argument is what lets a test read a file the way a build
+/// that only knew format 1 reads it (R7).
+pub(crate) fn read_book_supporting(
+    path: &Path,
+    text: &str,
+    supported: u32,
+) -> Result<HostBook, StorageError> {
     /// Only the version, so a newer file is named as such instead of being
     /// reported as damaged because of fields this build has never seen.
     #[derive(Deserialize)]
@@ -638,11 +650,11 @@ fn read_book(path: &Path, text: &str) -> Result<HostBook, StorageError> {
             path: path.to_owned(),
             reason: error.to_string(),
         })?;
-    if probe.version > FORMAT_VERSION {
+    if probe.version > supported {
         return Err(StorageError::UnsupportedVersion {
             path: path.to_owned(),
             found: probe.version,
-            supported: FORMAT_VERSION,
+            supported,
         });
     }
     if probe.version == 0 {
@@ -879,4 +891,282 @@ fn find_secret_key(value: &serde_json::Value) -> Option<String> {
 fn is_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     SECRET_KEYS.contains(&lower.as_str())
+}
+
+#[cfg(test)]
+mod format_tests {
+    //! The host file's format versions (R7): what a format 1 file reads and writes
+    //! back as, which content makes a book format 2, and what a reader that only
+    //! knows format 1 makes of it.
+
+    use super::*;
+    use crate::book::FORMAT_VERSION;
+    use shellune_core::{
+        ConnectionRecord, CredentialId, HostConfig, LoginStep, ProxyConfig, ProxyKind, RdpConfig,
+        SendText, SerialConfig, TelnetConfig, Trigger, TriggerAction,
+    };
+
+    fn scratch(name: &str) -> PathBuf {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "shellune-format-{name}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    /// A host file exactly as a format 1 build writes it: an SSH host with a jump and
+    /// a ProxyCommand, a desktop connection, a recent connection and a favourite.
+    const FORMAT_1_BOOK: &str = r#"{
+  "version": 1,
+  "hosts": [
+    {
+      "id": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+      "name": "web",
+      "address": "10.0.0.5",
+      "port": 22,
+      "user": "deploy",
+      "group": null,
+      "group_path": "Prod/Web",
+      "jumps": [
+        "7a2e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e"
+      ],
+      "proxy_command": "nc %h %p"
+    },
+    {
+      "id": "7a2e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+      "name": "bastion",
+      "address": "10.0.0.2",
+      "port": 2222,
+      "user": "ops",
+      "group": "legacy"
+    }
+  ],
+  "connections": [
+    {
+      "protocol": "rdp",
+      "id": "8b3e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+      "name": "desk",
+      "address": "10.0.0.7",
+      "port": 3389,
+      "user": "me"
+    }
+  ],
+  "recents": [
+    {
+      "host": "6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e",
+      "last_connected_unix": 1700000000,
+      "connections": 2
+    }
+  ],
+  "favorites": [
+    "8b3e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e"
+  ]
+}"#;
+
+    fn host(name: &str) -> HostConfig {
+        HostConfig::new(name, "10.0.0.9", 22, "me").expect("host")
+    }
+
+    fn proxy() -> ProxyConfig {
+        ProxyConfig::new(ProxyKind::Socks5, "proxy.corp", 1080)
+            .expect("proxy")
+            .with_sign_in("alice", Some(CredentialId::new()))
+            .expect("user")
+    }
+
+    fn trigger() -> Trigger {
+        Trigger::new("errors", "ERROR", TriggerAction::Notify).expect("trigger")
+    }
+
+    fn step() -> LoginStep {
+        LoginStep::new(
+            "Password:",
+            SendText::VaultSecret {
+                credential_id: CredentialId::new(),
+            },
+            10,
+        )
+        .expect("step")
+    }
+
+    fn saved_version(dir: &Path) -> u64 {
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).expect("written");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        value["version"].as_u64().expect("a version")
+    }
+
+    #[test]
+    fn a_format_1_file_reads_and_writes_back_byte_for_byte() {
+        let dir = scratch("v1-bytes");
+        let store = HostStore::at(&dir);
+        std::fs::write(store.path(), FORMAT_1_BOOK).expect("write");
+        let book = store.load().expect("a format 1 file reads");
+        assert_eq!(book.version(), FORMAT_VERSION);
+        assert_eq!(book.effective_version(), FORMAT_VERSION);
+        assert_eq!(book.hosts().len(), 2);
+        assert_eq!(book.connections().len(), 1);
+        store.save(&book).expect("saves");
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("written"),
+            FORMAT_1_BOOK,
+            "a book that uses nothing new keeps the exact bytes it had"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_format_2_field_makes_the_book_format_2_and_removing_it_returns_to_format_1() {
+        type Change = fn(&mut HostBook);
+        let changes: [(&str, Change); 7] = [
+            ("host proxy", |book| {
+                let mut web = host("web");
+                web.set_proxy(Some(proxy())).expect("no ProxyCommand");
+                book.insert(web).expect("inserted");
+            }),
+            ("host login script", |book| {
+                let mut web = host("web");
+                web.set_login_script(vec![step()]).expect("valid");
+                book.insert(web).expect("inserted");
+            }),
+            ("host triggers", |book| {
+                let mut web = host("web");
+                web.set_triggers(vec![trigger()]).expect("valid");
+                book.insert(web).expect("inserted");
+            }),
+            ("global triggers", |book| {
+                book.set_triggers(vec![trigger()]).expect("valid");
+            }),
+            ("telnet record", |book| {
+                let telnet = TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
+                book.insert_connection(ConnectionRecord::Telnet(telnet))
+                    .expect("inserted");
+            }),
+            ("rdp proxy", |book| {
+                let mut rdp = RdpConfig::new("desk", "10.0.0.7", None::<String>).expect("rdp");
+                rdp.set_proxy(Some(proxy()));
+                book.insert_connection(ConnectionRecord::Rdp(rdp))
+                    .expect("inserted");
+            }),
+            ("serial trigger", |book| {
+                let mut serial = SerialConfig::new("console", "COM3").expect("serial");
+                serial.set_triggers(vec![trigger()]).expect("valid");
+                book.insert_connection(ConnectionRecord::Serial(serial))
+                    .expect("inserted");
+            }),
+        ];
+        for (what, change) in changes {
+            let dir = scratch("v2-content");
+            let store = HostStore::at(&dir);
+            let mut book = HostBook::new();
+            book.insert(host("plain")).expect("inserted");
+            store.save(&book).expect("saves");
+            assert_eq!(saved_version(&dir), 1, "{what}: a plain book is format 1");
+
+            change(&mut book);
+            assert_eq!(book.effective_version(), MAX_FORMAT_VERSION, "{what}");
+            store.save(&book).expect("saves");
+            assert_eq!(saved_version(&dir), 2, "{what}: written as format 2");
+            let read = store.load().expect("a format 2 file reads");
+            assert_eq!(read, book, "{what}: read back as saved");
+            assert_eq!(read.version(), 2, "{what}");
+            let text = std::fs::read_to_string(store.path()).expect("written");
+            for key in ["\"password\"", "\"secret\"", "\"token\"", "\"credential\""] {
+                assert!(!text.contains(key), "{what}: {key} in {text}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Removing the only format 2 content writes a format 1 file again.
+        let dir = scratch("v2-back");
+        let store = HostStore::at(&dir);
+        let mut book = HostBook::new();
+        book.set_triggers(vec![trigger()]).expect("valid");
+        store.save(&book).expect("saves");
+        assert_eq!(saved_version(&dir), 2);
+        book.set_triggers(Vec::new()).expect("valid");
+        store.save(&book).expect("saves");
+        assert_eq!(saved_version(&dir), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reader_that_only_knows_format_1_refuses_a_format_2_file_and_writes_nothing() {
+        let dir = scratch("v1-reader");
+        let store = HostStore::at(&dir);
+        let mut book = HostBook::new();
+        book.insert_connection(ConnectionRecord::Telnet(
+            TelnetConfig::new("switch", "10.0.0.1").expect("telnet"),
+        ))
+        .expect("inserted");
+        store.save(&book).expect("saves");
+        let before = std::fs::read(store.path()).expect("written");
+        let text = String::from_utf8(before.clone()).expect("utf-8");
+
+        // The fixed `supported = 1` path is how a format 1 build reads the file.
+        let error = read_book_supporting(&store.path(), &text, 1).expect_err("refused");
+        assert!(
+            matches!(
+                error,
+                StorageError::UnsupportedVersion {
+                    found: 2,
+                    supported: 1,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(store.path()).expect("still there"),
+            before,
+            "a refused file is left exactly as it was"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_newer_than_this_build_is_named_and_left_alone() {
+        let dir = scratch("v3");
+        let store = HostStore::at(&dir);
+        let document = r#"{"version":3,"hosts":[],"recents":[],"something":true}"#;
+        std::fs::write(store.path(), document).expect("write");
+        let error = store.load().expect_err("refused");
+        assert!(
+            matches!(
+                error,
+                StorageError::UnsupportedVersion {
+                    found: 3,
+                    supported: MAX_FORMAT_VERSION,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("still there"),
+            document
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_telnet_record_is_stored_with_its_protocol_tag_and_round_trips() {
+        let mut telnet = TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
+        telnet.set_port(2323).expect("port");
+        telnet.set_proxy(Some(proxy()));
+        telnet.set_login_script(vec![step()]).expect("valid");
+        let mut book = HostBook::new();
+        let id = telnet.id();
+        book.insert_connection(ConnectionRecord::Telnet(telnet.clone()))
+            .expect("inserted");
+        let text = serde_json::to_string(&book).expect("encodes");
+        assert!(text.contains(r#""protocol":"telnet""#), "{text}");
+        let read: HostBook = serde_json::from_str(&text).expect("decodes");
+        read.ensure_valid().expect("valid");
+        assert_eq!(read.connection(id), Some(ConnectionRecord::Telnet(telnet)));
+        assert!(read.unreadable_connections().is_empty());
+    }
 }

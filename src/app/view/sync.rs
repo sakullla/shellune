@@ -338,6 +338,20 @@ fn sync_error_text(error: &SyncError, strings: &SyncStrings) -> String {
             format!("{} {}", strings.error_local, detail(&error.to_string()))
         }
         SyncError::Busy => strings.error_busy.to_owned(),
+        // Data from a newer build (R7): the words the remote or local failure had,
+        // until the pause and its own sentence arrive with the window's sync state.
+        SyncError::NewerFormat {
+            side: shellune_sync::FormatSide::Remote,
+            ..
+        } => format!(
+            "{} {}",
+            strings.error_remote_document,
+            detail(&error.to_string())
+        ),
+        SyncError::NewerFormat {
+            side: shellune_sync::FormatSide::Local,
+            ..
+        } => format!("{} {}", strings.error_local, detail(&error.to_string())),
     }
 }
 

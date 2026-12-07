@@ -97,6 +97,14 @@ impl McpHostSummary {
                 port: None,
                 group: record.group_text(),
             },
+            ConnectionRecord::Telnet(telnet) => Self {
+                id: telnet.id().to_string(),
+                name: telnet.name().to_owned(),
+                protocol: record.protocol().wire_name().to_owned(),
+                address: Some(telnet.address().to_owned()),
+                port: Some(telnet.port().get()),
+                group: record.group_text(),
+            },
         }
     }
 

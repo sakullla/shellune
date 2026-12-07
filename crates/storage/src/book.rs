@@ -12,15 +12,27 @@
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize, Serializer};
-use shellune_core::{ConnectionRecord, GroupPath, HostConfig, HostId, JumpFault, jump_faults};
+use shellune_core::{
+    AutomationProblem, ConnectionRecord, GroupPath, HostConfig, HostId, JumpFault, Trigger,
+    check_triggers, jump_faults,
+};
 
 use crate::error::BookError;
 
-/// The format this build writes.
+/// The format a book without any format 2 content is written as.
 ///
 /// The version is part of the document rather than of the file name so a future
 /// build can read an older file and either migrate it or refuse it by name.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The newest format this build reads and writes (R7).
+///
+/// A book is written as this version only when it holds something an older build
+/// cannot keep: a proxy, a login script or a trigger (on a record or in the global
+/// list), or a Telnet connection. An older build then refuses the whole file by its
+/// version instead of dropping those fields or setting the Telnet record aside, and a
+/// book that uses none of them stays a format 1 file every device can still read.
+pub const MAX_FORMAT_VERSION: u32 = 2;
 
 /// One successful connection, recorded only after a connection really happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +224,11 @@ impl UnreadableConnection {
 }
 
 /// Everything the user saved.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+///
+/// Two books are equal when they hold the same records: the version a book was read
+/// from is not part of that, because the version it is written as follows from the
+/// records ([`HostBook::effective_version`]).
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "HostBookWire")]
 pub struct HostBook {
     version: u32,
@@ -242,6 +258,12 @@ pub struct HostBook {
     /// readable ones (see [`UnreadableConnection`]).
     #[serde(skip)]
     unreadable: Vec<UnreadableConnection>,
+    /// The triggers watched in every terminal session (R3), before each record's own.
+    ///
+    /// Absent from a book without global triggers; a book that has any is a format 2
+    /// document.
+    #[serde(default)]
+    triggers: Vec<Trigger>,
 }
 
 /// The stored shape of a host book.
@@ -258,6 +280,9 @@ struct HostBookWire {
     recents: Vec<RecentConnection>,
     #[serde(default)]
     favorites: Vec<HostId>,
+    /// Absent in format 1 files.
+    #[serde(default)]
+    triggers: Vec<Trigger>,
 }
 
 impl TryFrom<HostBookWire> for HostBook {
@@ -288,6 +313,7 @@ impl TryFrom<HostBookWire> for HostBook {
             recents: wire.recents,
             favorites: wire.favorites,
             unreadable,
+            triggers: wire.triggers,
         })
     }
 }
@@ -312,10 +338,14 @@ impl Serialize for HostBook {
             recents: &'a [RecentConnection],
             #[serde(skip_serializing_if = "<[HostId]>::is_empty")]
             favorites: &'a [HostId],
+            #[serde(skip_serializing_if = "<[Trigger]>::is_empty")]
+            triggers: &'a [Trigger],
         }
 
         Document {
-            version: self.version,
+            // Decided by the content, not by the version read: a book that no longer
+            // uses a format 2 field is written as format 1 again (R7).
+            version: self.effective_version(),
             hosts: &self.hosts,
             connections: self
                 .connections
@@ -329,10 +359,24 @@ impl Serialize for HostBook {
                 .collect(),
             recents: &self.recents,
             favorites: &self.favorites,
+            triggers: &self.triggers,
         }
         .serialize(serializer)
     }
 }
+
+impl PartialEq for HostBook {
+    fn eq(&self, other: &Self) -> bool {
+        self.hosts == other.hosts
+            && self.connections == other.connections
+            && self.recents == other.recents
+            && self.favorites == other.favorites
+            && self.unreadable == other.unreadable
+            && self.triggers == other.triggers
+    }
+}
+
+impl Eq for HostBook {}
 
 impl Default for HostBook {
     fn default() -> Self {
@@ -343,6 +387,7 @@ impl Default for HostBook {
             recents: Vec::new(),
             favorites: Vec::new(),
             unreadable: Vec::new(),
+            triggers: Vec::new(),
         }
     }
 }
@@ -373,6 +418,49 @@ impl HostBook {
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// The format version this book is written as (R7).
+    ///
+    /// [`MAX_FORMAT_VERSION`] when any record or the global list uses a proxy, a login
+    /// script or a trigger, or any connection is a Telnet one; [`FORMAT_VERSION`]
+    /// otherwise, so a book that uses none of them is written byte for byte as before.
+    #[must_use]
+    pub fn effective_version(&self) -> u32 {
+        if self.needs_format_v2() {
+            MAX_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        }
+    }
+
+    /// Whether the book holds anything only a format 2 file can keep.
+    #[must_use]
+    pub fn needs_format_v2(&self) -> bool {
+        !self.triggers.is_empty()
+            || self.hosts.iter().any(HostConfig::needs_format_v2)
+            || self
+                .connections
+                .iter()
+                .any(ConnectionRecord::needs_format_v2)
+    }
+
+    /// The triggers watched in every terminal session (R3).
+    #[must_use]
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// Replaces the global triggers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationProblem`] for too many triggers or a repeated id; the book
+    /// is left as it was.
+    pub fn set_triggers(&mut self, triggers: Vec<Trigger>) -> Result<(), AutomationProblem> {
+        check_triggers(&triggers)?;
+        self.triggers = triggers;
+        Ok(())
     }
 
     /// All hosts, in the order they were saved.
@@ -1047,6 +1135,8 @@ impl HostBook {
 
     /// Checks the invariants a stored document must satisfy.
     fn validate(&self) -> Result<(), String> {
+        check_triggers(&self.triggers)
+            .map_err(|problem| format!("the global triggers are not usable: {problem}"))?;
         let mut ids = HashSet::new();
         for host in &self.hosts {
             if !ids.insert(host.id()) {

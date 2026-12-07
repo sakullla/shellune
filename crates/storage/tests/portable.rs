@@ -762,17 +762,26 @@ fn damaged_foreign_and_newer_files_are_refused_and_change_nothing() {
     assert_eq!(
         ShelluneData::from_json(&serde_json::to_vec(&newer).expect("json")).expect_err("refused"),
         PortableError::UnsupportedVersion {
+            dataset: None,
             found: 3,
             supported: PORTABLE_VAULT_VERSION
         }
     );
     let mut newer_hosts = good.clone();
     newer_hosts["shared"]["hosts"]["version"] = serde_json::json!(9);
+    let error = ShelluneData::from_json(&serde_json::to_vec(&newer_hosts).expect("json"))
+        .expect_err("refused");
     assert!(matches!(
-        ShelluneData::from_json(&serde_json::to_vec(&newer_hosts).expect("json"))
-            .expect_err("refused"),
-        PortableError::UnsupportedVersion { found: 9, .. }
+        error,
+        PortableError::UnsupportedVersion {
+            dataset: Some("hosts"),
+            found: 9,
+            ..
+        }
     ));
+    // The data set is named, so a restore or a sync says which data is newer (R7).
+    assert!(error.to_string().contains("hosts"), "{error}");
+    assert!(error.is_newer_format());
 
     let mut damaged = good.clone();
     damaged["shared"]["hosts"]["favorites"] = serde_json::json!([HostId::new().to_string()]);
@@ -2005,4 +2014,78 @@ fn v0_4_56_portable_backup_without_note_pinned_imports_cleanly() {
     let note = &doc.shared().notes().notes()[0];
     assert_eq!(note.title(), "v0.4.56 Runbook");
     assert!(!note.pinned());
+}
+
+#[test]
+fn a_data_file_from_a_newer_build_on_this_machine_is_named_with_its_data_set() {
+    for (file, dataset) in [
+        ("hosts.json", "hosts"),
+        ("snippets.json", "snippets"),
+        ("groups.json", "groups"),
+    ] {
+        let root = scratch("local-newer");
+        std::fs::create_dir_all(&root).expect("dir");
+        let document = r#"{"version":9}"#;
+        std::fs::write(root.join(file), document).expect("write");
+        let error = LocalData::at(&root).load().expect_err("refused");
+        assert_eq!(
+            error,
+            PortableError::LocalNewer {
+                dataset,
+                found: 9,
+                supported: match dataset {
+                    "hosts" => shellune_storage::MAX_FORMAT_VERSION,
+                    "snippets" => shellune_core::SNIPPETS_MAX_FORMAT_VERSION,
+                    _ => shellune_core::GROUPS_FORMAT_VERSION,
+                },
+            },
+            "{file}"
+        );
+        assert!(error.is_newer_format());
+        assert_eq!(error.dataset(), Some(dataset));
+        assert!(error.to_string().contains(dataset), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(file)).expect("still there"),
+            document,
+            "the newer file is left as it was"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn the_ligature_choice_travels_with_the_shared_preferences_and_the_shells_do_not() {
+    let local = Preferences {
+        terminal_ligatures: Some(true),
+        local_shells: Some(vec![shellune_core::LocalShell::new("bash", "/bin/bash")]),
+        default_shell: Some("bash".to_owned()),
+        last_upload_dir: Some("/tmp/up".to_owned()),
+        last_download_dir: Some("/tmp/down".to_owned()),
+        ..Preferences::default()
+    };
+    let shared = shellune_storage::SharedPreferences::from_preferences(&local);
+    assert_eq!(shared.terminal_ligatures, Some(true));
+    let text = serde_json::to_string(&shared).expect("encodes");
+    for local_only in [
+        "local_shells",
+        "default_shell",
+        "last_upload_dir",
+        "last_download_dir",
+    ] {
+        assert!(
+            !text.contains(local_only),
+            "{local_only} stays on this machine: {text}"
+        );
+    }
+    let mut elsewhere = Preferences::default();
+    shared.apply_to(&mut elsewhere, true);
+    assert!(elsewhere.terminal_ligatures());
+    assert_eq!(
+        elsewhere.local_shells(),
+        &[] as &[shellune_core::LocalShell]
+    );
+    assert!(
+        !Preferences::default().terminal_ligatures(),
+        "ligatures are off by default"
+    );
 }

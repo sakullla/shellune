@@ -946,7 +946,8 @@ impl ShelluneView {
                                 shellune_core::SessionKind::Remote { host }
                                 | shellune_core::SessionKind::Rdp { host }
                                 | shellune_core::SessionKind::Vnc { host }
-                                | shellune_core::SessionKind::Serial { host } => {
+                                | shellune_core::SessionKind::Serial { host }
+                                | shellune_core::SessionKind::Telnet { host } => {
                                     host.to_string() == host_str
                                 }
                                 shellune_core::SessionKind::Local { .. } => false,

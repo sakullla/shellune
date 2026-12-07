@@ -20274,7 +20274,9 @@ async fn a_form_refused_before_dial_keeps_its_secret_and_its_failure(cx: &mut Te
     let bastion = stored_host("bastion", "10.0.0.1", 22, "jump", None);
     let mut broken = stored_host("broken", "10.0.0.7", 22, "deploy", None);
     broken.set_jumps([bastion.id()]);
-    broken.set_proxy_command(Some("nc %h %p"));
+    broken
+        .set_proxy_command(Some("nc %h %p"))
+        .expect("no proxy is set");
     let (view, cx, _dir) = dialog_view(
         cx,
         vec![
@@ -20931,7 +20933,9 @@ async fn restoring_a_workspace_stays_pending_and_a_bad_host_is_local(cx: &mut Te
     let secret = "hunter2-layout-restore";
     let port = layout_port();
     let mut saved = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    saved.set_proxy_command(Some(script.display().to_string()));
+    saved
+        .set_proxy_command(Some(script.display().to_string()))
+        .expect("no proxy is set");
     saved.set_startup_command(Some(secret));
     seed(&dir.store(), vec![saved.clone()]);
     let gone = shellune_core::HostId::new();
@@ -44799,7 +44803,9 @@ async fn palette_host_detail_localizes_jumps_and_proxy_command(cx: &mut TestAppC
     via_jump.set_jumps([bastion.id()]);
     let mut via_proxy =
         HostConfig::new("via-proxy", "proxy.internal", 22, "ops").expect("valid host");
-    via_proxy.set_proxy_command(Some("nc %h %p"));
+    via_proxy
+        .set_proxy_command(Some("nc %h %p"))
+        .expect("no proxy is set");
     let mut book = HostBook::new();
     book.insert(bastion).expect("insert bastion");
     book.insert(via_jump).expect("insert via-jump");
@@ -78535,5 +78541,64 @@ async fn shift_insert_pastes_in_terminal_and_text_area(cx: &mut TestAppContext) 
         String::from_utf8_lossy(&written).contains("echo hi"),
         "Shift+Insert must paste clipboard text into TerminalPane, got {:?}",
         String::from_utf8_lossy(&written)
+    );
+}
+
+/// A Telnet record saved by a later step of this release is listed, but connecting,
+/// reconnecting a waiting pane or saving its form only says that Telnet is not
+/// supported yet (R6 placeholder). Nothing starts, nothing panics, and the record is
+/// left exactly as it was written.
+#[gpui::test]
+async fn a_saved_telnet_record_is_listed_but_says_it_is_not_supported_yet(cx: &mut TestAppContext) {
+    let dir = TempDir::new("telnet-placeholder");
+    let store = dir.store();
+    let mut book = HostBook::new();
+    let telnet = shellune_core::TelnetConfig::new("switch", "10.0.0.1").expect("telnet");
+    let id = telnet.id();
+    book.insert_connection(shellune_core::ConnectionRecord::Telnet(telnet))
+        .expect("inserted");
+    store.save(&book).expect("saved");
+    let before = std::fs::read(dir.file()).expect("written");
+
+    let (view, cx) = hosts_view(cx, store);
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .book()
+            .connection(id)
+            .map(|record| record.protocol())),
+        Some(shellune_core::ProtocolKind::Telnet),
+        "the record is loaded and listed"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles()),
+        vec!["Telnet connections are not supported yet.".to_owned()]
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().sessions().count()),
+        0,
+        "no session is started"
+    );
+
+    // The form opens on the record and refuses to save it, so it stays as written.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.edit_connection_for_test(id, cx));
+    });
+    cx.run_until_parked();
+    let record = cx
+        .update(|_window, app| view.read(app).book().connection(id))
+        .expect("still saved");
+    let refused = crate::app::hosts::ProtocolDraft::edit(&record)
+        .build()
+        .expect_err("a Telnet record is not saved by this form yet");
+    assert_eq!(refused.field(), ConnectionFormField::Address);
+    assert_eq!(
+        std::fs::read(dir.file()).expect("still there"),
+        before,
+        "the Telnet record is not rewritten"
     );
 }

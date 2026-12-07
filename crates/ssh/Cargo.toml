@@ -37,6 +37,12 @@ ssh-key = { version = "=0.7.0-rc.11", features = [
     "std",
 ] }
 tokio = { workspace = true }
+# The SOCKS5 client a first hop is dialled through when its host names a proxy (R5).
+# Already in the lock file through the HTTP stack; it is pure Rust on tokio.
+tokio-socks = "0.5.3"
+# The Basic authorization header of an HTTP CONNECT proxy (R5); the version the
+# storage and sync crates already use.
+base64 = "0.22.1"
 # The per-session X11 cookie is a random value; the UUID generator is the same
 # cryptographically secure source the rest of the workspace already uses.
 uuid = { workspace = true }

@@ -43,6 +43,7 @@ pub fn transfer_failure_reason(failure: &shellune_core::TransferFailure, locale:
         TransferFailure::FinalizeFailed => "无法替换目标，请检查目标文件",
         TransferFailure::DestinationUnwritable => "无法写入本地目标",
         TransferFailure::Refused { reason } => return format!("服务器拒绝传输：{reason}"),
+        TransferFailure::RemoteAborted => "远端程序中止了传输",
     }
     .to_owned()
 }
@@ -8832,6 +8833,20 @@ pub fn snippet_problem_text(problem: &SnippetProblem, locale: Locale) -> String 
             fill(ux.snippet_problem_body_long, &[("max", &max.to_string())])
         }
         SnippetProblem::Unknown { .. } => ux.snippet_problem_unknown.to_owned(),
+        // Tags arrive with the snippet library's labels (R2); until the editor offers
+        // them these read the domain's own sentence in English and a Chinese one.
+        SnippetProblem::TagTooLong { max } => match locale {
+            Locale::English => format!("A tag is limited to {max} characters."),
+            Locale::Chinese => format!("标签最多 {max} 个字符。"),
+        },
+        SnippetProblem::InvalidTag => match locale {
+            Locale::English => "A tag cannot contain control characters.".to_owned(),
+            Locale::Chinese => "标签不能包含控制字符。".to_owned(),
+        },
+        SnippetProblem::TooManyTags { max } => match locale {
+            Locale::English => format!("A shortcut command can carry at most {max} tags."),
+            Locale::Chinese => format!("每条快捷命令最多 {max} 个标签。"),
+        },
     }
 }
 

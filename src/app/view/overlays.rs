@@ -408,7 +408,8 @@ impl ShelluneView {
                 SessionKind::Remote { .. }
                 | SessionKind::Rdp { .. }
                 | SessionKind::Vnc { .. }
-                | SessionKind::Serial { .. } => session_target(&self.book, session),
+                | SessionKind::Serial { .. }
+                | SessionKind::Telnet { .. } => session_target(&self.book, session),
             };
             entries.push(Entry {
                 command: Command::Switch(id),
@@ -2193,7 +2194,8 @@ impl ShelluneView {
             }
             SessionKind::Rdp { host }
             | SessionKind::Vnc { host }
-            | SessionKind::Serial { host } => {
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host } => {
                 if self.book.connection(host).is_some() {
                     if self.workspace.destination() != Destination::LocalShells {
                         self.workspace.select(Destination::LocalShells);
@@ -3126,7 +3128,9 @@ impl ShelluneView {
                                     PaneTarget::Rdp { .. } | PaneTarget::Vnc { .. } => {
                                         PaneKind::Desktop
                                     }
-                                    PaneTarget::Serial { .. } => PaneKind::Serial,
+                                    PaneTarget::Serial { .. } | PaneTarget::Telnet { .. } => {
+                                        PaneKind::Serial
+                                    }
                                 })
                                 .unwrap_or(PaneKind::Local);
                             let (kind_label, _, _) = kind_badge_parts(kind, strings);
@@ -3143,7 +3147,8 @@ impl ShelluneView {
                                         .unwrap_or_else(|| host.to_string()),
                                     PaneTarget::Rdp { host }
                                     | PaneTarget::Vnc { host }
-                                    | PaneTarget::Serial { host } => self
+                                    | PaneTarget::Serial { host }
+                                    | PaneTarget::Telnet { host } => self
                                         .book
                                         .connection(*host)
                                         .map(|record| record.target())
@@ -3336,7 +3341,8 @@ impl ShelluneView {
                         SessionKind::Remote { .. }
                         | SessionKind::Rdp { .. }
                         | SessionKind::Vnc { .. }
-                        | SessionKind::Serial { .. } => session_target(&self.book, session),
+                        | SessionKind::Serial { .. }
+                        | SessionKind::Telnet { .. } => session_target(&self.book, session),
                     };
                     (
                         kind_label,
@@ -3355,7 +3361,9 @@ impl ShelluneView {
                             PaneTarget::Local { .. } => PaneKind::Local,
                             PaneTarget::Remote { .. } => PaneKind::Remote,
                             PaneTarget::Rdp { .. } | PaneTarget::Vnc { .. } => PaneKind::Desktop,
-                            PaneTarget::Serial { .. } => PaneKind::Serial,
+                            PaneTarget::Serial { .. } | PaneTarget::Telnet { .. } => {
+                                PaneKind::Serial
+                            }
                         })
                         .unwrap_or(PaneKind::Local);
                     let (kind_label, remote, kind_word) = kind_badge_parts(kind, strings);
@@ -3374,7 +3382,8 @@ impl ShelluneView {
                             // would start, or the id when that record is gone.
                             PaneTarget::Rdp { host }
                             | PaneTarget::Vnc { host }
-                            | PaneTarget::Serial { host } => self
+                            | PaneTarget::Serial { host }
+                            | PaneTarget::Telnet { host } => self
                                 .book
                                 .connection(*host)
                                 .map(|record| record.target())
@@ -3663,7 +3672,8 @@ impl ShelluneView {
                 SessionKind::Remote { .. }
                 | SessionKind::Rdp { .. }
                 | SessionKind::Vnc { .. }
-                | SessionKind::Serial { .. } => session_target(&self.book, session),
+                | SessionKind::Serial { .. }
+                | SessionKind::Telnet { .. } => session_target(&self.book, session),
             });
         let subtitle = shown.map(|shown| match target {
             Some(target) => format!("{shown} · {target}"),

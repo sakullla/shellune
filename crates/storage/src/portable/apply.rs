@@ -787,7 +787,7 @@ fn set_remembers(record: &mut ConnectionRecord, remember: bool) {
         ConnectionRecord::Ssh(host) => host.set_remember_secret(remember),
         ConnectionRecord::Rdp(config) => config.set_remember_secret(remember),
         ConnectionRecord::Vnc(config) => config.set_remember_secret(remember),
-        ConnectionRecord::Serial(_) => {}
+        ConnectionRecord::Serial(_) | ConnectionRecord::Telnet(_) => {}
     }
 }
 

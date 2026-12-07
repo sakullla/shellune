@@ -107,7 +107,8 @@ impl ShelluneView {
                 }
                 SessionKind::Rdp { host }
                 | SessionKind::Vnc { host }
-                | SessionKind::Serial { host } => self.book.connection(host).is_none(),
+                | SessionKind::Serial { host }
+                | SessionKind::Telnet { host } => self.book.connection(host).is_none(),
                 SessionKind::Local { .. } => false,
             };
             if missing {

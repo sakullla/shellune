@@ -1977,6 +1977,7 @@ pub fn session_kind_label(kind: &SessionKind, shell_fallback: &str) -> String {
         SessionKind::Rdp { .. } => "RDP".to_owned(),
         SessionKind::Vnc { .. } => "VNC".to_owned(),
         SessionKind::Serial { .. } => "Serial".to_owned(),
+        SessionKind::Telnet { .. } => "Telnet".to_owned(),
     }
 }
 
