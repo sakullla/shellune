@@ -2714,6 +2714,7 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 2
             + 1
             + 1
+            + 1
             + 4
             + 4
             + 4
@@ -2723,8 +2724,9 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 10,
         "three pages and the settings comma, next and previous, zoom, new shell, new window, \
          language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
-         tabs overview; one jump per tab digit; split right and split down, zoom pane, focus mode, \
-         focus, resize and move in four directions, move tab left and right; the keyboard's upload \
+         tabs overview; one jump per tab digit; split right and split down, zoom pane, broadcast \
+         input, focus mode, focus, resize and move in four directions, move tab left and right; \
+         the keyboard's upload \
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
          new note, focus MCP approval, return from MCP approval); \
          and the ten terminal actions (search, copy, paste, jump to bottom, context menu, \
@@ -81171,4 +81173,509 @@ async fn a_chain_whose_proxies_are_all_used_tells_nothing(cx: &mut TestAppContex
     assert!(dialling, "the attempt started");
     assert!(toasts_titled(&view, cx, strings.ignored_title).is_empty());
     assert!(!cx.update(|_window, app| view.read(app).proxy_ignored_told_for_test(target.id())));
+}
+
+// ---------------------------------------------------------------------------
+// Broadcast input (R1)
+// ---------------------------------------------------------------------------
+
+/// One tab of three scripted SSH panes and one RDP pane, laid out
+/// `ssh | (ssh | (ssh / rdp))`, with the keyboard in the first SSH pane.
+///
+/// The scripts are handed back with the panes: a script that is dropped ends its
+/// session, and these sessions have to stay live for as long as the test types.
+struct BroadcastTab<'a> {
+    view: Entity<ShelluneView>,
+    cx: &'a mut VisualTestContext,
+    ssh: Vec<SessionId>,
+    panes: Vec<Entity<TerminalPane>>,
+    desktop: SessionId,
+    desktop_log: std::sync::Arc<std::sync::Mutex<crate::app::desktop::scripted::Log>>,
+    _scripts: Vec<shellune_ssh::ScriptedSession>,
+}
+
+fn broadcast_tab(cx: &mut TestAppContext) -> BroadcastTab<'_> {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("a valid host");
+    let mut ssh = Vec::new();
+    let mut scripts = Vec::new();
+    for index in 0..3 {
+        let mut script = shellune_ssh::ScriptedSession::new();
+        let session = script.take_session();
+        scripts.push(script);
+        let id = cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                if index > 0 {
+                    assert!(
+                        view.workspace_mut_for_test()
+                            .arm_split(SplitAxis::LeftRight)
+                    );
+                }
+                view.attach_live_remote_session_for_test(&host, session, cx)
+            })
+        });
+        ssh.push(id);
+        cx.run_until_parked();
+    }
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            assert!(
+                view.workspace_mut_for_test()
+                    .arm_split(SplitAxis::TopBottom)
+            );
+        });
+    });
+    let (link, desktop_log) = ScriptedLink::new(live_desktop_events());
+    let desktop = mount_scripted_desktop(&view, cx, &desktop_record("desk"), link);
+    let panes: Vec<Entity<TerminalPane>> = ssh
+        .iter()
+        .map(|id| {
+            cx.update(|_window, app| view.read(app).pane_of(*id).cloned())
+                .expect("an SSH pane has a terminal")
+        })
+        .collect();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len()),
+        1,
+        "the four panes share one tab"
+    );
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        desktop,
+        desktop_log,
+        _scripts: scripts,
+    }
+}
+
+/// Puts the keyboard in the pane of `id`, as a click on it does.
+fn focus_broadcast_pane(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id: SessionId) {
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.activate(id, cx));
+        let focus = view
+            .read(app)
+            .pane_of(id)
+            .map(|pane| pane.read(app).focus_handle().clone())
+            .expect("the session has a terminal");
+        window.focus(&focus);
+    });
+    cx.run_until_parked();
+}
+
+/// The bytes one pane has sent so far, as text.
+fn typed(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>) -> String {
+    cx.update(|_window, app| String::from_utf8_lossy(pane.read(app).sent()).into_owned())
+}
+
+/// The members of the broadcast of the tab on screen.
+fn broadcast_members(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Vec<SessionId> {
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        view.workspace()
+            .layout()
+            .active_tab_id()
+            .map(|tab| view.broadcast_members_for_test(tab))
+            .unwrap_or_default()
+    })
+}
+
+/// The default shortcut that starts and stops broadcast input on this platform.
+fn broadcast_key() -> String {
+    Keymap::defaults(Platform::current())
+        .keystroke("broadcast.toggle")
+        .expect("broadcast input has a default shortcut")
+        .to_owned()
+}
+
+/// Whether a pane is marked as broadcasting.
+fn broadcasting(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>) -> bool {
+    cx.update(|_window, app| pane.read(app).is_broadcasting())
+}
+
+/// The shortcut starts the broadcast with every terminal of the tab and only those,
+/// the picker cannot tick the remote desktop, and typing reaches the three SSH panes
+/// and not the desktop. A pane cleared in the picker gets nothing more and loses its
+/// mark; the keyboard starts, chooses and stops all of it (R1).
+#[gpui::test]
+async fn broadcast_input_reaches_the_chosen_terminals_and_never_the_desktop(
+    cx: &mut TestAppContext,
+) {
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        desktop,
+        desktop_log,
+        _scripts,
+    } = broadcast_tab(cx);
+    let key = broadcast_key();
+
+    cx.simulate_keystrokes(&key);
+    cx.run_until_parked();
+    assert_eq!(
+        broadcast_members(cx, &view),
+        ssh,
+        "every terminal of the tab is chosen, and the desktop is not"
+    );
+    assert!(cx.update(|_window, app| view.read(app).broadcast_picker_open_for_test()));
+    for pane in &panes {
+        assert!(broadcasting(cx, pane), "every member carries the mark");
+    }
+    // The desktop is the last row: it is listed, says why, and does not tick.
+    assert!(cx.debug_bounds("broadcast.picker.note.3").is_some());
+    cx.simulate_keystrokes("end space");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("broadcast.picker.box.3.off").is_some());
+    assert_eq!(
+        broadcast_members(cx, &view),
+        ssh,
+        "the desktop cannot be added"
+    );
+    assert!(cx.update(|_window, app| {
+        !view
+            .read(app)
+            .broadcast_members_for_test(
+                view.read(app)
+                    .workspace()
+                    .layout()
+                    .active_tab_id()
+                    .expect("a tab"),
+            )
+            .contains(&desktop)
+    }));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).broadcast_picker_open_for_test()));
+
+    let desktop_inputs = sent(&desktop_log).len();
+    type_into_pane(cx, &panes[0], "ls");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    for (index, pane) in panes.iter().enumerate() {
+        assert!(
+            typed(cx, pane).ends_with("ls\r"),
+            "SSH pane {index} received the command: {:?}",
+            typed(cx, pane)
+        );
+    }
+    assert_eq!(
+        sent(&desktop_log).len(),
+        desktop_inputs,
+        "nothing typed reached the desktop"
+    );
+    // The pane with the keys says how far its input reaches; the others say they
+    // receive it.
+    assert!(cx.debug_bounds("pane.broadcast.focus").is_some());
+    assert!(cx.debug_bounds("pane.broadcast.member").is_some());
+
+    // Clearing the third SSH pane takes it out: no more input and no mark.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.choose_broadcast_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down space escape");
+    cx.run_until_parked();
+    assert_eq!(broadcast_members(cx, &view), ssh[..2].to_vec());
+    assert!(
+        !broadcasting(cx, &panes[2]),
+        "a cleared pane loses its mark"
+    );
+    let before = typed(cx, &panes[2]);
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    type_into_pane(cx, &panes[0], "pwd");
+    cx.run_until_parked();
+    assert!(typed(cx, &panes[1]).ends_with("pwd"));
+    assert_eq!(
+        typed(cx, &panes[2]),
+        before,
+        "the cleared pane gets nothing"
+    );
+
+    // Two members are the least: clearing one more is refused, and says how to stop.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.choose_broadcast_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down space");
+    cx.run_until_parked();
+    assert_eq!(broadcast_members(cx, &view), ssh[..2].to_vec());
+    assert!(cx.debug_bounds("broadcast.picker.refused").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // The same key stops it, and the panes are on their own again.
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    cx.simulate_keystrokes(&key);
+    cx.run_until_parked();
+    assert!(broadcast_members(cx, &view).is_empty());
+    for pane in &panes {
+        assert!(!broadcasting(cx, pane));
+    }
+    let second = typed(cx, &panes[1]);
+    type_into_pane(cx, &panes[0], "id");
+    cx.run_until_parked();
+    assert_eq!(
+        typed(cx, &panes[1]),
+        second,
+        "a stopped broadcast sends nothing"
+    );
+}
+
+/// A multi-line paste asks once for the whole group: cancelling writes into no pane,
+/// and confirming writes into each with that pane's own paste mode, so the member
+/// whose program asked for bracketed paste gets the brackets and the others do not
+/// (R1).
+#[gpui::test]
+async fn a_broadcast_paste_is_confirmed_once_and_encoded_by_each_member(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    // The middle pane's program asks for bracketed paste.
+    cx.update(|_window, app| {
+        panes[1].update(app, |pane, cx| pane.feed_for_test(b"\x1b[?2004h", cx));
+    });
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    let before: Vec<String> = panes.iter().map(|pane| typed(cx, pane)).collect();
+    cx.update(|_window, app| {
+        panes[0].update(app, |pane, cx| pane.stage_paste("echo one\necho two\n", cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).paste_prompt_open_for_test(app)));
+    assert!(
+        cx.debug_bounds("terminal.paste.broadcast").is_some(),
+        "the dialog says the answer is for every member"
+    );
+    let waiting = |cx: &mut VisualTestContext| -> Vec<bool> {
+        panes
+            .iter()
+            .map(|pane| cx.update(|_window, app| pane.read(app).awaits_paste_confirmation()))
+            .collect()
+    };
+    assert_eq!(
+        waiting(cx),
+        vec![true, false, false],
+        "one prompt, not one per pane"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let after_cancel: Vec<String> = panes.iter().map(|pane| typed(cx, pane)).collect();
+    assert_eq!(after_cancel, before, "cancelling writes into no pane");
+
+    cx.update(|_window, app| {
+        panes[0].update(app, |pane, cx| pane.stage_paste("echo one\necho two\n", cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).paste_prompt_open_for_test(app)));
+    let wrote: Vec<String> = panes
+        .iter()
+        .zip(&before)
+        .map(|(pane, before)| typed(cx, pane)[before.len()..].to_owned())
+        .collect();
+    let plain =
+        String::from_utf8(encode_paste("echo one\necho two\n", TermMode::empty())).expect("text");
+    let bracketed = String::from_utf8(encode_paste(
+        "echo one\necho two\n",
+        TermMode::BRACKETED_PASTE,
+    ))
+    .expect("text");
+    assert_ne!(plain, bracketed);
+    assert_eq!(wrote[0], plain, "the pane with the keys pastes plainly");
+    assert_eq!(
+        wrote[1], bracketed,
+        "the bracketed member gets its brackets"
+    );
+    assert_eq!(wrote[2], plain, "the plain member gets none");
+}
+
+/// A saved command inserted while broadcasting goes to every member, once (R1, R2).
+#[gpui::test]
+async fn a_saved_command_inserted_while_broadcasting_reaches_every_member(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        cx,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let before: Vec<usize> = panes.iter().map(|pane| typed(cx, pane).len()).collect();
+    let offer = cx.update(|_window, app| {
+        panes[0].update(app, |pane, cx| pane.stage_snippet("uptime\n", true, cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(offer, SnippetOffer::Written);
+    for (pane, before) in panes.iter().zip(before) {
+        assert_eq!(
+            &typed(cx, pane)[before..],
+            "uptime\r",
+            "sent once, run once"
+        );
+    }
+}
+
+/// A member whose connection dropped is skipped and says so; the others still get
+/// every key, and nothing is kept for the skipped one (R1).
+#[gpui::test]
+async fn a_disconnected_broadcast_member_is_skipped_and_marked(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    lose_pane_with(&view, cx, ssh[2], "connection reset");
+    let lost = typed(cx, &panes[2]);
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    type_into_pane(cx, &panes[0], "df -h");
+    cx.run_until_parked();
+    assert!(typed(cx, &panes[1]).ends_with("df -h"));
+    assert_eq!(typed(cx, &panes[2]), lost, "the dropped pane is skipped");
+    assert_eq!(broadcast_members(cx, &view), ssh, "it stays chosen");
+    assert!(
+        cx.debug_bounds("pane.broadcast.skipped").is_some(),
+        "its mark says it is skipped"
+    );
+    let receive = cx.update(|_window, app| {
+        panes[2].update(app, |pane, cx| {
+            pane.receive_broadcast(
+                &crate::app::terminal::BroadcastInput::Text("late".to_owned()),
+                cx,
+            )
+        })
+    });
+    assert!(!receive, "a pane that is not live takes nothing");
+    assert_eq!(
+        typed(cx, &panes[2]),
+        lost,
+        "and nothing waits to be sent later"
+    );
+}
+
+/// Closing members shrinks the group and ends it once one pane is left; a tab that
+/// leaves the window ends its group and arrives unmarked. Nothing of a group is
+/// written into the saved layout (R1).
+#[gpui::test]
+async fn broadcast_ends_with_its_members_and_its_tab(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    focus_broadcast_pane(cx, &view, ssh[2]);
+    go(cx, crate::app::actions::CloseActiveTab);
+    assert_eq!(
+        broadcast_members(cx, &view),
+        ssh[..2].to_vec(),
+        "the closed pane leaves"
+    );
+    focus_broadcast_pane(cx, &view, ssh[1]);
+    go(cx, crate::app::actions::CloseActiveTab);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+        0,
+        "a group of one ends"
+    );
+    assert!(!broadcasting(cx, &panes[0]));
+    let saved = std::fs::read_dir(cx.update(|_window, app| view.read(app).data_root_for_test()))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .any(|text| text.to_lowercase().contains("broadcast"));
+    assert!(!saved, "no file of the data directory mentions a broadcast");
+}
+
+/// Moving the tab to another window ends its group before the panes leave (R1).
+#[gpui::test]
+async fn a_tab_moved_out_of_the_window_stops_broadcasting(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let tab = cx
+        .update(|_window, app| view.read(app).workspace().layout().active_tab_id())
+        .expect("a tab");
+    let detached = cx.update(|_window, app| view.update(app, |view, cx| view.detach_tab(tab, cx)));
+    assert!(detached.is_some(), "the tab can leave");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+        0
+    );
+    for pane in &panes {
+        assert!(!broadcasting(cx, pane), "the moved panes are unmarked");
+    }
+    drop(detached);
+}
+
+/// The picker and the marks keep their words whole in both languages in the smallest
+/// window (R1).
+#[gpui::test]
+async fn the_broadcast_picker_and_marks_fit_the_small_window_in_both_languages(
+    cx: &mut TestAppContext,
+) {
+    let BroadcastTab {
+        view, cx, _scripts, ..
+    } = broadcast_tab(cx);
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    for locale in [Locale::English, Locale::Chinese] {
+        if cx.update(|_window, app| view.read(app).workspace().locale()) != locale {
+            go(cx, ToggleLanguage);
+        }
+        cx.simulate_keystrokes(&broadcast_key());
+        cx.run_until_parked();
+        let viewport = cx.update(|window, _app| window.viewport_size());
+        for selector in [
+            "broadcast.picker.rows",
+            "broadcast.picker.row.0",
+            "broadcast.picker.row.3",
+            "broadcast.picker.note.3",
+            "broadcast.picker.stop",
+            "broadcast.picker.done",
+        ] {
+            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        for selector in ["pane.broadcast.focus", "pane.broadcast.member"] {
+            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+        }
+        cx.simulate_keystrokes(&broadcast_key());
+        cx.run_until_parked();
+        assert!(broadcast_members(cx, &view).is_empty());
+    }
 }

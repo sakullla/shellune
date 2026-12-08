@@ -47,7 +47,8 @@ gpui::actions!(
         NotesNew,
         McpApprovalFocus,
         McpApprovalFocusPrev,
-        OpenTabsOverview
+        OpenTabsOverview,
+        ToggleBroadcast
     ]
 );
 use crate::app::copy::Locale;
@@ -497,6 +498,15 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Zoom the pane",
         name_zh: "缩放窗格",
         defaults: &[DefaultKey::Literal("alt-shift-z")],
+    },
+    ActionSpec {
+        id: "broadcast.toggle",
+        context: Context::Shell,
+        name_en: "Start or stop broadcast input",
+        name_zh: "开启或关闭广播输入",
+        // Shell-wide, so it is pressed from inside a terminal; the platform modifier
+        // with Alt is a combination no shell program reads on its own (R1).
+        defaults: &[DefaultKey::ModifierAlt("b")],
     },
     ActionSpec {
         id: "pane.focus-left",
@@ -1342,6 +1352,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "pane.split-right" => KeyBinding::new(keystroke, SplitPaneRight, context),
         "pane.split-down" => KeyBinding::new(keystroke, SplitPaneDown, context),
         "pane.zoom" => KeyBinding::new(keystroke, ZoomPane, context),
+        "broadcast.toggle" => KeyBinding::new(keystroke, ToggleBroadcast, context),
         "pane.focus-left" => KeyBinding::new(keystroke, FocusPaneLeft, context),
         "pane.focus-right" => KeyBinding::new(keystroke, FocusPaneRight, context),
         "pane.focus-up" => KeyBinding::new(keystroke, FocusPaneUp, context),

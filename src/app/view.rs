@@ -104,6 +104,7 @@ mod ai;
 mod backup;
 pub(crate) mod banner;
 pub(crate) mod batch;
+pub(crate) mod broadcast;
 mod data_guard;
 mod desktop;
 mod files_menu;
@@ -1420,6 +1421,16 @@ pub struct ShelluneView {
     /// The swatches draw their hover and press states from this, so the same value
     /// the pointer sets is the one the drawing reads — and the one a test can see.
     accent_hover: Option<(AccentRow, TabAccent)>,
+    /// The broadcast groups of this window's tabs, at most one per tab (R1).
+    ///
+    /// They live only here: nothing about a group is saved, so a restart, a tab moved
+    /// to another window or a closed tab leaves no broadcast behind.
+    broadcasts: Vec<broadcast::BroadcastGroup>,
+    /// The member picker of one tab's broadcast group, while it is open (R1).
+    broadcast_picker: Option<broadcast::BroadcastPicker>,
+    /// The keyboard target of the member picker, so its rows are walked and ticked
+    /// without a pointer and no key reaches a terminal behind it (R1).
+    broadcast_focus: FocusHandle,
     /// Whether the list of every open tab is open.
     tab_list_open: bool,
     /// Search input inside the all-tabs overlay, present while the overlay is open.
@@ -3985,6 +3996,9 @@ impl ShelluneView {
             tab_menu: None,
             tab_rename: None,
             accent_hover: None,
+            broadcasts: Vec::new(),
+            broadcast_picker: None,
+            broadcast_focus: cx.focus_handle(),
             tab_list_open: false,
             tab_list_search: None,
             tab_list_query: String::new(),
@@ -5108,6 +5122,7 @@ impl ShelluneView {
             || self.custom_shell_open
             || self.tab_rename.is_some()
             || self.tab_list_open
+            || self.broadcast_picker_open()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -7847,6 +7862,10 @@ impl ShelluneView {
                 }
                 return;
             }
+            terminal::PaneRequest::Broadcast(input) => {
+                self.broadcast_from(id, &input, cx);
+                return;
+            }
             terminal::PaneRequest::Platform(platform) => {
                 if let Some(SessionKind::Remote { host }) = self
                     .workspace
@@ -7999,6 +8018,8 @@ impl ShelluneView {
                 self.focus_pane(next, cx);
             }
         }
+        // A closed member leaves its group, and a group left alone ends (R1).
+        self.settle_broadcasts(cx);
         cx.notify();
         true
     }
@@ -9147,6 +9168,9 @@ impl ShelluneView {
             self.toast(theme::Tone::Warning, message, None, cx);
             return None;
         }
+        // The tab leaves broadcasting nothing: its group stays behind and ends, and its
+        // panes arrive in the other window unmarked (R1).
+        self.end_broadcast_of_tab(tab_id, cx);
         let tab = self.workspace.layout_mut().remove_tab_struct(tab_id)?;
         let unread = self.workspace.take_tab_unread(tab_id);
         let session_ids = tab.session_ids();
@@ -19107,6 +19131,7 @@ impl ShelluneView {
                 .as_ref()
                 .is_some_and(|editor| editor.area.read(cx).focus_handle() == handle)
             || handle == &self.tab_list_focus
+            || handle == &self.broadcast_focus
             || self
                 .tab_list_search
                 .as_ref()
@@ -19217,6 +19242,7 @@ impl ShelluneView {
             || self.custom_shell_open
             || self.tab_rename.is_some()
             || self.tab_list_open
+            || self.broadcast_picker_open()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -19245,6 +19271,9 @@ impl ShelluneView {
         }
         if let Some(field) = self.palette.as_ref() {
             return field.read(cx).focus_handle().clone();
+        }
+        if self.broadcast_picker_open() {
+            return self.broadcast_focus.clone();
         }
         if self.security_dialog_open()
             || self.backup.is_some()
@@ -19988,6 +20017,10 @@ impl ShelluneView {
         }
         if self.tab_list_open {
             self.close_tab_list(window, cx);
+            return true;
+        }
+        if self.broadcast_picker_open() {
+            self.close_broadcast_picker(window, cx);
             return true;
         }
         if self.tab_menu.is_some() {
@@ -30482,6 +30515,11 @@ impl Render for ShelluneView {
         }
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
+        // A member that left its tab, or a tab that went, is noticed here wherever it
+        // happened; the groups and the marks are put right outside the frame (R1).
+        if self.broadcasts_out_of_step(cx) {
+            cx.defer_in(window, |view, _window, cx| view.settle_broadcasts(cx));
+        }
         // A dialog raised over the AI and notes panels (an update, sync, security or
         // backup dialog, a question) closes their open picker: it would otherwise float
         // above the dialog. Focus stays with the dialog.
@@ -31084,6 +31122,11 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &ZoomPane, window, cx| {
                 this.toggle_active_zoom(window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &keymap::ToggleBroadcast, window, cx| {
+                    this.toggle_active_broadcast(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleFocusMode, window, cx| {
                 this.toggle_focus_mode(window, cx);
             }))
@@ -31246,6 +31289,7 @@ impl Render for ShelluneView {
             self.tab_menu_overlay(window, cx),
             self.tab_rename_overlay(window, cx),
             self.tab_list_overlay(window, cx),
+            self.broadcast_picker_overlay(window, cx),
             self.session_menu_overlay(window, cx),
             self.session_more_overlay(window, cx),
             self.session_security_popover_overlay(window, cx),

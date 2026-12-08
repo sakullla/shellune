@@ -148,11 +148,13 @@ pub enum Icon {
     Camera,
     /// A four-pointed spark: the AI assistant.
     Sparkle,
+    /// Broadcast input: one tab's terminals typed into together (R1).
+    Broadcast,
 }
 
 impl Icon {
     /// Every icon, for the asset listing and the tests.
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 66] = [
         Self::Terminal,
         Self::Server,
         Self::Layers,
@@ -218,6 +220,7 @@ impl Icon {
         Self::Grid,
         Self::Rows,
         Self::Sparkle,
+        Self::Broadcast,
     ];
 
     /// The asset path GPUI asks the source for.
@@ -288,6 +291,7 @@ impl Icon {
             Self::Grid => "icons/grid.svg",
             Self::Rows => "icons/rows.svg",
             Self::Sparkle => "icons/sparkle.svg",
+            Self::Broadcast => "icons/broadcast.svg",
         }
     }
 
@@ -451,6 +455,9 @@ impl Icon {
             }
             Self::Sparkle => {
                 r#"<path d="M11 3.5c.6 4 2.5 5.9 6.5 6.5-4 .6-5.9 2.5-6.5 6.5-.6-4-2.5-5.9-6.5-6.5 4-.6 5.9-2.5 6.5-6.5z"/><path d="M18.5 14.5v5"/><path d="M16 17h5"/>"#
+            }
+            Self::Broadcast => {
+                r#"<circle cx="12" cy="12" r="1.8"/><path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8"/><path d="M15.4 8.6a4.8 4.8 0 0 1 0 6.8"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/>"#
             }
             Self::Camera => {
                 r#"<path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2l1.5-2h6l1.5 2h2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/><circle cx="12" cy="12.5" r="3.5"/>"#

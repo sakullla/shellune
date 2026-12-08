@@ -229,7 +229,7 @@ impl Scenario {
                 variant.zoom = Zoom::Comfortable;
                 crate::app::DEFAULT_WINDOW_SIZE
             }
-            "terminal-overlay-busy-minimum" => {
+            "terminal-overlay-busy-minimum" | "terminal-broadcast-picker-narrow" => {
                 variant.zoom = Zoom::Comfortable;
                 (720.0, 480.0)
             }
@@ -1894,6 +1894,39 @@ fn show_terminal_split_vertical(
     Ok(())
 }
 
+/// Three display-only sessions in one tab - side by side, then stacked - with broadcast
+/// input started over them, the picker open or closed (R1).
+fn show_broadcast_tab(
+    picker: bool,
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    add_session(view, window, cx, SHOT_SHELL, TRANSCRIPT.as_bytes())?;
+    for axis in [SplitAxis::LeftRight, SplitAxis::TopBottom] {
+        let shell = LocalShell::new(SHOT_SPLIT_SHELL, SHOT_SPLIT_SHELL);
+        view.capture_split_with_session(axis, shell, SPLIT_TRANSCRIPT.as_bytes(), window, cx)
+            .ok_or_else(|| format!("the {axis:?} split did not produce a pane"))?;
+    }
+    view.capture_start_broadcast(picker, window, cx)
+}
+
+fn show_terminal_broadcast(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_broadcast_tab(false, view, window, cx)
+}
+
+fn show_terminal_broadcast_picker(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_broadcast_tab(true, view, window, cx)
+}
+
 /// Puts one display-only session on screen, titled like a real one.
 fn show_terminal(
     view: &mut ShelluneView,
@@ -3164,6 +3197,27 @@ fn split_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn broadcast_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    on_page(view, Destination::LocalShells, SectionState::Populated)?;
+    match view.capture_broadcast() {
+        (3, false) => Ok(()),
+        (members, picker) => Err(format!(
+            "the group holds {members} pane(s) and the picker open is {picker}, not three \
+             members with the picker closed"
+        )),
+    }
+}
+
+fn broadcast_picker_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    match view.capture_broadcast() {
+        (3, true) => Ok(()),
+        (members, picker) => Err(format!(
+            "the group holds {members} pane(s) and the picker open is {picker}, not three \
+             members with the picker open"
+        )),
+    }
 }
 
 fn paste_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
@@ -4453,6 +4507,33 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_terminal_split_vertical,
         ready: split_ready,
+    },
+    Scenario {
+        id: "terminal-broadcast",
+        title: "终端 · 广播输入",
+        category: Category::Terminal,
+        fixture: "one tab of three display-only sessions split side by side and stacked, with \
+                  broadcast input started over all three",
+        evidence: "shows the broadcast marks on the pane heads, the count on the pane with the \
+                   keys and the words beside each icon; no process is behind the panes, so \
+                   what typing sends is proved by the GPUI tests, not by this shot",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_broadcast,
+        ready: broadcast_ready,
+    },
+    Scenario {
+        id: "terminal-broadcast-picker-narrow",
+        title: "终端 · 广播窗格选择 · 720×480",
+        category: Category::Terminal,
+        fixture: "the terminal-broadcast fixture with its member picker open, in the minimum \
+                  720x480 window at 115% text",
+        evidence: "shows whether the picker's rows, reasons and buttons stay whole in the \
+                   smallest window; the rows are ticked by the capture, not by a person",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_broadcast_picker,
+        ready: broadcast_picker_ready,
     },
     Scenario {
         id: "terminal-selection",

@@ -1028,6 +1028,39 @@ impl ShelluneView {
                 current: false,
             });
         }
+        // Broadcast input of the tab on screen: started when the tab has two terminals,
+        // and once it runs, its members can be chosen again or it can be stopped (R1).
+        if on_screen && let Some(tab) = self.workspace.layout().active_tab_id() {
+            let broadcast = copy::broadcast_for(self.workspace.locale());
+            let running = self.broadcast_group(tab).is_some();
+            if running || self.broadcast_possible(tab) {
+                entries.push(Entry {
+                    command: Command::ToggleBroadcast,
+                    group: Group::Actions,
+                    title: if running {
+                        broadcast.stop
+                    } else {
+                        broadcast.start
+                    }
+                    .to_owned(),
+                    detail: tab_title.clone(),
+                    shortcut: self.keymap.label("broadcast.toggle"),
+                    icon: Icon::Broadcast,
+                    current: false,
+                });
+            }
+            if running {
+                entries.push(Entry {
+                    command: Command::ChooseBroadcast,
+                    group: Group::Actions,
+                    title: broadcast.choose.to_owned(),
+                    detail: tab_title.clone(),
+                    shortcut: None,
+                    icon: Icon::Broadcast,
+                    current: false,
+                });
+            }
+        }
         if on_screen
             && let Some(id) = self.active
             && self.palette_search_ready
@@ -1447,6 +1480,8 @@ impl ShelluneView {
             Command::SplitRight => self.split_active(SplitAxis::LeftRight, window, cx),
             Command::SplitDown => self.split_active(SplitAxis::TopBottom, window, cx),
             Command::TogglePaneZoom => self.toggle_active_zoom(window, cx),
+            Command::ToggleBroadcast => self.toggle_active_broadcast(window, cx),
+            Command::ChooseBroadcast => self.choose_active_broadcast(window, cx),
             Command::ToggleFocusMode => self.toggle_focus_mode(window, cx),
             Command::ToggleSidebar => self.toggle_rail(cx),
             Command::SearchTerminal(id) => {
@@ -2383,6 +2418,60 @@ impl ShelluneView {
                     }))
                 }),
             )
+            // Broadcast input of this tab: started when it has two terminals; once it
+            // runs, its members are chosen again or it is stopped from here (R1).
+            .when_some(tab, |menu, tab_id| {
+                let broadcast = copy::broadcast_for(self.workspace.locale());
+                if self.broadcast_group(tab_id).is_some() {
+                    menu.child(
+                        item(
+                            broadcast.choose,
+                            "tab.menu.broadcast.choose",
+                            Icon::Broadcast,
+                            None,
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.close_tab_menu(window, cx);
+                                this.start_broadcast(tab_id, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        item(
+                            broadcast.stop,
+                            "tab.menu.broadcast.stop",
+                            Icon::Broadcast,
+                            self.keymap.label("broadcast.toggle"),
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.close_tab_menu(window, cx);
+                                this.stop_broadcast(tab_id, window, cx);
+                            },
+                        )),
+                    )
+                } else {
+                    let possible = self.broadcast_possible(tab_id);
+                    menu.child(
+                        item(
+                            broadcast.start,
+                            "tab.menu.broadcast.start",
+                            Icon::Broadcast,
+                            self.keymap.label("broadcast.toggle"),
+                            possible,
+                        )
+                        .when(possible, |entry| {
+                            entry.on_click(cx.listener(move |this, _event, window, cx| {
+                                this.close_tab_menu(window, cx);
+                                this.start_broadcast(tab_id, window, cx);
+                            }))
+                        }),
+                    )
+                }
+            })
             .when_some(forward_host, |menu, host| {
                 menu.child(
                     item(
@@ -3856,14 +3945,20 @@ impl ShelluneView {
         let (id, pane) = self.paste_prompt(cx)?;
         let metrics = self.metrics();
         let strings = self.strings();
-        let (target, text, runs) = {
+        let (target, text, runs, broadcasts) = {
             let pane = pane.read(cx);
             (
                 pane.pending_paste_target()?.to_owned(),
                 pane.pending_paste_text()?.to_owned(),
                 pane.pending_paste_runs(),
+                pane.pending_paste_broadcasts(),
             )
         };
+        // A paste offered while broadcasting is answered once for every member: the
+        // dialog says how many panes the answer writes into (R1).
+        let receivers = broadcasts
+            .then(|| self.broadcast_group_of(id).map(|group| group.len()))
+            .flatten();
         let ux = copy::ux();
         // What will be written is the editor's text when the user changed it.
         let editor = self
@@ -3991,6 +4086,17 @@ impl ShelluneView {
                         )
                         .debug_selector(|| "terminal.paste.lines".to_owned()),
                     )
+                    .when_some(receivers, |row, count| {
+                        let label = copy::fill(
+                            copy::broadcast_for(self.workspace.locale()).paste_receivers,
+                            &[("count", &count.to_string())],
+                        );
+                        row.child(
+                            div()
+                                .debug_selector(|| "terminal.paste.broadcast".to_owned())
+                                .child(components::chip(label, Tone::Warning, metrics)),
+                        )
+                    })
                     // A saved command asked to run says so before it is confirmed: the
                     // dialog is otherwise the one a paste gets, and what follows differs.
                     .when(runs, |row| {

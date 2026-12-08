@@ -2128,7 +2128,7 @@ impl ShelluneView {
 
     /// Resolves a pane leaf's display name, optional secondary target/address, full tooltip,
     /// and connection status tone from either its live session or its pending target.
-    fn leaf_identity(
+    pub(super) fn leaf_identity(
         &self,
         leaf: &crate::app::layout::Leaf,
     ) -> (String, Option<String>, String, Option<Tone>) {
@@ -2299,6 +2299,12 @@ impl ShelluneView {
                     metrics,
                 ))
             })
+            // A pane in its tab's broadcast group says so on its head, in words and an
+            // icon; the pane the keys are in says how many panes its input reaches (R1).
+            .children(
+                leaf.session()
+                    .and_then(|session| self.broadcast_badge(session, active, cx)),
+            )
             .child(div().flex_1())
             .when(active, |row| {
                 let zoom_base = if zoomed {

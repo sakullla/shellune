@@ -1258,6 +1258,31 @@ pub enum PaneRequest {
     /// Enter was pressed in a terminal whose session is over: start it again when the
     /// banner above offers that, as other terminals do.
     Reconnect,
+    /// The user gave this broadcasting pane input; the window sends the same input to
+    /// the other panes of the group, each encoding it its own way (R1).
+    Broadcast(BroadcastInput),
+}
+
+/// One piece of user input a broadcasting pane hands to the window (R1).
+///
+/// It is carried before it is encoded, never as bytes: a key, a commit and a paste turn
+/// into different bytes in a pane whose program asked for application cursor keys or
+/// bracketed paste, so every receiver encodes it with the modes its own program set.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BroadcastInput {
+    /// A key that is not plain text: Enter, the arrows, Ctrl combinations.
+    Key(gpui::Keystroke),
+    /// Text committed as typed, by the keyboard or an input method.
+    Text(String),
+    /// Text pasted (and, when it needed it, confirmed once for every member).
+    Paste(String),
+    /// A saved command, typed and submitted with one line break when `execute` says so.
+    Command {
+        /// The command, already without its trailing line breaks.
+        text: String,
+        /// Whether it runs, rather than only being typed.
+        execute: bool,
+    },
 }
 
 impl gpui::EventEmitter<PaneRequest> for TerminalPane {}
@@ -1504,6 +1529,12 @@ pub struct TerminalPane {
     /// Cancel drops it. Program keys are not answers to this prompt.
     pending_paste: Option<PendingPaste>,
     paste_waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this pane belongs to its tab's broadcast group (R1).
+    ///
+    /// The window sets it; the pane only uses it to hand what the user typed, pasted
+    /// or inserted here to the window, which sends it on to the other members. The
+    /// pane never writes into another session itself.
+    broadcasting: bool,
     ai_enabled: bool,
     search_open: bool,
     /// When set, typed text edits the search query instead of the shell.
@@ -1704,6 +1735,12 @@ struct PendingPaste {
     /// high-risk — but what happens after it differs: a paste is only typed, a command is
     /// typed and submitted.
     execute: bool,
+    /// Whether the answer goes to every pane of the broadcast group (R1).
+    ///
+    /// Set when the paste or the saved command was offered while this pane was
+    /// broadcasting, so one dialog answers for all of them: confirming hands the text
+    /// to the window for the other members, cancelling writes nothing anywhere.
+    broadcast: bool,
 }
 
 /// One stop of the find bar's keyboard order (ADR-6).
@@ -2017,6 +2054,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -2155,6 +2193,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -2293,6 +2332,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -2428,6 +2468,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -2598,6 +2639,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -2828,6 +2870,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -3351,6 +3394,7 @@ impl TerminalPane {
             poll_task: None,
             pending_paste: None,
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            broadcasting: false,
             ai_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
@@ -4702,6 +4746,9 @@ impl TerminalPane {
             && self.serial.is_none()
             && !self.search_captures_keyboard()
         {
+            // The other members of a broadcast group are not over: the Enter that
+            // finishes a command typed into all of them still reaches them (R1).
+            self.offer_broadcast(BroadcastInput::Key(keystroke.clone()), cx);
             cx.emit(PaneRequest::Reconnect);
             cx.stop_propagation();
             return;
@@ -5017,6 +5064,9 @@ impl TerminalPane {
             if keystroke.key == "right" {
                 let text = suffix.to_owned();
                 self.write_input(text.as_bytes(), cx);
+                // What the suggestion typed here is typed into the other members as
+                // text: their own histories would complete something else (R1).
+                self.offer_broadcast(BroadcastInput::Text(text), cx);
             } else {
                 self.core.dismiss_history_completion();
             }
@@ -5028,11 +5078,74 @@ impl TerminalPane {
             && let Some(bytes) = encode_key(key, modifiers, self.core.mode())
         {
             self.write_input(&bytes, cx);
+            // The key itself, not these bytes, is what the other members receive: each
+            // encodes it with the cursor-key mode its own program set (R1).
+            self.offer_broadcast(BroadcastInput::Key(keystroke.clone()), cx);
             // The key was consumed as a terminal key, so the text-input path must not
             // run for it as well: Return would otherwise be sent twice.
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// Hands user input to the window when this pane broadcasts (R1).
+    fn offer_broadcast(&mut self, input: BroadcastInput, cx: &mut Context<Self>) {
+        if self.broadcasting {
+            cx.emit(PaneRequest::Broadcast(input));
+        }
+    }
+
+    /// Joins or leaves the broadcast group of this pane's tab (R1).
+    ///
+    /// Only the window calls this; leaving does not touch a paste already waiting, whose
+    /// dialog still asks the window which panes are in the group when it is answered.
+    pub fn set_broadcasting(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.broadcasting != on {
+            self.broadcasting = on;
+            cx.notify();
+        }
+    }
+
+    /// Whether this pane hands what the user types to its broadcast group (R1).
+    #[must_use]
+    pub fn is_broadcasting(&self) -> bool {
+        self.broadcasting
+    }
+
+    /// Takes input another member of the broadcast group received from the user (R1).
+    ///
+    /// It is encoded here with this pane's own modes and written through the same user
+    /// path a key pressed in this pane takes, so a serial line still gets its line
+    /// ending and its local echo. A pane that is not live takes nothing, and nothing is
+    /// kept for later: a session that comes back is not sent what it missed. Returns
+    /// whether the pane was live.
+    pub fn receive_broadcast(&mut self, input: &BroadcastInput, cx: &mut Context<Self>) -> bool {
+        if !self.state.accepts_input() {
+            return false;
+        }
+        match input {
+            BroadcastInput::Key(keystroke) => {
+                let modifiers = KeyModifiers {
+                    shift: keystroke.modifiers.shift,
+                    control: keystroke.modifiers.control,
+                    alt: keystroke.modifiers.alt,
+                    platform: keystroke.modifiers.platform,
+                };
+                if let Some(key) = Key::from_name(&keystroke.key)
+                    && let Some(bytes) = encode_key(key, modifiers, self.core.mode())
+                {
+                    self.write_input(&bytes, cx);
+                }
+            }
+            BroadcastInput::Text(text) => {
+                let bytes = encode_text(text);
+                self.write_input(&bytes, cx);
+            }
+            BroadcastInput::Paste(text) => self.write_paste(text, cx),
+            BroadcastInput::Command { text, execute } => self.write_snippet(text, *execute, cx),
+        }
+        cx.notify();
+        true
     }
 
     /// Sends text to the program as if it had been typed.
@@ -5204,8 +5317,12 @@ impl TerminalPane {
     }
 
     /// Offers `text` to this pane. A risky paste waits; a plain line is written.
+    ///
+    /// While this pane broadcasts, the paste is the group's: a held paste is confirmed
+    /// once for every member, and one written at once is handed to the window for the
+    /// others. A member whose own session is over still passes it on (R1).
     pub fn stage_paste(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() || !self.state.accepts_input() {
+        if text.is_empty() || (!self.state.accepts_input() && !self.broadcasting) {
             return;
         }
         if paste_needs_confirmation(text) {
@@ -5213,12 +5330,14 @@ impl TerminalPane {
                 text: text.to_owned(),
                 target: self.origin.label().to_owned(),
                 execute: false,
+                broadcast: self.broadcasting,
             }));
             cx.notify();
             return;
         }
         self.set_pending_paste(None);
         self.write_paste(text, cx);
+        self.offer_broadcast(BroadcastInput::Paste(text.to_owned()), cx);
         cx.notify();
     }
 
@@ -5244,7 +5363,10 @@ impl TerminalPane {
         execute: bool,
         cx: &mut Context<Self>,
     ) -> SnippetOffer {
-        self.stage_command_confirmed(body, execute, false, cx)
+        // A saved command the user inserts is input like a paste: while this pane
+        // broadcasts it goes to the whole group, behind one confirmation (R1).
+        let broadcast = self.broadcasting;
+        self.stage_command(body, execute, false, broadcast, cx)
     }
 
     /// Stages a command into this terminal with optional mandatory confirmation (R3, R6).
@@ -5252,12 +5374,27 @@ impl TerminalPane {
     /// When `always_confirm` is `true` (used for Runbook "Confirm & Run" and AI
     /// "Confirm & Run"), even single-line commands wait behind the explicit
     /// `PendingPaste` confirmation dialog before any bytes are written.
+    ///
+    /// A command staged this way is for this pane only, even while it broadcasts: a
+    /// runbook or an assistant names the session it means.
     #[must_use]
     pub fn stage_command_confirmed(
         &mut self,
         body: &str,
         execute: bool,
         always_confirm: bool,
+        cx: &mut Context<Self>,
+    ) -> SnippetOffer {
+        self.stage_command(body, execute, always_confirm, false, cx)
+    }
+
+    /// Stages a command, for this pane alone or, with `broadcast`, for its group (R1).
+    fn stage_command(
+        &mut self,
+        body: &str,
+        execute: bool,
+        always_confirm: bool,
+        broadcast: bool,
         cx: &mut Context<Self>,
     ) -> SnippetOffer {
         // The body arrives as it is saved; the rule about its trailing line breaks lives in
@@ -5272,12 +5409,22 @@ impl TerminalPane {
                 text: trimmed.to_owned(),
                 target: self.origin.label().to_owned(),
                 execute,
+                broadcast,
             }));
             cx.notify();
             return SnippetOffer::Waiting;
         }
         self.set_pending_paste(None);
         self.write_snippet(trimmed, execute, cx);
+        if broadcast {
+            self.offer_broadcast(
+                BroadcastInput::Command {
+                    text: trimmed.to_owned(),
+                    execute,
+                },
+                cx,
+            );
+        }
         cx.notify();
         SnippetOffer::Written
     }
@@ -5320,13 +5467,30 @@ impl TerminalPane {
         let Some(pending) = self.set_pending_paste(None) else {
             return false;
         };
+        self.write_confirmed(pending, cx);
+        cx.notify();
+        true
+    }
+
+    /// Writes a paste the user confirmed, and hands it to the window for the other
+    /// members when it was offered while broadcasting (R1).
+    fn write_confirmed(&mut self, pending: PendingPaste, cx: &mut Context<Self>) {
         if pending.execute {
             self.write_snippet(&pending.text, true, cx);
         } else {
             self.write_paste(&pending.text, cx);
         }
-        cx.notify();
-        true
+        if pending.broadcast {
+            let input = if pending.execute {
+                BroadcastInput::Command {
+                    text: pending.text,
+                    execute: true,
+                }
+            } else {
+                BroadcastInput::Paste(pending.text)
+            };
+            cx.emit(PaneRequest::Broadcast(input));
+        }
     }
 
     /// Writes `text` in place of the held paste: the user changed it in the dialog.
@@ -5339,11 +5503,7 @@ impl TerminalPane {
         };
         if !text.is_empty() {
             pending.text = text.to_owned();
-            if pending.execute {
-                self.write_snippet(&pending.text, true, cx);
-            } else {
-                self.write_paste(&pending.text, cx);
-            }
+            self.write_confirmed(pending, cx);
         }
         cx.notify();
         true
@@ -5400,6 +5560,14 @@ impl TerminalPane {
         self.pending_paste
             .as_ref()
             .is_some_and(|paste| paste.execute)
+    }
+
+    /// Whether the held paste answers for the whole broadcast group (R1).
+    #[must_use]
+    pub fn pending_paste_broadcasts(&self) -> bool {
+        self.pending_paste
+            .as_ref()
+            .is_some_and(|paste| paste.broadcast)
     }
 
     /// Command blocks recorded from shell integration, including a running one (R6, R8).
@@ -5463,7 +5631,8 @@ impl TerminalPane {
         // What the staging answers is not reported: a waiting confirmation speaks
         // for itself, and a written command is reported by the shell's own markers,
         // never by a success message the terminal would be inventing (R2).
-        let _ = self.stage_snippet(&command, true, cx);
+        // A rerun repeats this pane's own history, so it is never broadcast (R1).
+        let _ = self.stage_command_confirmed(&command, true, false, cx);
     }
 
     fn write_paste(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -12997,6 +13166,9 @@ impl EntityInputHandler for TerminalPane {
         // only sees the characters that are not plain text.
         let bytes = encode_text(text);
         self.write_input(&bytes, cx);
+        // The other members of a broadcast group get the commit as text, so each
+        // encodes it as its own program expects (R1).
+        self.offer_broadcast(BroadcastInput::Text(text.to_owned()), cx);
         cx.notify();
     }
 

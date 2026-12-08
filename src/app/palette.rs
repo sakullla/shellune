@@ -204,6 +204,8 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::SplitRight => "action:split_right".to_owned(),
         Command::SplitDown => "action:split_down".to_owned(),
         Command::TogglePaneZoom => "action:toggle_pane_zoom".to_owned(),
+        Command::ToggleBroadcast => "action:toggle_broadcast".to_owned(),
+        Command::ChooseBroadcast => "action:choose_broadcast_panes".to_owned(),
         Command::ToggleFocusMode => "action:toggle_focus_mode".to_owned(),
         Command::ToggleSidebar => "action:toggle_sidebar".to_owned(),
         Command::ToggleLanguage => "action:toggle_language".to_owned(),
@@ -311,6 +313,10 @@ pub enum Command {
     SplitDown,
     /// Lets the active pane fill its tab, or shows every pane again.
     TogglePaneZoom,
+    /// Starts broadcast input in the tab on screen, or stops it (R1).
+    ToggleBroadcast,
+    /// Opens the member picker of the broadcast in the tab on screen (R1).
+    ChooseBroadcast,
     /// Hides the window chrome around the session on screen, or brings it back.
     ToggleFocusMode,
     /// Collapses the sidebar to its icons, or expands it.

@@ -6995,6 +6995,96 @@ pub fn telnet_for(locale: Locale) -> &'static TelnetStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Broadcast input (R1)
+// ---------------------------------------------------------------------------
+
+/// Declares [`BroadcastStrings`] and its two tables from one list, so a phrase cannot be
+/// added in one language and forgotten in the other.
+macro_rules! broadcast_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of broadcast input (R1).
+        pub struct BroadcastStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl BroadcastStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The broadcast strings in English.
+        pub static ENGLISH_BROADCAST: BroadcastStrings = BroadcastStrings { $($field: $en,)* };
+        /// The broadcast strings in Chinese.
+        pub static CHINESE_BROADCAST: BroadcastStrings = BroadcastStrings { $($field: $zh,)* };
+    };
+}
+
+broadcast_strings! {
+    /// The mark of a pane that receives broadcast input
+    badge_member: "Broadcast", "广播";
+    /// The mark of the pane the keys are in, while it broadcasts
+    badge_focus: "Broadcast to {count} panes", "广播至 {count} 个窗格";
+    /// The mark of a member whose session is not live, so input skips it
+    badge_skipped: "Broadcast · skipped", "广播 · 已跳过";
+    /// Tooltip of the mark of a member
+    badge_tip: "What is typed, pasted or inserted in a selected pane of this tab is sent to every selected pane.",
+        "在本标签页任一选中窗格中的键入、粘贴和 Snippet 插入会发送到全部选中窗格。";
+    /// Tooltip of the mark of a skipped member
+    badge_skipped_tip: "This pane is not connected, so broadcast input skips it. What is typed meanwhile is not sent to it later.",
+        "此窗格未连接，广播输入会跳过它；期间输入的内容之后不会补发。";
+    /// Menu and palette entry that turns broadcast input on for a tab
+    start: "Start broadcast input", "开启广播输入";
+    /// Menu and palette entry that turns it off
+    stop: "Stop broadcast input", "关闭广播输入";
+    /// Menu and palette entry that opens the member picker
+    choose: "Choose broadcast panes…", "选择广播窗格…";
+    /// Title of the member picker
+    picker_title: "Broadcast input", "广播输入";
+    /// What the member picker is for
+    picker_hint: "Typing, pastes and saved commands in a selected pane go to every selected pane of this tab.",
+        "在选中窗格中的键入、粘贴和 Snippet 会同时发送到本标签页的全部选中窗格。";
+    /// A remote desktop row of the picker, which cannot be chosen
+    picker_desktop: "Remote desktops cannot receive broadcast input", "远程桌面不能接收广播输入";
+    /// A pane of the picker that has not been started
+    picker_pending: "Not started yet", "尚未启动";
+    /// A member of the picker whose session is not live
+    picker_skipped: "Not connected: skipped", "未连接：将跳过";
+    /// The picker refuses to leave fewer than two members
+    picker_keep_two: "Keep at least two panes selected. To end the broadcast, choose Stop broadcast input.",
+        "请至少保留两个窗格；要结束广播，请选择“关闭广播输入”。";
+    /// Button that closes the picker and keeps the broadcast
+    picker_done: "Done", "完成";
+    /// Key hint of the picker: the arrows move between rows
+    picker_key_move: "Move", "移动";
+    /// Key hint of the picker: Space ticks a row
+    picker_key_toggle: "Select or clear", "选中或取消";
+    /// Key hint of the picker: Escape closes it
+    picker_key_done: "Done", "完成";
+    /// A tab with fewer than two terminals cannot broadcast
+    too_few: "Broadcast input needs at least two terminal panes in this tab.",
+        "广播输入需要本标签页中至少两个终端窗格。";
+    /// A group that lost its members ended by itself
+    ended: "Broadcast input ended: fewer than two panes are left in the group.",
+        "广播输入已结束：组内已不足两个窗格。";
+    /// The paste dialog of a broadcast paste
+    paste_receivers: "Sent to {count} panes", "将发送到 {count} 个窗格";
+}
+
+/// The broadcast strings of one language.
+#[must_use]
+pub fn broadcast_for(locale: Locale) -> &'static BroadcastStrings {
+    match locale {
+        Locale::English => &ENGLISH_BROADCAST,
+        Locale::Chinese => &CHINESE_BROADCAST,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Updates (R2, R3)
 // ---------------------------------------------------------------------------
 
@@ -9463,6 +9553,22 @@ mod ux_tests {
             for name in ["{name}", "{reason}", "{target}", "{program}", "{line}"] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
             }
+        }
+    }
+
+    #[test]
+    fn both_broadcast_tables_are_complete_and_translated() {
+        let english = ENGLISH_BROADCAST.all();
+        let chinese = CHINESE_BROADCAST.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            assert_eq!(
+                en.contains("{count}"),
+                zh.contains("{count}"),
+                "{en} / {zh}"
+            );
         }
     }
 
