@@ -2039,8 +2039,9 @@ impl ShelluneView {
         }
         // Focus mode hides the pane heads, not the broadcast: a member still says so,
         // in a mark over its corner, so keys are never sent to several sessions with
-        // nothing on screen to show it (R1).
-        let corner_mark = if self.focus_mode {
+        // nothing on screen to show it (R1). A terminal lays the mark over its grid,
+        // under its banner; a pane with no terminal carries it over its own corner.
+        let mut corner_mark = if self.focus_mode {
             session.and_then(|id| self.broadcast_corner_mark(id, active, cx))
         } else {
             None
@@ -2075,6 +2076,9 @@ impl ShelluneView {
             // Every visible split pane states why its session ended in a banner above
             // the grid it ended on, including background panes before activation (ADR-6).
             self.hand_banner(id, terminal, cx);
+            if let Some(mark) = corner_mark.take() {
+                terminal.read(cx).set_corner_mark(mark.into_any_element());
+            }
             frame = frame.child(terminal.clone());
         } else if let Some(id) = session
             && let Some(screen) = self.reconnect_screen(id).cloned()
@@ -2095,6 +2099,9 @@ impl ShelluneView {
                     });
             }
             self.hand_banner(id, &screen, cx);
+            if let Some(mark) = corner_mark.take() {
+                screen.read(cx).set_corner_mark(mark.into_any_element());
+            }
             frame = frame.child(screen);
         } else if let Some(id) = session {
             // No terminal to lay a card over: the card takes the pane's place, centred,

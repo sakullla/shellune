@@ -81867,6 +81867,74 @@ async fn broadcast_stays_marked_in_focus_mode(cx: &mut TestAppContext) {
     assert_eq!(grids(cx), before, "stopping it resized none either");
 }
 
+/// In focus mode a member that disconnects keeps its banner's controls in view and in
+/// reach: its "skipped" mark is drawn under the banner, not over Reconnect, Details or
+/// close. The mark takes no click from the grid under it either - a click on it lands
+/// in the terminal behind (R1).
+#[gpui::test]
+async fn a_skipped_member_in_focus_mode_keeps_its_banner_controls_clear(cx: &mut TestAppContext) {
+    use crate::app::keymap::ToggleFocusMode;
+
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    cx.dispatch_action(ToggleFocusMode);
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(broadcast_members(cx, &view), ssh);
+
+    lose_pane_with(&view, cx, ssh[2], "connection reset");
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    redraw(cx);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).focus_mode()));
+    assert!(
+        cx.update(|_window, app| view.read(app).banner_shown_for_test(ssh[2], app)),
+        "the dropped member says why"
+    );
+
+    let banner = bounds_of(cx, "terminal.failure");
+    let mark = bounds_of(cx, "pane.broadcast.skipped");
+    assert!(
+        mark.top() >= banner.bottom() - px(0.5),
+        "the mark {mark:?} sits under the banner {banner:?}, not over it"
+    );
+    let mut controls = vec![("dismiss", bounds_of(cx, "terminal.failure.dismiss"))];
+    for (name, selector) in [
+        ("next step", "terminal.failure.next"),
+        ("details", "terminal.failure.details"),
+    ] {
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            controls.push((name, bounds));
+        }
+    }
+    for (name, control) in controls {
+        assert!(
+            !control.intersects(&mark),
+            "the {name} control {control:?} is covered by the mark {mark:?}"
+        );
+    }
+
+    // A click on the mark reaches the terminal under it.
+    let lost = &panes[2];
+    assert!(!cx.update(|window, app| lost.read(app).focus_handle().is_focused(window)));
+    let centre = mark.center();
+    cx.simulate_click(point(centre.x, centre.y), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, app| lost.read(app).focus_handle().is_focused(window)),
+        "the click went through the mark into its terminal"
+    );
+}
+
 /// The pane with the keys counts only the members its input reaches: with one member
 /// disconnected it says "2 of 3", and so does the dialog of a paste (R1).
 #[gpui::test]

@@ -1390,6 +1390,10 @@ pub struct TerminalPane {
     /// The first control of the banner drawn last, which Tab reaches from a terminal
     /// that no longer takes input.
     banner_focus: std::cell::RefCell<Option<FocusHandle>>,
+    /// A mark the window lays over the top of the grid for the next draw: in focus
+    /// mode, where pane heads are hidden, the broadcast mark of a member (R1). Taken
+    /// like the banner.
+    corner_mark: std::cell::RefCell<Option<gpui::AnyElement>>,
     /// How wide the bar was at its last layout and how much of it the session's own
     /// middle group took: what decides which of its controls give way (R3).
     bar_room: std::cell::Cell<BarRoom>,
@@ -2060,6 +2064,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -2199,6 +2204,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -2338,6 +2344,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -2474,6 +2481,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -2645,6 +2653,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -2876,6 +2885,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -3400,6 +3410,7 @@ impl TerminalPane {
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
             banner_focus: std::cell::RefCell::new(None),
+            corner_mark: std::cell::RefCell::new(None),
             bar_room: std::cell::Cell::new(BarRoom::default()),
             more_menu: None,
             bar_has_slot: std::cell::Cell::new(false),
@@ -8234,6 +8245,14 @@ impl TerminalPane {
         *self.banner_slot.borrow_mut() = Some((banner, focus));
     }
 
+    /// Hands the pane a mark to lay over the top of its grid for the next draw.
+    ///
+    /// It is drawn inside the frame of the grid, under any banner, so it never covers
+    /// the banner's controls; the mark itself keeps out of the strip's mouse (R1).
+    pub fn set_corner_mark(&self, mark: gpui::AnyElement) {
+        *self.corner_mark.borrow_mut() = Some(mark);
+    }
+
     /// The banner above the grid, when the window handed one in.
     fn status_banner(&self) -> Vec<gpui::AnyElement> {
         let slot = self.banner_slot.borrow_mut().take();
@@ -12776,6 +12795,7 @@ impl Render for TerminalPane {
         let window_appearance = theme::appearance();
         theme::set_appearance(theme::terminal_appearance());
         let banner = self.status_banner();
+        let corner_mark = self.corner_mark.borrow_mut().take();
         let show_serial_strip = !focus_mode
             || !self.state.accepts_input()
             || self
@@ -12819,7 +12839,10 @@ impl Render for TerminalPane {
                     .children(self.scrollback_thumb(cx))
                     .children(scroll_bottom)
                     .children(link_target)
-                    .children(block_panel),
+                    .children(block_panel)
+                    // Laid over the grid's frame, not the pane: a banner above the grid
+                    // pushes the mark down with the grid instead of being covered by it.
+                    .children(corner_mark),
             )
             // A serial line states itself above the bar: its device, its settings and
             // the two send habits are what a person changes while the session runs, and

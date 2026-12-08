@@ -29,6 +29,10 @@ const BADGE_HEIGHT: f32 = 20.0;
 /// The edge of the icon inside a broadcast mark.
 const BADGE_ICON: f32 = 12.0;
 
+/// How opaque a focus-mode corner mark is drawn while the pointer rests on it: faint
+/// enough to read the grid text behind it, still there to say the pane broadcasts.
+const CORNER_MARK_HOVER_OPACITY: f32 = 0.2;
+
 /// How much more readily a pane's name and its "Active" chip give way than the
 /// broadcast mark beside them, as a flex-shrink factor: in a narrow pane head they
 /// shorten first, so the mark - and the count the pane with the keys shows - stays
@@ -931,9 +935,15 @@ impl ShelluneView {
     /// The broadcast mark of a member pane in focus mode, where pane heads are hidden
     /// (R1).
     ///
-    /// It floats in the top-right corner of the pane, inside the strip every terminal
-    /// keeps clear at its top in focus mode, so it covers no overlay of the terminal and
-    /// the grid keeps its size: turning broadcast on or off never resizes a session.
+    /// It floats in the top-right corner of the grid's frame, inside the strip every
+    /// terminal keeps clear of its overlays in focus mode, so it covers no overlay of
+    /// the terminal and the grid keeps its size: turning broadcast on or off never
+    /// resizes a session. A terminal draws it under its banner, so a skipped member's
+    /// Reconnect, Details and close stay in view and in reach.
+    ///
+    /// It takes no clicks from what lies under it: a selection or a click on the
+    /// grid's first rows goes through, and with the pointer on it the mark fades so the
+    /// text behind it can be read. Its tooltip still answers.
     pub(super) fn broadcast_corner_mark(
         &self,
         session: SessionId,
@@ -953,7 +963,7 @@ impl ShelluneView {
                 .flex()
                 .justify_end()
                 .debug_selector(|| "pane.broadcast.corner".to_owned())
-                .child(badge.occlude()),
+                .child(badge.hover(|style| style.opacity(CORNER_MARK_HOVER_OPACITY))),
         )
     }
 
