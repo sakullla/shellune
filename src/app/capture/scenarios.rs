@@ -4229,6 +4229,60 @@ fn show_terminal_image(
     Ok(())
 }
 
+/// Kitty images a program drew (R10): one placed at the cursor with the prompt
+/// below it, and one a program put under a line of text (`z` < 0), which shows
+/// through between the letters.
+fn show_terminal_kitty_image(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    use crate::app::terminal::kitty_image_command;
+    let shell = LocalShell::new(SHOT_SHELL, SHOT_SHELL);
+    // A 160 x 96 RGBA picture in eight bands of colour, sent the way `icat` sends a
+    // small image: in one command, transmitted and placed at once.
+    let (width, height) = (160usize, 96usize);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        let band = u8::try_from(row * 8 / height).unwrap_or(7);
+        for column in 0..width {
+            let shade = u8::try_from(column * 120 / width).unwrap_or(120);
+            pixels.extend_from_slice(&[20 + band * 10, 40 + shade, 90 + band * 15, 255]);
+        }
+    }
+    let mut content = format!("{TRANSCRIPT}\r\n$ kitty +kitten icat chart.png\r\n").into_bytes();
+    content.extend(kitty_image_command(
+        &format!("a=T,f=32,s={width},v={height},i=1,q=2"),
+        &pixels,
+    ));
+    content.extend_from_slice(b"\r\n$ timg -pk banner.png\r\n");
+    // A narrow strip, stretched over a row of cells under the text written there.
+    let strip: Vec<u8> = (0..32u8).flat_map(|x| [60 + x * 4, 70, 140, 255]).collect();
+    content.extend(kitty_image_command(
+        "a=T,f=32,s=32,v=1,i=2,c=30,r=1,C=1,z=-1,q=2",
+        &strip,
+    ));
+    content.extend_from_slice(b"  drawn under the text (z < 0)\r\n$ ");
+    let id = view.attach_capture_session(shell, &content, Some(window), cx);
+    if view.pane_of(id).is_none() {
+        return Err("the session was recorded without a terminal".to_owned());
+    }
+    Ok(())
+}
+
+fn terminal_kitty_image_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ready(view, cx)?;
+    let images = view
+        .pane()
+        .map_or(0, |pane| pane.read(cx).capture_image_count());
+    if images < 2 {
+        return Err(format!(
+            "the terminal holds {images} of the two Kitty images"
+        ));
+    }
+    Ok(())
+}
+
 fn terminal_image_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     terminal_ready(view, cx)?;
     let images = view
@@ -6051,6 +6105,21 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_terminal_image,
         ready: terminal_image_ready,
+    },
+    Scenario {
+        id: "terminal-kitty-image",
+        title: "终端 · Kitty 图形协议图像",
+        category: Category::Overlay,
+        fixture: "the local terminal fed with the transcript fixture, a 160 x 96 RGBA \
+                  image sent with the Kitty graphics protocol, and a colour strip placed \
+                  under a line of text with z < 0, followed by a prompt",
+        evidence: "shows the image placed at the cursor with the prompt below it and the \
+                   strip behind the letters of its line; the images are drawn by the \
+                   terminal itself, not by a real program",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_kitty_image,
+        ready: terminal_kitty_image_ready,
     },
     Scenario {
         id: "terminal-osc8-link",

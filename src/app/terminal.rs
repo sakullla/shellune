@@ -1015,6 +1015,20 @@ impl SourceEvent {
 }
 
 impl PaneSource {
+    /// Whether the program at the other end runs on this computer, so a path or a
+    /// shared-memory name it sends means something here (R10). Only a local shell
+    /// does; an SSH shell, a Telnet device and a serial line are remote.
+    fn runs_on_this_machine(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Remote(_)
+            | Self::Chain(_)
+            | Self::SharedShell(_)
+            | Self::Serial(_)
+            | Self::Telnet(_) => false,
+        }
+    }
+
     fn write(&mut self, bytes: &[u8], locale: Locale) -> Result<bool, String> {
         match self {
             Self::Local(session) => session.try_write(bytes).map_err(|error| error.to_string()),
@@ -2077,6 +2091,7 @@ impl TerminalPane {
             grid,
             shellune_terminal::DEFAULT_SCROLLBACK,
             terminal_appearance,
+            font_size,
         );
         let environment_notes = session.environment().notes().to_vec();
         let mut pane = Self {
@@ -2223,6 +2238,7 @@ impl TerminalPane {
             grid,
             shellune_terminal::DEFAULT_SCROLLBACK,
             terminal_appearance,
+            font_size,
         );
         let mut pane = Self {
             tag,
@@ -2368,6 +2384,7 @@ impl TerminalPane {
             grid,
             shellune_terminal::DEFAULT_SCROLLBACK,
             terminal_appearance,
+            font_size,
         );
         let mut pane = Self {
             tag,
@@ -2510,6 +2527,7 @@ impl TerminalPane {
             grid,
             shellune_terminal::DEFAULT_SCROLLBACK,
             terminal_appearance,
+            font_size,
         );
         let mut pane = Self {
             tag,
@@ -2687,6 +2705,7 @@ impl TerminalPane {
             grid,
             shellune_terminal::DEFAULT_SCROLLBACK,
             terminal_appearance,
+            font_size,
         );
         let mut pane = Self {
             tag,
@@ -2921,6 +2940,7 @@ impl TerminalPane {
                 grid,
                 shellune_terminal::DEFAULT_SCROLLBACK,
                 terminal_appearance,
+                font_size,
             ),
             source: None,
             protocol_writes: std::collections::VecDeque::new(),
@@ -3467,7 +3487,7 @@ impl TerminalPane {
         let grid = grid.clamped();
         Self {
             tag,
-            core: new_core(grid, 1000, terminal_appearance),
+            core: new_core(grid, 1000, terminal_appearance, font_size),
             source: None,
             protocol_writes: std::collections::VecDeque::new(),
             inband: crate::app::inband::InbandDriver::default(),
@@ -4091,6 +4111,26 @@ impl TerminalPane {
         self.set_font_size(size, cx);
     }
 
+    /// Lets Kitty images be read from this machine's files and shared memory only
+    /// when the pane's source is a shell on this machine (R10).
+    ///
+    /// SSH, Telnet and serial sessions are refused (`EBADF`) and nothing local is
+    /// read: a remote program must never learn what a path on this computer holds.
+    fn apply_local_media_policy(&mut self) {
+        let local = self
+            .source
+            .as_ref()
+            .is_some_and(PaneSource::runs_on_this_machine);
+        self.core.set_allow_local_media(local);
+    }
+
+    /// Whether a Kitty image may name a local file or shared memory here, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn allows_local_media_for_test(&self) -> bool {
+        self.core.allows_local_media()
+    }
+
     /// Stops reading the source and counts what it delivered.
     ///
     /// The poll loop is what settles a recount it deferred; once it is dropped nothing
@@ -4103,6 +4143,10 @@ impl TerminalPane {
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
+        // Every constructor and every reconnect sets the source and then comes here
+        // before any of the source's bytes are read, so this is where the terminal
+        // learns whether a Kitty image may name a local file or shared memory (R10).
+        self.apply_local_media_policy();
         if self.poll_task.is_some() {
             return;
         }
@@ -12217,12 +12261,19 @@ impl TerminalPane {
         )
     }
 
-    /// The images on screen, drawn over the text rows they cover (R4).
+    /// The images on screen, in the two layers they are drawn in: those a program
+    /// put under the text (Kitty `z` < 0) and the rest, drawn over it (R4, R10).
     ///
     /// Each image is converted to the GPU's format once and kept by id; an image
     /// that left the screen is let go here, texture included, so scrolling a long
-    /// history of images does not keep them all.
-    fn image_layer(&self, snapshot: &Snapshot, window: &mut Window) -> Option<gpui::Div> {
+    /// history of images does not keep them all. Sixel images and Kitty placements
+    /// share the cache and the layers: a Sixel image is a placement with `z` 0 drawn
+    /// at its own size.
+    fn image_layers(
+        &self,
+        snapshot: &Snapshot,
+        window: &mut Window,
+    ) -> (Option<gpui::Div>, Option<gpui::Div>) {
         let mut cache = self.image_cache.borrow_mut();
         let visible: std::collections::HashSet<u64> =
             snapshot.images.iter().map(|image| image.id).collect();
@@ -12239,57 +12290,25 @@ impl TerminalPane {
         #[cfg(test)]
         self.painted_images.set(snapshot.images.len());
         if snapshot.images.is_empty() {
-            return None;
+            return (None, None);
         }
-        let cell = self.cell.sanitized();
-        let placed: Vec<(Bounds<Pixels>, std::sync::Arc<gpui::RenderImage>)> = snapshot
-            .images
-            .iter()
-            .map(|visible| {
-                let image = cache
-                    .entry(visible.id)
-                    .or_insert_with(|| std::sync::Arc::new(render_image(&visible.image)))
-                    .clone();
-                let bounds = Bounds::new(
-                    point(
-                        px(visible.column as f32 * cell.width),
-                        px(visible.row as f32 * cell.height),
-                    ),
-                    gpui::size(
-                        px(visible.image.width as f32),
-                        px(visible.image.height as f32),
-                    ),
-                );
-                (bounds, image)
-            })
-            .collect();
-        // Laid over the rows, from the grid's own top left corner: in the rows'
-        // flow it would start below the last row and every image would land a whole
-        // grid lower than its cells.
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .debug_selector(|| "terminal.images".to_owned())
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            for (at, image) in placed {
-                                let target = Bounds::new(bounds.origin + at.origin, at.size);
-                                let _ = window.paint_image(
-                                    target,
-                                    gpui::Corners::default(),
-                                    image,
-                                    0,
-                                    false,
-                                );
-                            }
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
+        let mut under = Vec::new();
+        let mut over = Vec::new();
+        for placement in image_placements(&snapshot.images, self.cell.sanitized()) {
+            let visible = &snapshot.images[placement.index];
+            let image = cache
+                .entry(visible.id)
+                .or_insert_with(|| std::sync::Arc::new(render_image(&visible.image)))
+                .clone();
+            if placement.under_text {
+                under.push((placement.bounds, image));
+            } else {
+                over.push((placement.bounds, image));
+            }
+        }
+        (
+            image_layer(under, "terminal.images.under"),
+            image_layer(over, "terminal.images"),
         )
     }
 
@@ -12298,17 +12317,26 @@ impl TerminalPane {
     #[cfg(test)]
     #[must_use]
     pub fn image_origins_for_test(&self) -> Vec<gpui::Point<Pixels>> {
-        let cell = self.cell.sanitized();
-        self.core
-            .snapshot()
-            .images
-            .iter()
-            .map(|image| {
-                point(
-                    px(image.column as f32 * cell.width),
-                    px(image.row as f32 * cell.height),
-                )
-            })
+        let mut drawn = self.image_bounds_for_test();
+        drawn.sort_by_key(|(_, _, index)| *index);
+        drawn.into_iter().map(|(at, _, _)| at.origin).collect()
+    }
+
+    /// Each image of the frame in the order it is painted: where, relative to the
+    /// grid's top left corner, whether under the text, and its place in the
+    /// snapshot, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn image_bounds_for_test(&self) -> Vec<(Bounds<Pixels>, bool, usize)> {
+        let images = self.core.snapshot().images;
+        let placements = image_placements(&images, self.cell.sanitized());
+        let (under, over): (Vec<_>, Vec<_>) = placements
+            .into_iter()
+            .partition(|placement| placement.under_text);
+        under
+            .into_iter()
+            .chain(over)
+            .map(|placement| (placement.bounds, placement.under_text, placement.index))
             .collect()
     }
 
@@ -12331,6 +12359,14 @@ impl TerminalPane {
     #[must_use]
     pub fn cached_images_for_test(&self) -> usize {
         self.image_cache.borrow().len()
+    }
+
+    /// How many placed images the terminal keeps, Sixel and Kitty, and how many
+    /// Kitty images it keeps placed or not, for tests (R10).
+    #[cfg(test)]
+    #[must_use]
+    pub fn stored_images_for_test(&self) -> (usize, usize) {
+        (self.core.image_count(), self.core.kitty_image_count())
     }
 
     /// A small badge in the terminal's bar while its output is being logged, with the
@@ -12516,10 +12552,17 @@ impl TerminalPane {
         // drawn as an outline that does not blink: nothing typed there reaches a
         // program, and a solid blinking block would say it does.
         let cursor_live = focused && self.state.accepts_input();
+        // Images a program put under the text are painted before the rows, the rest
+        // after them; a row paints only the backgrounds that differ from the canvas,
+        // so text and an image under it both show (R10).
+        let (images_under, images_over) = self.image_layers(&snapshot, window);
+        if let Some(images) = images_under {
+            rows = rows.child(images);
+        }
         for index in 0..snapshot.rows.len() {
             rows = rows.child(self.row(index, &snapshot, cursor_live));
         }
-        if let Some(images) = self.image_layer(&snapshot, window) {
+        if let Some(images) = images_over {
             rows = rows.child(images);
         }
         if let Some(overlay) = self.composition_overlay(&snapshot) {
@@ -12796,6 +12839,114 @@ pub fn quote_posix_path(path: &str) -> String {
 }
 
 /// A decoded image in the GPU's pixel order (BGRA), for drawing (R4).
+/// A Kitty graphics command, `ESC _ G <control> ; <base64 of payload> ESC \`, as a
+/// program writes it (R10). The tests and the capture scenario draw Kitty images
+/// through the bytes a real program sends; the application only ever reads them.
+#[cfg(any(test, feature = "ui-capture"))]
+#[must_use]
+pub fn kitty_image_command(control: &str, payload: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = format!("\x1b_G{control};").into_bytes();
+    for chunk in payload.chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let group = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        for position in 0..4 {
+            if position <= chunk.len() {
+                let sextet = (group >> (18 - 6 * position)) & 0x3f;
+                out.push(ALPHABET[sextet as usize]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
+
+/// Where one image of a frame is drawn (R4, R10).
+#[derive(Clone, Copy, Debug)]
+struct ImagePlacement {
+    /// Its place in the snapshot's images.
+    index: usize,
+    /// Relative to the grid's top left corner, at the size it is shown at.
+    bounds: Bounds<Pixels>,
+    /// Drawn before the text rows (Kitty `z` < 0) rather than after them.
+    under_text: bool,
+}
+
+/// Where each image goes, in paint order: lower `z` first, and images with the same
+/// `z` in the order the program placed them (R10).
+///
+/// An image starts at its cell, moved by the offset inside the cell a Kitty program
+/// asked for, and covers the size the terminal worked out - its own for a Sixel
+/// image, the cells asked for when a Kitty program gave columns or rows.
+fn image_placements(
+    images: &[shellune_terminal::VisibleImage],
+    cell: CellSize,
+) -> Vec<ImagePlacement> {
+    let mut placements: Vec<ImagePlacement> = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| ImagePlacement {
+            index,
+            bounds: Bounds::new(
+                point(
+                    px(image.column as f32 * cell.width + image.cell_offset.0 as f32),
+                    px(image.row as f32 * cell.height + image.cell_offset.1 as f32),
+                ),
+                gpui::size(
+                    px(image.display_size.0 as f32),
+                    px(image.display_size.1 as f32),
+                ),
+            ),
+            under_text: image.z_index < 0,
+        })
+        .collect();
+    placements.sort_by_key(|placement| images[placement.index].z_index);
+    placements
+}
+
+/// One layer of images, laid over the rows from the grid's own top left corner: in
+/// the rows' flow it would start below the last row and every image would land a
+/// whole grid lower than its cells.
+fn image_layer(
+    placed: Vec<(Bounds<Pixels>, std::sync::Arc<gpui::RenderImage>)>,
+    selector: &'static str,
+) -> Option<gpui::Div> {
+    if placed.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .debug_selector(move || selector.to_owned())
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        for (at, image) in placed {
+                            let target = Bounds::new(bounds.origin + at.origin, at.size);
+                            let _ = window.paint_image(
+                                target,
+                                gpui::Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            ),
+    )
+}
+
 fn render_image(image: &shellune_terminal::sixel::SixelImage) -> gpui::RenderImage {
     let mut bgra = image.rgba.clone();
     for pixel in bgra.as_chunks_mut::<4>().0 {
@@ -12874,12 +13025,20 @@ pub(crate) fn shown_palette_for_scheme(
 }
 
 /// A terminal core that answers colour queries with the palette this pane draws.
+///
+/// The cell the font size implies is the core's cell from the start, so an image
+/// or a `CSI 14 t` / `CSI 16 t` answer before the first frame - a pane in a tab not
+/// on screen draws none - is measured in this pane's cells, not the core's default
+/// (R10). The first frame replaces it with the measured cell.
 fn new_core(
     grid: GridSize,
     scrollback: usize,
     terminal_appearance: theme::Appearance,
+    font_size: f32,
 ) -> TerminalCore {
     let mut core = TerminalCore::new(grid.cols, grid.rows, scrollback);
+    let cell = CellSize::for_font_size(font_size);
+    core.set_cell_pixels(cell.width, cell.height);
     core.set_shown_palette(shown_palette(terminal_appearance));
     core.set_default_cursor_style(shellune_terminal::CursorStyle {
         shape: CursorShape::Block,

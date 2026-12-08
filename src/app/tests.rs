@@ -52931,6 +52931,561 @@ async fn twenty_large_images_scroll_within_a_frame_budget(cx: &mut TestAppContex
     );
 }
 
+// ---------------------------------------------------------------- Kitty images (R10)
+
+/// A `width` x `height` RGBA image of one shade sent with `a=T` and the extra keys,
+/// as a program writes it.
+fn kitty_rgba(width: usize, height: usize, shade: u8, keys: &str) -> Vec<u8> {
+    crate::app::terminal::kitty_image_command(
+        &format!("a=T,f=32,s={width},v={height},{keys}"),
+        &vec![shade; width * height * 4],
+    )
+}
+
+/// A Kitty command that names `path` for the terminal to read (`t=f`).
+fn kitty_file(path: &std::path::Path, keys: &str) -> Vec<u8> {
+    crate::app::terminal::kitty_image_command(
+        &format!("a=T,t=f,f=32,s=2,v=2,{keys}"),
+        path.to_string_lossy().as_bytes(),
+    )
+}
+
+/// A 2 x 2 RGBA image on disk, for the file transmission medium.
+fn kitty_pixels_on_disk(name: &str) -> PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("shellune-a10-{name}-{}.rgba", std::process::id()));
+    std::fs::write(&path, [90u8; 2 * 2 * 4]).expect("the pixels are written");
+    path
+}
+
+/// Mounts `pane` in a window of its own and draws it.
+fn mount_pane<'a>(
+    pane: &Entity<TerminalPane>,
+    cx: &'a mut TestAppContext,
+) -> &'a mut VisualTestContext {
+    let harness_pane = pane.clone();
+    let (_harness, cx) = cx.add_window_view(move |_window, _cx| PaneHarness { pane: harness_pane });
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    cx
+}
+
+/// What `pane` wrote to its session while `feed` ran.
+fn written_while(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, bytes: &[u8]) -> String {
+    let before = cx.update(|_window, app| pane.read(app).sent().len());
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.feed_for_test(bytes, cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    String::from_utf8_lossy(&sent[before.min(sent.len())..]).into_owned()
+}
+
+/// A local shell may send a Kitty image as a file on this computer; an SSH session
+/// and a serial line may not, and the file is not read for them (R10).
+#[gpui::test]
+async fn kitty_images_read_local_files_only_in_a_local_pane(cx: &mut TestAppContext) {
+    let path = kitty_pixels_on_disk("local-only");
+    let tag = || EventTag::new(SessionId::new(), 0);
+
+    // A real shell on a real PTY: the pane says the program runs here.
+    let program = if cfg!(windows) { "cmd.exe" } else { "sh" };
+    let shell = LocalShell::new("Test shell", program);
+    if let Ok(session) = shellune_terminal::LocalSession::spawn(&shell, GridSize::new(40, 10), None)
+    {
+        let local = cx.new(|pane_cx| {
+            TerminalPane::from_local(
+                shell,
+                session,
+                tag(),
+                GridSize::new(40, 10),
+                shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
+                Locale::English,
+                pane_cx,
+            )
+        });
+        let lcx = mount_pane(&local, cx);
+        assert!(
+            lcx.update(|_window, app| local.read(app).allows_local_media_for_test()),
+            "a local shell may name local files"
+        );
+        // `q=2`: nothing is answered, so the shell reads no reply as typed input.
+        lcx.update(|_window, app| {
+            local.update(app, |pane, cx| {
+                pane.feed_for_test(&kitty_file(&path, "i=4,q=2"), cx);
+            });
+        });
+        lcx.run_until_parked();
+        redraw(lcx);
+        assert_eq!(
+            lcx.update(|_window, app| local.read(app).painted_images_for_test()),
+            1,
+            "the local file is drawn"
+        );
+        lcx.update(|_window, app| {
+            local.update(app, |pane, cx| {
+                let _ = pane.close(cx);
+            });
+        });
+    }
+
+    // A serial line: the device is not this computer.
+    let (link, _device, _peer) = scripted_serial();
+    let serial = cx.new(|pane_cx| {
+        TerminalPane::start_serial_with(
+            link,
+            "COM9",
+            "115200 8N1",
+            false,
+            tag(),
+            GridSize::new(40, 10),
+            shellune_terminal::DEFAULT_FONT_SIZE,
+            theme::Appearance::Dark,
+            Locale::English,
+            pane_cx,
+        )
+    });
+    let scx = mount_pane(&serial, cx);
+    assert!(!scx.update(|_window, app| serial.read(app).allows_local_media_for_test()));
+    let answer = written_while(scx, &serial, &kitty_file(&path, "i=4"));
+    assert!(
+        answer.starts_with("\x1b_Gi=4;EBADF:"),
+        "a serial device is refused the file: {answer:?}"
+    );
+    assert_eq!(
+        scx.update(|_window, app| serial.read(app).painted_images_for_test()),
+        0
+    );
+    assert_eq!(
+        scx.update(|_window, app| serial.read(app).stored_images_for_test()),
+        (0, 0)
+    );
+    // Pixels a remote program sends itself are still drawn.
+    scx.update(|_window, app| {
+        serial.update(app, |pane, cx| {
+            pane.feed_for_test(&kitty_rgba(8, 8, 120, "i=5,q=2"), cx);
+        });
+    });
+    scx.run_until_parked();
+    redraw(scx);
+    assert_eq!(
+        scx.update(|_window, app| serial.read(app).painted_images_for_test()),
+        1,
+        "a remote session still shows images sent inline"
+    );
+
+    // An SSH session, refused before it has even connected.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a probe port");
+    let port = closed.local_addr().expect("its address").port();
+    drop(closed);
+    let request = shellune_ssh::ConnectRequest::new(
+        "127.0.0.1",
+        port,
+        "nobody",
+        shellune_core::AuthMethod::KeyFile {
+            path: "no-such-key".to_owned(),
+            passphrase: None,
+        },
+        shellune_ssh::PtySize::new(40, 10),
+        shellune_ssh::KnownHostKey::Unknown,
+    );
+    let session = shellune_ssh::RemoteSession::connect(request);
+    let remote = cx.new(|pane_cx| {
+        TerminalPane::start_remote(
+            session,
+            tag(),
+            "nobody@127.0.0.1",
+            GridSize::new(40, 10),
+            shellune_terminal::DEFAULT_FONT_SIZE,
+            theme::Appearance::Dark,
+            Locale::English,
+            pane_cx,
+        )
+    });
+    let rcx = mount_pane(&remote, cx);
+    assert!(!rcx.update(|_window, app| remote.read(app).allows_local_media_for_test()));
+    rcx.update(|_window, app| {
+        remote.update(app, |pane, cx| {
+            pane.feed_for_test(&kitty_file(&path, "i=4"), cx)
+        });
+    });
+    rcx.run_until_parked();
+    redraw(rcx);
+    assert_eq!(
+        rcx.update(|_window, app| remote.read(app).painted_images_for_test()),
+        0,
+        "an SSH session is refused the file"
+    );
+    assert_eq!(
+        rcx.update(|_window, app| remote.read(app).stored_images_for_test()),
+        (0, 0)
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+/// A Telnet device is refused a local file as an SSH server is (R10).
+#[gpui::test]
+async fn a_telnet_pane_refuses_kitty_images_from_local_files(cx: &mut TestAppContext) {
+    use shellune_telnet::testserver::TestServer;
+
+    let server = TestServer::start().expect("the Telnet test server starts");
+    let dir = TempDir::new("telnet-kitty");
+    let mut record = shellune_core::TelnetConfig::new("switch", server.host()).expect("telnet");
+    record.set_port(u32::from(server.port())).expect("port");
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "telnet.confirm.connect");
+    let session = telnet_session(cx, &view).expect("a Telnet session is registered");
+    let pane = telnet_pane_for(cx, &view, session);
+    telnet_screen_until(cx, &pane, "login:");
+    assert!(!cx.update(|_window, app| pane.read(app).allows_local_media_for_test()));
+
+    let path = kitty_pixels_on_disk("telnet");
+    // The test server echoes what it is sent at its login prompt, raw, so the answer
+    // would come back as another command and be answered again for ever. The answer
+    // is read as it is written, and the session is closed before the echo is read.
+    let answer = cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let before = pane.sent().len();
+            pane.feed_for_test(&kitty_file(&path, "i=6"), cx);
+            let answer = String::from_utf8_lossy(&pane.sent()[before..]).into_owned();
+            let _ = pane.close(cx);
+            answer
+        })
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        answer.starts_with("\x1b_Gi=6;EBADF:"),
+        "a Telnet device is refused the file: {answer:?}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).stored_images_for_test()),
+        (0, 0)
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        0
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+/// A Kitty image is drawn at its cell at the size the terminal gave it, scrolls out
+/// with its rows and comes back with the history, and an image sent again under
+/// the same id takes the old one's place, texture included (R10).
+#[gpui::test]
+async fn a_kitty_image_shows_scrolls_back_and_a_replacement_clears_the_old_one(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("before\r\n", cx);
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&kitty_rgba(40, 30, 200, "i=1,q=2"), cx);
+            pane.feed_for_test(b"after", cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        1
+    );
+    let drawn = cx.update(|_window, app| pane.read(app).image_bounds_for_test());
+    assert_eq!(drawn.len(), 1);
+    let (bounds, under, _) = drawn[0];
+    assert_eq!(bounds.origin, point(px(0.0), px(cell.height)));
+    assert_eq!(
+        bounds.size,
+        size(px(40.0), px(30.0)),
+        "drawn at its own size"
+    );
+    assert!(!under, "z 0 is drawn over the text");
+    assert!(cx.debug_bounds("terminal.images").is_some());
+    assert!(cx.debug_bounds("terminal.images.under").is_none());
+    assert!(
+        cx.update(|_window, app| pane.read(app).visible_text())
+            .iter()
+            .any(|line| line.contains("after")),
+        "text goes on after the image"
+    );
+
+    // Sent again under the same id, the new picture replaces the old one: one image
+    // kept, one drawn, one texture, at the new size.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"\r\n", cx);
+            pane.feed_for_test(&kitty_rgba(16, 16, 60, "i=1,q=2"), cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).stored_images_for_test()),
+        (1, 1),
+        "the old image and its placement are gone"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        1
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        1,
+        "the old texture is let go"
+    );
+    let drawn = cx.update(|_window, app| pane.read(app).image_bounds_for_test());
+    assert_eq!(drawn[0].0.size, size(px(16.0), px(16.0)));
+
+    // Output pushes it off the screen; scrolled back, it is drawn again.
+    let rows = cx.update(|_window, app| pane.read(app).grid().rows);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            for line in 0..rows * 2 {
+                pane.feed_for_test(format!("line {line}\r\n").as_bytes(), cx);
+            }
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        0,
+        "scrolled out, it is not drawn"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        0,
+        "nor kept as a texture"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).stored_images_for_test()),
+        (1, 1),
+        "the history still holds it"
+    );
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.scroll_for_test(10_000, cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        1,
+        "scrolled back, it is drawn again"
+    );
+    let drawn = cx.update(|_window, app| pane.read(app).image_bounds_for_test());
+    assert!(drawn[0].0.origin.y >= px(0.0), "{drawn:?}");
+}
+
+/// A Kitty image placed under the text is painted before the rows, one over it
+/// after them, and a Sixel image shares the screen, the cache and the upper layer
+/// with them (R10).
+#[gpui::test]
+async fn kitty_images_share_the_screen_with_sixel_and_go_under_the_text_when_asked(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&sixel_image(64, 48), cx);
+            pane.feed_for_test(&kitty_rgba(32, 32, 30, "i=2,q=2"), cx);
+            pane.feed_for_test(b"\r\n", cx);
+            // Under the text and scaled to ten cells, with the text written over it.
+            pane.feed_for_test(&kitty_rgba(4, 4, 90, "i=3,c=10,r=1,C=1,z=-1,q=2"), cx);
+            pane.feed_for_test(b"over the image", cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        3
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        3
+    );
+    let cell = cx.update(|_window, app| pane.read(app).cell_size());
+    let drawn = cx.update(|_window, app| pane.read(app).image_bounds_for_test());
+    let layers: Vec<bool> = drawn.iter().map(|(_, under, _)| *under).collect();
+    assert_eq!(
+        layers,
+        vec![true, false, false],
+        "the image under the text is painted first"
+    );
+    assert_eq!(
+        drawn[0].0.size.width,
+        px((10.0 * cell.width).round()),
+        "scaled to the ten cells asked for"
+    );
+    let grid = bounds_of(cx, "terminal.viewport");
+    assert_eq!(bounds_of(cx, "terminal.images.under"), grid);
+    assert_eq!(bounds_of(cx, "terminal.images"), grid);
+    assert!(
+        cx.update(|_window, app| pane.read(app).visible_text())
+            .iter()
+            .any(|line| line.contains("over the image")),
+        "the text over a Kitty image stays"
+    );
+
+    // Deleting every Kitty placement leaves the Sixel image.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"\x1b_Ga=d,d=A\x1b\\", cx)
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).stored_images_for_test()),
+        (1, 0)
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        1
+    );
+    assert!(
+        cx.update(|_window, app| pane.read(app).image_bounds_for_test())
+            .iter()
+            .all(|(_, under, _)| !under),
+        "nothing is left under the text"
+    );
+
+    // A cleared screen takes the rest.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&kitty_rgba(8, 8, 10, "i=4,q=2"), cx);
+            pane.feed_for_test(b"\x1b[2J", cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        0
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        0
+    );
+}
+
+/// Many large Kitty images stay within the shared memory limit and the terminal
+/// still takes typing and draws a frame (R10).
+#[gpui::test]
+async fn a_flood_of_large_kitty_images_leaves_the_terminal_typing(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    // 1024 x 1024 RGBA is 4 MiB: eighteen of them are past the 64 MiB the terminal
+    // keeps, so the oldest go.
+    let template = kitty_rgba(1024, 1024, 150, "i=1,q=2");
+    let payload_at = template
+        .iter()
+        .position(|byte| *byte == b';')
+        .expect("a control part");
+    let payload = &template[payload_at..];
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            for id in 1..=18 {
+                let mut command = format!("\x1b_Ga=T,f=32,s=1024,v=1024,i={id},q=2").into_bytes();
+                command.extend_from_slice(payload);
+                pane.feed_for_test(&command, cx);
+                pane.feed_for_test(format!("image {id}\r\n").as_bytes(), cx);
+            }
+        });
+    });
+    cx.run_until_parked();
+    let started = std::time::Instant::now();
+    redraw(cx);
+    let frame = started.elapsed();
+    let (placed, kitty) = cx.update(|_window, app| pane.read(app).stored_images_for_test());
+    assert!(
+        placed <= 16 && kitty <= 16,
+        "at most 64 MiB is kept: {placed} placed, {kitty} images"
+    );
+    assert!(placed > 0, "the newest images are kept");
+    assert!(
+        frame < std::time::Duration::from_secs(5),
+        "a frame with the images took {frame:?}"
+    );
+
+    cx.simulate_input("echo still-typing");
+    cx.run_until_parked();
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    assert!(
+        String::from_utf8_lossy(&sent).contains("echo still-typing"),
+        "typing reaches the session: {:?}",
+        String::from_utf8_lossy(&sent)
+    );
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.feed_for_test(b"done", cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| pane.read(app).visible_text())
+            .iter()
+            .any(|line| line.contains("done")),
+        "output is still drawn"
+    );
+}
+
+/// `CSI 16 t` and `CSI 14 t` answer with the cell the pane draws, after a new font
+/// size and a new window size too, so a program sizes its images by the real
+/// cells (R10).
+#[gpui::test]
+async fn kitty_size_queries_follow_the_font_and_the_window(cx: &mut TestAppContext) {
+    let (pane, cx) = pane_with("", cx);
+    redraw(cx);
+    let cell_answer = |cx: &mut VisualTestContext| {
+        let cell = cx.update(|_window, app| pane.read(app).cell_size());
+        format!(
+            "\x1b[6;{};{}t",
+            cell.height.round() as u32,
+            cell.width.round() as u32
+        )
+    };
+    let area_answer = |cx: &mut VisualTestContext| {
+        let cell = cx.update(|_window, app| pane.read(app).cell_size());
+        let grid = cx.update(|_window, app| pane.read(app).grid());
+        format!(
+            "\x1b[4;{};{}t",
+            (grid.rows as f32 * cell.height).round() as u32,
+            (grid.cols as f32 * cell.width).round() as u32
+        )
+    };
+    let expected = cell_answer(cx);
+    assert_eq!(written_while(cx, &pane, b"\x1b[16t"), expected);
+    let expected = area_answer(cx);
+    assert_eq!(written_while(cx, &pane, b"\x1b[14t"), expected);
+
+    // A larger font: larger cells, and the answers say so.
+    let before = cx.update(|_window, app| pane.read(app).cell_size());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_font_size(shellune_terminal::DEFAULT_FONT_SIZE * 2.0, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let after = cx.update(|_window, app| pane.read(app).cell_size());
+    assert!(after.height > before.height, "{before:?} -> {after:?}");
+    let expected = cell_answer(cx);
+    assert_eq!(written_while(cx, &pane, b"\x1b[16t"), expected);
+
+    // A smaller window: fewer cells in the text area.
+    let wide = area_answer(cx);
+    cx.simulate_resize(narrow_window());
+    cx.run_until_parked();
+    redraw(cx);
+    let expected = area_answer(cx);
+    assert_ne!(expected, wide, "the window size changed the grid");
+    assert_eq!(written_while(cx, &pane, b"\x1b[14t"), expected);
+}
+
 #[gpui::test]
 async fn osc8_links_show_their_target_on_hover_and_open_only_when_allowed(cx: &mut TestAppContext) {
     let content = "\x1b]8;;https://example.com/docs\x1b\\docs here\x1b]8;;\x1b\\  \
