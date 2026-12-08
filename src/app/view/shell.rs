@@ -4795,7 +4795,9 @@ impl ShelluneView {
                         .child(item.label.clone()),
                 )
                 .children(item.detail.clone().map(|detail| {
+                    let selector = item.selector.clone();
                     div()
+                        .debug_selector(move || format!("{selector}.detail"))
                         .flex_1()
                         .min_w_0()
                         .truncate()

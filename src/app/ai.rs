@@ -758,7 +758,9 @@ pub struct AiPanelState {
     pub last_scroll_offset: Pixels,
     /// The reply the keyboard is on while the transcript has the keys: ↑/↓ move it
     /// between replies and Enter opens its actions. `None` means the last reply.
-    pub keyboard_reply: Option<usize>,
+    /// Kept with the conversation it was chosen in, so another conversation, or this
+    /// one cleared and written again, starts on its last reply.
+    pub keyboard_reply: Option<(String, usize)>,
     /// Whether the transcript had the keyboard when the window was last drawn, so
     /// the reply the keys are on is marked only while they really are there.
     pub transcript_has_keys: bool,
@@ -1005,6 +1007,7 @@ impl AiPanelState {
         }
         self.transcript_conversation = Some(conversation.to_owned());
         self.pending_clear = false;
+        self.keyboard_reply = None;
         self.jump_to_bottom();
     }
 }

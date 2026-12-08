@@ -9273,6 +9273,10 @@ ai_strings! {
     pick_note_to_append: "Choose a note to append to", "选择要追加的目标笔记";
     /// No notes to append to
     no_notes_to_append: "No existing notes — use Save as note first.", "暂无已有笔记，请先保存为新笔记。";
+    /// Reply menu: why Append cannot be taken, written in its row
+    reply_menu_no_notes: "No notes yet", "还没有笔记";
+    /// Reply menu: why a code block's Insert and Run cannot be taken, written in their rows
+    reply_menu_no_terminal: "No live terminal", "没有已连接的终端";
     /// The button under a reply that opens where to save it (R3, R5)
     save_to_note: "Save to note", "保存到笔记";
     /// Save menu: a new note, opened in the editor for review before it is saved

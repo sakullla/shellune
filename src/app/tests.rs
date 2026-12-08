@@ -68595,6 +68595,132 @@ fn the_keyboard_reaches_every_reply_action_and_code_action(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn the_keyboard_walks_three_replies_and_starts_over_in_another_conversation(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-reply-keyboard-walk");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let turns = [
+        (User, "one"),
+        (Assistant, "First."),
+        (User, "two"),
+        (Assistant, "Second."),
+        (User, "three"),
+        (Assistant, AI_CODE_REPLY),
+    ];
+    ai_with_replies(cx, &view, &turns);
+    let keyboard = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test())
+    };
+    let to_transcript = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+        });
+        cx.run_until_parked();
+        press_key(cx, "shift-tab");
+    };
+    // Where the middle reply's words sit before the keyboard reaches it.
+    let resting = bounds_of(cx, "ai.msg.3.md.0");
+
+    to_transcript(cx);
+    assert_eq!(
+        keyboard(cx),
+        Some(5),
+        "the keyboard starts on the last reply"
+    );
+    for (key, want) in [
+        ("up", 3),
+        ("up", 1),
+        ("up", 1),
+        ("down", 3),
+        ("down", 5),
+        ("down", 5),
+        ("up", 3),
+    ] {
+        press_key(cx, key);
+        assert_eq!(keyboard(cx), Some(want), "{key} lands on reply {want}");
+    }
+    // The mark is drawn on the reply, which keeps its own name and its layout:
+    // moving the keyboard reflows nothing.
+    assert!(cx.debug_bounds("ai.msg.3.keyboard").is_some());
+    assert!(
+        cx.debug_bounds("ai.msg.3").is_some(),
+        "ai.msg.3 still answers"
+    );
+    let marked = bounds_of(cx, "ai.msg.3.md.0");
+    assert_eq!(
+        marked.size, resting.size,
+        "the marked reply does not reflow"
+    );
+    assert!(
+        (marked.origin.x - resting.origin.x).abs() < px(0.5),
+        "the marked reply's words do not move sideways"
+    );
+
+    // The menu of the last reply says in its rows why a row cannot be taken: no
+    // notes yet, no live terminal for the code.
+    press_key(cx, "down");
+    press_key(cx, "enter");
+    assert!(
+        cx.debug_bounds("ai.msg.5.menu.append.detail").is_some(),
+        "Append writes why it is unavailable"
+    );
+    assert!(
+        cx.debug_bounds("ai.msg.5.menu.code.0.insert.detail")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("ai.msg.5.menu.code.0.run.detail").is_some());
+    assert!(
+        cx.debug_bounds("ai.msg.5.menu.copy.detail").is_none(),
+        "a row that can be taken has nothing to explain"
+    );
+    press_key(cx, "escape");
+
+    // Another conversation of the same shape starts on its own last reply, not on
+    // the index chosen here.
+    to_transcript(cx);
+    press_key(cx, "up");
+    press_key(cx, "up");
+    assert_eq!(keyboard(cx), Some(1));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let thread = view.ai_new_thread(cx);
+            for (role, text) in turns {
+                view.ai_push_history_for_test(&thread, role, text, cx);
+            }
+        });
+    });
+    cx.run_until_parked();
+    to_transcript(cx);
+    assert_eq!(
+        keyboard(cx),
+        Some(5),
+        "a new conversation starts on its last reply"
+    );
+    press_key(cx, "up");
+    assert_eq!(keyboard(cx), Some(3));
+    // And back: the first conversation starts over too.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_select_thread("global".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+    to_transcript(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
+        "global"
+    );
+    assert_eq!(
+        keyboard(cx),
+        Some(5),
+        "switching back does not bring an old mark"
+    );
+}
+
+#[gpui::test]
 fn send_is_an_icon_disabled_until_there_is_something_to_send(cx: &mut TestAppContext) {
     let dir = TempDir::new("ai-send-icon");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());

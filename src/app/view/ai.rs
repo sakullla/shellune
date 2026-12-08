@@ -361,6 +361,7 @@ impl ShelluneView {
         self.ai_panel.preview_chip = None;
         self.ai_panel.slash_highlight = 0;
         self.ai_panel.slash_dismissed_text = None;
+        self.ai_panel.keyboard_reply = None;
     }
 
     /// Handles one Escape step inside the AI panel (modal or side panel) in strict
@@ -3538,8 +3539,8 @@ impl ShelluneView {
                 ))
             })
             .child(div().flex_1())
-            // The user's own words keep Edit (and Copy) in the head, shown under the
-            // pointer so a long conversation is not a column of icons.
+            // The user's own words keep Edit (and Copy) in the head, always shown:
+            // they are the only way to them, for the pointer and the keyboard alike.
             .when(!is_assistant, |row| {
                 let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
                 let is_copied = self.is_copied_feedback(copy_key.as_ref());
@@ -3550,8 +3551,6 @@ impl ShelluneView {
                         .flex_none()
                         .items_center()
                         .gap(metrics.scale(spacing::HALF))
-                        .opacity(0.0)
-                        .group_hover(group.clone(), |style| style.opacity(1.0))
                         .when(can_edit, |tools| {
                             tools.child(
                                 components::icon_only_button(Icon::Pencil, metrics)
@@ -3638,13 +3637,28 @@ impl ShelluneView {
             always_show_actions,
             cx,
         ));
-        // The reply the keyboard is on carries the focus colour down its edge.
+        // The reply the keyboard is on carries the focus colour down its edge. Every
+        // reply keeps that edge, clear, so moving the keyboard never reflows a reply
+        // and the transcript does not jump.
+        let edge = if keyboard_on {
+            theme::swatch(palette::FOCUS_RING)
+        } else {
+            theme::clear()
+        };
+        let bubble = bubble
+            .border_l_2()
+            .border_color(edge)
+            .pl(metrics.scale(spacing::TIGHT));
         ai_bubble_row(true).child(bubble.when(keyboard_on, |bubble| {
-            bubble
-                .border_l_2()
-                .border_color(theme::swatch(palette::FOCUS_RING))
-                .pl(metrics.scale(spacing::TIGHT))
-                .debug_selector(move || format!("ai.msg.{idx}.keyboard"))
+            // A marker of its own, so the bubble keeps answering to `ai.msg.N`.
+            bubble.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_0()
+                    .debug_selector(move || format!("ai.msg.{idx}.keyboard")),
+            )
         }))
     }
 
@@ -3685,10 +3699,19 @@ impl ShelluneView {
             return None;
         }
         let replies = self.ai_reply_indices();
+        self.ai_keyboard_reply_in(&replies)
+            .or_else(|| replies.last().copied())
+    }
+
+    /// The reply the keyboard moved to, if it is one of `replies` of the
+    /// conversation on screen; a reply chosen in another conversation is not.
+    fn ai_keyboard_reply_in(&self, replies: &[usize]) -> Option<usize> {
+        let conv_id = self.ai_conversation_id();
         self.ai_panel
             .keyboard_reply
-            .filter(|idx| replies.contains(idx))
-            .or_else(|| replies.last().copied())
+            .as_ref()
+            .filter(|(conversation, idx)| *conversation == conv_id && replies.contains(idx))
+            .map(|(_, idx)| *idx)
     }
 
     /// The keys the transcript answers for its replies: ↑/↓ move between replies and
@@ -3704,11 +3727,8 @@ impl ShelluneView {
         let Some(&last) = replies.last() else {
             return false;
         };
-        let current = self
-            .ai_panel
-            .keyboard_reply
-            .filter(|idx| replies.contains(idx))
-            .unwrap_or(last);
+        let current = self.ai_keyboard_reply_in(&replies).unwrap_or(last);
+        let conv_id = self.ai_conversation_id();
         let position = replies
             .iter()
             .position(|idx| *idx == current)
@@ -3721,14 +3741,14 @@ impl ShelluneView {
                     (position + 1).min(replies.len() - 1)
                 };
                 let target = replies[next];
-                self.ai_panel.keyboard_reply = Some(target);
+                self.ai_panel.keyboard_reply = Some((conv_id, target));
                 // The transcript's children are its messages, in order.
                 self.ai_panel.scroll.scroll_to_item(target);
                 cx.notify();
                 true
             }
             "enter" => {
-                self.ai_panel.keyboard_reply = Some(current);
+                self.ai_panel.keyboard_reply = Some((conv_id, current));
                 let count = self.ai_reply_menu_items(current, cx).0.len();
                 self.toggle_picker(PickerKind::AiReplyActions(current), count, window, cx);
                 true
@@ -3979,10 +3999,14 @@ impl ShelluneView {
             .icon(Icon::File)
             .group(reply)
             .enabled(has_notes);
+            // A row that cannot be taken says why in its own words, so the keyboard
+            // reads the reason without a pointer to hover.
             items.push(if has_notes {
                 append
             } else {
-                append.tooltip(strings.no_notes_to_append)
+                append
+                    .detail(strings.reply_menu_no_notes)
+                    .tooltip(strings.no_notes_to_append)
             });
             actions.push(AiReplyAction::AppendMenu);
         }
@@ -4046,7 +4070,8 @@ impl ShelluneView {
                 items.push(if enabled {
                     item
                 } else {
-                    item.tooltip(shared.code_no_terminal)
+                    item.detail(strings.reply_menu_no_terminal)
+                        .tooltip(shared.code_no_terminal)
                 });
                 actions.push(AiReplyAction::Code(action, block));
             }
