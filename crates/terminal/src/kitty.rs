@@ -172,6 +172,23 @@ impl Command {
         self.keys.iter().all(|key| matches!(key, b'm' | b'q'))
     }
 
+    /// Whether this looks like an answer a terminal sends, not a command a program
+    /// sends: it names only an image (`i`, `I`, `p`) and its payload is `OK` or an
+    /// error code such as `ENOENT:no image with id 3`.
+    ///
+    /// A remote end that echoes what it is sent (a Telnet device at its login
+    /// prompt) hands the terminal its own answers back. Read as commands they would
+    /// be transmits that fail and are answered again, forever, so they are dropped.
+    /// No real command has this shape: a transmit without `f`, `s` and `v` cannot
+    /// succeed, and every other action needs `a`.
+    pub(crate) fn is_answer(&self) -> bool {
+        let ids_only = self
+            .keys
+            .iter()
+            .all(|key| matches!(key, b'i' | b'I' | b'p'));
+        ids_only && self.has(b'i') && is_answer_payload(&self.payload)
+    }
+
     /// The ids an answer names.
     pub(crate) fn answer_ids(&self) -> AnswerIds {
         AnswerIds {
@@ -180,6 +197,22 @@ impl Command {
             placement: self.placement,
         }
     }
+}
+
+/// Whether a payload is what an answer carries: `OK`, or an upper-case code that
+/// starts with `E`, alone or followed by `:` and a reason.
+fn is_answer_payload(payload: &[u8]) -> bool {
+    if payload == b"OK" {
+        return true;
+    }
+    let Some(rest) = payload.strip_prefix(b"E") else {
+        return false;
+    };
+    let code_len = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        .count();
+    code_len > 0 && matches!(rest.get(code_len), None | Some(&b':'))
 }
 
 /// Reads one command: the bytes between `ESC _ G` and the string terminator.
@@ -1114,6 +1147,36 @@ mod tests {
             answer(numbered, 0, &Ok(())).as_deref(),
             Some(&b"\x1b_Gi=99,I=4,p=2;OK\x1b\\"[..])
         );
+    }
+
+    #[test]
+    fn an_answer_read_back_is_recognised_and_commands_are_not() {
+        let is_answer = |text: &str| parse(text.as_bytes()).expect("parsed").is_answer();
+        // What this terminal (and Kitty) answers.
+        assert!(is_answer("i=31;OK"));
+        assert!(is_answer("i=99,I=4,p=2;OK"));
+        assert!(is_answer("i=7;ENOENT:no image with id 7"));
+        assert!(is_answer(
+            "i=4;EBADF:a remote session may not read local files"
+        ));
+        assert!(is_answer("i=1;EINVAL:the value of s is not a number"));
+        assert!(is_answer("i=1;ENOTSUPPORTED:animation is not supported"));
+        assert!(is_answer("i=1;EINVAL"));
+        // Commands programs send, even small ones.
+        assert!(!is_answer("a=q,i=31,s=1,v=1,t=d,f=24;AAAA"));
+        assert!(!is_answer("a=T,f=32,s=1,v=1,i=1;AAAAAA=="));
+        assert!(!is_answer("a=p,i=7,p=1"));
+        assert!(!is_answer("a=d,d=I,i=1"));
+        assert!(
+            !is_answer("f=100,i=2;OK"),
+            "an action key or format makes it a command"
+        );
+        assert!(!is_answer("m=0;OK"), "a later chunk is not an answer");
+        assert!(!is_answer("i=1;OKAY"));
+        assert!(!is_answer("i=1;EAAAAA=="));
+        assert!(!is_answer("i=1;E:"));
+        assert!(!is_answer("i=1"));
+        assert!(!is_answer("I=5;OK"), "every answer carries i");
     }
 
     #[test]

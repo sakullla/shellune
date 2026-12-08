@@ -1984,6 +1984,11 @@ impl TerminalCore {
             // Without readable keys there is no id to answer to.
             return TerminalEffects::default();
         };
+        if command.is_answer() {
+            // An answer echoed back by the remote end; answering it would echo
+            // again, forever. It is not part of any transfer either.
+            return TerminalEffects::default();
+        }
         let command = match self.kitty.chunk(command) {
             Chunk::Incomplete => return TerminalEffects::default(),
             Chunk::Refused(command, error) => {
@@ -6929,6 +6934,71 @@ mod tests {
             "no id, no answer: {:?}",
             String::from_utf8_lossy(&effects.writes)
         );
+    }
+
+    #[test]
+    fn kitty_answers_echoed_back_by_the_remote_end_are_not_answered_again() {
+        let mut terminal = core_with_cells();
+        terminal.feed(&kitty_rgba(1, 1, "i=1,p=2,C=1"));
+        let commands: Vec<Vec<u8>> = vec![
+            kitty("a=q,i=31,s=1,v=1,t=d,f=24", &[0, 0, 0]),
+            kitty_rgba(1, 1, "i=5,C=1"),
+            kitty_rgba(1, 1, "I=6,C=1"),
+            b"\x1b_Ga=p,i=1,p=3,C=1\x1b\\".to_vec(),
+            b"\x1b_Ga=p,i=404\x1b\\".to_vec(),
+            b"\x1b_Ga=f,i=31\x1b\\".to_vec(),
+            b"\x1b_Ga=x,i=31\x1b\\".to_vec(),
+            b"\x1b_Gi=8\x1b\\".to_vec(),
+            kitty("a=T,t=f,f=32,s=1,v=1,i=4", b"/etc/passwd"),
+        ];
+        for command in commands {
+            let first = terminal.feed(&command).writes;
+            assert!(
+                !first.is_empty(),
+                "{:?} is answered",
+                String::from_utf8_lossy(&command)
+            );
+            // A Telnet device at its login prompt echoes everything back.
+            let mut echo = first.clone();
+            let mut rounds = 0;
+            while !echo.is_empty() {
+                rounds += 1;
+                assert!(
+                    rounds <= 1,
+                    "the answer {:?} keeps answering itself: {:?}",
+                    String::from_utf8_lossy(&first),
+                    String::from_utf8_lossy(&echo)
+                );
+                echo = terminal.feed(&echo).writes;
+            }
+        }
+        assert!(
+            terminal
+                .snapshot()
+                .text()
+                .iter()
+                .all(|row| !row.contains('G')),
+            "an echoed answer never reaches the grid"
+        );
+    }
+
+    #[test]
+    fn an_echoed_kitty_answer_inside_a_chunked_transfer_leaves_it_whole() {
+        use base64::Engine;
+        let mut terminal = core_with_cells();
+        let payload = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 4 * 4 * 4]);
+        let (first, rest) = payload.split_at(32);
+        let mut writes = terminal
+            .feed(format!("\x1b_Ga=T,f=32,s=4,v=4,i=3,m=1;{first}\x1b\\").as_bytes())
+            .writes;
+        writes.extend(terminal.feed(b"\x1b_Gi=9;OK\x1b\\").writes);
+        writes.extend(
+            terminal
+                .feed(format!("\x1b_Gm=0;{rest}\x1b\\").as_bytes())
+                .writes,
+        );
+        assert_eq!(writes, b"\x1b_Gi=3;OK\x1b\\");
+        assert_eq!(terminal.image_count(), 1);
     }
 
     #[test]
