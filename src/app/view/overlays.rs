@@ -416,19 +416,12 @@ impl ShelluneView {
                 | SessionKind::Serial { .. }
                 | SessionKind::Telnet { .. } => session_target(&self.book, session),
             };
-            // A tab a program named is still found, and told apart, by its
-            // automatic name, which the detail writes out before the target (R2).
-            let (title, source) = self.tab_label(id);
-            let auto = match source {
-                super::TitleSource::Program => format!("{} · ", self.tab_auto_title(id)),
-                super::TitleSource::Custom | super::TitleSource::Automatic => String::new(),
-            };
             entries.push(Entry {
                 command: Command::Switch(id),
                 group: Group::Sessions,
-                title,
+                title: self.tab_title(id),
                 detail: format!(
-                    "{auto}{kind_label} · {target} · {}",
+                    "{kind_label} · {target} · {}",
                     copy::session_state_label(session.state(), locale)
                 ),
                 shortcut: (index < crate::app::TAB_JUMP_COUNT)
@@ -794,7 +787,7 @@ impl ShelluneView {
                 command: Command::Reconnect(id),
                 group: Group::Actions,
                 title: strings.session_reconnect.to_owned(),
-                detail: self.tab_trusted_title(id),
+                detail: self.tab_title(id),
                 shortcut: self.keymap.label("session.reconnect"),
                 icon: Icon::Refresh,
                 current: false,
@@ -821,7 +814,7 @@ impl ShelluneView {
                 command: Command::RenameTab(id),
                 group: Group::Actions,
                 title: strings.tab_menu_rename.to_owned(),
-                detail: self.tab_trusted_title(id),
+                detail: self.tab_title(id),
                 shortcut: None,
                 icon: Icon::Pencil,
                 current: false,
@@ -854,7 +847,7 @@ impl ShelluneView {
                     command: Command::RestoreTabTitle(id),
                     group: Group::Actions,
                     title: strings.palette_restore_tab_title.to_owned(),
-                    detail: self.tab_trusted_title(id),
+                    detail: self.tab_title(id),
                     shortcut: None,
                     icon: Icon::Pencil,
                     current: false,
@@ -1007,10 +1000,7 @@ impl ShelluneView {
         let strings = self.strings();
         let ux = copy::ux();
         let on_screen = self.shows_terminal(self.workspace.destination());
-        let tab_title = self
-            .active
-            .map(|id| self.tab_trusted_title(id))
-            .unwrap_or_default();
+        let tab_title = self.active.map(|id| self.tab_title(id)).unwrap_or_default();
 
         if on_screen && self.workspace.layout().active_pane().is_some() {
             entries.push(Entry {
@@ -3221,18 +3211,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The name the list of all tabs gives one tab: its label, followed by its
-    /// automatic name when a program chose the label, so a search for the shell
-    /// still finds it and the row never shows only what the program claims (R2).
-    fn tab_list_name(&self, id: SessionId) -> String {
-        match self.tab_label(id) {
-            (title, super::TitleSource::Program) => {
-                format!("{title} · {}", self.tab_auto_title(id))
-            }
-            (title, _) => title,
-        }
-    }
-
     /// Indices (into `layout().tabs()`) and identifiers matching the current all-tabs filter.
     fn filtered_tab_list_indices(&self) -> Vec<(usize, TabId, Option<SessionId>)> {
         let strings = self.strings();
@@ -3253,7 +3231,7 @@ impl ShelluneView {
                 .find(|id| self.workspace.tab_of_session(*id) == Some(tab_id));
             if !words.is_empty() {
                 let name = match session {
-                    Some(id) => self.tab_list_name(id),
+                    Some(id) => self.tab_title(id),
                     None => tab.display_title().to_owned(),
                 };
                 let (kind_label, target, state_label) =
@@ -3477,7 +3455,7 @@ impl ShelluneView {
                 continue;
             };
             let name = match session {
-                Some(id) => self.tab_list_name(id),
+                Some(id) => self.tab_title(id),
                 None => tab.display_title().to_owned(),
             };
             let (kind_label, remote, kind_word, target, state_label, tone) = match session
@@ -4042,9 +4020,7 @@ impl ShelluneView {
         } else {
             paste_preview(body_text, 1).0
         };
-        // Where the text goes is named by the tab's own name or the user's, never
-        // by a title the program in that terminal chose for itself.
-        let session = self.tab_trusted_title(id);
+        let session = self.tab_title(id);
         let (header, _hint) = self.modal_header(
             Some(Icon::Terminal),
             strings.terminal_paste_title.to_owned(),

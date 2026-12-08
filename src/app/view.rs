@@ -158,18 +158,6 @@ pub(crate) use toasts::ToastAction;
 /// what the column compares with its viewport to turn a control into the slice it shows.
 type FilesRow = (FileSource, FilesStop, gpui::Bounds<gpui::Pixels>);
 
-/// Where the label a tab shows comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TitleSource {
-    /// The name the user gave the tab.
-    Custom,
-    /// The title the program running there gave its window. Untrusted: it is shown
-    /// beside the automatic name and the target, never instead of them.
-    Program,
-    /// The session's own title, numbered when another tab has the same one.
-    Automatic,
-}
-
 /// Where a terminal comes from.
 ///
 /// A session keeps its kind for its whole life. Local and remote sessions share the
@@ -1658,9 +1646,6 @@ pub struct ShelluneView {
     keys_control: usize,
     /// Whether the window already tells this view when the system palette changes.
     watching_appearance: bool,
-    /// The title last given to the system window, so it is only set again when the
-    /// current tab's label really changed (R2).
-    last_window_title: Option<String>,
     /// Where desktop notifications go (R2): the platform's, or a recorder in tests.
     notifier: std::sync::Arc<dyn crate::app::notify::Notifier>,
     /// Whether the window has the keyboard, as the platform last said (R2). A
@@ -4144,7 +4129,6 @@ impl ShelluneView {
             keys_selected: 0,
             keys_control: 0,
             watching_appearance: false,
-            last_window_title: None,
             notifier: std::sync::Arc::new(crate::app::notify::DesktopNotifier),
             window_active: true,
             notified_focus: None,
@@ -6887,10 +6871,6 @@ impl ShelluneView {
         // (R3). An SSH terminal was given them before its first output.
         let fresh = !pane.read(cx).automation_installed();
         self.install_pane_automation(tag.session, &pane, None, cx);
-        // A terminal that moved here from another window, or a fresh one after a
-        // reconnect, brings the title its program gave it (or none).
-        let program_title = pane.read(cx).program_title().map(str::to_owned);
-        self.workspace.set_program_title(tag.session, program_title);
         self.panes.push(OpenPane {
             tag,
             focus: pane_focus,
@@ -16458,13 +16438,6 @@ impl ShelluneView {
         // output that happens to look like a path.
         if let Some(path) = pane.update(cx, |pane, _cx| pane.take_directory_report()) {
             self.note_terminal_directory(id, path, cx);
-        }
-        // The program named its window (OSC 0/2) or took the name back. The tab
-        // shows it beside the session's own name; only a real change redraws.
-        if let Some(title) = pane.update(cx, |pane, _cx| pane.take_title_change())
-            && self.workspace.set_program_title(id, title)
-        {
-            cx.notify();
         }
         let state = pane.read(cx).state().clone();
         let presentation = pane.read(cx).presentation();
@@ -29287,15 +29260,9 @@ impl ShelluneView {
         // What this tab is carrying from the background (R7): a bell or a command end,
         // in words, so the mark is read and not only coloured.
         let unread = self.workspace.session_unread(id);
-        let (title, source) = self.tab_label(id);
-        // A program can title its window anything, so a tab named by one also says
-        // what it really is: its automatic name beside the target (R2).
-        let named = match source {
-            TitleSource::Program => format!("{title} · {}", self.tab_auto_title(id)),
-            TitleSource::Custom | TitleSource::Automatic => title.clone(),
-        };
+        let title = self.tab_title(id);
         let tooltip = format!(
-            "{named} · {kind_label} · {} · {state_label}{jump}{marked}",
+            "{title} · {kind_label} · {} · {state_label}{jump}{marked}",
             self.target_of(session),
             marked = tab_attention_summary(unread, strings)
         );
@@ -29491,27 +29458,6 @@ impl ShelluneView {
         }
     }
 
-    /// The title of the system window: the label of the tab on screen followed by
-    /// the product name, or the product name alone when no tab is shown.
-    fn desired_window_title(&self) -> String {
-        let label = self
-            .active
-            .filter(|_| self.shows_terminal(self.workspace.destination()))
-            .filter(|id| self.workspace.session(*id).is_some())
-            .map(|id| self.tab_label(id).0)
-            .filter(|label| !label.is_empty());
-        match label {
-            Some(label) => format!("{label} — {}", crate::app::product::NAME),
-            None => crate::app::product::NAME.to_owned(),
-        }
-    }
-
-    /// The title this window last gave the system, for the tests.
-    #[cfg(test)]
-    pub fn window_title_for_test(&self) -> Option<&str> {
-        self.last_window_title.as_deref()
-    }
-
     /// Whether the strip's tab at `index` is the one on screen.
     pub(super) fn tab_is_current(&self, index: usize) -> bool {
         self.workspace
@@ -29525,49 +29471,24 @@ impl ShelluneView {
     /// The label of the tab of session `id`, for a test.
     #[cfg(test)]
     pub fn tab_title_for_test(&self, id: SessionId) -> String {
-        self.tab_label(id).0
+        self.tab_title(id)
     }
 
-    /// The label of one tab and where it comes from: the user's own name, else the
-    /// title the program running there gave its window (OSC 0/2), else the
-    /// automatic name ([`Self::tab_auto_title`]).
+    /// The label of one tab: the user's own name, or the session's title numbered
+    /// when an earlier tab has the same one, so two shells of one program can be told
+    /// apart at a glance.
     ///
-    /// A name the user typed and a program's title are shown exactly as given:
-    /// numbering them would alter what was written, and a number that followed a
-    /// program's title would jump whenever another tab's program renamed itself. Two
-    /// tabs with one label are still told apart by the target, the kind and the
-    /// state, which the tooltip and the tab list both write out (R2).
-    pub(super) fn tab_label(&self, id: SessionId) -> (String, TitleSource) {
+    /// A name the user typed is shown exactly as typed: numbering it would alter what
+    /// they wrote. Two tabs with one name are still told apart by the target, the kind
+    /// and the state, which the tooltip and the tab list both write out (R2).
+    fn tab_title(&self, id: SessionId) -> String {
         let custom = self
             .workspace
             .tab_of_session(id)
             .and_then(|tab| self.workspace.tab_custom_title(tab));
         if let Some(custom) = custom {
-            return (custom.to_owned(), TitleSource::Custom);
+            return custom.to_owned();
         }
-        if let Some(program) = self.workspace.program_title(id) {
-            return (program.to_owned(), TitleSource::Program);
-        }
-        (self.tab_auto_title(id), TitleSource::Automatic)
-    }
-
-    /// The label of one tab that never comes from the program running in it: the
-    /// user's own name, else the automatic name. Prompts, notices and anything an
-    /// agent reads use this, because a program can title its window anything.
-    pub(super) fn tab_trusted_title(&self, id: SessionId) -> String {
-        match self.tab_label(id) {
-            (_, TitleSource::Program) => self.tab_auto_title(id),
-            (label, _) => label,
-        }
-    }
-
-    /// The automatic name of one tab: the session's title, numbered when another
-    /// tab without a name of the user's has the same one, so two shells of one
-    /// program can be told apart at a glance.
-    ///
-    /// Programs' titles play no part in the numbering, so a number stays put while
-    /// the programs in other tabs rename their windows.
-    pub(super) fn tab_auto_title(&self, id: SessionId) -> String {
         let Some(title) = self.workspace.session(id).map(Session::title) else {
             return String::new();
         };
@@ -29577,11 +29498,6 @@ impl ShelluneView {
             self.workspace
                 .session(*other)
                 .is_some_and(|session| session.title() == title)
-                && self
-                    .workspace
-                    .tab_of_session(*other)
-                    .and_then(|tab| self.workspace.tab_custom_title(tab))
-                    .is_none()
         };
         let before = tabs.iter().take(index).filter(|other| same(other)).count();
         let total = tabs.iter().filter(|other| same(other)).count();
@@ -29596,7 +29512,7 @@ impl ShelluneView {
     /// tab and then check what the strip really says.
     #[cfg(test)]
     pub fn tab_label_for_test(&self, id: SessionId) -> String {
-        self.tab_label(id).0
+        self.tab_title(id)
     }
 
     /// The tabs of the sessions that are still open, in the order they were opened, in
@@ -30918,14 +30834,6 @@ impl Render for ShelluneView {
         }
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
-        // The system's window list, Dock and Mission Control name the tab on screen,
-        // always followed by the product, so a program's title cannot pass for
-        // another application's window (R2).
-        let window_title = self.desired_window_title();
-        if self.last_window_title.as_deref() != Some(window_title.as_str()) {
-            window.set_window_title(&window_title);
-            self.last_window_title = Some(window_title);
-        }
         // A member that left its tab, or a tab that went, is noticed here wherever it
         // happened; the groups and the marks are put right outside the frame (R1).
         if self.broadcasts_out_of_step(cx) {

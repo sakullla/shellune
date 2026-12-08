@@ -711,11 +711,6 @@ pub struct Workspace {
     /// a record: it is deliberately not saved, and nothing about it is restored on the
     /// next start.
     unread: BTreeMap<TabId, UnreadNotices>,
-    /// The title the program in each live session last gave its window, cleaned.
-    ///
-    /// Shown on the tab, never trusted and never saved: a snapshot, the session
-    /// list an agent reads and every prompt keep the session's own name.
-    program_titles: BTreeMap<SessionId, String>,
 }
 
 impl Default for Workspace {
@@ -764,7 +759,6 @@ impl Workspace {
             notify: NotifySettings::default(),
             notify_gate: NotifyGate::default(),
             unread: BTreeMap::new(),
-            program_titles: BTreeMap::new(),
         }
     }
 
@@ -1044,7 +1038,6 @@ impl Workspace {
         self.sessions.replace(SectionStatus::Ready, sessions);
         self.connection_waits.remove(&id);
         self.notify_gate.forget(id);
-        self.program_titles.remove(&id);
         Some(session)
     }
 
@@ -1545,9 +1538,6 @@ impl Workspace {
 
     /// Records why a session stopped being live.
     pub fn session_failed(&mut self, id: SessionId, failure: SessionFailure) -> bool {
-        // The program that named the window is gone with the session, so the tab
-        // goes back to the session's own name.
-        self.program_titles.remove(&id);
         self.transition(id, |session| {
             if session.state().was_live() {
                 session.disconnected(failure).is_ok()
@@ -1568,7 +1558,6 @@ impl Workspace {
     /// Records that the user closed a session.
     pub fn session_closed(&mut self, id: SessionId) -> bool {
         let closed = self.transition(id, |session| session.close().is_ok());
-        self.program_titles.remove(&id);
         if closed {
             self.layout.detach_session(id);
             self.prune_unread();
@@ -1597,34 +1586,6 @@ impl Workspace {
             let items = self.sessions.items().to_vec();
             self.sessions.replace(SectionStatus::Ready, items);
         }
-    }
-
-    /// Records the title the program in a session gave its window, already cleaned;
-    /// `None` when it took it back. Only a live session keeps one. Returns whether
-    /// the stored title changed, so a caller redraws only for a real change.
-    pub fn set_program_title(&mut self, id: SessionId, title: Option<String>) -> bool {
-        let live = self
-            .session(id)
-            .is_some_and(|session| !session.state().is_terminal());
-        match title {
-            Some(title) if live => {
-                if self.program_titles.get(&id) == Some(&title) {
-                    false
-                } else {
-                    self.program_titles.insert(id, title);
-                    true
-                }
-            }
-            _ => self.program_titles.remove(&id).is_some(),
-        }
-    }
-
-    /// The title the program in a session gave its window, if it gave one.
-    ///
-    /// Untrusted text: show it only beside the session's own name.
-    #[must_use]
-    pub fn program_title(&self, id: SessionId) -> Option<&str> {
-        self.program_titles.get(&id).map(String::as_str)
     }
 
     /// Replaces the session list, for the model tests that pin one rule at a time.
@@ -1681,7 +1642,6 @@ impl Workspace {
 
     fn forget_session_record(&mut self, id: SessionId) {
         self.connection_waits.remove(&id);
-        self.program_titles.remove(&id);
         self.local_entries.remove(&id);
         let remaining: Vec<Session> = self
             .sessions
