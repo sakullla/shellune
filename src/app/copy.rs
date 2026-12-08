@@ -7790,6 +7790,108 @@ automation_strings! {
     color_cyan: "Cyan", "青";
 }
 
+// ---------------------------------------------------------------------------
+// ZMODEM and trzsz inside a terminal (R8)
+// ---------------------------------------------------------------------------
+
+/// Declares [`InbandStrings`] and its two tables from one list, so a phrase cannot be
+/// added in one language and forgotten in the other.
+macro_rules! inband_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of file transfers inside a terminal (R8).
+        pub struct InbandStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl InbandStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The in-band transfer strings in English.
+        pub static ENGLISH_INBAND: InbandStrings = InbandStrings { $($field: $en,)* };
+        /// The in-band transfer strings in Chinese.
+        pub static CHINESE_INBAND: InbandStrings = InbandStrings { $($field: $zh,)* };
+    };
+}
+
+inband_strings! {
+    /// The pane line while a dropped upload waits for `trz`
+    strip_waiting_trz: "trzsz: waiting for trz on the remote end…",
+        "trzsz：等待远端 trz 响应…";
+    /// The pane line while the user chooses files to send
+    strip_choose_files: "{protocol}: the remote end waits for files. Choose them in the dialog.",
+        "{protocol}：远端正在等待文件，请在对话框中选择。";
+    /// The pane line while the user chooses a folder to send
+    strip_choose_directory: "{protocol}: the remote end waits for a folder. Choose it in the dialog.",
+        "{protocol}：远端正在等待文件夹，请在对话框中选择。";
+    /// The pane line asking where received files go
+    strip_save_to: "{protocol}: the remote end is sending files. Save them to {dir}?",
+        "{protocol}：远端正在发送文件。保存到 {dir}？";
+    /// The pane line while the remote end prepares the transfer
+    strip_waiting: "{protocol}: waiting for the remote end. Esc or Ctrl+C cancels.",
+        "{protocol}：正在等待远端。按 Esc 或 Ctrl+C 取消。";
+    /// The pane line while files are sent
+    strip_sending: "{protocol}: sending {count} file(s). Esc or Ctrl+C cancels.",
+        "{protocol}：正在发送 {count} 个文件。按 Esc 或 Ctrl+C 取消。";
+    /// The pane line while files are received
+    strip_receiving: "{protocol}: receiving {count} file(s). Esc or Ctrl+C cancels.",
+        "{protocol}：正在接收 {count} 个文件。按 Esc 或 Ctrl+C 取消。";
+    /// The pane line while a stopped transfer waits for the remote end to let go
+    strip_stopping: "{protocol}: stopping the transfer…", "{protocol}：正在停止传输…";
+    /// Button: save into the offered folder
+    save_here: "Save here", "保存到此处";
+    /// Button: choose another folder
+    choose_folder: "Choose folder…", "选择文件夹…";
+    /// Button: stop the transfer
+    cancel: "Cancel", "取消";
+    /// Right-click entry of a terminal
+    menu_upload: "Upload with trzsz…", "通过 trzsz 上传…";
+    /// Toast: a handshake arrived in a broadcasting pane
+    refused_title: "Files are not transferred while broadcast input is on",
+        "广播输入开启时不能传输文件";
+    /// Toast detail for the refusal
+    refused_detail: "The transfer the remote program started was cancelled. Stop broadcasting, then start it again.",
+        "已取消远端程序发起的传输。请关闭广播输入后重新发起。";
+    /// Toast: `trz` never answered
+    no_trzsz_title: "The remote end does not seem to have trzsz", "远端似乎未安装 trzsz";
+    /// Toast detail: `trz` never answered
+    no_trzsz_detail: "trz did not answer within 10 s. Install trzsz on the remote host, or upload another way.",
+        "trz 在 10 秒内没有响应。请在远端安装 trzsz，或换用其他方式上传。";
+    /// Toast: an upload was asked for while a transfer runs
+    busy_title: "A transfer is already running in this terminal", "此终端中已有传输正在进行";
+    /// Toast: the transfer failed
+    failed_title: "{protocol} transfer failed", "{protocol} 传输失败";
+    /// Why: the remote end went quiet
+    error_timeout: "The remote end stopped answering for 30 s.", "远端 30 秒内没有响应。";
+    /// Why: the remote program stopped
+    error_remote_aborted: "The remote program stopped the transfer.", "远端程序中止了传输。";
+    /// Why: the remote program said why
+    error_remote: "The remote end reported: {reason}", "远端报告：{reason}";
+    /// Why: the line carried something the protocol does not allow
+    error_protocol: "The remote end sent data the protocol does not allow.", "远端发送了协议不允许的数据。";
+    /// Why: a file's check value did not match
+    error_checksum: "A file arrived damaged.", "有文件在传输中损坏。";
+    /// Why: a local file could not be read or written
+    error_local: "A local file could not be read or written: {reason}", "无法读写本地文件：{reason}";
+    /// The overwrite question's third answer, for a protocol that can write elsewhere
+    overwrite_rename: "Rename", "重命名";
+}
+
+/// The in-band transfer strings of one language.
+#[must_use]
+pub fn inband_for(locale: Locale) -> &'static InbandStrings {
+    match locale {
+        Locale::English => &ENGLISH_INBAND,
+        Locale::Chinese => &CHINESE_INBAND,
+    }
+}
+
 /// The automation strings of one language.
 #[must_use]
 pub fn automation_for(locale: Locale) -> &'static AutomationStrings {
@@ -10189,6 +10291,20 @@ mod ux_tests {
                 "{max}",
                 "{id}",
             ] {
+                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_inband_tables_are_complete_and_translated() {
+        let english = ENGLISH_INBAND.all();
+        let chinese = CHINESE_INBAND.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for slot in ["{protocol}", "{dir}", "{count}", "{reason}"] {
                 assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
             }
         }

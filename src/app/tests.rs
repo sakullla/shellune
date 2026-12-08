@@ -16815,6 +16815,11 @@ async fn an_overwrite_answer_from_the_transfer_center_is_the_same_decision(
         "the center asks before anything is written"
     );
     assert!(!cx.update(|_window, app| view.read(app).transfer_tasks()[0].state().is_success()),);
+    // Writing beside the existing file is an in-band transfer's answer only (R8).
+    assert!(
+        cx.debug_bounds("transfers.center.overwrite.rename.0")
+            .is_none()
+    );
 
     click(cx, "transfers.center.overwrite.keep.0");
     assert_eq!(
@@ -53499,9 +53504,7 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
             left_pane.update(app, |p, cx| {
                 p.adopt_events(
                     tag,
-                    vec![crate::app::terminal::SourceEvent::Lost(
-                        "background channel dropped".to_owned(),
-                    )],
+                    vec![SourceEvent::Lost("background channel dropped".to_owned())],
                     cx,
                 );
             });
@@ -54769,9 +54772,7 @@ async fn global_tools_batch_focus_isolation_home_snippet_guard_and_context_split
             left_pane.update(app, |p, cx| {
                 p.adopt_events(
                     tag,
-                    vec![crate::app::terminal::SourceEvent::Lost(
-                        "background channel dropped".to_owned(),
-                    )],
+                    vec![SourceEvent::Lost("background channel dropped".to_owned())],
                     cx,
                 );
             });
@@ -85076,4 +85077,670 @@ async fn a_vault_locked_under_a_running_script_is_unlocked_for_the_step_that_nee
     });
     assert_eq!(verifier.verify_calls(), 3, "the step asked for the unlock");
     assert!(wait_for(|| device.written() == b"re1ock-secret\r"));
+}
+
+// ---------------------------------------------------------------------------
+// ZMODEM and trzsz inside a terminal (R8)
+// ---------------------------------------------------------------------------
+
+/// What lrzsz writes when it gives up: ten CANs and ten backspaces.
+const LRZSZ_CANIT: &[u8] =
+    b"\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08";
+
+/// The remote shell's prompt once `sz` or `rz` exited.
+const SHELL_PROMPT: &[u8] = b"\r\nuser@host:~$ ";
+
+/// The line between a pane and the remote program the protocol crate plays: what the
+/// pane wrote reaches the program, what the program writes reaches the pane as a
+/// session's output does, and the program's shell prints a prompt once it exits.
+struct InbandWire {
+    peer: crate::app::inband::peer::Peer,
+    /// Bytes of the pane's writes already handed to the program.
+    heard: usize,
+    /// At most this many bytes of the program's output reach the pane; the rest wait.
+    limit: Option<usize>,
+    delivered: usize,
+    waiting: Vec<u8>,
+    prompted: bool,
+}
+
+impl InbandWire {
+    fn new(peer: crate::app::inband::peer::Peer) -> Self {
+        Self {
+            peer,
+            heard: 0,
+            limit: None,
+            delivered: 0,
+            waiting: Vec::new(),
+            prompted: false,
+        }
+    }
+
+    /// Delivers `bytes` and everything that follows until the line is quiet or the
+    /// limit is reached.
+    fn run(&mut self, cx: &mut VisualTestContext, pane: &Entity<TerminalPane>, bytes: &[u8]) {
+        self.waiting.extend_from_slice(bytes);
+        for _ in 0..100_000 {
+            let room = self
+                .limit
+                .map_or(usize::MAX, |limit| limit.saturating_sub(self.delivered));
+            let take = room.min(self.waiting.len());
+            if take > 0 {
+                let chunk: Vec<u8> = self.waiting.drain(..take).collect();
+                self.delivered += chunk.len();
+                cx.update(|_window, app| {
+                    pane.update(app, |pane, cx| pane.feed_live_for_test(&chunk, cx));
+                });
+                cx.run_until_parked();
+            }
+            let written = cx.update(|_window, app| pane.read(app).sent()[self.heard..].to_vec());
+            self.heard += written.len();
+            if written.is_empty() && (take == 0 || self.waiting.is_empty()) {
+                return;
+            }
+            let mut back = self.peer.receive(&written);
+            if self.peer.stopping() {
+                let now = std::time::Instant::now();
+                back.extend(self.peer.tick(now));
+                back.extend(self.peer.tick(now + std::time::Duration::from_secs(1)));
+            }
+            if !self.prompted && !self.peer.running() && self.peer.outcome.is_some() {
+                self.prompted = true;
+                if !matches!(
+                    self.peer.outcome,
+                    Some(shellune_inband::Outcome::Completed { .. })
+                ) {
+                    back.extend_from_slice(LRZSZ_CANIT);
+                }
+                back.extend_from_slice(SHELL_PROMPT);
+            }
+            self.waiting.extend(back);
+        }
+        panic!("the transfer does not settle");
+    }
+
+    /// Whether the program heard ZMODEM's cancel sequence.
+    fn heard_cancel(&self) -> bool {
+        self.peer
+            .heard
+            .windows(shellune_inband::ZMODEM_CANCEL.len())
+            .any(|window| window == shellune_inband::ZMODEM_CANCEL)
+    }
+}
+
+/// A window with one local terminal that has no process: what it writes is recorded
+/// and output is fed to it the way a session's is. Downloads are offered `downloads`.
+fn inband_window(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ShelluneView>,
+    &mut VisualTestContext,
+    SessionId,
+    Entity<TerminalPane>,
+    crate::app::file_prompt::ScriptedPrompts,
+    PathBuf,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let prompts = cx.update(|_window, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+    let downloads = crate::app::view::scratch_run_root()
+        .join(format!("inband-downloads-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&downloads).expect("the downloads folder can be made");
+    crate::app::view::remove_with_this_test(downloads.clone());
+    let id = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.remember_download_dir_for_test(&downloads);
+            view.attach_local_session_for_test(b"", Some(window), cx)
+        })
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("a terminal");
+    (view, cx, id, pane, prompts, downloads)
+}
+
+fn inband_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("notes.txt", b"alpha\r\nbeta\n".to_vec()),
+        ("empty.txt", Vec::new()),
+        ("large.bin", crate::app::inband::peer::content(180_001, 9)),
+    ]
+}
+
+fn inband_status(
+    cx: &mut VisualTestContext,
+    pane: &Entity<TerminalPane>,
+) -> crate::app::terminal::inband::InbandStatus {
+    cx.update(|_window, app| pane.read(app).inband_status())
+}
+
+fn screen(cx: &mut VisualTestContext, pane: &Entity<TerminalPane>) -> String {
+    cx.update(|_window, app| pane.read(app).visible_text().join("\n"))
+}
+
+/// A remote `sz` sends three files: the pane offers the remembered folder, Enter takes
+/// it, every file arrives intact, the transfer list follows each one with its progress
+/// and its speed, and only the shell's own text reaches the terminal (R8).
+#[gpui::test]
+async fn a_remote_sz_saves_every_file_and_the_list_shows_progress_and_speed(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, id, pane, prompts, downloads) = inband_window(cx);
+    let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+    wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+    let status = inband_status(cx, &pane);
+    assert!(status.active, "the transfer owns the terminal");
+    assert_eq!(
+        status.question,
+        Some(crate::app::inband::Question::SaveLocation)
+    );
+    assert_eq!(status.offered.as_deref(), Some(downloads.as_path()));
+    assert!(cx.debug_bounds("terminal.inband.save").is_some());
+    assert!(
+        prompts.pending().is_empty(),
+        "no dialog before it is asked for"
+    );
+
+    // The line carries part of the big file first, so the list is seen mid-way.
+    wire.limit = Some(wire.delivered + 60_000);
+    cx.simulate_keystrokes("enter");
+    wire.run(cx, &pane, &[]);
+    // The line above the grid says what runs and leaves the grid its room.
+    redraw(cx);
+    let strip = bounds_of(cx, "terminal.inband");
+    let grid = bounds_of(cx, "terminal.viewport");
+    assert!(strip.size.height < px(80.0), "{strip:?}");
+    assert!(grid.size.height > px(300.0), "{grid:?}");
+    assert!(cx.debug_bounds("terminal.inband.cancel").is_some());
+    let started = std::time::Instant::now();
+    let running = cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.transfers_mut_for_test().sample_at_for_test(started);
+            view.transfer_tasks()
+        })
+    });
+    let big = running
+        .iter()
+        .find(|task| task.source() == "large.bin")
+        .expect("the big file is listed")
+        .id();
+    wire.limit = Some(wire.delivered + 60_000);
+    wire.run(cx, &pane, &[]);
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.transfers_mut_for_test()
+                .sample_at_for_test(started + std::time::Duration::from_secs(1));
+        })
+    });
+    let detail = cx
+        .update(|_window, app| view.read(app).transfer_detail_for_test(big))
+        .expect("the row is drawn");
+    assert!(detail.contains('%'), "progress: {detail}");
+    assert!(detail.contains("/s"), "speed: {detail}");
+
+    wire.limit = None;
+    wire.run(cx, &pane, &[]);
+    for (name, content) in inband_files() {
+        assert_eq!(
+            std::fs::read(downloads.join(name)).expect("saved"),
+            content,
+            "{name}"
+        );
+    }
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    assert_eq!(tasks.len(), 3);
+    assert!(tasks.iter().all(|task| {
+        task.state().is_success()
+            && task.session() == id
+            && task.protocol() == shellune_core::TransferProtocol::Zmodem
+    }));
+    assert!(!inband_status(cx, &pane).active);
+    let text = screen(cx, &pane);
+    assert!(
+        text.contains("sz *") && text.contains("user@host:~$"),
+        "{text}"
+    );
+    assert!(!text.contains("B0"), "no protocol byte is drawn: {text}");
+    // The terminal takes typing again.
+    cx.simulate_input("ls");
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().ends_with(b"ls")),
+        "typing reaches the shell after the transfer"
+    );
+}
+
+/// A remote `rz`: the dialog opens for files, the chosen ones arrive intact, and the
+/// list reports each as done; the folder is remembered for the next upload (R8).
+#[gpui::test]
+async fn a_remote_rz_receives_the_chosen_files(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, prompts, downloads) = inband_window(cx);
+    let source = downloads.join("outgoing");
+    std::fs::create_dir_all(&source).unwrap();
+    let mut paths = Vec::new();
+    for (name, content) in inband_files() {
+        let path = source.join(name);
+        std::fs::write(&path, &content).unwrap();
+        paths.push(path);
+    }
+    let (peer, first) = crate::app::inband::peer::Peer::rz();
+    let mut wire = InbandWire::new(peer);
+    wire.run(cx, &pane, &first);
+    assert_eq!(
+        prompts.pending(),
+        [crate::app::file_prompt::PathRequest::FILES],
+        "the file dialog is open"
+    );
+    // Typing while the dialog is open does not reach `rz`.
+    let before = cx.update(|_window, app| pane.read(app).sent().len());
+    cx.simulate_input("x");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().len()),
+        before,
+        "a key did not reach rz"
+    );
+    prompts.answer(Some(paths));
+    cx.run_until_parked();
+    wire.run(cx, &pane, &[]);
+    assert_eq!(
+        wire.peer.outcome,
+        Some(shellune_inband::Outcome::Completed { files: 3 })
+    );
+    let received: Vec<(Vec<String>, Vec<u8>)> = wire.peer.received.values().cloned().collect();
+    let expected: Vec<(Vec<String>, Vec<u8>)> = inband_files()
+        .into_iter()
+        .map(|(name, content)| (vec![name.to_owned()], content))
+        .collect();
+    assert_eq!(received, expected);
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    assert_eq!(tasks.len(), 3);
+    assert!(tasks.iter().all(|task| task.state().is_success()
+        && task.direction() == shellune_core::TransferDirection::Upload));
+    let remembered = cx.update(|_window, app| view.read(app).inband_dirs_for_test());
+    assert_eq!(
+        remembered.upload.as_deref().map(PathBuf::from),
+        Some(source)
+    );
+}
+
+/// Escape stops a download half way: the remote end hears the cancel, the half file
+/// is removed, the list says cancelled, nothing of the protocol is drawn and the
+/// terminal takes typing at once (R8).
+#[gpui::test]
+async fn escape_stops_a_transfer_and_gives_the_terminal_back(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, _prompts, downloads) = inband_window(cx);
+    let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+    wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+    wire.limit = Some(wire.delivered + 50_000);
+    cx.simulate_keystrokes("enter");
+    wire.run(cx, &pane, &[]);
+    assert!(inband_status(cx, &pane).active);
+    cx.simulate_keystrokes("escape");
+    assert!(
+        cx.update(|_window, app| pane
+            .read(app)
+            .sent()
+            .ends_with(shellune_inband::ZMODEM_CANCEL)),
+        "the cancel went out"
+    );
+    wire.limit = None;
+    wire.run(cx, &pane, &[]);
+    assert!(wire.heard_cancel());
+    assert!(!inband_status(cx, &pane).active, "the terminal is free");
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    let big = tasks
+        .iter()
+        .find(|task| task.source() == "large.bin")
+        .expect("listed");
+    assert!(
+        matches!(big.state(), shellune_core::TransferState::Cancelled { .. }),
+        "{:?}",
+        big.state()
+    );
+    assert!(!downloads.join("large.bin").exists());
+    let partial = std::fs::read_dir(&downloads)
+        .unwrap()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".shellune-part-")
+        });
+    assert!(!partial, "no half file is left");
+    let text = screen(cx, &pane);
+    assert!(text.contains("user@host:~$"), "{text}");
+    assert!(!text.contains("B0") && !text.contains('\u{18}'), "{text}");
+    cx.simulate_input("pwd");
+    assert!(cx.update(|_window, app| pane.read(app).sent().ends_with(b"pwd")));
+}
+
+/// A session that is lost under a transfer fails its files in the list and leaves
+/// no half file and no transfer line (R8).
+#[gpui::test]
+async fn a_lost_session_fails_the_transfer(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, _prompts, downloads) = inband_window(cx);
+    let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+    wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+    wire.limit = Some(wire.delivered + 50_000);
+    cx.simulate_keystrokes("enter");
+    wire.run(cx, &pane, &[]);
+    assert!(inband_status(cx, &pane).active);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let tag = pane.tag();
+            pane.adopt_events(tag, vec![SourceEvent::Lost("the line dropped".into())], cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(!inband_status(cx, &pane).active);
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    let big = tasks
+        .iter()
+        .find(|task| task.source() == "large.bin")
+        .expect("listed");
+    assert_eq!(
+        big.state().failure(),
+        Some(&shellune_core::TransferFailure::ConnectionLost)
+    );
+    let partial = std::fs::read_dir(&downloads)
+        .unwrap()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".shellune-part-")
+        });
+    assert!(!partial);
+}
+
+/// A remote end that goes silent mid-file is given up after 30 s: the pane tells it to
+/// stop, the list says why, and the terminal is free again (R8).
+#[gpui::test]
+async fn a_silent_remote_end_times_out_and_frees_the_terminal(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, _prompts, _downloads) = inband_window(cx);
+    let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+    wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+    wire.limit = Some(wire.delivered + 50_000);
+    cx.simulate_keystrokes("enter");
+    wire.run(cx, &pane, &[]);
+    assert!(inband_status(cx, &pane).active);
+    // Nothing more arrives; the pane's own clock runs.
+    for _ in 0..200 {
+        cx.executor().advance_clock(crate::app::inband::TICK);
+        cx.run_until_parked();
+        if !inband_status(cx, &pane).active {
+            break;
+        }
+    }
+    assert!(
+        !inband_status(cx, &pane).active,
+        "the transfer was given up"
+    );
+    assert!(
+        cx.update(|_window, app| pane
+            .read(app)
+            .sent()
+            .windows(shellune_inband::ZMODEM_CANCEL.len())
+            .any(|window| window == shellune_inband::ZMODEM_CANCEL)),
+        "the remote end was told to stop"
+    );
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    let big = tasks
+        .iter()
+        .find(|task| task.source() == "large.bin")
+        .expect("listed");
+    assert!(big.state().failure().is_some(), "{:?}", big.state());
+    let strings = copy::inband_for(Locale::English);
+    let title = copy::fill(strings.failed_title, &[("protocol", "ZMODEM")]);
+    assert_eq!(
+        toasts_titled(&view, cx, &title),
+        vec![Some(strings.error_timeout.to_owned())]
+    );
+    cx.simulate_input("ls");
+    assert!(cx.update(|_window, app| pane.read(app).sent().ends_with(b"ls")));
+}
+
+/// Cancelling the dialog tells the remote end: the upload dialog's cancel reaches `rz`
+/// as ZMODEM's cancel, and so does the folder dialog's for `sz` (R8).
+#[gpui::test]
+async fn a_cancelled_dialog_cancels_the_remote_program(cx: &mut TestAppContext) {
+    let (_view, cx, _id, pane, prompts, _downloads) = inband_window(cx);
+    let (peer, first) = crate::app::inband::peer::Peer::rz();
+    let mut wire = InbandWire::new(peer);
+    wire.run(cx, &pane, &first);
+    assert_eq!(
+        prompts.answer(None),
+        Some(crate::app::file_prompt::PathRequest::FILES)
+    );
+    cx.run_until_parked();
+    wire.run(cx, &pane, &[]);
+    assert!(wire.heard_cancel(), "rz heard the cancel");
+    assert!(!inband_status(cx, &pane).active);
+    assert!(screen(cx, &pane).contains("user@host:~$"));
+
+    let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&inband_files()));
+    wire.heard = cx.update(|_window, app| pane.read(app).sent().len());
+    wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+    click(cx, "terminal.inband.choose");
+    assert_eq!(
+        prompts.answer(None),
+        Some(crate::app::file_prompt::PathRequest::DIRECTORY)
+    );
+    cx.run_until_parked();
+    wire.run(cx, &pane, &[]);
+    assert!(wire.heard_cancel(), "sz heard the cancel");
+    assert!(!inband_status(cx, &pane).active);
+}
+
+/// A received file whose name exists already waits in the list; Rename keeps the
+/// existing file and saves the new one beside it. The SFTP question has no Rename (R8).
+#[gpui::test]
+async fn an_existing_file_can_be_kept_beside_the_received_one(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, prompts, downloads) = inband_window(cx);
+    std::fs::write(downloads.join("notes.txt"), b"mine").unwrap();
+    let offered = vec![("notes.txt", b"theirs".to_vec())];
+    let mut wire = InbandWire::new(crate::app::inband::peer::Peer::sending(&offered));
+    wire.run(cx, &pane, &crate::app::inband::peer::Peer::sz_start());
+    // A folder chosen in the dialog is taken and remembered.
+    click(cx, "terminal.inband.choose");
+    prompts.answer(Some(vec![downloads.clone()]));
+    cx.run_until_parked();
+    wire.run(cx, &pane, &[]);
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    assert!(tasks[0].state().is_awaiting_overwrite());
+    go(cx, crate::app::actions::GoToTransfers);
+    assert!(
+        cx.debug_bounds("transfers.center.overwrite.keep.0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("transfers.center.overwrite.replace.0")
+            .is_some()
+    );
+    click(cx, "transfers.center.overwrite.rename.0");
+    wire.run(cx, &pane, &[]);
+    assert_eq!(std::fs::read(downloads.join("notes.txt")).unwrap(), b"mine");
+    assert_eq!(
+        std::fs::read(downloads.join("notes (1).txt")).unwrap(),
+        b"theirs"
+    );
+    assert!(cx.update(|_window, app| view.read(app).transfer_tasks()[0].state().is_success()));
+    let remembered = cx.update(|_window, app| view.read(app).inband_dirs_for_test());
+    assert_eq!(
+        remembered.download.as_deref().map(PathBuf::from),
+        Some(downloads)
+    );
+}
+
+/// A handshake in a pane that broadcasts its input is refused: the remote end hears
+/// the cancel at once and the user is told why (R8, R1).
+#[gpui::test]
+async fn a_broadcasting_terminal_refuses_a_transfer(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    assert!(broadcasting(cx, &panes[0]));
+    cx.update(|_window, app| {
+        panes[0].update(app, |pane, cx| {
+            pane.feed_live_for_test(&crate::app::inband::peer::Peer::sz_start(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| panes[0]
+            .read(app)
+            .sent()
+            .ends_with(shellune_inband::ZMODEM_CANCEL)),
+        "the remote end hears the cancel"
+    );
+    let strings = copy::inband_for(Locale::English);
+    assert_eq!(
+        toasts_titled(&view, cx, strings.refused_title),
+        vec![Some(strings.refused_detail.to_owned())]
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).transfer_tasks().is_empty()),
+        "nothing was transferred"
+    );
+}
+
+/// Files dropped on a local terminal or a serial line go with trzsz: `trz` is typed,
+/// the line says it waits, and a remote end without trzsz is reported after 10 s (R8).
+#[gpui::test]
+async fn a_drop_without_a_file_channel_starts_trz(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, prompts, downloads) = inband_window(cx);
+    let file = downloads.join("drop.txt");
+    std::fs::write(&file, b"dropped").unwrap();
+    let dropped = vec![file.clone()];
+    cx.update(|window, app| {
+        pane.update(app, |pane, cx| {
+            pane.drop_paths_for_test(&dropped, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        b"trz\r"
+    );
+    assert!(inband_status(cx, &pane).awaiting_trz);
+    assert!(cx.debug_bounds("terminal.inband").is_some());
+    assert!(
+        prompts.pending().is_empty(),
+        "the dropped files are the answer"
+    );
+    cx.executor()
+        .advance_clock(crate::app::inband::TRZ_HANDSHAKE_WAIT + std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let strings = copy::inband_for(Locale::English);
+    assert_eq!(
+        toasts_titled(&view, cx, strings.no_trzsz_title),
+        vec![Some(strings.no_trzsz_detail.to_owned())]
+    );
+    assert!(!inband_status(cx, &pane).awaiting_trz);
+
+    // A drop that `trz` answers in time is sent without a dialog.
+    cx.update(|window, app| {
+        pane.update(app, |pane, cx| {
+            pane.drop_paths_for_test(&dropped, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let before = cx.update(|_window, app| pane.read(app).sent().len());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(
+                b"trz\r\n\x1b7\x07::TRZSZ:TRANSFER:R:1.1.6:0013253960000\r\n",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let answer = cx.update(|_window, app| pane.read(app).sent()[before..].to_vec());
+    assert!(
+        answer.starts_with(b"#ACT:"),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert!(prompts.pending().is_empty());
+    assert!(inband_status(cx, &pane).active);
+    // Another drop while it runs is not typed into the transfer.
+    let sent = cx.update(|_window, app| pane.read(app).sent().len());
+    cx.update(|window, app| {
+        pane.update(app, |pane, cx| {
+            pane.drop_paths_for_test(&dropped, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_window, app| pane.read(app).sent().len()), sent);
+    assert_eq!(toasts_titled(&view, cx, strings.busy_title).len(), 1);
+    // Escape stops it before it closes the notice still shown.
+    cx.simulate_keystrokes("escape");
+    assert!(!inband_status(cx, &pane).active);
+    assert_eq!(
+        toasts_titled(&view, cx, strings.no_trzsz_title).len(),
+        1,
+        "the notice stays"
+    );
+}
+
+/// A serial line takes a drop through the same hook: `trz` goes to the device (R8).
+#[gpui::test]
+async fn a_drop_on_a_serial_line_types_trz_for_the_device(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let (link, device, _peer) = scripted_serial();
+    let id = mount_scripted_serial(&view, cx, "bench", "/dev/ttyFAKE0", false, link);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("a terminal");
+    let dropped = vec![PathBuf::from("firmware.bin")];
+    cx.update(|window, app| {
+        pane.update(app, |pane, cx| {
+            pane.drop_paths_for_test(&dropped, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(wait_for(|| device.written() == b"trz\r"));
+    assert!(inband_status(cx, &pane).awaiting_trz);
+}
+
+/// An SSH terminal keeps its SFTP drop, and its right-click menu sends with trzsz
+/// instead: the dialog's files answer `trz` (R8).
+#[gpui::test]
+async fn an_ssh_terminal_offers_trzsz_on_its_menu(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let prompts = cx.update(|_window, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("a terminal");
+    let file =
+        crate::app::view::scratch_run_root().join(format!("trz-{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&file, b"over ssh").unwrap();
+    crate::app::view::remove_with_this_test(file.clone());
+    let viewport = bounds_of(cx, "terminal.viewport");
+    let inside = point(viewport.origin.x + px(40.0), viewport.origin.y + px(40.0));
+    cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal.menu.trzsz_upload").is_some());
+    click(cx, "terminal.menu.trzsz_upload");
+    assert_eq!(
+        prompts.answer(Some(vec![file])),
+        Some(crate::app::file_prompt::PathRequest::FILES)
+    );
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().ends_with(b"trz\r")),
+        "trz was typed"
+    );
+    assert!(inband_status(cx, &pane).awaiting_trz);
 }

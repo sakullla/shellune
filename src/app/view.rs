@@ -113,6 +113,7 @@ mod forwarding;
 pub(crate) mod home;
 mod host_dialog;
 mod import;
+mod inband;
 mod mcp;
 mod notes;
 mod overlays;
@@ -1363,6 +1364,9 @@ pub struct ShelluneView {
     pending_remote_uploads: HashMap<(SessionId, u64), String>,
     /// Global SSH automatic reconnect preference (persisted to `Preferences::auto_reconnect`, R10).
     auto_reconnect_pref: Option<shellune_core::AutoReconnectConfig>,
+    /// The folder files were last uploaded from and saved into by a ZMODEM or trzsz
+    /// transfer, remembered on this device (R8).
+    inband_dirs: inband::InbandDirs,
     /// Active per-session exponential-backoff automatic reconnect trackers (R10).
     auto_reconnects: HashMap<SessionId, AutoReconnectState>,
     /// Monotonic generation counter cancelling stale auto-reconnect countdown tasks.
@@ -3991,6 +3995,7 @@ impl ShelluneView {
             active_remote_edits: Vec::new(),
             pending_remote_uploads: HashMap::new(),
             auto_reconnect_pref: None,
+            inband_dirs: inband::InbandDirs::default(),
             auto_reconnects: HashMap::new(),
             auto_reconnect_generation: 0,
             manual_disconnects: std::collections::HashSet::new(),
@@ -4335,6 +4340,10 @@ impl ShelluneView {
         self.files
             .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
         self.auto_reconnect_pref = saved.auto_reconnect;
+        self.inband_dirs = inband::InbandDirs {
+            upload: saved.last_upload_dir.clone(),
+            download: saved.last_download_dir.clone(),
+        };
         // The shells configured on this device, and the default by its name (R6).
         self.workspace
             .set_custom_shells(saved.local_shells().to_vec());
@@ -4491,14 +4500,10 @@ impl ShelluneView {
                 (!custom.is_empty()).then(|| custom.to_vec())
             },
             default_shell: self.workspace.default_shell_name().map(str::to_owned),
-            last_upload_dir: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.last_upload_dir.clone()),
-            last_download_dir: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.last_download_dir.clone()),
+            // Where the last ZMODEM or trzsz transfer took its files from and put them
+            // (R8): this device's folders, which a sync does not carry.
+            last_upload_dir: self.inband_dirs.upload.clone(),
+            last_download_dir: self.inband_dirs.download.clone(),
         }
     }
 
@@ -6840,6 +6845,10 @@ impl ShelluneView {
                 view.answer_pane(session, &pane, request.clone(), cx);
             },
         );
+        // The ZMODEM and trzsz files of this terminal are rows of the transfer list,
+        // like the files of its connection (R8).
+        let inband = pane.read(cx).inband_channel();
+        self.transfers.attach_inband(session, Box::new(inband));
         // The pane's toolbar names the shortcuts in force, so a rebound action is
         // described by the key the window really answers (R5).
         let shortcuts = terminal::TerminalShortcuts::of(&self.keymap);
@@ -7911,6 +7920,10 @@ impl ShelluneView {
                 self.count_triggers(&ids, cx);
                 return;
             }
+            terminal::PaneRequest::Inband(request) => {
+                self.answer_inband(id, pane, request, cx);
+                return;
+            }
             terminal::PaneRequest::Platform(platform) => {
                 if let Some(SessionKind::Remote { host }) = self
                     .workspace
@@ -8758,9 +8771,22 @@ impl ShelluneView {
 
     /// Cancels one transfer (R10).
     fn transfer_cancel(&mut self, id: shellune_core::TransferId, cx: &mut Context<Self>) {
+        let inband = self.inband_session_of(id);
         self.transfers.cancel(id);
+        if let Some(session) = inband {
+            self.nudge_inband(session, cx);
+        }
         self.sync_transfer_section();
         cx.notify();
+    }
+
+    /// The session of a task that runs inside a terminal stream (R8), whose pane has to
+    /// hear about an action at once.
+    fn inband_session_of(&self, id: shellune_core::TransferId) -> Option<SessionId> {
+        self.transfers
+            .get(id)
+            .filter(|task| task.protocol().is_inband())
+            .map(shellune_core::Transfer::session)
     }
 
     /// Starts a new task for a transfer that failed.
@@ -8790,7 +8816,11 @@ impl ShelluneView {
         choice: shellune_core::OverwriteChoice,
         cx: &mut Context<Self>,
     ) {
+        let inband = self.inband_session_of(id);
         self.transfers.decide(id, choice);
+        if let Some(session) = inband {
+            self.nudge_inband(session, cx);
+        }
         self.sync_transfer_section();
         cx.notify();
     }
@@ -8803,6 +8833,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.transfers.decide_all(session, choice);
+        self.nudge_inband(session, cx);
         self.sync_transfer_section();
         cx.notify();
     }
@@ -8810,6 +8841,7 @@ impl ShelluneView {
     /// Cancels every active transfer belonging to `session`.
     fn cancel_all_transfers(&mut self, session: SessionId, cx: &mut Context<Self>) {
         self.transfers.cancel_all_for_session(session);
+        self.nudge_inband(session, cx);
         self.sync_transfer_section();
         cx.notify();
     }
@@ -19954,6 +19986,7 @@ impl ShelluneView {
         }
         self.dismiss_window_overlay(window, cx)
             || self.dismiss_pane_overlay(window, cx)
+            || self.escape_inband(window, cx)
             || self.dismiss_notice_layer(window, cx)
     }
 
@@ -26467,6 +26500,9 @@ impl ShelluneView {
                             },
                         ))
                     })
+                    .when(task.protocol().is_inband(), |row| {
+                        row.child(self.transfer_rename_button("transfers", index, id, cx))
+                    })
                     .child(self.text_button(
                         SharedString::from(format!("transfers.overwrite.replace.{index}")),
                         strings.transfers_overwrite_replace,
@@ -26652,6 +26688,27 @@ impl ShelluneView {
         }
     }
 
+    /// The overwrite question's "Rename": the received file is saved beside the
+    /// existing one as `name (1).ext` (R8).
+    fn transfer_rename_button(
+        &self,
+        prefix: &'static str,
+        index: usize,
+        id: shellune_core::TransferId,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let strings = copy::inband_for(self.workspace.locale());
+        self.text_button(
+            SharedString::from(format!("{prefix}.overwrite.rename.{index}")),
+            strings.overwrite_rename,
+            Variant::Secondary,
+            cx,
+            move |view, cx| {
+                view.transfer_decide(id, shellune_core::OverwriteChoice::Rename, cx);
+            },
+        )
+    }
+
     /// Operations available while a task is still active.
     fn transfer_actions(
         &self,
@@ -26720,6 +26777,11 @@ impl ShelluneView {
                             );
                         },
                     ))
+                })
+                // A file received inside a terminal stream can also be kept beside the
+                // existing one under a free name (R8); SFTP and SCP do not offer it.
+                .when(task.protocol().is_inband(), |row| {
+                    row.child(self.transfer_rename_button(prefix, index, id, cx))
                 })
                 .child(self.text_button(
                     SharedString::from(format!("{prefix}.overwrite.replace.{index}")),

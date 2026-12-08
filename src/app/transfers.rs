@@ -43,6 +43,14 @@ pub trait TransferChannel {
     fn events_open(&self) -> bool {
         true
     }
+    /// Tasks the other end created and the list should show from now on.
+    ///
+    /// A connection's worker only runs tasks the window started, so it has none. A
+    /// pane's in-band transfer (R8) is started by the remote program instead: the
+    /// pane creates a task per file it sees and hands it over here.
+    fn adopt(&mut self) -> Vec<Transfer> {
+        Vec::new()
+    }
 }
 
 impl TransferChannel for TransferLink {
@@ -180,6 +188,7 @@ impl TransferSummary {
 /// Live transfer channel and tasks detached from one window for cross-window tab transfer (R5).
 pub(crate) struct DetachedSessionTransfers {
     channel: Option<Box<dyn TransferChannel>>,
+    inband: Option<Box<dyn TransferChannel>>,
     settling: Option<Box<dyn TransferChannel>>,
     pending_settlement: Option<Vec<TransferId>>,
     overwrite_all: Option<OverwriteChoice>,
@@ -190,6 +199,10 @@ pub(crate) struct DetachedSessionTransfers {
 #[derive(Default)]
 pub struct TransferViews {
     channels: HashMap<SessionId, Box<dyn TransferChannel>>,
+    /// The in-band (ZMODEM, trzsz) transfers of each terminal pane (R8). They are kept
+    /// apart from `channels`: a pane's terminal stream is not a file connection, so it
+    /// does not make a session able to start transfers of its own.
+    inband: HashMap<SessionId, Box<dyn TransferChannel>>,
     /// Connections that have ended but whose workers may still report a settlement.
     settling: HashMap<SessionId, Box<dyn TransferChannel>>,
     /// Tasks whose worker has not yet reported the flush it was in the middle of.
@@ -215,10 +228,32 @@ impl TransferViews {
         self.channels.insert(session, channel);
     }
 
+    /// Records the in-band transfers of a session's terminal pane (R8).
+    pub fn attach_inband(&mut self, session: SessionId, channel: Box<dyn TransferChannel>) {
+        self.inband.insert(session, channel);
+    }
+
+    /// Whether a task moves its bytes inside a terminal stream (R8).
+    #[must_use]
+    pub fn is_inband(&self, id: TransferId) -> bool {
+        self.queue
+            .get(id)
+            .is_some_and(|task| task.protocol().is_inband())
+    }
+
+    /// Whether a failed task can be started again from here: only a task of a
+    /// connection that can still transfer, and never an in-band one, which only the
+    /// remote program can start (R8).
+    #[must_use]
+    pub fn can_retry(&self, task: &Transfer) -> bool {
+        !task.protocol().is_inband() && self.can_transfer(task.session())
+    }
+
     /// Detaches one session's live transfer channel and tasks without cancelling them,
     /// for cross-window tab transfer (R5).
     pub(crate) fn take_session(&mut self, session: SessionId) -> Option<DetachedSessionTransfers> {
         let channel = self.channels.remove(&session);
+        let inband = self.inband.remove(&session);
         let settling = self.settling.remove(&session);
         let pending_settlement = self.pending_settlement.remove(&session);
         let overwrite_all = self.overwrite_all.remove(&session);
@@ -231,6 +266,7 @@ impl TransferViews {
             tasks.push((task, pace));
         }
         if channel.is_none()
+            && inband.is_none()
             && settling.is_none()
             && pending_settlement.is_none()
             && overwrite_all.is_none()
@@ -240,6 +276,7 @@ impl TransferViews {
         }
         Some(DetachedSessionTransfers {
             channel,
+            inband,
             settling,
             pending_settlement,
             overwrite_all,
@@ -255,6 +292,9 @@ impl TransferViews {
     ) {
         if let Some(channel) = detached.channel {
             self.channels.insert(session, channel);
+        }
+        if let Some(channel) = detached.inband {
+            self.inband.insert(session, channel);
         }
         if let Some(settling) = detached.settling {
             self.settling.insert(session, settling);
@@ -714,6 +754,7 @@ impl TransferViews {
         let failed: Vec<(TransferId, bool)> = self
             .queue
             .for_session(session)
+            .filter(|task| !task.protocol().is_inband())
             .filter_map(|task| match task.state() {
                 shellune_core::TransferState::Failed { failure, .. } => Some((
                     task.id(),
@@ -743,6 +784,9 @@ impl TransferViews {
     /// offset is not progress. Without a checkpoint this is a transfer from the first
     /// byte. The task that failed keeps its own report.
     pub fn retry(&mut self, id: TransferId) -> Option<TransferId> {
+        if self.is_inband(id) {
+            return None;
+        }
         self.launch(self.queue.retry(id)?)
     }
 
@@ -750,6 +794,9 @@ impl TransferViews {
     ///
     /// This is the confirmed re-transfer. The failed task stays in the list.
     pub fn restart(&mut self, id: TransferId) -> Option<TransferId> {
+        if self.is_inband(id) {
+            return None;
+        }
         self.launch(self.queue.restart(id)?)
     }
 
@@ -762,6 +809,17 @@ impl TransferViews {
         let mut changed = false;
         let mut live = Vec::new();
         for channel in self.channels.values_mut() {
+            live.extend(channel.drain());
+        }
+        // A pane hands over the tasks of the files it saw before their updates, so
+        // the first update of a file finds its row (R8).
+        for channel in self.inband.values_mut() {
+            for task in channel.adopt() {
+                if !self.queue.contains(task.id()) {
+                    self.queue.add(task);
+                    changed = true;
+                }
+            }
             live.extend(channel.drain());
         }
         let sessions: Vec<SessionId> = self.settling.keys().copied().collect();
@@ -1050,6 +1108,8 @@ impl TransferViews {
         for id in &cancelled {
             self.dispatch(session, TransferCommand::Cancel { transfer: *id });
         }
+        // The pane goes with the session; its terminal stream carries nothing more.
+        self.inband.remove(&session);
         self.note_settlement(session, cancelled.clone());
         self.pump();
         cancelled.len()
@@ -1057,7 +1117,21 @@ impl TransferViews {
 
     /// Sends one command to a session's connection.
     fn dispatch(&mut self, session: SessionId, command: TransferCommand) -> bool {
-        self.channels
+        let task = match &command {
+            TransferCommand::Start(request) => request.transfer,
+            TransferCommand::Decide { transfer, .. }
+            | TransferCommand::Pause { transfer }
+            | TransferCommand::Resume { transfer }
+            | TransferCommand::Cancel { transfer } => *transfer,
+        };
+        // An in-band task is answered by the pane that runs it, not by the session's
+        // file connection (R8).
+        let channels = if self.is_inband(task) {
+            &mut self.inband
+        } else {
+            &mut self.channels
+        };
+        channels
             .get_mut(&session)
             .is_some_and(|channel| channel.send(command))
     }

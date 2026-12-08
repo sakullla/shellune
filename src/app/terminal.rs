@@ -64,6 +64,10 @@ use crate::app::serial::{
 };
 use crate::app::theme::{self, Metrics, Tone, palette as shell_palette, radius, spacing};
 
+/// ZMODEM and trzsz in the pane's stream: the detection hook, the input barrier and
+/// the strip above the grid (R8).
+pub(crate) mod inband;
+
 /// How often the pane looks for output from the shell.
 ///
 /// Output is coalesced rather than drawn byte by byte: a program that writes
@@ -1271,6 +1275,9 @@ pub enum PaneRequest {
     },
     /// These triggers fired, for the counts the trigger lists show (R3).
     TriggersFired(Vec<shellune_core::TriggerId>),
+    /// A ZMODEM or trzsz transfer in this terminal needs the window: a file chooser,
+    /// the transfer list, or a word to the user (R8).
+    Inband(crate::app::inband::InbandRequest),
 }
 
 /// One piece of user input a broadcasting pane hands to the window (R1).
@@ -1444,6 +1451,11 @@ pub struct TerminalPane {
     /// overtake them.
     protocol_writes: std::collections::VecDeque<Vec<u8>>,
     protocol_retry: Option<gpui::Task<()>>,
+    /// ZMODEM and trzsz transfers in this terminal's stream (R8): every chunk of output
+    /// passes through it before the parser and the log see it.
+    inband: crate::app::inband::InbandDriver,
+    /// The clock of the running transfer, while one runs.
+    inband_tick: Option<gpui::Task<()>>,
     #[cfg(test)]
     reject_writes: usize,
     /// What the pane is running: a program here, or a host over SSH.
@@ -1910,6 +1922,8 @@ enum ContextCommand {
     LogStop,
     LogPlain,
     LogRaw,
+    /// Choose files and send them with trzsz (R8).
+    TrzszUpload,
 }
 
 /// A command of the tools menu (the pane's own "more" menu).
@@ -2031,6 +2045,8 @@ impl TerminalPane {
             core,
             source: Some(PaneSource::Local(session)),
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -2172,6 +2188,8 @@ impl TerminalPane {
             core,
             source: Some(PaneSource::Remote(session)),
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -2313,6 +2331,8 @@ impl TerminalPane {
             core,
             source: Some(PaneSource::Telnet(link)),
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -2451,6 +2471,8 @@ impl TerminalPane {
             core,
             source: Some(PaneSource::SharedShell(session)),
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -2624,6 +2646,8 @@ impl TerminalPane {
             core,
             source: Some(PaneSource::Chain(session)),
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -2851,6 +2875,8 @@ impl TerminalPane {
             ),
             source: None,
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -3028,6 +3054,8 @@ impl TerminalPane {
     /// inside it says nothing to anyone (R7, R21).
     pub fn close(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
         self.discard_protocol_writes();
+        // A transfer in the stream ends with the stream; its files are not done (R8).
+        self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
         // A paste or saved command still waiting for an answer goes with the source:
         // the flag the window's dialog reads is cleared here, so a confirm after the
         // close finds nothing to write and cannot send bytes into a closed session
@@ -3108,6 +3136,7 @@ impl TerminalPane {
             return;
         }
         let _ = self.release_serial(cx);
+        self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
         if let Some(serial) = self.serial.as_mut() {
             serial.refresh_ports_for(self.locale);
         }
@@ -3383,6 +3412,8 @@ impl TerminalPane {
             core: new_core(grid, 1000, terminal_appearance),
             source: None,
             protocol_writes: std::collections::VecDeque::new(),
+            inband: crate::app::inband::InbandDriver::default(),
+            inband_tick: None,
             protocol_retry: None,
             #[cfg(test)]
             reject_writes: 0,
@@ -4227,6 +4258,12 @@ impl TerminalPane {
                     if streaming_text && bytes.contains(&0x1b) {
                         streaming_text = false;
                     }
+                    // A transfer's bytes never reach the parser or the log; what is
+                    // left is the terminal's (R8).
+                    let bytes = self.inband_output(&bytes, cx);
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     output_bytes += bytes.len();
                     self.wake_cursor();
                     self.record_output(&bytes);
@@ -4314,20 +4351,8 @@ impl TerminalPane {
     fn handle_event(&mut self, event: SourceEvent, cx: &mut Context<Self>) -> bool {
         match event {
             SourceEvent::Data(bytes) => {
-                let was_alternate = self.alternate_screen();
-                self.record_output(&bytes);
-                let effects = self.core.feed(&bytes);
-                if !bytes.is_empty() && !self.alternate_screen() && self.core.display_offset() > 0 {
-                    self.unseen_output = true;
-                }
-                self.apply_effects(effects, cx);
-                self.watch_output(&bytes, cx);
-                // Counted on the coalesced schedule, like the poll loop's output: a
-                // batch of many chunks must not rescan the scrollback once per chunk.
-                self.output_search_pending |= self.search_open;
-                if self.alternate_screen() != was_alternate {
-                    self.settle_output_search(true, cx);
-                }
+                let bytes = self.inband_output(&bytes, cx);
+                self.feed_output(&bytes, cx);
                 self.state.accepts_input()
             }
             SourceEvent::Exited(report) => {
@@ -4338,6 +4363,7 @@ impl TerminalPane {
                 self.set_pending_paste(None);
                 self.state = PaneState::Exited { report };
                 self.automation_session_ended();
+                self.inband_session_ended(shellune_core::TransferFailure::RemoteAborted, cx);
                 false
             }
             SourceEvent::Lost(reason) => {
@@ -4349,6 +4375,7 @@ impl TerminalPane {
                 self.set_pending_paste(None);
                 self.state = PaneState::Lost(self.origin.lost_failure(reason));
                 self.automation_session_ended();
+                self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
                 false
             }
             SourceEvent::X11(status) => {
@@ -4367,6 +4394,28 @@ impl TerminalPane {
                 cx.emit(PaneRequest::Platform(platform));
                 self.state.accepts_input()
             }
+        }
+    }
+
+    /// Shows output the transfer detection let through: the log, the grid, the
+    /// output watchers and the find bar's count see the same bytes.
+    fn feed_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let was_alternate = self.alternate_screen();
+        self.record_output(bytes);
+        let effects = self.core.feed(bytes);
+        if !self.alternate_screen() && self.core.display_offset() > 0 {
+            self.unseen_output = true;
+        }
+        self.apply_effects(effects, cx);
+        self.watch_output(bytes, cx);
+        // Counted on the coalesced schedule, like the poll loop's output: a
+        // batch of many chunks must not rescan the scrollback once per chunk.
+        self.output_search_pending |= self.search_open;
+        if self.alternate_screen() != was_alternate {
+            self.settle_output_search(true, cx);
         }
     }
 
@@ -5020,9 +5069,10 @@ impl TerminalPane {
         }));
     }
 
-    /// Whether user input must not be sent because protocol answers are still ahead.
+    /// Whether user input must not be sent because protocol answers are still ahead,
+    /// or because a file transfer owns the stream (R8).
     fn protocol_input_barrier(&self) -> bool {
-        !self.protocol_writes.is_empty()
+        !self.protocol_writes.is_empty() || self.inband.is_active()
     }
 
     /// Sends bytes the user produced, or refuses them while older protocol answers
@@ -5125,6 +5175,7 @@ impl TerminalPane {
                     self.state = PaneState::Lost(failure);
                     self.discard_protocol_writes();
                     self.automation_session_ended();
+                    self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
                     cx.notify();
                     return false;
                 }
@@ -5248,6 +5299,13 @@ impl TerminalPane {
             // finishes a command typed into all of them still reaches them (R1).
             self.offer_broadcast(BroadcastInput::Key(keystroke.clone()), cx);
             cx.emit(PaneRequest::Reconnect);
+            cx.stop_propagation();
+            return;
+        }
+
+        // A file transfer owns the stream (R8): Escape or Ctrl+C stops it, Enter takes
+        // the offered save location, and no other key reaches the remote program.
+        if self.inband_key(event, cx) {
             cx.stop_propagation();
             return;
         }
@@ -5764,8 +5822,8 @@ impl TerminalPane {
         }
     }
 
-    /// Files dropped on the terminal: their paths, quoted, at the prompt here; on
-    /// a server, uploaded first.
+    /// Files dropped on the terminal: on a server reached over SSH, uploaded over its
+    /// file channel first; anywhere else, sent with trzsz (R8).
     fn drop_paths(
         &mut self,
         paths: &[std::path::PathBuf],
@@ -5777,21 +5835,26 @@ impl TerminalPane {
         }
         window.focus(&self.focus);
         match self.origin {
-            PaneOrigin::Local(_) => {
-                let mut text = paths
-                    .iter()
-                    .map(|path| quote_local_path(&path.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                text.push(' ');
-                self.type_text(&text, cx);
-            }
             PaneOrigin::Remote { .. } => cx.emit(PaneRequest::UploadFiles(paths.to_vec())),
-            // A serial port transfers bytes, not files: a dropped file has nowhere to
-            // be uploaded to and no shell to receive its path, so nothing is written.
-            // A Telnet session has no SFTP channel to upload over (R6).
-            PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => {}
+            // A local shell, a Telnet device and a serial line have no file channel of
+            // their own: the files go inside the terminal stream, with `trz` typed for
+            // them (R8). A local shell that is not logged in anywhere says so in its
+            // own words, and the pane says trzsz did not answer.
+            PaneOrigin::Local(_) | PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => {
+                self.start_trzsz_upload(paths.to_vec(), cx);
+            }
         }
+    }
+
+    /// Drops files on the terminal, as a drag from the file manager does.
+    #[cfg(test)]
+    pub fn drop_paths_for_test(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_paths(paths, window, cx);
     }
 
     /// The presentation the user chose.
@@ -6346,6 +6409,12 @@ impl TerminalPane {
         rows.push(MenuRow::Context(ContextCommand::SplitRight, true));
         rows.push(MenuRow::Context(ContextCommand::SplitDown, true));
         rows.push(MenuRow::Divider);
+        // The keyboard's way to what a drop does, and on SSH the way to trzsz beside
+        // the file channel a drop uses (R8).
+        rows.push(MenuRow::Context(
+            ContextCommand::TrzszUpload,
+            self.state.accepts_input() && !self.inband.is_engaged(),
+        ));
         if self.log.is_some() {
             rows.push(MenuRow::Context(ContextCommand::LogStop, true));
         } else {
@@ -6538,6 +6607,12 @@ impl TerminalPane {
             ContextCommand::LogRaw => {
                 self.close_menus(cx);
                 cx.emit(PaneRequest::StartLog(LogFormat::Raw));
+            }
+            ContextCommand::TrzszUpload => {
+                self.close_menus(cx);
+                cx.emit(PaneRequest::Inband(
+                    crate::app::inband::InbandRequest::PickForTrzsz,
+                ));
             }
         }
         cx.notify();
@@ -8597,6 +8672,12 @@ impl TerminalPane {
                 Icon::File,
                 None,
                 "terminal.menu.log_raw",
+            ),
+            ContextCommand::TrzszUpload => (
+                crate::app::copy::inband_for(self.locale).menu_upload,
+                Icon::Upload,
+                None,
+                "terminal.menu.trzsz_upload",
             ),
         }
     }
@@ -12596,23 +12677,6 @@ impl TerminalPane {
     }
 }
 
-/// A path as this computer's shell reads it: bare when it is plain, quoted when
-/// it holds spaces or characters the shell would act on.
-fn quote_local_path(path: &str) -> String {
-    if cfg!(target_os = "windows") {
-        if path
-            .chars()
-            .any(|c| c.is_whitespace() || "&()[]{}^=;!'+,`~%$@#".contains(c))
-        {
-            format!("\"{path}\"")
-        } else {
-            path.to_owned()
-        }
-    } else {
-        quote_posix_path(path)
-    }
-}
-
 /// A path as a POSIX shell reads it, in single quotes when it needs them.
 #[must_use]
 pub fn quote_posix_path(path: &str) -> String {
@@ -13300,6 +13364,8 @@ impl Render for TerminalPane {
             .children(banner)
             // Where the login script is, with its Cancel, stands above the grid too (R3).
             .children(self.login_strip(tools, cx))
+            // A transfer inside the stream says what it does and how to stop it (R8).
+            .children(self.inband_strip(tools, cx))
             .child(
                 // A margin inside the frame keeps the first column off the border; the
                 // grid itself is measured inside it, so no cell is lost to the margin.

@@ -204,7 +204,7 @@ impl ShelluneView {
         };
         if !inspectable(task)
             || scope.is_some_and(|session| session != task.session())
-            || !self.transfers.can_transfer(task.session())
+            || !self.transfers.can_retry(task)
         {
             return;
         }
@@ -291,7 +291,7 @@ impl ShelluneView {
                     .transfers
                     .get(cursor.id)
                     .expect("the cursor is in the list");
-                if !inspectable(task) || !self.transfers.can_transfer(task.session()) {
+                if !inspectable(task) || !self.transfers.can_retry(task) {
                     return false;
                 }
                 cursor.action = match (cursor.action, modifiers.shift, can_resume(task)) {
@@ -418,7 +418,7 @@ impl ShelluneView {
             .items_center()
             .flex_wrap()
             .gap(metrics.scale(spacing::HAIRLINE));
-        if self.transfers.can_transfer(task.session()) {
+        if self.transfers.can_retry(task) {
             for action in [RecoveryAction::Resume, RecoveryAction::Restart] {
                 if action == RecoveryAction::Resume && !can_resume(task) {
                     continue;
@@ -545,7 +545,8 @@ impl ShelluneView {
                         self.direction_label(task.direction())
                     ))),
             );
-        if !self.transfers.can_transfer(task.session()) {
+        // An in-band task never had a connection of its own to lose (R8).
+        if !task.protocol().is_inband() && !self.transfers.can_transfer(task.session()) {
             row = row.child(
                 div()
                     .whitespace_normal()

@@ -32,6 +32,8 @@ pub mod copy;
 pub mod desktop;
 /// The clipboard a remote desktop shares with this computer (R1-R4).
 pub mod desktop_clipboard;
+/// The system's file and folder chooser, behind a seam a test can answer (R8).
+pub mod file_prompt;
 pub mod files;
 pub mod forwarding;
 pub mod glyphs;
@@ -39,6 +41,8 @@ pub mod hosts;
 /// Process-level multi-window coordinator (`AppHub`) and window geometry clamping (R5, R12).
 pub mod hub;
 pub mod icons;
+/// ZMODEM and trzsz transfers inside one terminal pane (R8).
+pub mod inband;
 pub mod keymap;
 pub mod layout;
 /// Shared Markdown renderer for AI replies and runbook notes (ADR-1).
