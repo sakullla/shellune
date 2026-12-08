@@ -15,9 +15,11 @@
 //! keeps saying so afterwards (see [`crate::app::hosts::record_credential_missing`]).
 //!
 //! The dialog is used from the keyboard alone (R4): Tab walks the source chooser, the
-//! path, the search, the rows and the footer's buttons. The chooser, the rows and the
-//! footer are one stop each, as a group of radio buttons is: the arrows point, Enter or
-//! Space chooses, and Ctrl+A (Cmd+A) on the rows chooses every row or none.
+//! path, the CSV template's button (for a CSV file), the search, the rows and the
+//! footer's buttons. The chooser, the rows and the footer are one stop each, as a group
+//! of radio buttons is: the arrows point, Enter or Space chooses, and Ctrl+A (Cmd+A) on
+//! the rows chooses every row or none. Enter or Space on the template's button copies
+//! the template.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -47,6 +49,8 @@ use crate::app::workspace::SectionStatus;
 pub(super) struct ImportControls {
     /// The source chooser.
     source: FocusHandle,
+    /// The button that copies the CSV template.
+    template: FocusHandle,
     /// The rows of another client's review.
     rows: FocusHandle,
     /// The footer's buttons.
@@ -71,6 +75,7 @@ impl ImportControls {
     pub(super) fn new(cx: &mut gpui::App) -> Self {
         Self {
             source: cx.focus_handle().tab_stop(true),
+            template: cx.focus_handle().tab_stop(true),
             rows: cx.focus_handle().tab_stop(true),
             actions: cx.focus_handle().tab_stop(true),
             source_cursor: None,
@@ -92,7 +97,10 @@ impl ImportControls {
 
     /// Whether `handle` is one of the stops.
     pub(super) fn owns(&self, handle: &FocusHandle) -> bool {
-        handle == &self.source || handle == &self.rows || handle == &self.actions
+        handle == &self.source
+            || handle == &self.template
+            || handle == &self.rows
+            || handle == &self.actions
     }
 
     /// The stop the dialog gives the keyboard to when it opens.
@@ -463,6 +471,36 @@ impl ShelluneView {
             .child(track)
     }
 
+    /// The button that copies the CSV template, a keyboard stop of its own: Enter or
+    /// Space copies, Tab leaves (R4).
+    fn csv_template_button(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let words = copy::import_for(self.workspace.locale());
+        let keyed = self.import_controls.template.is_focused(window);
+        self.text_button(
+            SharedString::from("hosts.import.csv.template"),
+            words.csv_template,
+            Variant::Ghost,
+            cx,
+            |view, cx| view.copy_csv_template(cx),
+        )
+        .track_focus(&self.import_controls.template)
+        .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            view.import_template_key(event, window, cx);
+        }))
+        .when(keyed, |button| {
+            button.border_color(theme::swatch(palette::ACCENT))
+        })
+    }
+
+    /// Puts the CSV template on the clipboard and says so.
+    fn copy_csv_template(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            shellune_storage::import::csv::CSV_TEMPLATE.to_owned(),
+        ));
+        let title = copy::import_for(self.workspace.locale()).csv_template_copied;
+        self.toast(Tone::Positive, title, None, cx);
+    }
+
     /// What the dialog shows for another client, under the path row.
     pub(super) fn client_import_body(
         &self,
@@ -500,20 +538,7 @@ impl ShelluneView {
                                 &[("columns", &columns.join(", "))],
                             ))),
                     )
-                    .child(self.text_button(
-                        SharedString::from("hosts.import.csv.template"),
-                        words.csv_template,
-                        Variant::Ghost,
-                        cx,
-                        |view, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                shellune_storage::import::csv::CSV_TEMPLATE.to_owned(),
-                            ));
-                            let title =
-                                copy::import_for(view.workspace.locale()).csv_template_copied;
-                            view.toast(Tone::Positive, title, None, cx);
-                        },
-                    )),
+                    .child(self.csv_template_button(window, cx)),
             );
         }
 
@@ -1049,8 +1074,8 @@ impl ShelluneView {
     }
 
     /// The Tab stops of the import dialog on screen now, in drawn order: the source
-    /// chooser, the path, then - while a reading is shown - the search and the rows,
-    /// and last the footer's buttons.
+    /// chooser, the path, the CSV template's button for a CSV file, then - while a
+    /// reading is shown - the search and the rows, and last the footer's buttons.
     pub(super) fn import_tab_stops(&self) -> Vec<TabStop> {
         if !self.import.is_open() {
             return Vec::new();
@@ -1058,6 +1083,9 @@ impl ShelluneView {
         let mut stops = vec![TabStop::Control(self.import_controls.source.clone())];
         if let Some(path) = &self.import_path {
             stops.push(TabStop::Field(path.clone()));
+        }
+        if self.import.source() == ImportSource::Client(ImportClient::Csv) {
+            stops.push(TabStop::Control(self.import_controls.template.clone()));
         }
         if self.import.keeps_preview() {
             if let Some(search) = &self.import_search {
@@ -1173,6 +1201,29 @@ impl ShelluneView {
                 self.import_controls.source_cursor = Some(moving.moved(at, count));
                 cx.notify();
             }
+        }
+    }
+
+    /// A key on the CSV template's button: Enter or Space copies the template, Tab
+    /// leaves.
+    fn import_template_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match StopKey::of(event) {
+            Some(StopKey::Tab { back }) => {
+                cx.stop_propagation();
+                let handle = self.import_controls.template.clone();
+                self.leave_import_stop(&handle, back, window, cx);
+            }
+            Some(StopKey::Choose) => {
+                cx.stop_propagation();
+                self.copy_csv_template(cx);
+            }
+            // A lone button has nothing for the arrows to point at.
+            _ => {}
         }
     }
 
@@ -1306,8 +1357,8 @@ impl ShelluneView {
 
 #[cfg(test)]
 impl ShelluneView {
-    /// Which stop of the import dialog holds the keyboard - `source`, `path`, `search`,
-    /// `rows` or `actions` - for the tests.
+    /// Which stop of the import dialog holds the keyboard - `source`, `path`,
+    /// `template`, `search`, `rows` or `actions` - for the tests.
     pub fn focused_import_stop_for_test(
         &self,
         window: &Window,
@@ -1322,6 +1373,8 @@ impl ShelluneView {
             Some("source")
         } else if field(&self.import_path) {
             Some("path")
+        } else if self.import_controls.template.is_focused(window) {
+            Some("template")
         } else if field(&self.import_search) {
             Some("search")
         } else if self.import_controls.rows.is_focused(window) {

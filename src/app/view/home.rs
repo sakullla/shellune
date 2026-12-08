@@ -3666,7 +3666,6 @@ impl ShelluneView {
         .into_any_element()
     }
 
-    /// Reads every row of the list once, for the frame about to be drawn.
     /// The chip, and its tooltip, of a saved connection that keeps no way to sign in (R4).
     fn credential_missing_chip(&self) -> (SharedString, SharedString) {
         let words = copy::import_for(self.workspace.locale());
@@ -3676,6 +3675,7 @@ impl ShelluneView {
         )
     }
 
+    /// Reads every row of the list once, for the frame about to be drawn.
     fn host_rows_snapshot(&self, list: &HostList) -> Rc<Vec<SnapshotRow>> {
         let metrics = self.metrics();
         let ux = copy::ux();

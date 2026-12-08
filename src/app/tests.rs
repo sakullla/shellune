@@ -9547,6 +9547,35 @@ async fn the_import_dialog_is_worked_from_the_keyboard_alone(cx: &mut TestAppCon
         "the duplicate starts unchosen"
     );
 
+    // Then the CSV template's button: Enter copies the template, and so does Space.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("template"));
+    let clipboard = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| app.read_from_clipboard().and_then(|item| item.text()))
+    };
+    let clear = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            app.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+        });
+    };
+    let template = Some(shellune_storage::import::csv::CSV_TEMPLATE.to_owned());
+    clear(cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(clipboard(cx), template, "Enter copies the template");
+    clear(cx);
+    cx.simulate_keystrokes("space");
+    assert_eq!(clipboard(cx), template, "Space copies the template");
+    assert_eq!(import_stop(&view, cx), Some("template"));
+    assert_eq!(
+        review_choices(&view, cx),
+        [false, true, true],
+        "copying leaves the review as it was"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(import_stop(&view, cx), Some("path"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("template"));
+
     // Then the search, then the rows.
     cx.simulate_keystrokes("tab");
     assert_eq!(import_stop(&view, cx), Some("search"));
