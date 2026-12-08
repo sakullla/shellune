@@ -83514,3 +83514,452 @@ async fn the_host_dialog_saves_a_login_script_and_triggers_with_the_host(cx: &mu
     assert!(host.triggers().is_empty());
     assert_eq!(host.login_script().len(), 2, "the script is kept");
 }
+
+/// A running login script is cancelled from the command palette alone, and the line of
+/// one that stopped is dismissed the same way: the strip's buttons need no pointer (R3).
+#[gpui::test]
+async fn the_palette_cancels_a_running_login_script_and_dismisses_a_stopped_one(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::automation::ScriptStatus;
+
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let (link, device, _peer) = scripted_serial();
+    let id = mount_scripted_serial(&view, cx, "bench", "/dev/ttyFAKE0", false, link);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("its terminal");
+    let strings = copy::automation_for(Locale::English);
+    let palette_titles = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(palette_keystroke());
+        cx.run_until_parked();
+        let titles = cx.update(|_window, app| view.read(app).palette_titles());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        titles
+    };
+    let run = |cx: &mut VisualTestContext, query: &str, expected: &str| {
+        cx.simulate_keystrokes(palette_keystroke());
+        cx.run_until_parked();
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).palette_selected_title())
+                .as_deref(),
+            Some(expected)
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    };
+
+    // No script: nothing to offer.
+    let titles = palette_titles(cx);
+    assert!(!titles.iter().any(|t| t == strings.palette_script_cancel));
+    assert!(!titles.iter().any(|t| t == strings.palette_script_dismiss));
+
+    // A running script is cancelled, and nothing of it is sent afterwards.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.install_automation(vec![text_step("login:", "ops", 30)], &[], cx);
+            pane.start_login_script(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Running { .. })
+    ));
+    let titles = palette_titles(cx);
+    assert!(!titles.iter().any(|t| t == strings.palette_script_dismiss));
+    run(cx, "cancel login", strings.palette_script_cancel);
+    assert_eq!(script_status(cx, &pane), Some(ScriptStatus::Cancelled));
+    assert!(!cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()));
+    device.push_from_device(b"login: ");
+    pump_serial_until(&view, cx, id, |pane| {
+        pane.visible_text()
+            .iter()
+            .any(|line| line.contains("login:"))
+    });
+    assert!(
+        device.written().is_empty(),
+        "a cancelled script sends nothing"
+    );
+
+    // A script that timed out leaves its line; the palette dismisses it.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.install_automation(vec![text_step("never-appears", "x", 1)], &[], cx);
+            pane.start_login_script(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1_100));
+    cx.run_until_parked();
+    assert!(matches!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Failed { .. })
+    ));
+    let titles = palette_titles(cx);
+    assert!(!titles.iter().any(|t| t == strings.palette_script_cancel));
+    run(cx, "dismiss login", strings.palette_script_dismiss);
+    assert!(!cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()));
+    let titles = palette_titles(cx);
+    assert!(!titles.iter().any(|t| t == strings.palette_script_dismiss));
+}
+
+/// With the vault locked, a step that sends a vault password is finished from the
+/// keyboard alone: the arrows reach the form's Unlock, Enter unlocks, and the vault's
+/// passwords are then chosen the same way (R3).
+#[gpui::test]
+async fn the_step_form_unlocks_the_vault_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("step-unlock-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_vault_password(&dir, &secrets, "router", "r0uter-secret");
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Ok(())]),
+    );
+    let verifier = authenticator.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(authenticator);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+        })
+    });
+    cx.simulate_resize(size(px(1400.0), px(4000.0)));
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_create_host_for_test(cx)));
+    cx.run_until_parked();
+    type_into(cx, "hosts.field.address", "10.0.0.7");
+    type_into(cx, "hosts.field.user", "ops");
+    click(cx, "hosts.advanced");
+    click(cx, "hosts.automation.script.add");
+    type_into(cx, "hosts.automation.step.field.expect", "Password:");
+    let options_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).automation_options_focused_for_test(window))
+    };
+    press_key(cx, "tab");
+    assert!(options_focused(cx), "Tab reaches the step's choices");
+    // Regular expression, Text, Vault password.
+    press_key(cx, "right");
+    press_key(cx, "right");
+    press_key(cx, "enter");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("hosts.automation.step.vault.unlock")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("hosts.automation.step.credential.0")
+            .is_none(),
+        "a locked vault lists no password"
+    );
+    // The next choice is Unlock.
+    press_key(cx, "right");
+    press_key(cx, "enter");
+    assert_eq!(verifier.verify_calls(), 1, "Enter asked for the unlock");
+    assert!(!cx.update(|_window, app| view.read(app).security_locked_for_test()));
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("hosts.automation.step.credential.0")
+            .is_some()
+    );
+    // The choices kept the keyboard, and the arrows now point at the vault's password
+    // where Unlock was.
+    assert!(options_focused(cx), "the choices keep the keyboard");
+    press_key(cx, "enter");
+    // Timeout, then Cancel/Save, where Enter saves.
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    let steps = cx.update(|_window, app| view.read(app).host_draft_login_script_for_test());
+    assert_eq!(steps.len(), 1, "the step was saved from the keyboard");
+    assert_eq!(
+        steps[0].send(),
+        &shellune_core::SendText::VaultSecret {
+            credential_id: credential
+        }
+    );
+}
+
+/// The step and trigger forms say why they refuse in the window's language (R3).
+#[gpui::test]
+async fn step_and_trigger_refusals_are_said_in_chinese(cx: &mut TestAppContext) {
+    let dir = TempDir::new("automation-chinese");
+    let mut workspace = Workspace::new();
+    workspace.select(Destination::Hosts);
+    workspace.set_locale(Locale::Chinese);
+    let store = dir.store();
+    let (view, cx) =
+        cx.add_window_view(move |_window, cx| ShelluneView::with_store(cx, workspace, store));
+    cx.simulate_resize(size(px(1400.0), px(4000.0)));
+    cx.run_until_parked();
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_create_host_for_test(cx)));
+    cx.run_until_parked();
+    let strings = copy::automation_for(Locale::Chinese);
+    let error = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).automation_form_error_for_test())
+    };
+    click(cx, "hosts.advanced");
+
+    click(cx, "hosts.automation.script.add");
+    click(cx, "hosts.automation.form.save");
+    assert_eq!(error(cx).as_deref(), Some(strings.form_expect_empty));
+    type_into(cx, "hosts.automation.step.field.expect", "login:");
+    clear_field(cx, "hosts.automation.step.field.timeout", 2);
+    type_into(cx, "hosts.automation.step.field.timeout", "0");
+    click(cx, "hosts.automation.form.save");
+    let max = shellune_core::MAX_LOGIN_STEP_TIMEOUT_SECS.to_string();
+    assert_eq!(
+        error(cx),
+        Some(copy::fill(strings.form_timeout_range, &[("max", &max)]))
+    );
+    click(cx, "hosts.automation.form.cancel");
+
+    click(cx, "hosts.automation.add");
+    click(cx, "hosts.automation.form.save");
+    assert_eq!(
+        error(cx).as_deref(),
+        Some(strings.problem_trigger_name_empty)
+    );
+    type_into(cx, "hosts.automation.form.field.name", "errors");
+    click(cx, "hosts.automation.form.save");
+    assert_eq!(error(cx).as_deref(), Some(strings.problem_pattern_empty));
+}
+
+/// A serial line reopened in place - Reconnect, another port or another baud rate -
+/// runs its login script again, as the new terminal of an automatic reconnect does;
+/// the stopped run's line goes away (R3).
+#[gpui::test]
+async fn a_serial_line_reopened_in_place_runs_its_login_script_again(cx: &mut TestAppContext) {
+    use crate::app::automation::ScriptStatus;
+
+    let dir = TempDir::new("serial-rerun-script");
+    let mut config =
+        shellune_core::SerialConfig::new("console", "/dev/ttyUSB0").expect("a serial record");
+    config
+        .set_login_script(vec![text_step("login:", "ops", 2)])
+        .expect("a valid script");
+    let record = shellune_core::ConnectionRecord::Serial(config);
+    let serial_id = record.id();
+    seed_connections(&dir.store(), vec![record]);
+    let workspace = Workspace::new();
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+    });
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let (link1, _device1, _peer1) = scripted_serial();
+    let (link2, device2, _peer2) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test("/dev/ttyUSB0", link1);
+            view.queue_scripted_serial_for_test("/dev/ttyUSB0", link2);
+            view.connect_saved_connection_for_test(serial_id, cx);
+        });
+    });
+    cx.run_until_parked();
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("the serial session");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("its terminal");
+    assert!(matches!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Running { step: 1, .. })
+    ));
+    // The first run waits in vain.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(2_100));
+    cx.run_until_parked();
+    assert!(matches!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Failed { .. })
+    ));
+
+    // Another baud rate reopens the line in the same pane.
+    click(cx, "serial.baud");
+    click(cx, "serial.baud.9600");
+    click(cx, "serial.baud.confirm");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Running { step: 1, .. })
+    ) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the script did not run again: {:?}",
+            script_status(cx, &pane)
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).pane_of(id).cloned()),
+        Some(pane.clone()),
+        "the line was reopened in the same pane"
+    );
+    device2.push_from_device(b"login: ");
+    pump_serial_until(&view, cx, id, |pane| {
+        matches!(
+            pane.login_script_status_for_test(),
+            Some(ScriptStatus::Finished { .. })
+        )
+    });
+    assert!(
+        wait_for(|| device2.written() == b"ops\r"),
+        "the reopened line got the script's answer: {:?}",
+        String::from_utf8_lossy(&device2.written())
+    );
+}
+
+/// A vault that locks again while a login script runs is unlocked when a step needs
+/// one of its passwords; a cancelled unlock fails only that step (R3).
+#[gpui::test]
+async fn a_vault_locked_under_a_running_script_is_unlocked_for_the_step_that_needs_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::automation::{ScriptFailure, ScriptStatus};
+
+    let dir = TempDir::new("login-script-relock");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_vault_password(&dir, &secrets, "console", "re1ock-secret");
+    let first = scripted_serial_record("first", "/dev/ttyFAKE1", credential);
+    let second = scripted_serial_record("second", "/dev/ttyFAKE2", credential);
+    seed_connections(&dir.store(), vec![first.clone(), second.clone()]);
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([
+            Err(shellune_storage::BiometricError::Cancelled),
+            Ok(()),
+            Ok(()),
+        ]),
+    );
+    let verifier = authenticator.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.security_set_authenticator_for_test(authenticator);
+        })
+    });
+    assert!(cx.update(|_window, app| view.read(app).vault_content_ready()));
+    let mount = |cx: &mut VisualTestContext,
+                 record: &shellune_core::ConnectionRecord,
+                 link: SerialLink|
+     -> (SessionId, Entity<TerminalPane>) {
+        let record = record.clone();
+        let id = cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.attach_scripted_serial_for_test(
+                    &record,
+                    link,
+                    "/dev/ttyFAKE",
+                    "115200 8N1, none flow control",
+                    true,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .update(|_window, app| view.read(app).pane_of(id).cloned())
+            .expect("its terminal");
+        assert!(matches!(
+            script_status(cx, &pane),
+            Some(ScriptStatus::Running { .. })
+        ));
+        (id, pane)
+    };
+    let lock = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.security_enable_lock_for_test(
+                    shellune_storage::LockPolicy::UnlockVault,
+                    15,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+    };
+
+    // Locked under the first script; the unlock is cancelled: that step fails, and
+    // nothing is sent.
+    let (link, device, _peer) = scripted_serial();
+    let (id, pane) = mount(cx, &first, link);
+    lock(cx);
+    device.push_from_device(b"Password: ");
+    pump_serial_until(&view, cx, id, |pane| {
+        matches!(
+            pane.login_script_status_for_test(),
+            Some(ScriptStatus::Failed { .. })
+        )
+    });
+    assert_eq!(verifier.verify_calls(), 1, "the step asked for the unlock");
+    assert_eq!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Failed {
+            step: 1,
+            total: 1,
+            reason: ScriptFailure::SecretUnavailable
+        })
+    );
+    assert!(device.written().is_empty());
+
+    // The second session's start unlocks the vault, which then locks again under
+    // its running script: the step that needs the password asks, and once the
+    // unlock is granted the password is sent.
+    let (link, device, _peer) = scripted_serial();
+    let record = second.clone();
+    let id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_scripted_serial_for_test(
+                &record,
+                link,
+                "/dev/ttyFAKE",
+                "115200 8N1, none flow control",
+                true,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("its terminal");
+    assert_eq!(verifier.verify_calls(), 2, "the start asked for the unlock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(script_status(cx, &pane), Some(ScriptStatus::Running { .. })) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            script_status(cx, &pane)
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    lock(cx);
+    device.push_from_device(b"Password: ");
+    pump_serial_until(&view, cx, id, |pane| {
+        matches!(
+            pane.login_script_status_for_test(),
+            Some(ScriptStatus::Finished { .. })
+        )
+    });
+    assert_eq!(verifier.verify_calls(), 3, "the step asked for the unlock");
+    assert!(wait_for(|| device.written() == b"re1ock-secret\r"));
+}

@@ -1767,9 +1767,10 @@ fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
             crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())])
         }
         shellune_core::HostValidationError::ProxyConflict => proxy_conflict_text(),
-        // The form has no login script or trigger editor yet (R3); the domain's own
-        // sentence is shown if a saved record ever carries an unusable one.
-        shellune_core::HostValidationError::Automation(problem) => problem.to_string(),
+        // A login script or trigger list the record refuses (R3).
+        shellune_core::HostValidationError::Automation(problem) => {
+            crate::app::copy::automation_problem_text(problem, crate::app::copy::Locale::current())
+        }
     }
 }
 
@@ -5120,7 +5121,10 @@ impl ProtocolDraft {
 /// A login script or trigger list the record refused, shown on the name line: the
 /// step and trigger editors refuse every single bad entry before it gets here.
 fn automation_problem(problem: &shellune_core::AutomationProblem) -> ConnectionProblem {
-    ConnectionProblem::new(ConnectionFormField::Name, problem.to_string())
+    ConnectionProblem::new(
+        ConnectionFormField::Name,
+        crate::app::copy::automation_problem_text(problem, crate::app::copy::Locale::current()),
+    )
 }
 
 /// The name a blank field falls back to, which is what the connection reaches.
@@ -5226,7 +5230,13 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
             ux.validation_serial_framing.to_owned(),
         ),
         Refusal::ProxyConflict => (ConnectionFormField::Address, proxy_conflict_text()),
-        Refusal::Automation(problem) => (ConnectionFormField::Name, problem.to_string()),
+        Refusal::Automation(problem) => (
+            ConnectionFormField::Name,
+            crate::app::copy::automation_problem_text(
+                &problem,
+                crate::app::copy::Locale::current(),
+            ),
+        ),
     };
     ConnectionProblem::new(field, reason)
 }

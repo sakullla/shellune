@@ -4513,6 +4513,19 @@ impl TerminalPane {
         self.set_triggers(triggers, cx);
     }
 
+    /// Gives the pane its login script again, not started yet, after its session was
+    /// reopened in place: what the earlier run left above the grid goes away (R3).
+    pub fn rearm_login_script(
+        &mut self,
+        steps: Vec<shellune_core::LoginStep>,
+        cx: &mut Context<Self>,
+    ) {
+        self.automation.timer = None;
+        self.automation.outbox.clear();
+        self.automation.model.arm_script(steps);
+        cx.notify();
+    }
+
     /// Whether the window already gave this pane its script and triggers.
     #[must_use]
     pub fn automation_installed(&self) -> bool {
@@ -4665,10 +4678,12 @@ impl TerminalPane {
         self.automation.retry = None;
     }
 
-    /// Drops what the script still had to write, keeping a trigger's answers.
+    /// Drops every answer still waiting to be written: the script's and, with them,
+    /// any trigger answer queued behind them.
     fn drop_script_writes(&mut self) {
-        // Only a script writes secrets; a cancelled script's typed text is dropped
-        // with them, since nothing of it may follow the cancel.
+        // The queue does not say whose an answer is, and nothing of a cancelled
+        // script - its typed text or a password - may follow the cancel. A trigger
+        // whose answer is dropped answers again at the next matching line.
         self.automation.outbox.clear();
     }
 
@@ -4890,17 +4905,33 @@ impl TerminalPane {
         )
     }
 
-    /// The words of the login script's line, for the tests.
+    /// Whether the login script's line is above the grid: `Some(true)` while the
+    /// script can be cancelled, `Some(false)` while its line can be dismissed.
+    #[must_use]
+    pub fn login_strip_state(&self) -> Option<bool> {
+        let status = self.automation.model.script_status()?;
+        match status {
+            crate::app::automation::ScriptStatus::Finished { .. }
+            | crate::app::automation::ScriptStatus::Cancelled => None,
+            status => Some(status.is_active()),
+        }
+    }
+
+    /// Cancels the running login script, or hides the line of one that stopped - the
+    /// strip's own button, for the command palette (R3).
+    pub fn end_login_script(&mut self, cx: &mut Context<Self>) {
+        match self.login_strip_state() {
+            Some(true) => self.cancel_login_script(cx),
+            Some(false) => self.dismiss_login_script(cx),
+            None => {}
+        }
+    }
+
+    /// Whether the login script's line is shown, for the tests.
     #[cfg(test)]
     #[must_use]
     pub fn login_strip_shown_for_test(&self) -> bool {
-        self.automation.model.script_status().is_some_and(|status| {
-            !matches!(
-                status,
-                crate::app::automation::ScriptStatus::Finished { .. }
-                    | crate::app::automation::ScriptStatus::Cancelled
-            )
-        })
+        self.login_strip_state().is_some()
     }
 
     /// Keeps one notification for the window, dropping the oldest past a small bound.

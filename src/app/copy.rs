@@ -7492,6 +7492,10 @@ automation_strings! {
     script_cancel: "Cancel script", "取消脚本";
     /// Button: hide the script's line
     script_dismiss: "Dismiss", "关闭";
+    /// Command palette: cancel the login script of the terminal on screen
+    palette_script_cancel: "Cancel login script", "取消登录脚本";
+    /// Command palette: hide the login script's line of the terminal on screen
+    palette_script_dismiss: "Dismiss login script notice", "关闭登录脚本提示";
     /// Host form: title of the login script group
     script_title: "Login script", "登录脚本";
     /// Host form: what a login script is
@@ -7548,6 +7552,42 @@ automation_strings! {
     bad_pattern: "Not a valid regular expression: {reason}", "不是有效的正则表达式：{reason}";
     /// Form: a sending trigger sends nothing
     send_empty: "Enter the text to send.", "请填写要发送的文本。";
+    /// Step form: no text to wait for
+    form_expect_empty: "Enter the text to wait for.", "请填写要等待的文本。";
+    /// Step form: the text to wait for is too long
+    form_expect_long: "The text to wait for is limited to {max} characters.",
+        "等待文本最多 {max} 个字符。";
+    /// Step form: the timeout is out of range
+    form_timeout_range: "Enter a timeout of 1 to {max} seconds.", "超时须为 1 到 {max} 秒。";
+    /// Refusal: too many steps
+    problem_too_many_steps: "A login script can hold at most {max} steps.",
+        "登录脚本最多只能有 {max} 步。";
+    /// Refusal: a step waits for nothing
+    problem_expect_empty: "Step {step} has no text to wait for.", "第 {step} 步没有填写等待文本。";
+    /// Refusal: a step waits for too long a text
+    problem_expect_long: "Step {step} waits for text longer than {max} characters.",
+        "第 {step} 步的等待文本超过 {max} 个字符。";
+    /// Refusal: the text to send is too long
+    problem_send_long: "The text to send is limited to {max} characters.",
+        "要发送的文本最多 {max} 个字符。";
+    /// Refusal: a step timeout out of range
+    problem_timeout_range: "Step {step} needs a timeout of 1 to {max} seconds.",
+        "第 {step} 步的超时须为 1 到 {max} 秒。";
+    /// Refusal: too many triggers
+    problem_too_many_triggers: "A trigger list can hold at most {max} triggers.",
+        "触发器列表最多只能有 {max} 个触发器。";
+    /// Refusal: a trigger without a name
+    problem_trigger_name_empty: "Enter a name for the trigger.", "请填写触发器名称。";
+    /// Refusal: a trigger name too long
+    problem_trigger_name_long: "The trigger name is limited to {max} characters.",
+        "触发器名称最多 {max} 个字符。";
+    /// Refusal: a trigger without a pattern
+    problem_pattern_empty: "Enter the pattern the trigger matches.", "请填写触发器的匹配模式。";
+    /// Refusal: a trigger pattern too long
+    problem_pattern_long: "The trigger pattern is limited to {max} characters.",
+        "匹配模式最多 {max} 个字符。";
+    /// Refusal: two triggers share an identifier
+    problem_duplicate_trigger: "Two triggers share the identifier {id}.", "有两个触发器使用了相同的标识 {id}。";
     /// Triggers: title of the group
     triggers_title: "Triggers", "触发器";
     /// Triggers: what a host's triggers are
@@ -7608,6 +7648,55 @@ pub fn automation_for(locale: Locale) -> &'static AutomationStrings {
     match locale {
         Locale::English => &ENGLISH_AUTOMATION,
         Locale::Chinese => &CHINESE_AUTOMATION,
+    }
+}
+
+/// Why a login script or a trigger list was refused, in a language (R3).
+///
+/// The domain crate words its refusals in English; the window says them in its own
+/// language with the step and the limit filled in.
+#[must_use]
+pub fn automation_problem_text(
+    problem: &shellune_core::AutomationProblem,
+    locale: Locale,
+) -> String {
+    use shellune_core::AutomationProblem as Problem;
+    let strings = automation_for(locale);
+    match problem {
+        Problem::TooManySteps { max } => {
+            fill(strings.problem_too_many_steps, &[("max", &max.to_string())])
+        }
+        Problem::EmptyExpect { step } => {
+            fill(strings.problem_expect_empty, &[("step", &step.to_string())])
+        }
+        Problem::ExpectTooLong { step, max } => fill(
+            strings.problem_expect_long,
+            &[("step", &step.to_string()), ("max", &max.to_string())],
+        ),
+        Problem::SendTooLong { max } => {
+            fill(strings.problem_send_long, &[("max", &max.to_string())])
+        }
+        Problem::TimeoutOutOfRange { step, max } => fill(
+            strings.problem_timeout_range,
+            &[("step", &step.to_string()), ("max", &max.to_string())],
+        ),
+        Problem::TooManyTriggers { max } => fill(
+            strings.problem_too_many_triggers,
+            &[("max", &max.to_string())],
+        ),
+        Problem::EmptyTriggerName => strings.problem_trigger_name_empty.to_owned(),
+        Problem::TriggerNameTooLong { max } => fill(
+            strings.problem_trigger_name_long,
+            &[("max", &max.to_string())],
+        ),
+        Problem::EmptyPattern => strings.problem_pattern_empty.to_owned(),
+        Problem::PatternTooLong { max } => {
+            fill(strings.problem_pattern_long, &[("max", &max.to_string())])
+        }
+        Problem::DuplicateTrigger { id } => fill(
+            strings.problem_duplicate_trigger,
+            &[("id", &id.to_string())],
+        ),
     }
 }
 
@@ -9922,10 +10011,50 @@ mod ux_tests {
                 "{name}",
                 "{count}",
                 "{session}",
+                "{max}",
+                "{id}",
             ] {
                 assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
             }
         }
+    }
+
+    #[test]
+    fn every_automation_refusal_is_said_in_the_window_language() {
+        use shellune_core::AutomationProblem as Problem;
+        let problems = [
+            Problem::TooManySteps { max: 32 },
+            Problem::EmptyExpect { step: 2 },
+            Problem::ExpectTooLong { step: 3, max: 256 },
+            Problem::SendTooLong { max: 1024 },
+            Problem::TimeoutOutOfRange { step: 4, max: 600 },
+            Problem::TooManyTriggers { max: 64 },
+            Problem::EmptyTriggerName,
+            Problem::TriggerNameTooLong { max: 64 },
+            Problem::EmptyPattern,
+            Problem::PatternTooLong { max: 512 },
+            Problem::DuplicateTrigger {
+                id: shellune_core::TriggerId::new(),
+            },
+        ];
+        for problem in &problems {
+            let english = automation_problem_text(problem, Locale::English);
+            let chinese = automation_problem_text(problem, Locale::Chinese);
+            assert!(!english.contains('{'), "{english}");
+            assert!(!chinese.contains('{'), "{chinese}");
+            assert_ne!(english, chinese, "{problem:?} is not translated");
+            assert!(
+                chinese
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{chinese}"
+            );
+            assert_ne!(chinese, problem.to_string());
+        }
+        assert_eq!(
+            automation_problem_text(&Problem::EmptyExpect { step: 2 }, Locale::Chinese),
+            "第 2 步没有填写等待文本。"
+        );
     }
 
     #[test]

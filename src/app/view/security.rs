@@ -464,6 +464,13 @@ pub(crate) enum SecurityPending {
     /// Run the login script of one live session, which sends a vault password (R3).
     /// A cancel skips the script; the session itself stays as it is.
     LoginScript(shellune_core::SessionId),
+    /// Hand one waiting login step its vault password after the vault locked while
+    /// the script ran (R3). A cancel fails that step; the session stays as it is.
+    LoginSecret {
+        session: shellune_core::SessionId,
+        step: usize,
+        credential: shellune_core::CredentialId,
+    },
     /// Write the private-key export with pre-validated parameters after verification (R1, R4).
     ExportKey {
         key: KeyId,
@@ -523,6 +530,18 @@ impl PartialEq for SecurityPending {
             (Self::Desktop(a), Self::Desktop(b))
             | (Self::Telnet(a), Self::Telnet(b))
             | (Self::LoginScript(a), Self::LoginScript(b)) => a == b,
+            (
+                Self::LoginSecret {
+                    session: sa,
+                    step: ta,
+                    ..
+                },
+                Self::LoginSecret {
+                    session: sb,
+                    step: tb,
+                    ..
+                },
+            ) => sa == sb && ta == tb,
             (
                 Self::ExportKey {
                     key: ka,
@@ -6481,6 +6500,9 @@ impl ShelluneView {
                 SecurityPending::LoginScript(session) => {
                     self.skip_login_script_for(session, cx);
                 }
+                SecurityPending::LoginSecret { session, step, .. } => {
+                    self.refuse_login_secret(session, step, cx);
+                }
                 SecurityPending::HostSecrets => {
                     self.host_form_save_failed(reason);
                 }
@@ -7519,6 +7541,7 @@ impl ShelluneView {
                     | SecurityPending::Desktop(_)
                     | SecurityPending::Telnet(_)
                     | SecurityPending::LoginScript(_)
+                    | SecurityPending::LoginSecret { .. }
                     | SecurityPending::ExportKey { .. }
                     | SecurityPending::OpenAction(_)
                     | SecurityPending::HostSecrets
@@ -7609,6 +7632,14 @@ impl ShelluneView {
                 SecurityPending::LoginScript(session) => {
                     self.security_touch(cx);
                     self.resume_login_script(session, cx);
+                }
+                SecurityPending::LoginSecret {
+                    session,
+                    step,
+                    credential,
+                } => {
+                    self.security_touch(cx);
+                    self.resume_login_secret(session, step, credential, cx);
                 }
                 SecurityPending::ExportKey {
                     key,
@@ -7754,7 +7785,8 @@ impl ShelluneView {
         self.security.lock.pending.retain(|step| match step {
             SecurityPending::Desktop(id)
             | SecurityPending::Telnet(id)
-            | SecurityPending::LoginScript(id) => *id != session,
+            | SecurityPending::LoginScript(id)
+            | SecurityPending::LoginSecret { session: id, .. } => *id != session,
             SecurityPending::ResumeChain {
                 session: Some(id), ..
             } => *id != session,

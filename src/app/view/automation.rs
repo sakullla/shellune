@@ -83,6 +83,8 @@ enum FormOption {
     Regex,
     SendText,
     SendVault,
+    /// Unlocks the vault, so its passwords can be chosen.
+    Unlock,
     Credential(usize),
     Action(ActionChoice),
     Color(TriggerColor),
@@ -234,16 +236,29 @@ fn action_name(action: ActionChoice, strings: &AutomationStrings) -> &'static st
 }
 
 /// A form problem in the form's language.
-fn problem_text(problem: &FormProblem, strings: &AutomationStrings) -> String {
+///
+/// The form edits one step, so a refusal of it is said without the step number the
+/// domain counts from the start of a new list.
+fn problem_text(problem: &FormProblem, locale: copy::Locale) -> String {
+    use shellune_core::AutomationProblem as Problem;
+    let strings = copy::automation_for(locale);
     match problem {
         FormProblem::NotANumber => strings.not_a_number.to_owned(),
         FormProblem::NoCredential => strings.step_no_credential.to_owned(),
         FormProblem::BadPattern(reason) => copy::fill(strings.bad_pattern, &[("reason", reason)]),
-        FormProblem::Refused(
-            FormSpot::Send,
-            shellune_core::AutomationProblem::SendTooLong { max: 0 },
-        ) => strings.send_empty.to_owned(),
-        FormProblem::Refused(_, problem) => problem.to_string(),
+        FormProblem::Refused(FormSpot::Send, Problem::SendTooLong { max: 0 }) => {
+            strings.send_empty.to_owned()
+        }
+        FormProblem::Refused(_, Problem::EmptyExpect { .. }) => {
+            strings.form_expect_empty.to_owned()
+        }
+        FormProblem::Refused(_, Problem::ExpectTooLong { max, .. }) => {
+            copy::fill(strings.form_expect_long, &[("max", &max.to_string())])
+        }
+        FormProblem::Refused(_, Problem::TimeoutOutOfRange { max, .. }) => {
+            copy::fill(strings.form_timeout_range, &[("max", &max.to_string())])
+        }
+        FormProblem::Refused(_, problem) => copy::automation_problem_text(problem, locale),
     }
 }
 
@@ -329,6 +344,25 @@ impl ShelluneView {
         pane.update(cx, TerminalPane::start_login_script);
     }
 
+    /// Runs the record's login script again in a terminal whose session was reopened
+    /// in place, the way a new terminal of an automatic reconnect does.
+    pub(super) fn rerun_pane_login_script(
+        &mut self,
+        session: SessionId,
+        pane: &Entity<TerminalPane>,
+        cx: &mut Context<Self>,
+    ) {
+        if !pane.read(cx).automation_installed() {
+            return;
+        }
+        let steps = self
+            .session_record(session)
+            .map(|record| record.login_script().to_vec())
+            .unwrap_or_default();
+        pane.update(cx, |pane, cx| pane.rearm_login_script(steps, cx));
+        self.start_pane_login_script(session, pane, cx);
+    }
+
     /// The vault the login script of `session` waited for is open: it runs now.
     pub(super) fn resume_login_script(&mut self, session: SessionId, cx: &mut Context<Self>) {
         if let Some(pane) = self.pane_for(session).cloned() {
@@ -347,8 +381,61 @@ impl ShelluneView {
     }
 
     /// Hands the password a login step sends to its terminal, read from the vault
-    /// now; `None` when the vault cannot give it (locked again, or the record is gone).
+    /// now. A vault that locked again while the script ran is unlocked first; `None`
+    /// is handed over when the unlock cannot be asked or the record is gone.
     pub(super) fn answer_login_secret(
+        &mut self,
+        session: SessionId,
+        pane: &Entity<TerminalPane>,
+        step: usize,
+        credential: CredentialId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault_content_ready() {
+            let pending = SecurityPending::LoginSecret {
+                session,
+                step,
+                credential,
+            };
+            if self.security_begin(vec![pending.clone()], cx) {
+                if !self.security_pending_contains(&pending) {
+                    // Another prompt holds the gate: the step cannot wait behind it.
+                    pane.update(cx, |pane, cx| pane.deliver_login_secret(step, None, cx));
+                }
+                return;
+            }
+        }
+        self.deliver_vault_secret(pane, step, credential, cx);
+    }
+
+    /// The vault a waiting login step needed is open again: its password is sent.
+    pub(super) fn resume_login_secret(
+        &mut self,
+        session: SessionId,
+        step: usize,
+        credential: CredentialId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.pane_for(session).cloned() {
+            self.deliver_vault_secret(&pane, step, credential, cx);
+        }
+    }
+
+    /// The vault stayed locked under a waiting login step: the step fails, and the
+    /// session stays as it is.
+    pub(super) fn refuse_login_secret(
+        &mut self,
+        session: SessionId,
+        step: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.pane_for(session).cloned() {
+            pane.update(cx, |pane, cx| pane.deliver_login_secret(step, None, cx));
+        }
+    }
+
+    /// Reads a step's password from the open vault and hands it to the terminal.
+    fn deliver_vault_secret(
         &mut self,
         pane: &Entity<TerminalPane>,
         step: usize,
@@ -483,9 +570,10 @@ impl ShelluneView {
                     return Err(reason);
                 }
                 let mut next = self.book.clone();
+                let locale = self.workspace.locale();
                 let written = next
                     .set_triggers(triggers)
-                    .map_err(|problem| problem.to_string())
+                    .map_err(|problem| copy::automation_problem_text(&problem, locale))
                     .and_then(|()| {
                         self.write_hosts_file(&next)
                             .map_err(|error| error.to_string())
@@ -640,7 +728,7 @@ impl ShelluneView {
 
     /// Saves the open form into its list, or keeps it open with the reason.
     fn save_automation_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let strings = copy::automation_for(self.workspace.locale());
+        let locale = self.workspace.locale();
         if let Some(editor) = self.automation_ui.step.as_ref() {
             let form = StepForm {
                 expect: editor.expect.read(cx).text().to_owned(),
@@ -663,7 +751,10 @@ impl ShelluneView {
                             max: shellune_core::MAX_LOGIN_STEPS,
                         };
                         if let Some(editor) = self.automation_ui.step.as_mut() {
-                            editor.error = Some((FormSpot::Pattern, problem.to_string()));
+                            editor.error = Some((
+                                FormSpot::Pattern,
+                                copy::automation_problem_text(&problem, locale),
+                            ));
                         }
                         cx.notify();
                         return;
@@ -673,7 +764,7 @@ impl ShelluneView {
                     window.focus(&self.list_focus(scope, ListKind::Script));
                 }
                 Err(problem) => {
-                    let text = problem_text(&problem, strings);
+                    let text = problem_text(&problem, locale);
                     if let Some(editor) = self.automation_ui.step.as_mut() {
                         editor.error = Some((problem.spot(), text));
                     }
@@ -709,7 +800,10 @@ impl ShelluneView {
                         max: shellune_core::MAX_TRIGGERS,
                     };
                     if let Some(editor) = self.automation_ui.trigger.as_mut() {
-                        editor.error = Some((FormSpot::Name, problem.to_string()));
+                        editor.error = Some((
+                            FormSpot::Name,
+                            copy::automation_problem_text(&problem, locale),
+                        ));
                     }
                     cx.notify();
                     return;
@@ -733,7 +827,7 @@ impl ShelluneView {
                 }
             }
             Err(problem) => {
-                let text = problem_text(&problem, strings);
+                let text = problem_text(&problem, locale);
                 if let Some(editor) = self.automation_ui.trigger.as_mut() {
                     editor.error = Some((problem.spot(), text));
                 }
@@ -974,8 +1068,13 @@ impl ShelluneView {
             options.push(FormOption::SendText);
             options.push(FormOption::SendVault);
             if editor.vault {
-                for index in 0..self.proxy_credential_choices_for_steps().len() {
-                    options.push(FormOption::Credential(index));
+                if self.vault_locked() {
+                    // A locked vault lists no password: its Unlock is the choice.
+                    options.push(FormOption::Unlock);
+                } else {
+                    for index in 0..self.proxy_credential_choices_for_steps().len() {
+                        options.push(FormOption::Credential(index));
+                    }
                 }
             }
         } else if let Some(editor) = self.automation_ui.trigger.as_ref() {
@@ -1006,6 +1105,11 @@ impl ShelluneView {
     }
 
     fn choose_form_option(&mut self, option: FormOption, cx: &mut Context<Self>) {
+        if option == FormOption::Unlock {
+            self.security_begin(Vec::new(), cx);
+            cx.notify();
+            return;
+        }
         let credentials = self.proxy_credential_choices_for_steps();
         if let Some(editor) = self.automation_ui.step.as_mut() {
             match option {
@@ -1401,18 +1505,18 @@ impl ShelluneView {
                         .gap(metrics.scale(spacing::TIGHT))
                         .child(components::form_hint(strings.step_vault_locked, metrics))
                         .child(
-                            components::compact_button(
-                                copy::security_for(self.workspace.locale()).lock_unlock,
-                                Variant::Primary,
-                                metrics,
+                            ring(
+                                components::compact_button(
+                                    copy::security_for(self.workspace.locale()).lock_unlock,
+                                    // Secondary, so the ring of the arrows shows on it.
+                                    Variant::Secondary,
+                                    metrics,
+                                ),
+                                FormOption::Unlock,
                             )
                             .id(SharedString::from(format!("{prefix}.step.vault.unlock")))
                             .debug_selector(move || format!("{prefix}.step.vault.unlock"))
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.security_begin(Vec::new(), cx);
-                                },
-                            )),
+                            .on_click(option_click(FormOption::Unlock, cx)),
                         ),
                 );
             } else {
@@ -1903,6 +2007,29 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.adopt_written_hosts(next, "", false, cx);
+    }
+
+    /// The login script of the open host form, for the tests.
+    #[cfg(test)]
+    pub(crate) fn host_draft_login_script_for_test(&self) -> Vec<LoginStep> {
+        self.scope_steps(Scope::Host)
+    }
+
+    /// The reason the open step or trigger form shows, for the tests.
+    #[cfg(test)]
+    pub(crate) fn automation_form_error_for_test(&self) -> Option<String> {
+        let ui = &self.automation_ui;
+        ui.step
+            .as_ref()
+            .and_then(|editor| editor.error.clone())
+            .or_else(|| ui.trigger.as_ref().and_then(|editor| editor.error.clone()))
+            .map(|(_, text)| text)
+    }
+
+    /// Whether the open form's choices hold the keyboard, for the tests.
+    #[cfg(test)]
+    pub(crate) fn automation_options_focused_for_test(&self, window: &Window) -> bool {
+        self.automation_ui.options_focus.is_focused(window)
     }
 
     /// Which list of a dialog's login script and triggers holds the keyboard -

@@ -214,6 +214,10 @@ impl ShelluneView {
             .active
             .and_then(|id| self.pane_for(id))
             .is_some_and(|pane| pane.read(cx).logging().is_some());
+        self.palette_login = self
+            .active
+            .and_then(|id| self.pane_for(id))
+            .and_then(|pane| pane.read(cx).login_strip_state());
         // The field is made per opening so its placeholder is in the current language
         // and no earlier search is waiting in it.
         let placeholder = self.strings().palette_placeholder;
@@ -1120,6 +1124,29 @@ impl ShelluneView {
                 }
             }
         }
+        // The login script of the terminal on screen can be cancelled, and the line of
+        // one that stopped dismissed, without the pointer (R3).
+        if on_screen
+            && let Some(id) = self.active
+            && let Some(active) = self.palette_login
+            && self.pane_for(id).is_some()
+        {
+            let automation = copy::automation_for(self.workspace.locale());
+            entries.push(Entry {
+                command: Command::EndLoginScript(id),
+                group: Group::Actions,
+                title: if active {
+                    automation.palette_script_cancel
+                } else {
+                    automation.palette_script_dismiss
+                }
+                .to_owned(),
+                detail: tab_title.clone(),
+                shortcut: None,
+                icon: if active { Icon::Stop } else { Icon::Close },
+                current: false,
+            });
+        }
         // The terminal's own text size, found by name as well as by its keys.
         if on_screen
             && let Some(id) = self.active
@@ -1504,6 +1531,11 @@ impl ShelluneView {
             }
             Command::StartSessionLog(id, format) => self.start_session_log(id, format, cx),
             Command::StopSessionLog(id) => self.stop_session_log(id, cx),
+            Command::EndLoginScript(id) => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    pane.update(cx, crate::app::terminal::TerminalPane::end_login_script);
+                }
+            }
             Command::StepTerminalFont(id, larger) => {
                 if let Some(pane) = self.pane_for(id).cloned() {
                     pane.update(cx, |pane, cx| pane.step_font_size(larger, cx));

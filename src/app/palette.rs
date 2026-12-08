@@ -223,6 +223,7 @@ pub fn frecency_key(command: Command) -> Option<String> {
         | Command::SearchTerminal(_)
         | Command::StartSessionLog(_, _)
         | Command::StopSessionLog(_)
+        | Command::EndLoginScript(_)
         | Command::StepTerminalFont(_, _)
         | Command::ResetTerminalFont(_) => return None,
     })
@@ -327,6 +328,9 @@ pub enum Command {
     StartSessionLog(SessionId, shellune_terminal::LogFormat),
     /// Stops logging the output of the terminal on screen (R3).
     StopSessionLog(SessionId),
+    /// Cancels the running login script of the terminal on screen, or hides the line
+    /// that says why it stopped (R3).
+    EndLoginScript(SessionId),
     /// Steps the font of the terminal on screen up (`true`) or down (`false`).
     StepTerminalFont(SessionId, bool),
     /// Puts the font of the terminal on screen back to its default size.

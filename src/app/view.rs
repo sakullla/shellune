@@ -1397,6 +1397,9 @@ pub struct ShelluneView {
     palette_search_ready: bool,
     /// Whether the terminal on screen was logging when the palette was opened (R3).
     palette_logging: bool,
+    /// The login script line of the terminal on screen when the palette was opened:
+    /// `Some(true)` while the script runs, `Some(false)` while its line stays (R3).
+    palette_login: Option<bool>,
     /// Keeps the highlighted palette entry in view.
     palette_scroll: gpui::ScrollHandle,
     /// The settings page, which scrolls through every category.
@@ -3997,6 +4000,7 @@ impl ShelluneView {
             palette_selected: 0,
             palette_search_ready: false,
             palette_logging: false,
+            palette_login: None,
             files_type_ahead: None,
             palette_scroll: gpui::ScrollHandle::new(),
             settings_scroll: gpui::ScrollHandle::new(),
@@ -5874,6 +5878,7 @@ impl ShelluneView {
                     let items = self.book.hosts().to_vec();
                     self.workspace.replace_hosts(SectionStatus::Ready, items);
                     self.recheck_open_hosts();
+                    self.refresh_pane_triggers(cx);
                     self.hosts.retain_selected(&self.book);
                 }
                 if let Some((from, to)) = &renamed_target {
@@ -7618,6 +7623,8 @@ impl ShelluneView {
                     view.workspace.session_failed(session, failure);
                 } else {
                     view.workspace.session_connected(session);
+                    // The line is open again: its login script runs again (R3).
+                    view.rerun_pane_login_script(session, &pane, cx);
                 }
                 cx.notify();
             });
@@ -7896,7 +7903,7 @@ impl ShelluneView {
                 return;
             }
             terminal::PaneRequest::LoginSecret { step, credential } => {
-                self.answer_login_secret(pane, step, credential, cx);
+                self.answer_login_secret(id, pane, step, credential, cx);
                 return;
             }
             terminal::PaneRequest::TriggersFired(ids) => {
@@ -11197,6 +11204,8 @@ impl ShelluneView {
                 let items = self.book.hosts().to_vec();
                 self.workspace.replace_hosts(SectionStatus::Ready, items);
                 self.recheck_open_hosts();
+                // Records read again change what open terminals watch (R3).
+                self.refresh_pane_triggers(cx);
             }
             Err(error) => {
                 // A file that cannot be read is not an empty list: the section keeps
