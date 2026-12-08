@@ -9480,6 +9480,334 @@ async fn a_client_import_whose_write_fails_puts_every_file_back(cx: &mut TestApp
     );
 }
 
+/// The chosen flags of the open review, in source order.
+fn review_choices(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Vec<bool> {
+    review_rows(view, cx)
+        .into_iter()
+        .map(|(_, _, _, chosen)| chosen)
+        .collect()
+}
+
+/// Which stop of the import dialog holds the keyboard.
+fn import_stop(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Option<&'static str> {
+    cx.update(|window, app| view.read(app).focused_import_stop_for_test(window, app))
+}
+
+#[gpui::test]
+async fn the_import_dialog_is_worked_from_the_keyboard_alone(cx: &mut TestAppContext) {
+    use shellune_storage::ImportClient;
+    let dir = TempDir::new("import-keys");
+    let source = TempDir::new("import-keys-src");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        "name,host,port,user\nother,10.0.0.5,22,deploy\na,10.0.0.2,22,ops\nb,10.0.0.3,22,ops\n",
+    )
+    .expect("the file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_client_import_for_test(ImportClient::Putty, "", cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        import_stop(&view, cx),
+        Some("source"),
+        "the dialog opens on its source chooser"
+    );
+
+    // The arrows point at a source and Enter reads from it.
+    cx.simulate_keystrokes("right right right right");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).import_state().source()),
+        crate::app::hosts::ImportSource::Client(ImportClient::Putty),
+        "pointing chooses nothing yet"
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).import_state().source()),
+        crate::app::hosts::ImportSource::Client(ImportClient::Csv)
+    );
+    assert_eq!(import_stop(&view, cx), Some("source"));
+
+    // Tab reaches the path; Enter there reads the file.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("path"));
+    cx.simulate_input(&csv.display().to_string());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        review_choices(&view, cx),
+        [false, true, true],
+        "the duplicate starts unchosen"
+    );
+
+    // Then the search, then the rows.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("search"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("rows"));
+
+    // Space and Enter choose the row the arrows point at, or leave it out.
+    cx.simulate_keystrokes("space");
+    assert_eq!(review_choices(&view, cx), [true, true, true]);
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(review_choices(&view, cx), [true, false, true]);
+    // Ctrl+A (Cmd+A) chooses every row, and then none.
+    cx.simulate_keystrokes("secondary-a");
+    assert_eq!(review_choices(&view, cx), [true, true, true]);
+    cx.simulate_keystrokes("secondary-a");
+    assert_eq!(review_choices(&view, cx), [false, false, false]);
+    cx.simulate_keystrokes("end space home space");
+    assert_eq!(review_choices(&view, cx), [true, false, true]);
+    assert!(
+        cx.debug_bounds("hosts.import.apply").is_some(),
+        "the footer counts the chosen rows"
+    );
+
+    // The footer is the last stop; the ring wraps both ways.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("actions"));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(import_stop(&view, cx), Some("rows"));
+    cx.simulate_keystrokes("tab tab");
+    assert_eq!(import_stop(&view, cx), Some("source"));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(import_stop(&view, cx), Some("actions"));
+
+    // Enter presses "Import", which the footer points at first.
+    cx.simulate_keystrokes("enter");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(!view.import_state().is_open(), "the dialog closes");
+        let names: std::collections::BTreeSet<String> = view
+            .book()
+            .records()
+            .iter()
+            .map(|record| record.name().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["b", "other", "web"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+            "exactly the chosen rows are imported"
+        );
+    });
+    assert_eq!(dir.store().load().expect("reads").records().len(), 3);
+
+    // The footer's "Cancel" is reached with the arrows too.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_client_import_for_test(ImportClient::Csv, "", cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(import_stop(&view, cx), Some("actions"));
+    cx.simulate_keystrokes("home enter");
+    assert!(!cx.update(|_window, app| view.read(app).import_state().is_open()));
+}
+
+#[gpui::test]
+async fn imported_connections_without_a_credential_keep_the_mark_in_the_host_list(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("import-credential-mark");
+    let source = TempDir::new("import-credential-mark-src");
+    // A host made in the form records how it signs in, and is not marked.
+    let mut web = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    web.set_auth(Some(shellune_core::AuthMethodKind::Password));
+    seed(&dir.store(), vec![web]);
+    let key = source.path().join("id_ed25519");
+    std::fs::write(&key, "not really a key").expect("the key file is written");
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        format!(
+            "name,protocol,host,port,user,identity_file\n\
+             office,rdp,192.168.1.20,3389,alice,\n\
+             plain,ssh,10.0.0.9,22,ops,\n\
+             keyed,ssh,10.0.0.7,22,ops,{}\n\
+             lab,telnet,192.168.1.2,23,admin,\n",
+            key.display()
+        ),
+    )
+    .expect("the file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_client(&view, cx, shellune_storage::ImportClient::Csv, &csv);
+    click(cx, "hosts.import.apply");
+    assert!(!cx.update(|_window, app| view.read(app).import_state().is_open()));
+
+    let drawn = |cx: &mut VisualTestContext, selectors: &[&'static str]| {
+        selectors
+            .iter()
+            .filter(|selector| cx.debug_bounds(selector).is_some())
+            .count()
+    };
+    assert_eq!(
+        drawn(
+            cx,
+            &[
+                "hosts.credential-missing.0",
+                "hosts.credential-missing.1",
+                "hosts.credential-missing.2",
+            ]
+        ),
+        1,
+        "of web, keyed and plain only plain has no way to sign in"
+    );
+    assert_eq!(
+        drawn(
+            cx,
+            &[
+                "hosts.connection.credential-missing.0",
+                "hosts.connection.credential-missing.1",
+            ]
+        ),
+        1,
+        "the RDP connection is marked and the Telnet one is not"
+    );
+
+    // The mark comes from the saved records, so it is there after a restart too.
+    let saved = dir.store().load().expect("the book reads back");
+    let marked: std::collections::BTreeSet<String> = saved
+        .records()
+        .iter()
+        .filter(|record| crate::app::hosts::record_credential_missing(record))
+        .map(|record| record.name().to_owned())
+        .collect();
+    assert_eq!(
+        marked,
+        ["office", "plain"].map(str::to_owned).into_iter().collect()
+    );
+}
+
+#[gpui::test]
+async fn an_ssh_configuration_marks_and_counts_the_hosts_that_arrive_without_a_key(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("import-ssh-credential");
+    let key = dir.path().join("id_ed25519");
+    std::fs::write(&key, "not really a key").expect("the key file is written");
+    let config = dir.path().join("config");
+    std::fs::write(
+        &config,
+        format!(
+            "Host keyed\n  HostName 10.0.0.7\n  User ops\n  IdentityFile {}\n\n\
+             Host bare\n  HostName 10.0.0.9\n  User ops\n",
+            key.display().to_string().replace('\\', "/")
+        ),
+    )
+    .expect("the configuration is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_import_for_test(&config.display().to_string(), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "hosts.import.preview");
+    assert!(
+        cx.debug_bounds("hosts.import.credential.0").is_none(),
+        "the key file is here"
+    );
+    assert!(
+        cx.debug_bounds("hosts.import.credential.1").is_some(),
+        "a host with no key file arrives without a way to sign in"
+    );
+    click(cx, "hosts.import.apply");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        let message = view.hosts_state().message().expect("the result is stated");
+        assert!(
+            message.text().contains("1 need a credential"),
+            "{}",
+            message.text()
+        );
+        let bare = view
+            .book()
+            .hosts()
+            .iter()
+            .find(|host| host.name() == "bare")
+            .expect("bare was imported");
+        assert!(crate::app::hosts::host_credential_missing(bare));
+    });
+}
+
+#[gpui::test]
+async fn an_import_that_could_not_be_put_back_reads_the_files_again(cx: &mut TestAppContext) {
+    let dir = TempDir::new("import-partial");
+    let source = TempDir::new("import-partial-src");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        "name,host,user\nnew-1,10.0.0.2,ops\nnew-2,10.0.0.3,ops\n",
+    )
+    .expect("the file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_client(&view, cx, shellune_storage::ImportClient::Csv, &csv);
+    assert_eq!(review_choices(&view, cx), [true, true]);
+
+    // The hosts file was written, the next file failed, and the hosts file could not
+    // be put back: disk now holds part of the import.
+    let mut partial = dir.store().load().expect("reads");
+    partial
+        .insert(HostConfig::new("new-1", "10.0.0.2", 22, "ops").expect("valid"))
+        .expect("inserted");
+    dir.store().save(&partial).expect("saved");
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.fail_next_import_commit_for_test(shellune_storage::TransactionError::Write {
+                file: shellune_storage::GROUP_FILE_NAME,
+                reason: "disk full".to_owned(),
+                restored: false,
+            });
+        });
+    });
+    click(cx, "hosts.import.apply");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        let error = view.import_state().error().expect("the failure is shown");
+        assert!(error.contains("read again from disk"), "{error}");
+        assert!(error.contains("disk full"), "{error}");
+        let names: Vec<String> = view
+            .book()
+            .records()
+            .iter()
+            .map(|record| record.name().to_owned())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "the window holds what the hosts file holds now: {names:?}"
+        );
+        assert!(names.iter().any(|name| name == "new-1"));
+    });
+    assert_eq!(
+        review_choices(&view, cx),
+        [false, true],
+        "the row that landed is a duplicate now and left out"
+    );
+    click(cx, "hosts.import.apply");
+    let saved = dir.store().load().expect("reads");
+    assert_eq!(
+        saved.records().len(),
+        3,
+        "the rest is imported without repeating the row that landed"
+    );
+}
+
 #[gpui::test]
 async fn pulling_from_webdav_on_the_first_start_pulls_at_once_when_set_up(cx: &mut TestAppContext) {
     let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);

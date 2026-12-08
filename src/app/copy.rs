@@ -6847,6 +6847,9 @@ import_strings! {
     /// Why the chip is shown
     credential_missing_tip: "Passwords are never imported. Type one on the first connection, or bind a vault password in the host's form.",
         "密码不会导入。首次连接时输入，或在主机表单中绑定保险库密码。";
+    /// Why the host list marks a saved connection "Credential missing"
+    host_credential_missing_tip: "No password or key is saved for this connection. You will be asked for a password when connecting, or add a credential in its form.",
+        "该连接未保存密码或密钥。连接时需要输入密码，或在其表单中补充凭据。";
     /// The source held a password for the session that was left behind
     credential_dropped: "The source saved a password for this session; it was not imported.",
         "来源为该会话保存了密码，未导入。";
@@ -6875,6 +6878,9 @@ import_strings! {
     /// An import that failed and left every file as it was
     rolled_back: "Nothing was imported; every data file is as it was. {reason}",
         "未导入任何内容，所有数据文件保持原样。{reason}";
+    /// A write failed part-way and not every file could be put back
+    partly_written: "Part of the import may have been written and could not be undone; the lists were read again from disk. {reason}",
+        "导入可能已部分写入且未能撤销，列表已从磁盘重新读取。{reason}";
     /// Home tile: pull the data from WebDAV
     home_pull: "Pull from WebDAV sync", "从 WebDAV 同步拉取";
     /// Home tile hint: pull the data from WebDAV

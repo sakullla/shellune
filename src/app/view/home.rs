@@ -322,6 +322,9 @@ struct ConnectionRowView {
     selecting: bool,
     /// Warning chip and tooltip when a bound vault credential is missing.
     vault_missing: Option<(SharedString, SharedString)>,
+    /// Warning chip and tooltip when no credential is stored at all, as for a
+    /// connection an import brought in without its password (R4).
+    credential_missing: Option<(SharedString, SharedString)>,
 }
 
 /// One host of the list, with what its row shows.
@@ -372,6 +375,9 @@ struct HostRowView {
     key_missing: Option<(SharedString, SharedString)>,
     /// Warning chip and tooltip when a bound vault key or shared password is missing.
     vault_missing: Option<(SharedString, SharedString)>,
+    /// Warning chip and tooltip when the host keeps no way to sign in at all, as for a
+    /// host an import brought in without a key (R4).
+    credential_missing: Option<(SharedString, SharedString)>,
 }
 
 /// Which of a row's quiet columns the list draws.
@@ -3661,6 +3667,15 @@ impl ShelluneView {
     }
 
     /// Reads every row of the list once, for the frame about to be drawn.
+    /// The chip, and its tooltip, of a saved connection that keeps no way to sign in (R4).
+    fn credential_missing_chip(&self) -> (SharedString, SharedString) {
+        let words = copy::import_for(self.workspace.locale());
+        (
+            SharedString::from(words.credential_missing),
+            SharedString::from(words.host_credential_missing_tip),
+        )
+    }
+
     fn host_rows_snapshot(&self, list: &HostList) -> Rc<Vec<SnapshotRow>> {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -3776,6 +3791,8 @@ impl ShelluneView {
                                         )
                                     })
                             }),
+                        credential_missing: crate::app::hosts::host_credential_missing(saved)
+                            .then(|| self.credential_missing_chip()),
                     }));
                     hosts += 1;
                 }
@@ -3828,6 +3845,8 @@ impl ShelluneView {
                                     SharedString::from(security.vault_credential_missing_tip),
                                 )
                             }),
+                        credential_missing: crate::app::hosts::record_credential_missing(&saved)
+                            .then(|| self.credential_missing_chip()),
                     }));
                     connections += 1;
                 }
@@ -4981,7 +5000,11 @@ fn host_row_element(
                         }),
                 ),
         );
-    let beside = (card || host.key_missing.is_some() || host.vault_missing.is_some()).then(|| {
+    let beside = (card
+        || host.key_missing.is_some()
+        || host.vault_missing.is_some()
+        || host.credential_missing.is_some())
+    .then(|| {
         let mut badges = div()
             .flex()
             .flex_none()
@@ -5013,6 +5036,19 @@ fn host_row_element(
                 div()
                     .id(SharedString::from(format!("hosts.vault-missing.{number}")))
                     .debug_selector(move || format!("hosts.vault-missing.{number}"))
+                    .min_w_0()
+                    .flex_shrink()
+                    .tooltip(components::tooltip(tip))
+                    .child(components::chip_within(label, Tone::Warning, metrics)),
+            );
+        }
+        if let Some((label, tip)) = host.credential_missing.clone() {
+            badges = badges.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "hosts.credential-missing.{number}"
+                    )))
+                    .debug_selector(move || format!("hosts.credential-missing.{number}"))
                     .min_w_0()
                     .flex_shrink()
                     .tooltip(components::tooltip(tip))
@@ -5246,6 +5282,19 @@ fn connection_row_element(
                         "hosts.connection.vault-missing.{number}"
                     )))
                     .debug_selector(move || format!("hosts.connection.vault-missing.{number}"))
+                    .min_w_0()
+                    .flex_shrink()
+                    .tooltip(components::tooltip(tip))
+                    .child(components::chip_within(label, Tone::Warning, metrics)),
+            );
+        }
+        if let Some((label, tip)) = connection.credential_missing.clone() {
+            badges = badges.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "hosts.connection.credential-missing.{number}"
+                    )))
+                    .debug_selector(move || format!("hosts.connection.credential-missing.{number}"))
                     .min_w_0()
                     .flex_shrink()
                     .tooltip(components::tooltip(tip))

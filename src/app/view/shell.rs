@@ -2320,10 +2320,12 @@ impl ShelluneView {
         let body = div()
             .px(metrics.scale(spacing::LOOSE))
             .pb(metrics.scale(spacing::LOOSE))
-            .child(self.import_panel(cx))
+            .child(self.import_panel(window, cx))
             .into_any_element();
-        let footer = self.import_actions(cx);
-        Some(self.modal(
+        let footer = self.import_actions(window, cx);
+        // The body reports to the dialog's own scroll handle, so the row the keyboard
+        // moves to can be scrolled into view (R4).
+        Some(self.modal_with(
             window,
             "hosts.import.dialog",
             720.0,
@@ -2332,6 +2334,11 @@ impl ShelluneView {
                 subtitle,
                 body,
                 footer: Some(footer),
+            },
+            ModalBehaviour {
+                scroll: Some(self.import_controls.scroll()),
+                dismiss: None,
+                ..Default::default()
             },
         ))
     }

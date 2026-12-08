@@ -3237,6 +3237,50 @@ pub fn import_credential_missing(
     }
 }
 
+/// Whether a host of an SSH configuration will have no credential once imported (R4):
+/// it names no key file, or one that is not on this computer. `key_missing` is as for
+/// [`import_credential_missing`].
+#[must_use]
+pub fn imported_host_credential_missing(
+    host: &ImportedHost,
+    key_missing: &dyn Fn(&str) -> bool,
+) -> bool {
+    host.is_importable() && host.identity_file().is_none_or(key_missing)
+}
+
+/// Whether a saved SSH host has no stored way to sign in (R4).
+///
+/// The host form always records a sign-in method, so an SSH host without one, with
+/// no key file, no vault key or password and nothing in the system store came in by
+/// an import (or had its vault binding removed). Such a host asks for a password on
+/// connecting, and the host list says so until a credential is added. A key file
+/// that is not on this computer has a chip of its own and is not counted here.
+#[must_use]
+pub fn host_credential_missing(host: &HostConfig) -> bool {
+    host.auth().is_none()
+        && host.identity_file().is_none()
+        && host.credential_id().is_none()
+        && host.managed_key_id().is_none()
+        && !host.remembers_secret()
+}
+
+/// Whether a saved connection has no stored way to sign in (R4).
+///
+/// SSH answers as [`host_credential_missing`]. A remote desktop with no vault
+/// password and nothing in the system store asks for its password on every
+/// connection. Telnet signs in at the prompt and a serial line not at all, so
+/// neither is ever marked.
+#[must_use]
+pub fn record_credential_missing(record: &ConnectionRecord) -> bool {
+    match record {
+        ConnectionRecord::Ssh(host) => host_credential_missing(host),
+        ConnectionRecord::Rdp(_) | ConnectionRecord::Vnc(_) => {
+            record.credential_id().is_none() && !record.remembers_secret()
+        }
+        ConnectionRecord::Telnet(_) | ConnectionRecord::Serial(_) => false,
+    }
+}
+
 /// How many rows of an import preview are built at once.
 ///
 /// A row carries every reason the importer wrote for that host, so its height differs
@@ -6940,6 +6984,45 @@ mod tests {
             [true, false, true, true, false, false, false],
             "SSH without a key here and RDP are marked; Telnet, serial and rows that cannot be imported are not"
         );
+    }
+
+    #[test]
+    fn a_saved_connection_without_a_stored_way_to_sign_in_is_marked() {
+        let bare = HostConfig::new("bare", "10.0.0.1", 22, "ops").expect("valid");
+        assert!(
+            host_credential_missing(&bare),
+            "an imported host with no key"
+        );
+
+        let mut keyed = bare.clone();
+        keyed.set_identity_file(Some("~/.ssh/id_ed25519"));
+        assert!(!host_credential_missing(&keyed), "a key file is a way in");
+
+        let mut chosen = bare.clone();
+        chosen.set_auth(Some(AuthMethodKind::Password));
+        assert!(
+            !host_credential_missing(&chosen),
+            "a method chosen in the form is the user's decision"
+        );
+
+        let rdp = RdpConfig::new("office", "192.168.1.20", Some("alice")).expect("valid");
+        assert!(record_credential_missing(&ConnectionRecord::Rdp(
+            rdp.clone()
+        )));
+        let mut saved = rdp;
+        saved.set_remember_secret(true);
+        assert!(!record_credential_missing(&ConnectionRecord::Rdp(saved)));
+        let vnc = VncConfig::new("lab", "192.168.1.30").expect("valid");
+        assert!(record_credential_missing(&ConnectionRecord::Vnc(vnc)));
+        let telnet = TelnetConfig::new("switch", "192.168.1.2").expect("valid");
+        assert!(!record_credential_missing(&ConnectionRecord::Telnet(
+            telnet
+        )));
+        let serial = SerialConfig::new("console", "COM3").expect("valid");
+        assert!(!record_credential_missing(&ConnectionRecord::Serial(
+            serial
+        )));
+        assert!(record_credential_missing(&ConnectionRecord::Ssh(bare)));
     }
 
     #[test]

@@ -985,6 +985,8 @@ pub struct ShelluneView {
     import_path: Option<Entity<TextField>>,
     /// The field that narrows the preview, present only while the panel is open (R18).
     import_search: Option<Entity<TextField>>,
+    /// The import dialog's keyboard stops that take no text, and its scrolling body (R4).
+    import_controls: import::ImportControls,
     /// The group tree: which paths exist, empty ones included (R18).
     ///
     /// The hosts name their group; the tree says which groups there are, so one that
@@ -3789,6 +3791,7 @@ impl ShelluneView {
             import: ImportPanel::new(),
             import_path: None,
             import_search: None,
+            import_controls: import::ImportControls::new(cx),
             groups: GroupBook::new(),
             group_service,
             group_problem: None,
@@ -12710,7 +12713,10 @@ impl ShelluneView {
             }
         })
         .detach();
+        // Tab walks the dialog's stops from the search as from any other (R4).
+        self.wire_import_field_tab(&search, cx);
         self.import_search = Some(search);
+        self.import_controls.reset();
         cx.notify();
     }
 
@@ -12724,11 +12730,13 @@ impl ShelluneView {
         } else {
             Browse::File
         };
-        self.import_path = Some(cx.new(|cx| {
+        let field = cx.new(|cx| {
             let mut field = TextField::with_text(placeholder, text, cx);
             field.set_browse(browse, cx);
             field
-        }));
+        });
+        self.wire_import_field_tab(&field, cx);
+        self.import_path = Some(field);
         self.bind_import_path(cx);
     }
 
@@ -12801,8 +12809,28 @@ impl ShelluneView {
             .count();
         let skipped = plan.skipped().len();
         let withheld = unimported_hosts(&preview, &plan);
-        let (message, incomplete) =
+        let (mut message, incomplete) =
             import_message(self.strings(), imported, review, skipped, &withheld);
+        // Every host the plan creates without a key file here will ask for a password;
+        // the result says how many, as a client import's does (R4).
+        let credentials = plan
+            .edits()
+            .iter()
+            .map(shellune_storage::HostEdit::host)
+            .filter(|host| {
+                crate::app::hosts::host_credential_missing(host)
+                    || host
+                        .identity_file()
+                        .is_some_and(|path| self.key_presence.missing(path))
+            })
+            .count();
+        if credentials > 0 {
+            message.push_str(" · ");
+            message.push_str(&copy::fill(
+                copy::import_for(self.workspace.locale()).result_credentials,
+                &[("count", &credentials.to_string())],
+            ));
+        }
 
         let mut transaction = self.import_transaction();
         let applied = match transaction.apply_ssh_plan(&plan) {
@@ -18035,7 +18063,7 @@ impl ShelluneView {
     /// Nothing here is decided by the drawing code: the outcome, the notes and the
     /// count of hosts that can be imported all come from the importer, which is what
     /// keeps a partial import from looking like a complete one.
-    fn import_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn import_panel(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
@@ -18068,7 +18096,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::SNUG + 2.0))
             .debug_selector(|| "hosts.import.panel".to_owned())
             .children(guard)
-            .child(self.import_source_chooser(cx))
+            .child(self.import_source_chooser(window, cx))
             .child(
                 components::field_row(path_label, metrics)
                     .child(path_field)
@@ -18082,7 +18110,7 @@ impl ShelluneView {
             );
 
         if source != crate::app::hosts::ImportSource::SshConfig {
-            return self.client_import_body(card, cx);
+            return self.client_import_body(card, window, cx);
         }
 
         if let Some(error) = self.import.error() {
@@ -18213,20 +18241,25 @@ impl ShelluneView {
     /// hosts pushed "Import" below the fold, and the one action the preview exists for
     /// should never need a scroll to be found. Before a preview there is nothing to
     /// apply, so the row only offers the way out.
-    pub(super) fn import_actions(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn import_actions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         if self.import.source() != crate::app::hosts::ImportSource::SshConfig {
-            return self.client_import_actions(cx);
+            return self.client_import_actions(window, cx);
         }
         let metrics = self.metrics();
         let strings = self.strings();
-        let cancel = self.text_button(
-            SharedString::from("hosts.import.close"),
-            strings.host_cancel,
-            Variant::Ghost,
-            cx,
-            |view, cx| view.close_import(cx),
+        let cancel = self.ring_import_action(
+            self.text_button(
+                SharedString::from("hosts.import.close"),
+                strings.host_cancel,
+                Variant::Ghost,
+                cx,
+                |view, cx| view.close_import(cx),
+            ),
+            false,
+            window,
         );
-        let mut actions = components::modal_footer(metrics);
+        // The buttons are one keyboard stop after the list (R4).
+        let mut actions = self.import_footer_stop(components::modal_footer(metrics), cx);
         let preview = self
             .import
             .preview()
@@ -18245,12 +18278,16 @@ impl ShelluneView {
                     // them; applying writes the rules the saved hosts are missing.
                     SharedString::from(strings.import_apply)
                 };
-                actions = actions.child(cancel).child(self.text_button(
-                    SharedString::from("hosts.import.apply"),
-                    label,
-                    Variant::Primary,
-                    cx,
-                    |view, cx| view.apply_import(cx),
+                actions = actions.child(cancel).child(self.ring_import_action(
+                    self.text_button(
+                        SharedString::from("hosts.import.apply"),
+                        label,
+                        Variant::Primary,
+                        cx,
+                        |view, cx| view.apply_import(cx),
+                    ),
+                    true,
+                    window,
                 ));
             } else {
                 let reason = if preview.importable_count() > 0 {
@@ -18407,6 +18444,25 @@ impl ShelluneView {
         } else {
             SharedString::from(format!("{label} · {}", strings.import_not_offered))
         };
+        // Passwords are never imported: a host with no key file here arrives without a
+        // way to sign in, and says so before it is imported (R4).
+        let credential = (!saved
+            && crate::app::hosts::imported_host_credential_missing(host, &|path| {
+                self.key_presence.missing(path)
+            }))
+        .then(|| {
+            let words = copy::import_for(self.workspace.locale());
+            let selector = format!("hosts.import.credential.{index}");
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .tooltip(components::tooltip(words.credential_missing_tip))
+                .child(components::chip(
+                    words.credential_missing,
+                    Tone::Warning,
+                    metrics,
+                ))
+        });
 
         // A row is a line of a list, not a card: a file of a dozen hosts drawn as a
         // dozen framed boxes was a wall of borders around two lines of text each.
@@ -18444,6 +18500,7 @@ impl ShelluneView {
                             .flex_none()
                             .items_center()
                             .gap(metrics.scale(spacing::TIGHT))
+                            .children(credential)
                             .child(components::chip(chip, tone, metrics)),
                     ),
             );
@@ -19248,6 +19305,7 @@ impl ShelluneView {
                 .import_search
                 .as_ref()
                 .is_some_and(|field| field.read(cx).focus_handle() == handle)
+            || self.import_controls.owns(handle)
             || self
                 .host_fields
                 .as_ref()
@@ -19578,6 +19636,13 @@ impl ShelluneView {
                     && self.workspace.state(Destination::Transfers) == SectionState::Populated
                 {
                     window.focus(&self.transfer_inspection.center_focus);
+                } else if self.import.is_open()
+                    && self.tool.is_none()
+                    && !self.batch.view().is_open()
+                {
+                    // The import dialog starts on its source chooser, so the keyboard
+                    // can pick the source and Tab on from there (R4).
+                    window.focus(self.import_controls.first());
                 } else {
                     window.focus(&self.root_focus);
                 }
@@ -31026,6 +31091,12 @@ impl Render for ShelluneView {
                 // is reached without a mouse (R4). Every other key, and every key while
                 // the editor is open, keeps its way to the field or the program.
                 if !this.palette_open() && this.batch_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                // Tab while the import dialog is up and nothing of it holds the keys
+                // gives them to its first stop, or its last for Shift+Tab (R4).
+                if !this.palette_open() && this.enter_import_ring(event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }

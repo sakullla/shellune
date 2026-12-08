@@ -11,23 +11,109 @@
 //! are written as one change through [`ImportTransaction`]: when a write fails, every
 //! file already written is put back and the preview stays, so the same rows can be
 //! imported again. Passwords are never imported; a row whose connection will have no
-//! way to sign in says "Credential missing" before it is imported.
+//! way to sign in says "Credential missing" before it is imported, and the host list
+//! keeps saying so afterwards (see [`crate::app::hosts::record_credential_missing`]).
+//!
+//! The dialog is used from the keyboard alone (R4): Tab walks the source chooser, the
+//! path, the search, the rows and the footer's buttons. The chooser, the rows and the
+//! footer are one stop each, as a group of radio buttons is: the arrows point, Enter or
+//! Space chooses, and Ctrl+A (Cmd+A) on the rows chooses every row or none.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, SharedString, div};
+use gpui::{
+    Context, Div, FocusHandle, KeyDownEvent, ScrollHandle, SharedString, Window, canvas, div, px,
+};
 use shellune_storage::{
     Duplicate, ImportClient, ImportReview, ImportTransaction, ReviewRow, SourcePreview,
     TransactionError,
 };
 
+use super::proxy_form::StopKey;
 use super::{IMPORT_LINE_GAP, ShelluneView, caption_line};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::hosts::{
     IMPORT_ROW_LIMIT, ImportSource, client_import_message, import_credential_missing,
 };
+use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::workspace::SectionStatus;
+
+/// The keyboard stops of the import dialog that take no text, where their arrows point,
+/// and the dialog's scrolling body (R4).
+pub(super) struct ImportControls {
+    /// The source chooser.
+    source: FocusHandle,
+    /// The rows of another client's review.
+    rows: FocusHandle,
+    /// The footer's buttons.
+    actions: FocusHandle,
+    /// The source the arrows point at, by its place in [`ImportSource::ALL`].
+    source_cursor: Option<usize>,
+    /// The row the arrows point at, by its place among the rows drawn.
+    row_cursor: Option<usize>,
+    /// The footer button the arrows point at, by its place among the buttons.
+    action_cursor: Option<usize>,
+    /// Set when the arrows moved to a row, so the frame that draws it scrolls it into
+    /// view.
+    reveal: Rc<Cell<bool>>,
+    /// The dialog's scrolling body.
+    scroll: ScrollHandle,
+    /// A failure the next commit reports instead of writing, for the tests.
+    #[cfg(test)]
+    commit_fault: Option<TransactionError>,
+}
+
+impl ImportControls {
+    pub(super) fn new(cx: &mut gpui::App) -> Self {
+        Self {
+            source: cx.focus_handle().tab_stop(true),
+            rows: cx.focus_handle().tab_stop(true),
+            actions: cx.focus_handle().tab_stop(true),
+            source_cursor: None,
+            row_cursor: None,
+            action_cursor: None,
+            reveal: Rc::new(Cell::new(false)),
+            scroll: ScrollHandle::new(),
+            #[cfg(test)]
+            commit_fault: None,
+        }
+    }
+
+    /// Forgets where the arrows point, for a dialog that shows something else now.
+    pub(super) fn reset(&mut self) {
+        self.source_cursor = None;
+        self.row_cursor = None;
+        self.action_cursor = None;
+    }
+
+    /// Whether `handle` is one of the stops.
+    pub(super) fn owns(&self, handle: &FocusHandle) -> bool {
+        handle == &self.source || handle == &self.rows || handle == &self.actions
+    }
+
+    /// The stop the dialog gives the keyboard to when it opens.
+    pub(super) fn first(&self) -> &FocusHandle {
+        &self.source
+    }
+
+    /// The dialog's scrolling body.
+    pub(super) fn scroll(&self) -> ScrollHandle {
+        self.scroll.clone()
+    }
+}
+
+/// One button of the import dialog's footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportAction {
+    /// Close the dialog.
+    Cancel,
+    /// Import what the preview offers or the rows chosen.
+    Apply,
+}
 
 /// How many skipped sessions the review names before it only counts the rest.
 const SKIPPED_SHOWN: usize = 12;
@@ -99,6 +185,8 @@ impl ShelluneView {
         {
             return;
         }
+        self.import_controls.row_cursor = None;
+        self.import_controls.action_cursor = None;
         self.rebuild_import_path_field(cx);
         let placeholder = self.import_search_placeholder();
         if let Some(search) = self.import_search.clone() {
@@ -136,6 +224,8 @@ impl ShelluneView {
             }
             Err(error) => self.import.set_error(error.to_string()),
         }
+        self.import_controls.row_cursor = None;
+        self.import_controls.action_cursor = None;
         cx.notify();
     }
 
@@ -174,8 +264,26 @@ impl ShelluneView {
                 transaction.forwards().clone(),
             )
         } else {
-            match transaction.commit() {
+            #[cfg(test)]
+            let committed = match self.import_controls.commit_fault.take() {
+                Some(fault) => Err(fault),
+                None => transaction.commit(),
+            };
+            #[cfg(not(test))]
+            let committed = transaction.commit();
+            match committed {
                 Ok(outcome) => (outcome.hosts, outcome.groups, outcome.forwards),
+                Err(
+                    error @ TransactionError::Write {
+                        restored: false, ..
+                    },
+                ) => {
+                    self.reread_after_partial_import(cx);
+                    return Err(copy::fill(
+                        copy::import_for(self.workspace.locale()).partly_written,
+                        &[("reason", &error.to_string())],
+                    ));
+                }
                 Err(error) => return Err(self.import_failure_text(&error)),
             }
         };
@@ -203,16 +311,34 @@ impl ShelluneView {
         Ok(())
     }
 
-    /// Why an import transaction wrote nothing (or could not put everything back).
+    /// Why an import transaction wrote nothing.
     fn import_failure_text(&self, error: &TransactionError) -> String {
-        match error {
-            TransactionError::Write {
-                restored: false, ..
-            } => error.to_string(),
-            _ => copy::fill(
-                copy::import_for(self.workspace.locale()).rolled_back,
-                &[("reason", &error.to_string())],
-            ),
+        copy::fill(
+            copy::import_for(self.workspace.locale()).rolled_back,
+            &[("reason", &error.to_string())],
+        )
+    }
+
+    /// Reads the hosts, the groups and the forwarding rules again after a write that
+    /// failed part-way and could not put every file back.
+    ///
+    /// What the window holds is then no longer what the files hold: some of the import
+    /// may be on disk. The files are the authority, so the window takes them as they
+    /// are now; a file that cannot be read holds every save back, as at start-up (R7).
+    /// A review on screen is laid over them again, so a row that did land is marked as
+    /// a duplicate and left out.
+    fn reread_after_partial_import(&mut self, cx: &mut Context<Self>) {
+        self.reload_hosts(cx);
+        self.restore_groups();
+        self.reload_forwards();
+        self.key_presence.forget();
+        self.hosts.retain_selected(&self.book);
+        self.note_data_changed(cx);
+        if let Some(review) = self.import.review() {
+            let preview = review.preview().clone();
+            self.import
+                .set_review(ImportReview::new(preview, &self.book));
+            self.import_controls.row_cursor = None;
         }
     }
 
@@ -284,12 +410,21 @@ impl ShelluneView {
     }
 
     /// The row of sources at the top of the dialog.
-    pub(super) fn import_source_chooser(&self, cx: &mut Context<Self>) -> Div {
+    ///
+    /// The choice is one keyboard stop, as a group of radio buttons is: the arrows point
+    /// at a source, which is ringed, and Enter or Space reads from it (R4).
+    pub(super) fn import_source_chooser(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let words = copy::import_for(self.workspace.locale());
         let current = self.import.source();
-        let mut track = components::segmented(metrics);
-        for source in ImportSource::ALL {
+        let keyed = self.import_controls.source.is_focused(window);
+        let pointed = self.import_source_pointed();
+        let mut track = components::segmented(metrics)
+            .track_focus(&self.import_controls.source)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.import_source_key(event, window, cx);
+            }));
+        for (index, source) in ImportSource::ALL.into_iter().enumerate() {
             let label: SharedString = match source {
                 ImportSource::SshConfig => words.source_ssh.into(),
                 ImportSource::Client(client) => client.label().into(),
@@ -298,9 +433,14 @@ impl ShelluneView {
             let id = SharedString::from(selector.clone());
             track = track.child(
                 components::segment(label, source == current, metrics)
+                    .when(keyed && index == pointed, |segment| {
+                        segment.border_color(theme::swatch(palette::ACCENT))
+                    })
                     .id(id)
                     .debug_selector(move || selector.clone())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                    .on_click(cx.listener(move |view, _event, window, cx| {
+                        view.import_controls.source_cursor = None;
+                        window.focus(&view.import_controls.source);
                         view.select_import_source(source, cx);
                     })),
             );
@@ -324,7 +464,12 @@ impl ShelluneView {
     }
 
     /// What the dialog shows for another client, under the path row.
-    pub(super) fn client_import_body(&self, mut card: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn client_import_body(
+        &self,
+        mut card: Div,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let words = copy::import_for(self.workspace.locale());
@@ -553,16 +698,30 @@ impl ShelluneView {
             ));
         card = card.child(search_row);
 
+        // The rows are one keyboard stop: the arrows point at a row, which is ringed,
+        // and Enter or Space chooses it or leaves it out (R4).
         let total = rows.len();
         let mut drawn = 0usize;
+        let keyed = self.import_controls.rows.is_focused(window);
+        let pointed = self
+            .import_controls
+            .row_cursor
+            .unwrap_or(0)
+            .min(total.min(IMPORT_ROW_LIMIT).saturating_sub(1));
         let mut list = div()
             .flex()
             .flex_col()
             .w_full()
             .border_t_1()
-            .border_color(theme::swatch(palette::BORDER));
-        for (index, row) in rows.into_iter().take(IMPORT_ROW_LIMIT) {
-            list = list.child(self.client_import_row(index, row, cx));
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "hosts.import.rows".to_owned())
+            .track_focus(&self.import_controls.rows)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.import_rows_key(event, window, cx);
+            }));
+        for (position, (index, row)) in rows.into_iter().take(IMPORT_ROW_LIMIT).enumerate() {
+            let ringed = keyed && position == pointed;
+            list = list.child(self.client_import_row(index, position, row, ringed, cx));
             drawn += 1;
         }
         if drawn > 0 {
@@ -585,7 +744,17 @@ impl ShelluneView {
 
     /// One session of another client: its checkbox, what it is, and every reason a
     /// person should read before importing it.
-    fn client_import_row(&self, index: usize, row: &ReviewRow, cx: &mut Context<Self>) -> Div {
+    ///
+    /// `index` is the row's place in the source and `position` its place among the rows
+    /// drawn; `ringed` marks the row the arrows point at while the rows hold the keys.
+    fn client_import_row(
+        &self,
+        index: usize,
+        position: usize,
+        row: &ReviewRow,
+        ringed: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let words = copy::import_for(self.workspace.locale());
         let candidate = row.candidate();
@@ -596,7 +765,10 @@ impl ShelluneView {
             .debug_selector(move || check_selector.clone());
         let check = if selectable {
             check
-                .on_click(cx.listener(move |view, _event, _window, cx| {
+                .on_click(cx.listener(move |view, _event, window, cx| {
+                    // The keys follow the pointer: the rows' stop now points here.
+                    view.import_controls.row_cursor = Some(position);
+                    window.focus(&view.import_controls.rows);
                     view.toggle_import_row(index, cx);
                 }))
                 .into_any_element()
@@ -711,7 +883,8 @@ impl ShelluneView {
             body = body.child(caption_line(note.clone(), metrics));
         }
 
-        div()
+        let line = div()
+            .relative()
             .flex()
             .items_start()
             .gap(metrics.scale(spacing::TIGHT))
@@ -720,24 +893,65 @@ impl ShelluneView {
             .py(metrics.scale(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(move || format!("hosts.import.row.{index}"))
+            .debug_selector(move || format!("hosts.import.row.{index}"));
+        if !ringed {
+            return line.child(check).child(body);
+        }
+        // The row the arrows moved to is scrolled into view by the frame that draws it,
+        // so a long list can be walked without a pointer.
+        let reveal = self.import_controls.reveal.clone();
+        let scroll = self.import_controls.scroll.clone();
+        let shell = cx.entity_id();
+        let margin = metrics.scale(spacing::TIGHT);
+        let reveal = canvas(
+            move |bounds, _window, cx| {
+                if !reveal.replace(false) {
+                    return;
+                }
+                let view = scroll.bounds();
+                let below = bounds.bottom() + margin - view.bottom();
+                let above = view.top() - (bounds.top() - margin);
+                let mut offset = scroll.offset();
+                if above > px(0.0) {
+                    offset.y += above;
+                } else if below > px(0.0) {
+                    offset.y -= below.min(bounds.top() - margin - view.top());
+                } else {
+                    return;
+                }
+                scroll.set_offset(offset);
+                // The new offset is drawn by the next frame.
+                cx.defer(move |cx| cx.notify(shell));
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+        line.bg(theme::swatch(palette::SURFACE_SELECTED))
+            .border_l_2()
+            .border_color(theme::swatch(palette::ACCENT))
+            .child(reveal)
             .child(check)
             .child(body)
     }
 
     /// The footer of the dialog for another client: the way out, and the import of the
     /// chosen rows with their count.
-    pub(super) fn client_import_actions(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn client_import_actions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
-        let cancel = self.text_button(
-            SharedString::from("hosts.import.close"),
-            strings.host_cancel,
-            Variant::Ghost,
-            cx,
-            |view, cx| view.close_import(cx),
+        let cancel = self.ring_import_action(
+            self.text_button(
+                SharedString::from("hosts.import.close"),
+                strings.host_cancel,
+                Variant::Ghost,
+                cx,
+                |view, cx| view.close_import(cx),
+            ),
+            false,
+            window,
         );
-        let mut actions = components::modal_footer(metrics);
+        let mut actions = self.import_footer_stop(components::modal_footer(metrics), cx);
         let review = self
             .import
             .review()
@@ -747,12 +961,16 @@ impl ShelluneView {
         };
         let chosen = review.selected_count();
         if chosen > 0 {
-            return actions.child(cancel).child(self.text_button(
-                SharedString::from("hosts.import.apply"),
-                SharedString::from(format!("{} · {chosen}", strings.import_apply)),
-                Variant::Primary,
-                cx,
-                |view, cx| view.apply_import(cx),
+            return actions.child(cancel).child(self.ring_import_action(
+                self.text_button(
+                    SharedString::from("hosts.import.apply"),
+                    SharedString::from(format!("{} · {chosen}", strings.import_apply)),
+                    Variant::Primary,
+                    cx,
+                    |view, cx| view.apply_import(cx),
+                ),
+                true,
+                window,
             ));
         }
         let reason = if review.preview().importable_count() > 0 {
@@ -772,11 +990,354 @@ impl ShelluneView {
 }
 
 // ---------------------------------------------------------------------------
+// The keyboard (R4)
+// ---------------------------------------------------------------------------
+
+impl ShelluneView {
+    /// Whether the footer offers "Import" now: an SSH configuration whose plan writes
+    /// something, or a review with a row chosen.
+    pub(super) fn import_can_apply(&self) -> bool {
+        if !self.import.keeps_preview() {
+            return false;
+        }
+        match self.import.source() {
+            ImportSource::SshConfig => self.import.preview().is_some_and(|preview| {
+                let plan = preview.plan(&self.book);
+                !plan.is_empty() || !plan.forwards().is_empty()
+            }),
+            ImportSource::Client(_) => self
+                .import
+                .review()
+                .is_some_and(|review| review.selected_count() > 0),
+        }
+    }
+
+    /// The footer's buttons, in drawn order.
+    fn import_footer_actions(&self) -> Vec<ImportAction> {
+        if self.import_can_apply() {
+            vec![ImportAction::Cancel, ImportAction::Apply]
+        } else {
+            vec![ImportAction::Cancel]
+        }
+    }
+
+    /// The footer button the arrows point at: the one they moved to, else the last,
+    /// which is "Import" when it is offered.
+    fn import_action_pointed(&self, count: usize) -> usize {
+        let last = count.saturating_sub(1);
+        self.import_controls.action_cursor.unwrap_or(last).min(last)
+    }
+
+    /// The source the arrows point at: the one they moved to, else the chosen one.
+    fn import_source_pointed(&self) -> usize {
+        self.import_controls.source_cursor.unwrap_or_else(|| {
+            ImportSource::ALL
+                .iter()
+                .position(|source| *source == self.import.source())
+                .unwrap_or(0)
+        })
+    }
+
+    /// The rows of the review drawn now, by their place in the source.
+    fn import_drawn_rows(&self) -> Vec<usize> {
+        self.import
+            .matching_rows()
+            .into_iter()
+            .take(IMPORT_ROW_LIMIT)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The Tab stops of the import dialog on screen now, in drawn order: the source
+    /// chooser, the path, then - while a reading is shown - the search and the rows,
+    /// and last the footer's buttons.
+    pub(super) fn import_tab_stops(&self) -> Vec<TabStop> {
+        if !self.import.is_open() {
+            return Vec::new();
+        }
+        let mut stops = vec![TabStop::Control(self.import_controls.source.clone())];
+        if let Some(path) = &self.import_path {
+            stops.push(TabStop::Field(path.clone()));
+        }
+        if self.import.keeps_preview() {
+            if let Some(search) = &self.import_search {
+                stops.push(TabStop::Field(search.clone()));
+            }
+            if self.import.source().client().is_some() && !self.import_drawn_rows().is_empty() {
+                stops.push(TabStop::Control(self.import_controls.rows.clone()));
+            }
+        }
+        stops.push(TabStop::Control(self.import_controls.actions.clone()));
+        stops
+    }
+
+    /// Wires Tab and Shift+Tab of one of the dialog's text fields to the dialog's ring.
+    pub(super) fn wire_import_field_tab(
+        &self,
+        field: &gpui::Entity<TextField>,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        TextField::wire_dynamic_tab_stops(
+            std::slice::from_ref(field),
+            move |app| {
+                view.upgrade()
+                    .map(|view| view.read(app).import_tab_stops())
+                    .unwrap_or_default()
+            },
+            cx,
+        );
+    }
+
+    /// Moves the keyboard from one of the dialog's stops to the next one, or the
+    /// previous one.
+    fn leave_import_stop(
+        &mut self,
+        handle: &FocusHandle,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stops = self.import_tab_stops();
+        if let Some(index) = stops.iter().position(|stop| stop.is_control(handle)) {
+            TabStop::step(&stops, index, back, window, cx);
+        }
+        self.import_controls.reset();
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the dialog's first stop (or its last, for Shift+Tab) when
+    /// Tab is pressed while nothing of the dialog holds it. Returns whether it did.
+    pub(super) fn enter_import_ring(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = &event.keystroke.modifiers;
+        if event.keystroke.key != "tab"
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || !self.import.is_open()
+            || !self.root_focus.is_focused(window)
+        {
+            return false;
+        }
+        let stops = self.import_tab_stops();
+        let stop = if modifiers.shift {
+            stops.last()
+        } else {
+            stops.first()
+        };
+        let Some(stop) = stop else {
+            return false;
+        };
+        // The last stop is the footer; the first is the chooser. Either answers its own
+        // next Tab with the same ring.
+        match stop {
+            TabStop::Field(field) => {
+                let handle = field.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            }
+            TabStop::Control(handle) => window.focus(handle),
+        }
+        cx.notify();
+        true
+    }
+
+    /// A key on the source chooser: arrows point, Enter or Space chooses, Tab leaves.
+    fn import_source_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let count = ImportSource::ALL.len();
+        let at = self.import_source_pointed().min(count - 1);
+        match key {
+            StopKey::Tab { back } => {
+                let handle = self.import_controls.source.clone();
+                self.leave_import_stop(&handle, back, window, cx);
+            }
+            StopKey::Choose => {
+                self.import_controls.source_cursor = None;
+                self.select_import_source(ImportSource::ALL[at], cx);
+                cx.notify();
+            }
+            moving => {
+                self.import_controls.source_cursor = Some(moving.moved(at, count));
+                cx.notify();
+            }
+        }
+    }
+
+    /// A key on the rows: arrows point, Enter or Space chooses the row or leaves it
+    /// out, Ctrl+A (Cmd+A) chooses every row or none, Tab leaves.
+    fn import_rows_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        if event.keystroke.key == "a" && modifiers.secondary() && !modifiers.alt && !modifiers.shift
+        {
+            cx.stop_propagation();
+            let every = self.import.review().is_some_and(|review| {
+                review
+                    .rows()
+                    .iter()
+                    .filter(|row| row.is_selectable())
+                    .all(ReviewRow::is_selected)
+            });
+            self.import.select_all_rows(!every);
+            cx.notify();
+            return;
+        }
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let rows = self.import_drawn_rows();
+        let at = self
+            .import_controls
+            .row_cursor
+            .unwrap_or(0)
+            .min(rows.len().saturating_sub(1));
+        match key {
+            StopKey::Tab { back } => {
+                let handle = self.import_controls.rows.clone();
+                self.leave_import_stop(&handle, back, window, cx);
+            }
+            StopKey::Choose => {
+                if let Some(row) = rows.get(at) {
+                    self.import.toggle_row(*row);
+                }
+                self.import_controls.row_cursor = Some(at);
+                cx.notify();
+            }
+            moving => {
+                self.import_controls.row_cursor = Some(moving.moved(at, rows.len()));
+                self.import_controls.reveal.set(true);
+                cx.notify();
+            }
+        }
+    }
+
+    /// A key on the footer: arrows point at a button, Enter or Space presses it, Tab
+    /// leaves.
+    fn import_actions_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        let actions = self.import_footer_actions();
+        let at = self.import_action_pointed(actions.len());
+        match key {
+            StopKey::Tab { back } => {
+                let handle = self.import_controls.actions.clone();
+                self.leave_import_stop(&handle, back, window, cx);
+            }
+            StopKey::Choose => {
+                self.import_controls.action_cursor = None;
+                match actions.get(at) {
+                    Some(ImportAction::Apply) => self.apply_import(cx),
+                    Some(ImportAction::Cancel) => self.close_import(cx),
+                    None => {}
+                }
+            }
+            moving => {
+                self.import_controls.action_cursor = Some(moving.moved(at, actions.len()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// The dialog's footer as one keyboard stop.
+    pub(super) fn import_footer_stop(&self, footer: Div, cx: &mut Context<Self>) -> Div {
+        footer
+            .debug_selector(|| "hosts.import.actions".to_owned())
+            .track_focus(&self.import_controls.actions)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.import_actions_key(event, window, cx);
+            }))
+    }
+
+    /// Rings a footer button while the footer holds the keys and the arrows point at
+    /// it: "Import" when `apply`, else "Cancel".
+    pub(super) fn ring_import_action(
+        &self,
+        button: gpui::Stateful<Div>,
+        apply: bool,
+        window: &Window,
+    ) -> gpui::Stateful<Div> {
+        // Only a footer holding the keys rings anything, so the plan behind the
+        // buttons is not worked out again on every frame.
+        if !self.import_controls.actions.is_focused(window) {
+            return button;
+        }
+        let actions = self.import_footer_actions();
+        let pointed = actions.get(self.import_action_pointed(actions.len()));
+        let wanted = if apply {
+            ImportAction::Apply
+        } else {
+            ImportAction::Cancel
+        };
+        let ringed = pointed == Some(&wanted);
+        button.when(ringed, |button| {
+            button.border_color(theme::swatch(palette::ACCENT))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Test hooks
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 impl ShelluneView {
+    /// Which stop of the import dialog holds the keyboard - `source`, `path`, `search`,
+    /// `rows` or `actions` - for the tests.
+    pub fn focused_import_stop_for_test(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<&'static str> {
+        let field = |field: &Option<gpui::Entity<TextField>>| {
+            field
+                .as_ref()
+                .is_some_and(|field| field.read(cx).focus_handle().is_focused(window))
+        };
+        if self.import_controls.source.is_focused(window) {
+            Some("source")
+        } else if field(&self.import_path) {
+            Some("path")
+        } else if field(&self.import_search) {
+            Some("search")
+        } else if self.import_controls.rows.is_focused(window) {
+            Some("rows")
+        } else if self.import_controls.actions.is_focused(window) {
+            Some("actions")
+        } else {
+            None
+        }
+    }
+
+    /// Makes the next import commit fail with `fault` instead of writing, for the tests.
+    pub fn fail_next_import_commit_for_test(&mut self, fault: TransactionError) {
+        self.import_controls.commit_fault = Some(fault);
+    }
+
     /// Opens the import dialog on a client's source and a path, the way choosing the
     /// source and typing the path does.
     pub fn open_client_import_for_test(
