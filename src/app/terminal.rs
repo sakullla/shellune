@@ -694,6 +694,8 @@ pub struct TerminalStyleConfig {
     pub copy_on_select: bool,
     /// Right-click action when mouse reporting is inactive (default `ContextMenu`).
     pub right_click: TerminalRightClick,
+    /// Whether the font's ligatures (`liga`, `calt`) are drawn (default `false`) (R9).
+    pub ligatures: bool,
 }
 
 impl Default for TerminalStyleConfig {
@@ -708,6 +710,7 @@ impl Default for TerminalStyleConfig {
             scrollback: shellune_terminal::DEFAULT_SCROLLBACK,
             copy_on_select: false,
             right_click: TerminalRightClick::ContextMenu,
+            ligatures: false,
         }
     }
 }
@@ -723,6 +726,8 @@ pub struct ResolvedTerminalFont {
     pub primary_missing: bool,
     /// True when the user configured a CJK fallback font name that is not installed.
     pub cjk_missing: bool,
+    /// Whether the font's ligatures are switched on (R9).
+    pub ligatures: bool,
 }
 
 impl Default for ResolvedTerminalFont {
@@ -732,20 +737,38 @@ impl Default for ResolvedTerminalFont {
             fallbacks: Vec::new(),
             primary_missing: false,
             cjk_missing: false,
+            ligatures: false,
         }
     }
 }
 
 impl ResolvedTerminalFont {
-    /// Builds a GPUI [`gpui::Font`] carrying both the primary face and fallback chain.
+    /// Builds a GPUI [`gpui::Font`] carrying the primary face, the fallback chain and
+    /// the ligature features.
     #[must_use]
     pub fn to_gpui_font(&self) -> gpui::Font {
         let mut font = gpui::font(self.primary.clone());
         if !self.fallbacks.is_empty() {
             font.fallbacks = Some(gpui::FontFallbacks::from_fonts(self.fallbacks.clone()));
         }
+        font.features = ligature_features(self.ligatures);
         font
     }
+}
+
+/// The OpenType features a terminal face is shaped with (R9).
+///
+/// Both states are written out: with no features at all, DirectWrite applies the
+/// face's own defaults, and a face such as Cascadia Code joins `->` through `calt`
+/// even though nobody asked for it. Off therefore means `liga=0, calt=0` on every
+/// platform, so a terminal draws one character per cell unless ligatures are chosen.
+#[must_use]
+pub fn ligature_features(on: bool) -> gpui::FontFeatures {
+    let value = u32::from(on);
+    gpui::FontFeatures(std::sync::Arc::new(vec![
+        ("liga".to_owned(), value),
+        ("calt".to_owned(), value),
+    ]))
 }
 
 /// Checks whether a font family name is present in the platform's installed font list.
@@ -767,6 +790,7 @@ pub fn font_family_available(name: &str, installed: &[String]) -> bool {
 pub fn resolve_terminal_font(
     primary: Option<&str>,
     cjk: Option<&str>,
+    ligatures: bool,
     installed: &[String],
 ) -> ResolvedTerminalFont {
     let default_mono = monospace_family();
@@ -806,6 +830,7 @@ pub fn resolve_terminal_font(
         fallbacks,
         primary_missing,
         cjk_missing,
+        ligatures,
     }
 }
 
@@ -3629,6 +3654,9 @@ impl TerminalPane {
 
         let fonts_changed = self.style_config.font_family != config.font_family
             || self.style_config.cjk_font_family != config.cjk_font_family;
+        // Ligatures change how a run is shaped, not which faces are installed, so the
+        // resolved faces stay and only the features follow the switch (R9).
+        self.resolved_font.ligatures = config.ligatures;
         let line_height_changed =
             (self.style_config.line_height - config.line_height).abs() >= f32::EPSILON;
 
@@ -3637,6 +3665,7 @@ impl TerminalPane {
             self.resolved_font = resolve_terminal_font(
                 config.font_family.as_deref(),
                 config.cjk_font_family.as_deref(),
+                config.ligatures,
                 &[],
             );
         }
@@ -7829,6 +7858,7 @@ impl TerminalPane {
         self.resolved_font = resolve_terminal_font(
             self.style_config.font_family.as_deref(),
             self.style_config.cjk_font_family.as_deref(),
+            self.style_config.ligatures,
             &installed,
         );
         self.font_validated = true;
@@ -10230,6 +10260,14 @@ impl TerminalPane {
             .map(|cursor| cursor.column);
         let x = |column: usize| px(column as f32 * width);
         let search_marks = self.row_search_matches(index, &row.cells);
+        // Where a ligature has to break (R9). The cursor's column is taken whether or
+        // not the blink has it drawn, so a ligature does not form and break in time
+        // with the blink.
+        let ligatures = self.resolved_font.ligatures;
+        let cursor_column = snapshot
+            .cursor
+            .filter(|cursor| cursor.row == index && cursor.shape != CursorShape::Hidden)
+            .map(|cursor| cursor.column);
 
         // Backgrounds: one rectangle per stretch of cells with the same colour.
         let mut column = 0;
@@ -10427,10 +10465,15 @@ impl TerminalPane {
                 flush_shapes(&mut shapes, &mut pieces, cell, stroke, index);
                 let blank = rendered.text.trim().is_empty();
                 let ascii = single && first.is_ascii() && span == 1;
+                let bond = RunBond {
+                    background,
+                    cursor: cursor_column == Some(column),
+                };
                 let continues = run.as_mut().filter(|current| {
                     current.style == style
                         && current.end == column
                         && current.glyphs.is_ascii() == ascii
+                        && (!ligatures || current.bond == bond)
                 });
                 if let Some(current) = continues {
                     current.glyphs.push(&rendered.text, span);
@@ -10447,6 +10490,7 @@ impl TerminalPane {
                         run = Some(TextRun {
                             glyphs,
                             style,
+                            bond,
                             start: column,
                             end: column + span,
                         });
@@ -12962,8 +13006,25 @@ struct TextStyle {
 struct TextRun {
     glyphs: RunGlyphs,
     style: TextStyle,
+    /// What a ligature may not join across: the background under the cells and
+    /// whether the run is the cursor's cell (R9).
+    bond: RunBond,
     start: usize,
     end: usize,
+}
+
+/// The part of a cell a ligature has to agree on to join it with its neighbour.
+///
+/// With ligatures on, a run is shaped as a whole, so `->` half under a selection or
+/// with the cursor on its `>` would be drawn as one glyph straddling two states.
+/// Ending the run where the background changes (selection, search hits, coloured
+/// cells) and around the cursor's cell keeps every one of those marks on whole
+/// characters. With ligatures off the bond is not consulted and runs stay as long
+/// as their style allows.
+#[derive(Clone, Copy, PartialEq)]
+struct RunBond {
+    background: gpui::Rgba,
+    cursor: bool,
 }
 
 /// ASCII shares the grid font's advance. Fallback faces and combining marks
@@ -15326,7 +15387,7 @@ mod search_isolation_tests {
         ];
 
         // Default when nothing custom is set.
-        let default = resolve_terminal_font(None, None, &installed);
+        let default = resolve_terminal_font(None, None, false, &installed);
         assert_eq!(default.primary, monospace_family());
         assert!(!default.primary_missing);
         assert!(!default.cjk_missing);
@@ -15335,6 +15396,7 @@ mod search_isolation_tests {
         let custom = resolve_terminal_font(
             Some("  JetBrains Mono "),
             Some("Noto Sans CJK SC"),
+            true,
             &installed,
         );
         assert_eq!(custom.primary, "JetBrains Mono");
@@ -15349,12 +15411,38 @@ mod search_isolation_tests {
         let missing = resolve_terminal_font(
             Some("DefinitelyNotInstalledFont"),
             Some("MissingCJKFont"),
+            false,
             &installed,
         );
         assert_eq!(missing.primary, monospace_family());
         assert!(missing.primary_missing);
         assert!(missing.cjk_missing);
         assert!(missing.fallbacks.is_empty());
+    }
+
+    /// Ligatures are written out in both states, on the face and its fallbacks alike,
+    /// so a face whose defaults include `calt` is not joined while the switch is off
+    /// (R9).
+    #[test]
+    fn ligature_features_are_explicit_in_both_states() {
+        let features = |font: &gpui::Font| font.features.tag_value_list().to_vec();
+        let off = resolve_terminal_font(Some("JetBrains Mono"), None, false, &[]);
+        assert_eq!(
+            features(&off.to_gpui_font()),
+            vec![("liga".to_owned(), 0), ("calt".to_owned(), 0)]
+        );
+        let on = resolve_terminal_font(Some("JetBrains Mono"), None, true, &[]);
+        let font = on.to_gpui_font();
+        assert_eq!(
+            features(&font),
+            vec![("liga".to_owned(), 1), ("calt".to_owned(), 1)]
+        );
+        assert!(font.fallbacks.is_some(), "the fallback chain is kept");
+        assert_eq!(
+            features(&ResolvedTerminalFont::default().to_gpui_font()),
+            vec![("liga".to_owned(), 0), ("calt".to_owned(), 0)],
+            "a fresh pane draws without ligatures"
+        );
     }
 
     #[test]

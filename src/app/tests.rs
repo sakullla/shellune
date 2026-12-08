@@ -74942,6 +74942,285 @@ async fn t5_terminal_customization_applies_live_to_panes_and_persists(cx: &mut T
     });
 }
 
+/// The OpenType features a font carries, as written pairs.
+fn ligature_tags(font: &gpui::Font) -> Vec<(String, u32)> {
+    font.features.tag_value_list().to_vec()
+}
+
+/// `liga` and `calt`, both at `value`.
+fn ligature_pairs(value: u32) -> Vec<(String, u32)> {
+    vec![("liga".to_owned(), value), ("calt".to_owned(), value)]
+}
+
+/// Ligatures start off; the switch on the typography card turns them on and off again
+/// for the open terminal and the preview alike, writes the choice down, and a window
+/// that reads the file back draws with it (R9).
+#[gpui::test]
+async fn ligature_switch_reaches_open_terminals_and_the_preview(cx: &mut TestAppContext) {
+    let dir = TempDir::new("a9-ligatures");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::LocalShells);
+    cx.simulate_resize(tall_window());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"a -> b != c\r\n", Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let pane = cx
+        .update(|_window, app| view.read(app).pane().cloned())
+        .expect("live pane");
+    let pane_font = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).resolved_font().to_gpui_font())
+    };
+    let preview_font = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).settings_preview_font_for_test())
+    };
+
+    // Off by default, and written out as off.
+    assert_eq!(ligature_tags(&pane_font(cx)), ligature_pairs(0));
+    assert_eq!(ligature_tags(&preview_font(cx)), ligature_pairs(0));
+    assert!(!cx.update(|_window, app| view.read(app).terminal_style_config().ligatures));
+
+    click(cx, "nav.settings");
+    click(cx, "settings.category.terminal");
+    assert!(
+        cx.debug_bounds("settings.terminal.preview.ligatures")
+            .is_some(),
+        "the preview shows the ligature sample"
+    );
+    click(cx, "settings.terminal.ligatures");
+    assert_eq!(ligature_tags(&pane_font(cx)), ligature_pairs(1));
+    assert_eq!(ligature_tags(&preview_font(cx)), ligature_pairs(1));
+    assert_eq!(
+        pane_font(cx).fallbacks,
+        preview_font(cx).fallbacks,
+        "the preview resolves the same fallback chain"
+    );
+    let saved = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(saved.terminal_ligatures, Some(true));
+
+    click(cx, "settings.terminal.ligatures");
+    assert_eq!(ligature_tags(&pane_font(cx)), ligature_pairs(0));
+    assert_eq!(ligature_tags(&preview_font(cx)), ligature_pairs(0));
+    let saved = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(saved.terminal_ligatures, Some(false));
+
+    // A window reading a file with ligatures on draws its terminals with them.
+    let on = shellune_storage::Preferences {
+        terminal_ligatures: Some(true),
+        ..shellune_storage::Preferences::default()
+    };
+    let (reloaded, cx2) = sync_window(cx, &dir, &secrets, Destination::LocalShells);
+    cx2.update(|_window, app| {
+        reloaded.update(app, |view, cx| view.use_saved_preferences_for_test(&on, cx));
+    });
+    cx2.run_until_parked();
+    assert!(cx2.update(|_window, app| reloaded.read(app).terminal_style_config().ligatures));
+    assert_eq!(
+        ligature_tags(
+            &cx2.update(|_window, app| reloaded.read(app).settings_preview_font_for_test())
+        ),
+        ligature_pairs(1)
+    );
+}
+
+/// The ligature switch is a keyboard stop of the typography card: Tab walks the two
+/// font fields and the switch as one ring, Space and Enter switch it once per press,
+/// and it carries the focus ring while it has the keyboard (R9).
+#[gpui::test]
+async fn ligature_switch_walks_with_tab_and_switches_with_space_and_enter(cx: &mut TestAppContext) {
+    let dir = TempDir::new("a9-ligatures-keys");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(tall_window());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "settings.category.terminal");
+    let on = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).terminal_style_config().ligatures)
+    };
+    let switch_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).terminal_ligatures_focused_for_test(window))
+    };
+    let resting = bounds_of(cx, "settings.terminal.ligatures");
+
+    // From the primary font field, Tab passes the CJK fallback and reaches the switch.
+    click(cx, "settings.terminal.font");
+    assert!(!switch_focused(cx));
+    cx.simulate_keystrokes("tab");
+    assert!(!switch_focused(cx), "the CJK fallback field comes first");
+    cx.simulate_keystrokes("tab");
+    assert!(switch_focused(cx), "Tab reaches the ligature switch");
+    assert_eq!(
+        bounds_of(cx, "settings.terminal.ligatures"),
+        resting,
+        "the focus ring does not move the switch"
+    );
+
+    // Space and Enter each switch it once, and it keeps the keyboard.
+    cx.simulate_keystrokes("space");
+    assert!(on(cx), "Space switches ligatures on");
+    assert!(switch_focused(cx));
+    cx.simulate_keystrokes("enter");
+    assert!(!on(cx), "Enter switches them off again");
+    assert!(switch_focused(cx));
+    cx.simulate_keystrokes("enter");
+    assert!(on(cx));
+    let saved = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(saved.terminal_ligatures, Some(true));
+
+    // Shift+Tab goes back to the CJK field, and Tab wraps from the switch to the
+    // primary font field.
+    cx.simulate_keystrokes("shift-tab");
+    assert!(!switch_focused(cx));
+    cx.simulate_keystrokes("tab");
+    assert!(switch_focused(cx));
+    cx.simulate_keystrokes("tab");
+    assert!(!switch_focused(cx));
+    cx.simulate_keystrokes("shift-tab");
+    assert!(
+        switch_focused(cx),
+        "Shift+Tab from the first field wraps to the switch"
+    );
+    assert!(on(cx), "walking past the switch does not change it");
+}
+
+/// With ligatures on, a text run ends where the cursor's cell and a selection begin
+/// and end, so a ligature is never drawn across either; with them off the runs are as
+/// long as their style allows, as before (R9).
+#[gpui::test]
+async fn ligatures_end_text_runs_at_the_cursor_and_the_selection(cx: &mut TestAppContext) {
+    // The cursor sits on the "-" of "->" (row 0, column 2).
+    let (pane, cx) = pane_with("x -> y != z\x1b[1;3H", cx);
+    let style = |ligatures: bool| crate::app::terminal::TerminalStyleConfig {
+        // A beam leaves the character under it in its own colour, so only the
+        // ligature rule can end a run there.
+        cursor_shape: shellune_terminal::CursorShape::Beam,
+        ligatures,
+        ..crate::app::terminal::TerminalStyleConfig::default()
+    };
+    let apply = |cx: &mut VisualTestContext, ligatures: bool| {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.apply_style_config(style(ligatures), theme::Appearance::Dark, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+
+    apply(cx, false);
+    assert!(cx.debug_bounds("terminal.text.0.0").is_some());
+    assert!(
+        cx.debug_bounds("terminal.text.0.2").is_none()
+            && cx.debug_bounds("terminal.text.0.3").is_none(),
+        "without ligatures the row is one run"
+    );
+
+    apply(cx, true);
+    assert!(
+        cx.debug_bounds("terminal.text.0.2").is_some(),
+        "the cursor's cell is a run of its own"
+    );
+    assert!(
+        cx.debug_bounds("terminal.text.0.3").is_some(),
+        "the run after the cursor starts on the next cell"
+    );
+    // The cursor is still placed by its column, not by a glyph.
+    let row = bounds_of(cx, "terminal.text.0.0");
+    let cursor = bounds_of(cx, "terminal.cursor");
+    let width = cx.update(|_window, app| pane.read(app).cell_size().width);
+    let cursor_cell = bounds_of(cx, "terminal.text.0.2");
+    // Layout snaps both to whole pixels, so they agree to within one.
+    assert!(
+        (cursor.origin.x - row.origin.x - px(2.0 * width)).abs() <= px(1.0)
+            && (cursor.origin.x - cursor_cell.origin.x).abs() <= px(1.0),
+        "cursor {cursor:?} row {row:?} cell {cursor_cell:?} width {width}"
+    );
+
+    // A selection over "!=" (columns 7..=8) ends runs at both of its edges.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.select_for_test((0, 7), (0, 8), cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal.text.0.7").is_some());
+    // Column 9 is a blank, which starts no run; the next run is "z".
+    assert!(cx.debug_bounds("terminal.text.0.10").is_some());
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).selection_text_for_test())
+            .as_deref(),
+        Some("!="),
+        "copy takes the cells, whatever the glyphs"
+    );
+}
+
+/// A screen of dense output draws as fast with ligatures as without: the median frame
+/// with them on stays within 1.2 times the median with them off (R9).
+///
+/// The test text system shapes nothing, so this measures what the terminal itself does
+/// differently with ligatures on (the run boundaries and the font it builds), not a
+/// platform shaper; frames are taken alternately so drift on a busy machine falls on
+/// both sides alike.
+#[gpui::test]
+async fn ligatures_keep_the_median_frame_within_a_fifth_of_drawing_without(
+    cx: &mut TestAppContext,
+) {
+    let mut output = String::new();
+    for line in 0..400 {
+        output.push_str(&format!(
+            "\x1b[3{}m{line:04}\x1b[0m let r = a -> b != c => d === e; // <= >= == && || :: |> <|\r\n",
+            line % 8
+        ));
+    }
+    let (pane, cx) = pane_with(&output, cx);
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    let style = |ligatures: bool| crate::app::terminal::TerminalStyleConfig {
+        ligatures,
+        ..crate::app::terminal::TerminalStyleConfig::default()
+    };
+    let frame = |cx: &mut VisualTestContext, ligatures: bool| {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.apply_style_config(style(ligatures), theme::Appearance::Dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        let started = std::time::Instant::now();
+        // The notify dirties the window and the end of the update draws it.
+        cx.update(|_window, app| pane.update(app, |_pane, cx| cx.notify()));
+        started.elapsed()
+    };
+    // Warm both paths before timing.
+    for _ in 0..3 {
+        frame(cx, false);
+        frame(cx, true);
+    }
+    let mut off = Vec::new();
+    let mut on = Vec::new();
+    for _ in 0..41 {
+        off.push(frame(cx, false));
+        on.push(frame(cx, true));
+    }
+    off.sort();
+    on.sort();
+    let (off, on) = (off[off.len() / 2], on[on.len() / 2]);
+    assert!(
+        on.as_secs_f64() <= off.as_secs_f64() * 1.2,
+        "median frame with ligatures {on:?} against {off:?} without"
+    );
+}
+
 #[gpui::test]
 async fn t5_terminal_right_click_paste_and_context_menu_policy(cx: &mut TestAppContext) {
     let (pane, cx) = pane_with("prompt$ ", cx);

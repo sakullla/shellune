@@ -1572,6 +1572,10 @@ pub struct ShelluneView {
     terminal_copy_on_select: bool,
     /// Terminal right-click action (`ContextMenu` default / `Paste`) (R7).
     terminal_right_click: terminal::TerminalRightClick,
+    /// Whether terminal fonts draw their ligatures (default `false`) (R9).
+    terminal_ligatures: bool,
+    /// The keyboard stop of the ligature switch on the typography card (R9).
+    terminal_ligatures_focus: gpui::FocusHandle,
     /// Settings text field for custom monospace terminal font family (R7).
     terminal_font_field: Entity<TextField>,
     /// Settings text field for optional CJK fallback font family (R7).
@@ -4093,6 +4097,8 @@ impl ShelluneView {
             terminal_scrollback: shellune_storage::DEFAULT_TERMINAL_SCROLLBACK,
             terminal_copy_on_select: false,
             terminal_right_click: terminal::TerminalRightClick::ContextMenu,
+            terminal_ligatures: false,
+            terminal_ligatures_focus: cx.focus_handle().tab_stop(true),
             terminal_font_field,
             terminal_cjk_font_field,
             terminal_scrollback_field,
@@ -4270,6 +4276,7 @@ impl ShelluneView {
         self.terminal_copy_on_select = saved.terminal_copy_on_select();
         self.terminal_right_click =
             terminal::TerminalRightClick::from_id(saved.terminal_right_click());
+        self.terminal_ligatures = saved.terminal_ligatures();
         self.sync_terminal_fields(cx);
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);
@@ -4486,13 +4493,7 @@ impl ShelluneView {
                     .as_ref()
                     .and_then(|saved| saved.auto_reconnect)
             }),
-            // The window has no control for these yet (R8, R9): what the file
-            // holds is carried through every other edit unchanged, so a save never
-            // drops a choice another build or a sync made.
-            terminal_ligatures: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.terminal_ligatures),
+            terminal_ligatures: Some(self.terminal_ligatures),
             // The shells configured on this device and the default shell (R6). An
             // empty list is not written, so a file that never had one keeps none.
             local_shells: {
@@ -19122,11 +19123,27 @@ impl ShelluneView {
             scrollback: self.terminal_scrollback as usize,
             copy_on_select: self.terminal_copy_on_select,
             right_click: self.terminal_right_click,
+            ligatures: self.terminal_ligatures,
         }
     }
 
     /// Wires live observers for the Terminal settings text inputs (font, CJK fallback, scrollback).
     fn bind_terminal_fields(&mut self, cx: &mut Context<Self>) {
+        // The two font fields and the ligature switch are one Tab ring (R9).
+        let view = cx.entity().downgrade();
+        TextField::wire_dynamic_tab_stops(
+            &[
+                self.terminal_font_field.clone(),
+                self.terminal_cjk_font_field.clone(),
+            ],
+            move |app| {
+                view.upgrade()
+                    .map(|view| view.read(app).terminal_typography_tab_stops())
+                    .unwrap_or_default()
+            },
+            cx,
+        );
+
         let font_field = self.terminal_font_field.clone();
         cx.observe(&font_field, |view, field, cx| {
             if view.terminal_fields_syncing {
@@ -19300,6 +19317,18 @@ impl ShelluneView {
         );
         self.terminal_scrollback = clamped;
         self.sync_terminal_fields(cx);
+        self.repaint_terminals(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Switches font ligatures on or off, for every open terminal and the preview
+    /// alike, and writes the choice down (R9).
+    pub(super) fn set_terminal_ligatures(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.terminal_ligatures == on {
+            return;
+        }
+        self.terminal_ligatures = on;
         self.repaint_terminals(cx);
         self.persist_preferences();
         cx.notify();

@@ -21,6 +21,7 @@ use crate::app::icons::Icon;
 use crate::app::keymap;
 use crate::app::nav::Destination;
 use crate::app::terminal;
+use crate::app::text_field::TabStop;
 use crate::app::theme::{self, Motion, Zoom, palette, radius, spacing};
 use crate::app::workspace::{AttentionKind, NotifyKind};
 
@@ -54,6 +55,9 @@ const PATH_MAX_WIDTH: f32 = 360.0;
 
 /// The width of the font size between its two buttons ("14 px").
 const FONT_VALUE_WIDTH: f32 = 44.0;
+
+/// What the terminal preview shows of a face's ligatures (R9).
+const LIGATURE_SAMPLE: &str = "-> != => ===";
 
 /// The width of one number of the connection page.
 const NUMBER_FIELD_WIDTH: f32 = 84.0;
@@ -1688,11 +1692,8 @@ impl ShelluneView {
         let scheme = self.terminal_scheme();
         let app_appearance = theme::appearance();
         let pal = scheme.palette(app_appearance);
-        let resolved = terminal::resolve_terminal_font(
-            self.terminal_font_family.as_deref(),
-            self.terminal_cjk_font_family.as_deref(),
-            &self.installed_fonts,
-        );
+        let resolved = self.settings_preview_resolved_font();
+        let preview_font = resolved.to_gpui_font();
         let font_size = self.workspace.local_font_size();
         let preview_font_px = font_size.clamp(11.0, 20.0);
         let line_height_px = (preview_font_px * self.terminal_line_height).round();
@@ -1814,7 +1815,9 @@ impl ShelluneView {
                     .px(metrics.scale(spacing::BASE))
                     .py(metrics.scale(spacing::SNUG))
                     .bg(bg)
-                    .font_family(SharedString::from(resolved.primary))
+                    // The face, its fallbacks and its ligature features are the ones a
+                    // terminal is drawn in, so the preview shows what a pane will (R9).
+                    .font(preview_font)
                     .text_size(px(preview_font_px))
                     .line_height(px(line_height_px))
                     .text_color(fg)
@@ -1855,8 +1858,144 @@ impl ShelluneView {
                                     .child("prod-eu-1"),
                             )
                             .child(div().pl(px(2.0)).child(cursor_el)),
+                    )
+                    // One run, so a face with ligatures joins these when they are on.
+                    .child(
+                        div()
+                            .text_color(muted)
+                            .debug_selector(|| "settings.terminal.preview.ligatures".to_owned())
+                            .child(LIGATURE_SAMPLE),
                     ),
             )
+    }
+
+    /// The font the terminal preview is drawn in: the same resolution, fallbacks and
+    /// ligature features a terminal pane uses (R9).
+    fn settings_preview_resolved_font(&self) -> terminal::ResolvedTerminalFont {
+        terminal::resolve_terminal_font(
+            self.terminal_font_family.as_deref(),
+            self.terminal_cjk_font_family.as_deref(),
+            self.terminal_ligatures,
+            &self.installed_fonts,
+        )
+    }
+
+    /// The font the terminal preview is drawn in, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn settings_preview_font_for_test(&self) -> gpui::Font {
+        self.settings_preview_resolved_font().to_gpui_font()
+    }
+
+    /// Whether the ligature switch has the keyboard, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn terminal_ligatures_focused_for_test(&self, window: &Window) -> bool {
+        self.terminal_ligatures_focus.is_focused(window)
+    }
+
+    /// The keyboard stops of the typography card, in drawn order: the primary font,
+    /// the CJK fallback and the ligature switch. Tab and Shift+Tab walk them as one
+    /// ring from any of the three (R9).
+    pub(super) fn terminal_typography_tab_stops(&self) -> Vec<TabStop> {
+        vec![
+            TabStop::Field(self.terminal_font_field.clone()),
+            TabStop::Field(self.terminal_cjk_font_field.clone()),
+            TabStop::Control(self.terminal_ligatures_focus.clone()),
+        ]
+    }
+
+    /// The font ligature switch with its label and what it does (R9).
+    ///
+    /// It is a keyboard stop of the typography card: Tab reaches it from the font
+    /// fields, Enter and Space switch it, and it carries the focus ring while it has
+    /// the keyboard.
+    fn settings_terminal_ligatures_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let on = self.terminal_ligatures;
+        let ring = theme::swatch(palette::FOCUS_RING);
+        let switch = components::labelled_switch(
+            on,
+            if on { ux.notice_on } else { ux.notice_off },
+            "settings.terminal.ligatures",
+            metrics,
+        )
+        .id("settings.terminal.ligatures")
+        .debug_selector(|| "settings.terminal.ligatures".to_owned())
+        .px(metrics.scale(spacing::HAIRLINE))
+        .rounded(px(radius::SMALL))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .track_focus(&self.terminal_ligatures_focus)
+        .focus(move |style| style.border_color(ring))
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+            let keystroke = &event.keystroke;
+            let modifiers = &keystroke.modifiers;
+            let bare = !modifiers.control && !modifiers.alt && !modifiers.platform;
+            match keystroke.key.as_str() {
+                "enter" | "space" if bare && !modifiers.shift => {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if !event.is_held {
+                        view.set_terminal_ligatures(!view.terminal_ligatures, cx);
+                    }
+                }
+                "tab" if bare => {
+                    cx.stop_propagation();
+                    let stops = view.terminal_typography_tab_stops();
+                    if let Some(index) = stops
+                        .iter()
+                        .position(|stop| stop.is_control(&view.terminal_ligatures_focus))
+                    {
+                        TabStop::step(&stops, index, modifiers.shift, window, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }))
+        .on_click(cx.listener(|view, event: &gpui::ClickEvent, _window, cx| {
+            // Enter and Space were answered on key down; their key-up click is not a
+            // second press.
+            if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                return;
+            }
+            view.set_terminal_ligatures(!view.terminal_ligatures, cx);
+        }));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.scale(spacing::SNUG))
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "settings.terminal.ligatures.row".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_ligatures),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(ux.settings_terminal_ligatures_hint),
+                    ),
+            )
+            .child(switch)
     }
 
     /// Renders the Terminal category as four focused, clearly titled setting cards while
@@ -2199,11 +2338,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        let resolved = terminal::resolve_terminal_font(
-            self.terminal_font_family.as_deref(),
-            self.terminal_cjk_font_family.as_deref(),
-            &self.installed_fonts,
-        );
+        let resolved = self.settings_preview_resolved_font();
         let current_primary = self.terminal_font_family.as_deref().unwrap_or("");
 
         let mut presets = div()
@@ -2403,6 +2538,7 @@ impl ShelluneView {
                     )
                     .child(presets),
             )
+            .child(self.settings_terminal_ligatures_control(cx))
     }
 
     /// Terminal line-height ratio bordered stepper (`1.00..=1.80`, step `0.05`, default `1.25`) (R7).

@@ -36,9 +36,9 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
             let aliases = match (item, locale) {
                 (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
                 (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
-                (Item::FontFamily, Locale::Chinese) => "字体 nerd font cjk 回退 等宽",
+                (Item::FontFamily, Locale::Chinese) => "字体 nerd font cjk 回退 等宽 连字",
                 (Item::FontFamily, Locale::English) => {
-                    "font family nerd font cjk fallback monospace"
+                    "font family nerd font cjk fallback monospace ligatures"
                 }
                 (Item::LineHeight, Locale::Chinese) => "行高 行距",
                 (Item::LineHeight, Locale::English) => "line height row spacing",
