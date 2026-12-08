@@ -127,9 +127,9 @@ pub use vault::{
     VaultError, VaultRecordVersion, VaultTombstone,
 };
 pub use workspace::{
-    MAX_TAB_NAME_CHARS, PaneNode, PaneTarget, PanelConfig, PanelSection, PendingConnection,
-    PendingPane, RestoredNode, RestoredTab, RestoredWindow, RestoredWorkspace, SavedWindowBounds,
-    SplitAxis, SplitRatio, TabAccent, TerminalMode, WORKSPACE_FORMAT_VERSION,
+    MAX_PROGRAM_TITLE_CHARS, MAX_TAB_NAME_CHARS, PaneNode, PaneTarget, PanelConfig, PanelSection,
+    PendingConnection, PendingPane, RestoredNode, RestoredTab, RestoredWindow, RestoredWorkspace,
+    SavedWindowBounds, SplitAxis, SplitRatio, TabAccent, TerminalMode, WORKSPACE_FORMAT_VERSION,
     WORKSPACE_V1_FORMAT_VERSION, WORKSPACE_V2_FORMAT_VERSION, WindowWorkspace, WorkspaceBuildError,
-    WorkspaceIssue, WorkspaceSnapshot, WorkspaceTab, tab_name_in_limits,
+    WorkspaceIssue, WorkspaceSnapshot, WorkspaceTab, program_title_in_limits, tab_name_in_limits,
 };

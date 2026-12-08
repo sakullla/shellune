@@ -530,7 +530,7 @@ impl ShelluneView {
         if !self.ai_enabled || text.trim().is_empty() {
             return;
         }
-        let label = self.active.map(|id| self.tab_title(id));
+        let label = self.active.map(|id| self.tab_trusted_title(id));
         let added = self
             .ai_panel
             .push_context_chip_dedup(ContextChip::SelectedTerminalText { label, text });

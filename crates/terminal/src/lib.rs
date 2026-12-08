@@ -50,7 +50,8 @@ pub use core::{
     BoundedTerminalText, CellAttributes, DEFAULT_SCROLLBACK, DetectedLink, FinishedCommand,
     HistoryMatch, LinkKind, MAX_FINISHED_COMMAND, MAX_IMAGE_BYTES, MAX_SCROLLBACK, MIN_SCROLLBACK,
     RenderedCell, RenderedCursor, RenderedRow, RowLink, SIXEL_DA1, ShownPalette, Snapshot,
-    TerminalCore, TerminalEffects, VisibleImage, parse_cursor_shape, sanitize_scrollback,
+    TerminalCore, TerminalEffects, TitleUpdate, VisibleImage, parse_cursor_shape,
+    sanitize_scrollback,
 };
 pub use highlight::{LinkRefusal, UserHighlight, osc8_target_allowed, trigger_colour};
 pub use input::{

@@ -91,8 +91,12 @@ pub struct TerminalEffects {
     /// Device attribute queries and window size reports arrive here; dropping them
     /// leaves a program that asked for an answer waiting forever.
     pub writes: Vec<u8>,
-    /// The window title the program set, if it set one.
-    pub title: Option<String>,
+    /// The window title the program set or reset during this chunk, if it did.
+    ///
+    /// Only the last change of the chunk is kept, because each one replaces the
+    /// previous. The text is the program's own and untrusted: a caller sanitises it
+    /// before showing it anywhere.
+    pub title: Option<TitleUpdate>,
     /// Text the program asked to place on the clipboard (OSC 52).
     pub clipboard: Option<String>,
     /// Whether the program rang the bell.
@@ -121,6 +125,28 @@ pub struct TerminalEffects {
     /// (R2). Only set when a threshold was given with
     /// [`TerminalCore::set_long_command_threshold`].
     pub finished_command: Option<FinishedCommand>,
+}
+
+/// How a program changed its window title (OSC 0/2, CSI 22/23 t, RIS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TitleUpdate {
+    /// The program named the window. Never empty: an empty title is a [`Reset`].
+    ///
+    /// [`Reset`]: TitleUpdate::Reset
+    Set(String),
+    /// The program took its title back, so the window goes back to its own name.
+    Reset,
+}
+
+impl TitleUpdate {
+    /// The title the program set, or `None` when it reset it.
+    #[must_use]
+    pub fn as_set(&self) -> Option<&str> {
+        match self {
+            Self::Set(title) => Some(title),
+            Self::Reset => None,
+        }
+    }
 }
 
 /// A command the shell reported as ended after running for a long time (R2).
@@ -331,7 +357,8 @@ impl EventListener for EffectSink {
         let mut state = self.state.lock().expect("the effect sink is not poisoned");
         match event {
             Event::PtyWrite(text) => state.effects.writes.extend_from_slice(text.as_bytes()),
-            Event::Title(title) => state.effects.title = Some(title),
+            Event::Title(title) => state.effects.title = Some(TitleUpdate::Set(title)),
+            Event::ResetTitle => state.effects.title = Some(TitleUpdate::Reset),
             Event::ClipboardStore(_, text) => state.effects.clipboard = Some(text),
             Event::Bell => state.effects.bell = true,
             // `CSI 14 t`: answered in place from the size the core keeps here, so a
@@ -1771,8 +1798,19 @@ impl TerminalCore {
                 effects.writes.splice(at..at, answer.into_bytes());
             }
         }
-        if let Some(title) = &effects.title {
-            self.title = Some(title.clone());
+        // A full reset (RIS) forgets the title without telling anyone; report it
+        // unless the same chunk named the window again afterwards.
+        if effects.title.is_none() && !plain_ascii && contains_full_reset(bytes) {
+            effects.title = Some(TitleUpdate::Reset);
+        }
+        // An empty title (`OSC 0 ; BEL`) hands the window back like a reset.
+        if matches!(&effects.title, Some(TitleUpdate::Set(title)) if title.is_empty()) {
+            effects.title = Some(TitleUpdate::Reset);
+        }
+        match &effects.title {
+            Some(TitleUpdate::Set(title)) => self.title = Some(title.clone()),
+            Some(TitleUpdate::Reset) => self.title = None,
+            None => {}
         }
         // The grid parser answers primary device attributes as a VT102; this
         // terminal also draws Sixel images, which programs only send to a terminal
@@ -4341,6 +4379,18 @@ fn replace_all(bytes: &mut Vec<u8>, from: &[u8], to: &[u8]) {
     *bytes = out;
 }
 
+/// Whether `bytes` carry a full terminal reset (`ESC c`).
+fn contains_full_reset(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(offset) = bytes[at..].iter().position(|byte| *byte == 0x1b) {
+        if bytes.get(at + offset + 1) == Some(&b'c') {
+            return true;
+        }
+        at += offset + 1;
+    }
+    false
+}
+
 fn merge_effects(into: &mut TerminalEffects, next: TerminalEffects) {
     into.writes.extend(next.writes);
     if next.title.is_some() {
@@ -5336,8 +5386,58 @@ mod tests {
     fn the_program_can_set_the_title() {
         let mut terminal = core();
         let effects = terminal.feed(b"\x1b]0;my title\x07");
-        assert_eq!(effects.title.as_deref(), Some("my title"));
+        assert_eq!(effects.title, Some(TitleUpdate::Set("my title".into())));
         assert_eq!(terminal.title(), Some("my title"));
+    }
+
+    #[test]
+    fn an_empty_or_reset_title_clears_the_program_title() {
+        let mut terminal = core();
+        terminal.feed(b"\x1b]0;a\x07");
+        let effects = terminal.feed(b"\x1b]0;\x07");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+        terminal.feed(b"\x1b]2;b\x07");
+        assert_eq!(terminal.title(), Some("b"));
+        // Blank after trimming is empty too.
+        assert_eq!(
+            terminal.feed(b"\x1b]2;   \x07").title,
+            Some(TitleUpdate::Reset)
+        );
+        assert_eq!(terminal.title(), None);
+    }
+
+    #[test]
+    fn popping_an_empty_title_stack_resets() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b[22;0t\x1b]0;x\x07\x1b[23;0t");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+    }
+
+    #[test]
+    fn a_full_reset_resets_the_title() {
+        let mut terminal = core();
+        terminal.feed(b"\x1b]0;before\x07");
+        let effects = terminal.feed(b"\x1bc");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+        // A title set after the reset in the same chunk is kept.
+        let effects = terminal.feed(b"\x1bc\x1b]0;after\x07");
+        assert_eq!(effects.title, Some(TitleUpdate::Set("after".into())));
+        assert_eq!(terminal.title(), Some("after"));
+        // Plain output reports nothing.
+        assert_eq!(terminal.feed(b"plain").title, None);
+    }
+
+    #[test]
+    fn the_last_title_of_a_chunk_wins() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b]0;one\x07\x1b]2;two\x07\x1b]0;three\x07");
+        assert_eq!(effects.title, Some(TitleUpdate::Set("three".into())));
+        assert_eq!(terminal.title(), Some("three"));
+        let effects = terminal.feed(b"\x1b]0;one\x07\x1b]0;\x07");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
     }
 
     #[test]

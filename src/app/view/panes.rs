@@ -2224,6 +2224,18 @@ impl ShelluneView {
         let pane = leaf.id();
         let slot = self.pane_slot(pane);
         let (identity, _detail, identity_tooltip, status_tone) = self.leaf_identity(leaf);
+        // A pane whose program titled its window shows that title, and its tooltip
+        // still says what the pane really is (R2). Everything else that names a pane
+        // - the broadcast picker, a pending card - keeps the session's own name.
+        let program = leaf
+            .session()
+            .and_then(|id| self.workspace.program_title(id))
+            .map(str::to_owned);
+        let identity_tooltip = match &program {
+            Some(program) => format!("{program} · {identity_tooltip}"),
+            None => identity_tooltip,
+        };
+        let identity = program.unwrap_or(identity);
         let heading_label = if identity.is_empty() {
             match slot {
                 Some(slot) => format!("{} {slot}", strings.pane_label),

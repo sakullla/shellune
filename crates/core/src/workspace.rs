@@ -55,6 +55,62 @@ pub fn tab_name_in_limits(title: &str) -> String {
         .collect::<String>()
 }
 
+/// The longest title a program can give its tab or window, in characters.
+pub const MAX_PROGRAM_TITLE_CHARS: usize = 128;
+
+/// Whether `c` reorders or hides text without drawing anything: the bidi controls
+/// and the zero-width characters a remote title could use to disguise itself. The
+/// zero-width joiner stays, because emoji sequences need it.
+fn hides_or_reorders(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// The title a program set with OSC 0/2, made safe to show on a tab or a window.
+///
+/// Control characters become spaces, bidi controls and zero-width characters are
+/// dropped, runs of whitespace fold into one space, and the result is trimmed and
+/// cut to [`MAX_PROGRAM_TITLE_CHARS`]. `None` when nothing visible is left, which a
+/// caller treats like the program resetting its title.
+#[must_use]
+pub fn program_title_in_limits(raw: &str) -> Option<String> {
+    let mut title = String::with_capacity(raw.len().min(MAX_PROGRAM_TITLE_CHARS * 4));
+    let mut chars = 0;
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if hides_or_reorders(c) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            pending_space = !title.is_empty();
+            continue;
+        }
+        if pending_space {
+            if chars + 1 >= MAX_PROGRAM_TITLE_CHARS {
+                break;
+            }
+            title.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= MAX_PROGRAM_TITLE_CHARS {
+            break;
+        }
+        title.push(c);
+        chars += 1;
+    }
+    (!title.is_empty()).then_some(title)
+}
+
 /// A colour a user can give a tab to tell it apart from its neighbours.
 ///
 /// The set is closed on purpose, like the host avatar pairs: the view checks each
@@ -1596,6 +1652,41 @@ impl PendingConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_title_is_cleaned_folded_and_bounded() {
+        assert_eq!(
+            program_title_in_limits("✳ Claude Code").as_deref(),
+            Some("✳ Claude Code")
+        );
+        // Controls become spaces and whitespace runs fold into one.
+        assert_eq!(
+            program_title_in_limits("  vim\x1b[31m\t\n main.rs\u{7f}\u{9b} ").as_deref(),
+            Some("vim [31m main.rs")
+        );
+        // Bidi and zero-width characters are dropped; the joiner stays.
+        assert_eq!(
+            program_title_in_limits("a\u{202E}gpj.exe\u{2066}\u{200B}\u{FEFF}\u{061C}\u{200F}b")
+                .as_deref(),
+            Some("agpj.exeb")
+        );
+        assert_eq!(
+            program_title_in_limits("👩\u{200D}💻").as_deref(),
+            Some("👩\u{200D}💻")
+        );
+        // Nothing visible left is no title.
+        assert_eq!(program_title_in_limits(""), None);
+        assert_eq!(program_title_in_limits(" \t\u{200B}\u{202E}\x07 "), None);
+        // Cut to the limit, by characters, without a trailing space.
+        let long = "题".repeat(MAX_PROGRAM_TITLE_CHARS + 20);
+        assert_eq!(
+            program_title_in_limits(&long).map(|t| t.chars().count()),
+            Some(MAX_PROGRAM_TITLE_CHARS)
+        );
+        let edge = format!("{} b", "a".repeat(MAX_PROGRAM_TITLE_CHARS - 1));
+        let cut = program_title_in_limits(&edge).expect("visible");
+        assert_eq!(cut, "a".repeat(MAX_PROGRAM_TITLE_CHARS - 1));
+    }
 
     #[test]
     #[ignore = "opt-in RDP/VNC test"]

@@ -29,7 +29,7 @@ use gpui::{
 };
 use std::ops::Range;
 
-use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode};
+use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode, program_title_in_limits};
 use shellune_ssh::{
     AgentForwardStatus, ChainEvent, ChainSession, RemoteEvent, RemoteSession, SharedSshTransport,
     ShellSession, X11Status,
@@ -1710,6 +1710,13 @@ pub struct TerminalPane {
     /// for this session - decides whether a directory follows. A pane whose shell
     /// has said nothing keeps `None`, which is why nothing is ever assumed.
     directory: Option<String>,
+    /// The title the program running here last gave its window (OSC 0/2), already
+    /// cleaned by [`program_title_in_limits`]; `None` when it set none or took it
+    /// back. It is the program's own text and never trusted: the window shows it on
+    /// the tab beside the session's own name and keeps it out of everything else.
+    program_title: Option<String>,
+    /// Whether [`Self::program_title`] changed since the window last looked.
+    title_changed: bool,
     /// What the shell could not be given when it started (R14, R15).
     ///
     /// Read once from the session and kept, because the notice belongs to this pane
@@ -2184,6 +2191,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes,
             serial: None,
         };
@@ -2327,6 +2336,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -2470,6 +2481,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -2610,6 +2623,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -2785,6 +2800,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -3016,6 +3033,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: Some(SerialPane::with_format(
                 device, settings, local_echo, newline,
@@ -3558,6 +3577,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         }
@@ -4509,6 +4530,30 @@ impl TerminalPane {
             // the same shell (R15).
             self.directory = Some(directory);
         }
+        if let Some(update) = effects.title {
+            // Cleaned once here, so a title that only differs in hidden characters
+            // or spacing changes nothing and the tab is not redrawn for it.
+            let title = update
+                .as_set()
+                .and_then(program_title_in_limits)
+                .filter(|title| !is_console_default_title(title));
+            if title != self.program_title {
+                self.program_title = title;
+                self.title_changed = true;
+            }
+        }
+    }
+
+    /// The title the program running here gave its window, cleaned, if it gave one.
+    pub fn program_title(&self) -> Option<&str> {
+        self.program_title.as_deref()
+    }
+
+    /// Takes a change of [`Self::program_title`] since the last call: `Some(title)`
+    /// when it changed (`Some(None)` when the program took it back), `None` when it
+    /// did not.
+    pub fn take_title_change(&mut self) -> Option<Option<String>> {
+        std::mem::take(&mut self.title_changed).then(|| self.program_title.clone())
     }
 
     /// Takes the background notices this terminal produced since the last call.
@@ -15491,5 +15536,57 @@ mod search_isolation_tests {
             theme::TerminalScheme::SolarizedLight.appearance(theme::Appearance::Dark),
             theme::Appearance::Light
         );
+    }
+}
+
+/// Whether a window title is only the path of the program the console started.
+///
+/// Windows' pseudo console names every new console after the executable it runs
+/// (`C:\WINDOWS\system32\cmd.exe`, optionally behind an elevation prefix). That says
+/// nothing the automatic tab name does not already say better, so such a title is
+/// treated as no title at all and the tab keeps its own name.
+fn is_console_default_title(title: &str) -> bool {
+    let path = title
+        .split_once(": ")
+        .filter(|(prefix, _)| !prefix.contains(['\\', '/']))
+        .map_or(title, |(_, rest)| rest);
+    let bytes = path.as_bytes();
+    let rooted = bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let lower = path.to_ascii_lowercase();
+    rooted
+        && [".exe", ".com", ".bat", ".cmd"]
+            .iter()
+            .any(|extension| lower.ends_with(extension))
+}
+
+#[cfg(test)]
+mod console_title_tests {
+    use super::is_console_default_title;
+
+    #[test]
+    fn a_console_named_after_its_program_path_is_no_title() {
+        assert!(is_console_default_title(r"C:\WINDOWS\system32\cmd.exe"));
+        assert!(is_console_default_title(
+            r"C:\Program Files\Git\bin\bash.exe"
+        ));
+        assert!(is_console_default_title(
+            r"Administrator: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        assert!(is_console_default_title(
+            r"管理员: C:\WINDOWS\system32\cmd.exe"
+        ));
+    }
+
+    #[test]
+    fn a_title_a_program_chose_is_kept() {
+        assert!(!is_console_default_title("✳ Claude Code"));
+        assert!(!is_console_default_title(
+            r"C:\WINDOWS\system32\cmd.exe - vim"
+        ));
+        assert!(!is_console_default_title("vim notes.txt"));
+        assert!(!is_console_default_title("~/src: zsh"));
     }
 }
