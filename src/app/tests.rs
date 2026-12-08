@@ -49,8 +49,8 @@ use crate::app::product;
 use crate::app::remote::{MethodChoice, RemotePanel, RemoteStatus};
 use crate::app::serial::{DeviceChoice, PortScan, SerialLink};
 use crate::app::terminal::{
-    PaneOrigin, PaneState, SELECTION_DRAG_THRESHOLD, SearchNote, SnippetOffer, SourceEvent,
-    TerminalAttention, TerminalPane, TerminalShortcuts, close_state,
+    ImageLayer, PaneOrigin, PaneState, SELECTION_DRAG_THRESHOLD, SearchNote, SnippetOffer,
+    SourceEvent, TerminalAttention, TerminalPane, TerminalShortcuts, close_state,
 };
 use crate::app::theme::{
     self, BODY_CONTRAST_FLOOR, GRAPHIC_CONTRAST_FLOOR, Metrics, Motion, Tone, Zoom, palette,
@@ -52942,6 +52942,11 @@ fn kitty_rgba(width: usize, height: usize, shade: u8, keys: &str) -> Vec<u8> {
     )
 }
 
+/// The debug selector of viewport row `row`, with `suffix` after it.
+fn row_selector(row: usize, suffix: &str) -> &'static str {
+    Box::leak(format!("terminal.row.{row}{suffix}").into_boxed_str())
+}
+
 /// A Kitty command that names `path` for the terminal to read (`t=f`).
 fn kitty_file(path: &std::path::Path, keys: &str) -> Vec<u8> {
     crate::app::terminal::kitty_image_command(
@@ -52990,8 +52995,14 @@ async fn kitty_images_read_local_files_only_in_a_local_pane(cx: &mut TestAppCont
     // A real shell on a real PTY: the pane says the program runs here.
     let program = if cfg!(windows) { "cmd.exe" } else { "sh" };
     let shell = LocalShell::new("Test shell", program);
-    if let Ok(session) = shellune_terminal::LocalSession::spawn(&shell, GridSize::new(40, 10), None)
     {
+        let session = shellune_terminal::LocalSession::spawn(&shell, GridSize::new(40, 10), None)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the test needs a local shell ({program}) on a PTY to check that a local \
+                     pane reads Kitty image files, but it could not be started: {error}"
+                )
+            });
         let local = cx.new(|pane_cx| {
             TerminalPane::from_local(
                 shell,
@@ -53208,7 +53219,7 @@ async fn a_kitty_image_shows_scrolls_back_and_a_replacement_clears_the_old_one(
         size(px(40.0), px(30.0)),
         "drawn at its own size"
     );
-    assert!(!under, "z 0 is drawn over the text");
+    assert_eq!(under, ImageLayer::OverText, "z 0 is drawn over the text");
     assert!(cx.debug_bounds("terminal.images").is_some());
     assert!(cx.debug_bounds("terminal.images.under").is_none());
     assert!(
@@ -53283,8 +53294,8 @@ async fn a_kitty_image_shows_scrolls_back_and_a_replacement_clears_the_old_one(
     assert!(drawn[0].0.origin.y >= px(0.0), "{drawn:?}");
 }
 
-/// A Kitty image placed under the text is painted before the rows, one over it
-/// after them, and a Sixel image shares the screen, the cache and the upper layer
+/// A Kitty image placed under the text is painted by the rows it crosses, one over
+/// it after them, and a Sixel image shares the screen, the cache and the upper layer
 /// with them (R10).
 #[gpui::test]
 async fn kitty_images_share_the_screen_with_sixel_and_go_under_the_text_when_asked(
@@ -53313,10 +53324,14 @@ async fn kitty_images_share_the_screen_with_sixel_and_go_under_the_text_when_ask
     );
     let cell = cx.update(|_window, app| pane.read(app).cell_size());
     let drawn = cx.update(|_window, app| pane.read(app).image_bounds_for_test());
-    let layers: Vec<bool> = drawn.iter().map(|(_, under, _)| *under).collect();
+    let layers: Vec<ImageLayer> = drawn.iter().map(|(_, layer, _)| *layer).collect();
     assert_eq!(
         layers,
-        vec![true, false, false],
+        vec![
+            ImageLayer::UnderText,
+            ImageLayer::OverText,
+            ImageLayer::OverText
+        ],
         "the image under the text is painted first"
     );
     assert_eq!(
@@ -53325,7 +53340,16 @@ async fn kitty_images_share_the_screen_with_sixel_and_go_under_the_text_when_ask
         "scaled to the ten cells asked for"
     );
     let grid = bounds_of(cx, "terminal.viewport");
-    assert_eq!(bounds_of(cx, "terminal.images.under"), grid);
+    assert!(
+        cx.debug_bounds("terminal.images.under").is_none(),
+        "z -1 is over the backgrounds"
+    );
+    let row = (f32::from(drawn[0].0.origin.y) / cell.height).round() as usize;
+    assert_eq!(
+        bounds_of(cx, row_selector(row, ".images")),
+        bounds_of(cx, row_selector(row, "")),
+        "the row it is in paints it"
+    );
     assert_eq!(bounds_of(cx, "terminal.images"), grid);
     assert!(
         cx.update(|_window, app| pane.read(app).visible_text())
@@ -53353,7 +53377,7 @@ async fn kitty_images_share_the_screen_with_sixel_and_go_under_the_text_when_ask
     assert!(
         cx.update(|_window, app| pane.read(app).image_bounds_for_test())
             .iter()
-            .all(|(_, under, _)| !under),
+            .all(|(_, layer, _)| *layer == ImageLayer::OverText),
         "nothing is left under the text"
     );
 
@@ -53430,6 +53454,190 @@ async fn a_flood_of_large_kitty_images_leaves_the_terminal_typing(cx: &mut TestA
             .iter()
             .any(|line| line.contains("done")),
         "output is still drawn"
+    );
+}
+
+/// One large Kitty image placed 200 times is converted once: every placement
+/// draws the same copy, so what the pane keeps for drawing does not grow with the
+/// placements, and it is let go when no placement shows the image (R10).
+#[gpui::test]
+async fn placing_one_kitty_image_many_times_keeps_one_converted_copy(cx: &mut TestAppContext) {
+    const SIDE: usize = 1024;
+    let (pane, cx) = pane_with("", cx);
+    let one_copy = SIDE * SIDE * 4;
+    let place = |cx: &mut VisualTestContext, placements: std::ops::RangeInclusive<usize>| {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                for placement in placements {
+                    // Under and over the text alike: the layers share the copy.
+                    let z = if placement % 2 == 0 { 0 } else { -1 };
+                    let command = format!("\x1b_Ga=p,i=1,p={placement},C=1,z={z},q=2\x1b\\");
+                    pane.feed_for_test(command.as_bytes(), cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+        redraw(cx);
+    };
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(
+                &crate::app::terminal::kitty_image_command(
+                    &format!("a=t,f=32,s={SIDE},v={SIDE},i=1,q=2"),
+                    &vec![120; one_copy],
+                ),
+                cx,
+            );
+        });
+    });
+    place(cx, 1..=1);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        1
+    );
+    let after_one = cx.update(|_window, app| pane.read(app).cached_image_bytes_for_test());
+    assert_eq!(after_one, one_copy, "one placement, one copy");
+
+    place(cx, 2..=200);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).stored_images_for_test()),
+        (200, 1),
+        "200 placements of one image"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        200,
+        "every placement is drawn"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        1,
+        "the placements share one converted image"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_image_bytes_for_test()),
+        after_one,
+        "the memory kept for drawing does not grow with the placements"
+    );
+
+    // The placements go, the image stays stored: nothing shows it, so its copy goes.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"\x1b_Ga=d,d=a,q=2\x1b\\", cx)
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).stored_images_for_test()),
+        (0, 1)
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).cached_images_for_test()),
+        0,
+        "no placement shows the image, so its copy is let go"
+    );
+}
+
+/// Kitty's three layers by `z`: below -1,073,741,824 under the cells'
+/// backgrounds, other negative values over the backgrounds and under the text, and
+/// the rest over the text (R10).
+#[test]
+fn kitty_z_picks_one_of_three_layers() {
+    assert_eq!(ImageLayer::of(i32::MIN), ImageLayer::UnderBackgrounds);
+    assert_eq!(ImageLayer::of(-1_073_741_825), ImageLayer::UnderBackgrounds);
+    assert_eq!(ImageLayer::of(-1_073_741_824), ImageLayer::UnderText);
+    assert_eq!(ImageLayer::of(-1), ImageLayer::UnderText);
+    assert_eq!(ImageLayer::of(0), ImageLayer::OverText);
+    assert_eq!(ImageLayer::of(i32::MAX), ImageLayer::OverText);
+}
+
+/// An image under the backgrounds is painted before the rows, one between the
+/// backgrounds and the text by each row it crosses and by no other, and one over
+/// the text after the rows (R10).
+#[gpui::test]
+async fn kitty_images_are_drawn_under_the_backgrounds_under_the_text_or_over_it(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            // Text on a coloured background in the first three rows.
+            pane.feed_for_test(b"\x1b[41mfirst\r\nsecond\r\nthird\x1b[0m\r\n", cx);
+            pane.feed_for_test(b"\x1b[H", cx);
+            pane.feed_for_test(
+                &kitty_rgba(4, 4, 30, "i=1,c=8,r=3,C=1,z=-1073741825,q=2"),
+                cx,
+            );
+            pane.feed_for_test(b"\x1b[2;1H", cx);
+            pane.feed_for_test(
+                &kitty_rgba(4, 4, 90, "i=2,c=8,r=2,C=1,z=-1073741824,q=2"),
+                cx,
+            );
+            pane.feed_for_test(&kitty_rgba(4, 4, 150, "i=3,c=2,r=1,C=1,z=7,q=2"), cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).painted_images_for_test()),
+        3
+    );
+    let drawn = cx.update(|_window, app| pane.read(app).image_bounds_for_test());
+    let layers: Vec<(ImageLayer, usize)> = drawn
+        .iter()
+        .map(|(_, layer, index)| (*layer, *index))
+        .collect();
+    let snapshot_layers: Vec<ImageLayer> = {
+        let mut by_index = layers.clone();
+        by_index.sort_by_key(|(_, index)| *index);
+        by_index.into_iter().map(|(layer, _)| layer).collect()
+    };
+    assert_eq!(
+        snapshot_layers,
+        vec![
+            ImageLayer::UnderBackgrounds,
+            ImageLayer::UnderText,
+            ImageLayer::OverText
+        ],
+        "each z picks its layer"
+    );
+    assert_eq!(
+        layers.iter().map(|(layer, _)| *layer).collect::<Vec<_>>(),
+        vec![
+            ImageLayer::UnderBackgrounds,
+            ImageLayer::UnderText,
+            ImageLayer::OverText
+        ],
+        "painted from the lowest layer up"
+    );
+
+    let grid = bounds_of(cx, "terminal.viewport");
+    assert_eq!(
+        bounds_of(cx, "terminal.images.under"),
+        grid,
+        "the image under the backgrounds is laid over the whole grid, before the rows"
+    );
+    assert_eq!(bounds_of(cx, "terminal.images"), grid);
+    // The image between the backgrounds and the text covers rows 1 and 2: those
+    // rows paint it, each in its own band, and the others do not.
+    for row in 0..4 {
+        let painted = cx.debug_bounds(row_selector(row, ".images"));
+        if row == 1 || row == 2 {
+            assert_eq!(
+                painted,
+                Some(bounds_of(cx, row_selector(row, ""))),
+                "row {row} paints its band of the image"
+            );
+        } else {
+            assert!(painted.is_none(), "row {row} has none of the image");
+        }
+    }
+    assert!(
+        cx.update(|_window, app| pane.read(app).visible_text())
+            .iter()
+            .any(|line| line.contains("second")),
+        "the text stays over the images"
     );
 }
 

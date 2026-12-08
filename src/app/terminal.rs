@@ -1510,10 +1510,10 @@ pub struct TerminalPane {
     log: Option<SessionLog>,
     /// The login script, the triggers and the log mask of this session (R3).
     automation: AutomationState,
-    /// Images converted for drawing, by the terminal's image id, so an image is
-    /// converted once and not on every frame (R4).
-    image_cache:
-        std::cell::RefCell<std::collections::HashMap<u64, std::sync::Arc<gpui::RenderImage>>>,
+    /// Images converted for drawing, by the pixels they were made from, so pixels
+    /// are converted once and not on every frame, and once however many times a
+    /// program places them (R4, R10).
+    image_cache: std::cell::RefCell<std::collections::HashMap<usize, CachedImage>>,
     /// How many images the last frame drew, for tests.
     #[cfg(test)]
     painted_images: std::cell::Cell<usize>,
@@ -3137,7 +3137,7 @@ impl TerminalPane {
         // Image textures live in the window's atlas, not in the pane: they are let
         // go with it, or a window that opens and closes terminals keeps them (R4).
         for (_, image) in self.image_cache.get_mut().drain() {
-            cx.drop_image(image, None);
+            cx.drop_image(image.render, None);
         }
         let mut closed = None;
         let mut notes = Vec::new();
@@ -10329,7 +10329,13 @@ impl TerminalPane {
         .detach();
     }
 
-    fn row(&self, index: usize, snapshot: &Snapshot, focused: bool) -> gpui::Div {
+    fn row(
+        &self,
+        index: usize,
+        snapshot: &Snapshot,
+        focused: bool,
+        images_under_text: &[PlacedRenderImage],
+    ) -> gpui::Div {
         let cell = self.cell.sanitized();
         let (width, height) = (cell.width, cell.height);
         let mut element = div()
@@ -10446,6 +10452,11 @@ impl TerminalPane {
                     });
                 element = element.child(bg);
             }
+        }
+        // Images between the backgrounds and the text: the part of each that falls
+        // in this row (R10).
+        if let Some(images) = row_image_layer(index, height, images_under_text) {
+            element = element.child(images);
         }
 
         if let Some(cursor) = cursor {
@@ -12261,55 +12272,63 @@ impl TerminalPane {
         )
     }
 
-    /// The images on screen, in the two layers they are drawn in: those a program
-    /// put under the text (Kitty `z` < 0) and the rest, drawn over it (R4, R10).
+    /// The images on screen, in the three layers Kitty draws them in: under the
+    /// cells' backgrounds, between the backgrounds and the text, and over the text
+    /// (R4, R10). See [`ImageLayer`].
     ///
-    /// Each image is converted to the GPU's format once and kept by id; an image
-    /// that left the screen is let go here, texture included, so scrolling a long
-    /// history of images does not keep them all. Sixel images and Kitty placements
-    /// share the cache and the layers: a Sixel image is a placement with `z` 0 drawn
-    /// at its own size.
-    fn image_layers(
-        &self,
-        snapshot: &Snapshot,
-        window: &mut Window,
-    ) -> (Option<gpui::Div>, Option<gpui::Div>) {
+    /// Pixels are converted to the GPU's format once and kept by the buffer they
+    /// live in, not by placement: a program that places one image many times gets
+    /// one copy and one texture, so the terminal's limit on image memory holds for
+    /// the converted copies too. Pixels no image on screen shows any more are let
+    /// go here, texture included, so scrolling a long history of images does not
+    /// keep them all. Sixel images and Kitty placements share the cache and the
+    /// layers: a Sixel image is a placement with `z` 0 drawn at its own size.
+    fn image_layers(&self, snapshot: &Snapshot, window: &mut Window) -> FrameImages {
         let mut cache = self.image_cache.borrow_mut();
-        let visible: std::collections::HashSet<u64> =
-            snapshot.images.iter().map(|image| image.id).collect();
-        let gone: Vec<u64> = cache
+        let visible: std::collections::HashSet<usize> = snapshot
+            .images
+            .iter()
+            .map(|image| image_key(&image.image))
+            .collect();
+        let gone: Vec<usize> = cache
             .keys()
-            .filter(|id| !visible.contains(id))
+            .filter(|key| !visible.contains(key))
             .copied()
             .collect();
-        for id in gone {
-            if let Some(image) = cache.remove(&id) {
-                let _ = window.drop_image(image);
+        for key in gone {
+            if let Some(image) = cache.remove(&key) {
+                let _ = window.drop_image(image.render);
             }
         }
         #[cfg(test)]
         self.painted_images.set(snapshot.images.len());
+        let mut frame = FrameImages::default();
         if snapshot.images.is_empty() {
-            return (None, None);
+            return frame;
         }
-        let mut under = Vec::new();
-        let mut over = Vec::new();
+        let mut under_backgrounds = Vec::new();
+        let mut under_text = Vec::new();
+        let mut over_text = Vec::new();
         for placement in image_placements(&snapshot.images, self.cell.sanitized()) {
             let visible = &snapshot.images[placement.index];
-            let image = cache
-                .entry(visible.id)
-                .or_insert_with(|| std::sync::Arc::new(render_image(&visible.image)))
-                .clone();
-            if placement.under_text {
-                under.push((placement.bounds, image));
-            } else {
-                over.push((placement.bounds, image));
+            let cached = cache
+                .entry(image_key(&visible.image))
+                .or_insert_with(|| CachedImage {
+                    render: std::sync::Arc::new(render_image(&visible.image)),
+                    source: visible.image.clone(),
+                });
+            debug_assert!(std::sync::Arc::ptr_eq(&cached.source, &visible.image));
+            let image = cached.render.clone();
+            match placement.layer {
+                ImageLayer::UnderBackgrounds => under_backgrounds.push((placement.bounds, image)),
+                ImageLayer::UnderText => under_text.push((placement.bounds, image)),
+                ImageLayer::OverText => over_text.push((placement.bounds, image)),
             }
         }
-        (
-            image_layer(under, "terminal.images.under"),
-            image_layer(over, "terminal.images"),
-        )
+        frame.under_backgrounds = image_layer(under_backgrounds, "terminal.images.under");
+        frame.under_text = under_text;
+        frame.over_text = image_layer(over_text, "terminal.images");
+        frame
     }
 
     /// Where the last frame drew each image, relative to the grid's top left
@@ -12327,16 +12346,13 @@ impl TerminalPane {
     /// snapshot, for tests.
     #[cfg(test)]
     #[must_use]
-    pub fn image_bounds_for_test(&self) -> Vec<(Bounds<Pixels>, bool, usize)> {
+    pub fn image_bounds_for_test(&self) -> Vec<(Bounds<Pixels>, ImageLayer, usize)> {
         let images = self.core.snapshot().images;
-        let placements = image_placements(&images, self.cell.sanitized());
-        let (under, over): (Vec<_>, Vec<_>) = placements
+        let mut placements = image_placements(&images, self.cell.sanitized());
+        placements.sort_by_key(|placement| placement.layer);
+        placements
             .into_iter()
-            .partition(|placement| placement.under_text);
-        under
-            .into_iter()
-            .chain(over)
-            .map(|placement| (placement.bounds, placement.under_text, placement.index))
+            .map(|placement| (placement.bounds, placement.layer, placement.index))
             .collect()
     }
 
@@ -12359,6 +12375,17 @@ impl TerminalPane {
     #[must_use]
     pub fn cached_images_for_test(&self) -> usize {
         self.image_cache.borrow().len()
+    }
+
+    /// How many bytes of converted pixels the pane keeps, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn cached_image_bytes_for_test(&self) -> usize {
+        self.image_cache
+            .borrow()
+            .values()
+            .map(|image| image.render.as_bytes(0).map_or(0, <[u8]>::len))
+            .sum()
     }
 
     /// How many placed images the terminal keeps, Sixel and Kitty, and how many
@@ -12552,18 +12579,20 @@ impl TerminalPane {
         // drawn as an outline that does not blink: nothing typed there reaches a
         // program, and a solid blinking block would say it does.
         let cursor_live = focused && self.state.accepts_input();
-        // Images a program put under the text are painted before the rows, the rest
-        // after them; a row paints only the backgrounds that differ from the canvas,
-        // so text and an image under it both show (R10).
-        let (images_under, images_over) = self.image_layers(&snapshot, window);
-        if let Some(images) = images_under {
-            rows = rows.child(images);
+        // Images a program put under the cells' backgrounds are painted before the
+        // rows, which paint only the backgrounds that differ from the canvas, so the
+        // image shows through the rest. Images between the backgrounds and the text
+        // are painted by each row they cross, after its backgrounds and before its
+        // text; the rest after all the rows (R10).
+        let images = self.image_layers(&snapshot, window);
+        if let Some(layer) = images.under_backgrounds {
+            rows = rows.child(layer);
         }
         for index in 0..snapshot.rows.len() {
-            rows = rows.child(self.row(index, &snapshot, cursor_live));
+            rows = rows.child(self.row(index, &snapshot, cursor_live, &images.under_text));
         }
-        if let Some(images) = images_over {
-            rows = rows.child(images);
+        if let Some(layer) = images.over_text {
+            rows = rows.child(layer);
         }
         if let Some(overlay) = self.composition_overlay(&snapshot) {
             rows = rows.child(overlay);
@@ -12838,7 +12867,6 @@ pub fn quote_posix_path(path: &str) -> String {
     }
 }
 
-/// A decoded image in the GPU's pixel order (BGRA), for drawing (R4).
 /// A Kitty graphics command, `ESC _ G <control> ; <base64 of payload> ESC \`, as a
 /// program writes it (R10). The tests and the capture scenario draw Kitty images
 /// through the bytes a real program sends; the application only ever reads them.
@@ -12874,8 +12902,67 @@ struct ImagePlacement {
     index: usize,
     /// Relative to the grid's top left corner, at the size it is shown at.
     bounds: Bounds<Pixels>,
-    /// Drawn before the text rows (Kitty `z` < 0) rather than after them.
-    under_text: bool,
+    /// Which of the cells' layers it is drawn among.
+    layer: ImageLayer,
+}
+
+/// Where an image is drawn among a cell's layers, by its Kitty `z` (R10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ImageLayer {
+    /// Under the cells' backgrounds (`z` below -1,073,741,824): it shows only
+    /// where a cell has the default background.
+    UnderBackgrounds,
+    /// Over the cells' backgrounds and under their text (any other negative `z`).
+    UnderText,
+    /// Over the text (`z` 0 and above, and every Sixel image).
+    OverText,
+}
+
+impl ImageLayer {
+    /// The lowest `z` drawn over the cells' backgrounds: Kitty's `INT32_MIN / 2`,
+    /// -1,073,741,824.
+    const BACKGROUND_Z: i32 = i32::MIN / 2;
+
+    /// The layer of an image placed with `z`.
+    #[must_use]
+    pub fn of(z: i32) -> Self {
+        if z < Self::BACKGROUND_Z {
+            Self::UnderBackgrounds
+        } else if z < 0 {
+            Self::UnderText
+        } else {
+            Self::OverText
+        }
+    }
+}
+
+/// An image converted for drawing, with where it is drawn (R10).
+type PlacedRenderImage = (Bounds<Pixels>, std::sync::Arc<gpui::RenderImage>);
+
+/// The images of one frame, by layer (R10).
+#[derive(Default)]
+struct FrameImages {
+    /// Painted before the rows.
+    under_backgrounds: Option<gpui::Div>,
+    /// Painted by each row they cross, between its backgrounds and its text.
+    under_text: Vec<PlacedRenderImage>,
+    /// Painted after the rows.
+    over_text: Option<gpui::Div>,
+}
+
+/// Pixels converted for drawing, kept while an image on screen shows them (R4).
+struct CachedImage {
+    /// The pixels it was made from. Held so the buffer's address, the cache key,
+    /// cannot pass to other pixels while the entry lives.
+    source: std::sync::Arc<shellune_terminal::sixel::SixelImage>,
+    render: std::sync::Arc<gpui::RenderImage>,
+}
+
+/// The cache key of an image's pixels: the buffer they live in. The terminal gives
+/// every placement of one image the same buffer, and a cropped placement a buffer
+/// of its own, so the key tells apart exactly the pixels that differ (R10).
+fn image_key(pixels: &std::sync::Arc<shellune_terminal::sixel::SixelImage>) -> usize {
+    std::sync::Arc::as_ptr(pixels).addr()
 }
 
 /// Where each image goes, in paint order: lower `z` first, and images with the same
@@ -12903,7 +12990,7 @@ fn image_placements(
                     px(image.display_size.1 as f32),
                 ),
             ),
-            under_text: image.z_index < 0,
+            layer: ImageLayer::of(image.z_index),
         })
         .collect();
     placements.sort_by_key(|placement| images[placement.index].z_index);
@@ -12913,10 +13000,7 @@ fn image_placements(
 /// One layer of images, laid over the rows from the grid's own top left corner: in
 /// the rows' flow it would start below the last row and every image would land a
 /// whole grid lower than its cells.
-fn image_layer(
-    placed: Vec<(Bounds<Pixels>, std::sync::Arc<gpui::RenderImage>)>,
-    selector: &'static str,
-) -> Option<gpui::Div> {
+fn image_layer(placed: Vec<PlacedRenderImage>, selector: &'static str) -> Option<gpui::Div> {
     if placed.is_empty() {
         return None;
     }
@@ -12947,6 +13031,68 @@ fn image_layer(
     )
 }
 
+/// The part of each image between the cells' backgrounds and their text that falls
+/// in row `index`, painted inside the row after its backgrounds (R10).
+///
+/// Each row clips the images it crosses to its own band, at the device pixels its
+/// backgrounds are snapped to, so an image several rows tall is drawn whole, one
+/// band per row, each over that row's backgrounds and under its text.
+fn row_image_layer(
+    index: usize,
+    row_height: f32,
+    images: &[PlacedRenderImage],
+) -> Option<gpui::Div> {
+    let top = px(index as f32 * row_height);
+    let bottom = px((index + 1) as f32 * row_height);
+    let crossing: Vec<PlacedRenderImage> = images
+        .iter()
+        .filter(|(at, _)| at.top() < bottom && at.bottom() > top)
+        .cloned()
+        .collect();
+    if crossing.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .debug_selector(move || format!("terminal.row.{index}.images"))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let scale = window.scale_factor();
+                        let band_top = device_pixel(bounds.origin.y, scale);
+                        let band_bottom = device_pixel(bounds.origin.y + bounds.size.height, scale);
+                        let band = gpui::ContentMask {
+                            bounds: Bounds::new(
+                                point(bounds.origin.x, band_top),
+                                gpui::size(bounds.size.width, band_bottom - band_top),
+                            ),
+                        };
+                        // The grid's top left corner, from this row's.
+                        let grid = point(bounds.origin.x, bounds.origin.y - top);
+                        window.with_content_mask(Some(band), |window| {
+                            for (at, image) in crossing {
+                                let target = Bounds::new(grid + at.origin, at.size);
+                                let _ = window.paint_image(
+                                    target,
+                                    gpui::Corners::default(),
+                                    image,
+                                    0,
+                                    false,
+                                );
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            ),
+    )
+}
+
+/// A decoded image in the GPU's pixel order (BGRA), for drawing (R4).
 fn render_image(image: &shellune_terminal::sixel::SixelImage) -> gpui::RenderImage {
     let mut bgra = image.rgba.clone();
     for pixel in bgra.as_chunks_mut::<4>().0 {
