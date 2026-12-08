@@ -3033,8 +3033,9 @@ impl ShelluneView {
         records + metrics.scale(HOME_FRAME_HEIGHT) <= self.viewport_height
     }
 
-    /// The starting points of a small book: an import, a restore, the local terminal
-    /// and the search's quick connect, each a tile with one line on what it does.
+    /// The starting points of a small book: the search's quick connect, an SSH
+    /// configuration import, an import from other clients, a WebDAV pull, the local
+    /// terminal and a restore, each a pill with what it does in its tooltip (R4).
     fn home_more_ways(&self, list: &HostList, cx: &mut Context<Self>) -> Option<Div> {
         if !self.home_more_ways_applies(list) {
             return None;
@@ -3042,6 +3043,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let backup = copy::backup_for(self.workspace.locale());
+        let words = copy::import_for(self.workspace.locale());
         let tile = |key: &'static str, icon: Icon, title: &'static str, hint: &'static str| {
             start_chip(format!("home.more.{key}"), icon, title, hint, metrics)
         };
@@ -3072,6 +3074,28 @@ impl ShelluneView {
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.open_import(cx);
+                })),
+            )
+            .child(
+                tile(
+                    "clients",
+                    Icon::Import,
+                    words.home_clients,
+                    words.home_clients_hint,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.open_client_import(cx);
+                })),
+            )
+            .child(
+                tile(
+                    "pull",
+                    Icon::Download,
+                    words.home_pull,
+                    words.home_pull_hint,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.pull_from_home(window, cx);
                 })),
             )
             .child(
@@ -3280,8 +3304,10 @@ impl ShelluneView {
     }
 
     /// The welcome of a book with no record: what a host is, the one main way to get
-    /// one, and the other ways to start - quick connect, an import, the local terminal
-    /// and a backup - as the same tiles a small book shows under its list.
+    /// one, and the six other ways to start - quick connect, an SSH configuration, other
+    /// clients, a WebDAV pull, the local terminal and a backup - as the tiles a small
+    /// book shows (as pills) under its list (R4). They wrap two a line, so a narrow
+    /// window stacks them rather than cutting one off.
     ///
     /// It stands in the middle of the room the list would take, not at its top: a
     /// first start is a page of its own, and a row of buttons under the toolbar with an
@@ -3291,6 +3317,7 @@ impl ShelluneView {
         let strings = self.strings();
         let ux = copy::ux();
         let backup = copy::backup_for(self.workspace.locale());
+        let import_words = copy::import_for(self.workspace.locale());
         let shortcut = self.secondary_key_label("n");
 
         let emblem = div()
@@ -3390,6 +3417,31 @@ impl ShelluneView {
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.open_import(cx);
+                })),
+            )
+            // Another client's saved sessions, and the data of another device (R4).
+            .child(
+                start_tile(
+                    "hosts.empty.clients".to_owned(),
+                    Icon::Import,
+                    import_words.home_clients,
+                    import_words.home_clients_hint,
+                    metrics,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.open_client_import(cx);
+                })),
+            )
+            .child(
+                start_tile(
+                    "hosts.empty.pull".to_owned(),
+                    Icon::Download,
+                    import_words.home_pull,
+                    import_words.home_pull_hint,
+                    metrics,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.pull_from_home(window, cx);
                 })),
             )
             .child(

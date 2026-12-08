@@ -2296,10 +2296,23 @@ impl ShelluneView {
         }
         let metrics = self.metrics();
         let strings = self.strings();
+        let (title, read_only) = match self.import.source().client() {
+            None => (
+                strings.import_title.to_owned(),
+                strings.import_read_only.to_owned(),
+            ),
+            Some(client) => {
+                let words = copy::import_for(self.workspace.locale());
+                (
+                    copy::fill(words.title_client, &[("client", client.label())]),
+                    words.read_only_client.to_owned(),
+                )
+            }
+        };
         let (header, subtitle) = self.modal_header(
             Some(Icon::Import),
-            strings.import_title.to_owned(),
-            Some(strings.import_read_only.to_owned()),
+            title,
+            Some(read_only),
             "hosts.import.dialog.close",
             cx,
             |this, cx| this.close_import(cx),

@@ -6754,6 +6754,151 @@ pub fn guard_for(locale: Locale) -> &'static GuardStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Importing from other clients and the first start (R4)
+// ---------------------------------------------------------------------------
+
+/// Declares [`ImportStrings`] and its two tables from one list, so a phrase cannot be
+/// added in one language and forgotten in the other.
+macro_rules! import_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of the import's source chooser, the row-by-row review of another
+        /// client's sessions, and the first start's sync and client tiles (R4).
+        pub struct ImportStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl ImportStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The import strings in English.
+        pub static ENGLISH_IMPORT: ImportStrings = ImportStrings { $($field: $en,)* };
+        /// The import strings in Chinese.
+        pub static CHINESE_IMPORT: ImportStrings = ImportStrings { $($field: $zh,)* };
+    };
+}
+
+import_strings! {
+    /// Label of the source chooser at the top of the import dialog
+    source_label: "Import from", "导入来源";
+    /// The source chooser's choice of an OpenSSH configuration
+    source_ssh: "SSH config", "SSH 配置";
+    /// Title of the import dialog for another client
+    title_client: "Import from {client}", "从 {client} 导入";
+    /// Subtitle of the import dialog for another client
+    read_only_client: "The source is only read. Passwords and other secrets in it are never imported.",
+        "只读取来源，其中的密码等凭据不会导入。";
+    /// Label of the path field when the source can be a folder
+    path_label_folder: "File or folder", "文件或文件夹";
+    /// Label of the path field for one file
+    path_label_file: "File", "文件";
+    /// Path placeholder: PuTTY on Windows
+    placeholder_putty_registry: "A .reg export of PuTTY's sessions; leave empty to read this computer's registry",
+        "PuTTY 会话导出的 .reg 文件；留空则读取本机注册表";
+    /// Path placeholder: PuTTY elsewhere
+    placeholder_putty: "A .reg export of PuTTY's sessions", "PuTTY 会话导出的 .reg 文件";
+    /// Path placeholder: Xshell
+    placeholder_xshell: "An Xshell session folder or one .xsh file", "Xshell 会话文件夹或单个 .xsh 文件";
+    /// Path placeholder: MobaXterm
+    placeholder_mobaxterm: "A .mxtsessions export or MobaXterm.ini", "导出的 .mxtsessions 文件或 MobaXterm.ini";
+    /// Path placeholder: SecureCRT
+    placeholder_securecrt: "A SecureCRT session folder, one session .ini or an XML export",
+        "SecureCRT 会话文件夹、单个会话 .ini 文件或 XML 导出";
+    /// Path placeholder: CSV
+    placeholder_csv: "A CSV file with the columns below", "包含下列各列的 CSV 文件";
+    /// Search placeholder for another client's sessions
+    search_placeholder: "Search the sessions this source holds", "在该来源的会话中搜索";
+    /// The SSH configuration is imported as a whole, not row by row
+    ssh_whole: "An SSH configuration is imported as a whole: every host that can be imported is saved, and a host whose name is already saved is skipped. Rows cannot be chosen one by one here.",
+        "SSH 配置整体导入：所有可导入的主机都会保存，已有同名主机的会跳过，这里不能逐项勾选。";
+    /// The CSV columns the reader takes
+    csv_columns: "Columns: {columns}. Only host is required (and user for SSH).",
+        "列：{columns}。只有 host 必填（SSH 还需要 user）。";
+    /// Button: copy a CSV template to the clipboard
+    csv_template: "Copy template", "复制模板";
+    /// Notification: the template was copied
+    csv_template_copied: "The CSV template is on the clipboard", "CSV 模板已复制到剪贴板";
+    /// What the review counts: chosen, duplicates, not importable
+    counts: "{chosen} chosen · {duplicates} duplicate(s) · {blocked} cannot be imported",
+        "已勾选 {chosen} 项 · 重复 {duplicates} 项 · 无法导入 {blocked} 项";
+    /// Button: choose every importable row
+    select_all: "Select all", "全选";
+    /// Button: leave every row out
+    select_none: "Select none", "全不选";
+    /// Chip: the row repeats a saved connection or an earlier row
+    duplicate_chip: "Duplicate", "重复";
+    /// The path field is empty
+    path_required: "Name the file or folder to read.", "请填写要读取的文件或文件夹。";
+    /// A row repeats a saved connection's name
+    duplicate_name: "Duplicate: a saved connection is named {name}", "重复：已有名为“{name}”的连接";
+    /// A row repeats a saved connection's address, port and user
+    duplicate_endpoint: "Duplicate: {name} already reaches the same address, port and user",
+        "重复：“{name}”已使用相同的地址、端口和用户";
+    /// A row repeats an earlier row of the same source
+    duplicate_row: "Duplicate of row {row} of this source", "与本来源第 {row} 行重复";
+    /// Chip: the imported connection has no credential
+    credential_missing: "Credential missing", "凭据缺失";
+    /// Why the chip is shown
+    credential_missing_tip: "Passwords are never imported. Type one on the first connection, or bind a vault password in the host's form.",
+        "密码不会导入。首次连接时输入，或在主机表单中绑定保险库密码。";
+    /// The source held a password for the session that was left behind
+    credential_dropped: "The source saved a password for this session; it was not imported.",
+        "来源为该会话保存了密码，未导入。";
+    /// The key file a session names is not on this computer
+    key_missing: "Key file not found on this computer: {path}", "本机找不到密钥文件：{path}";
+    /// The tags a CSV row gave, which a host does not keep
+    tags_line: "Tags (not saved): {tags}", "标签（不会保存）：{tags}";
+    /// Chip: a row that cannot be imported
+    blocked: "Cannot be imported", "无法导入";
+    /// Sessions the source holds of a kind that is not imported, and how many
+    skipped_title: "Not imported ({count}):", "未导入（{count} 项）：";
+    /// One skipped session and why
+    skipped_line: "{name} — {reason}", "{name}：{reason}";
+    /// Settings the source set that are not carried over
+    ignored_line: "Settings not carried over: {list}", "不会导入的设置：{list}";
+    /// The footer when every row is left out
+    nothing_chosen: "Choose at least one row to import.", "请至少勾选一项再导入。";
+    /// The result of an import from another client
+    result: "Imported {count} connection(s) from {client}", "已从 {client} 导入 {count} 个连接";
+    /// The result: rows saved under another name
+    result_renamed: "{count} renamed to keep names unique", "{count} 个因重名已改名";
+    /// The result: connections that need a credential
+    result_credentials: "{count} need a credential before connecting", "{count} 个连接前需要提供凭据";
+    /// The result: chosen rows that could not be saved
+    result_skipped: "not imported: {list}", "未导入：{list}";
+    /// An import that failed and left every file as it was
+    rolled_back: "Nothing was imported; every data file is as it was. {reason}",
+        "未导入任何内容，所有数据文件保持原样。{reason}";
+    /// Home tile: pull the data from WebDAV
+    home_pull: "Pull from WebDAV sync", "从 WebDAV 同步拉取";
+    /// Home tile hint: pull the data from WebDAV
+    home_pull_hint: "Bring in the hosts your other devices synced", "拉取其他设备同步的主机与数据";
+    /// Home tile: import from other clients
+    home_clients: "Import from other clients", "从其他客户端导入";
+    /// Home tile hint: import from other clients
+    home_clients_hint: "PuTTY, Xshell, MobaXterm, SecureCRT or a CSV file", "PuTTY、Xshell、MobaXterm、SecureCRT 或 CSV 文件";
+    /// Notification when sync has to be set up before the pull
+    pull_setup: "Set up the WebDAV server first", "请先设置 WebDAV 服务器";
+    /// Its detail: the pull follows the save
+    pull_setup_detail: "Once the server is saved, the data is pulled from it.", "保存服务器后会立即从中拉取数据。";
+}
+
+/// The import strings of one language.
+#[must_use]
+pub fn import_for(locale: Locale) -> &'static ImportStrings {
+    match locale {
+        Locale::English => &ENGLISH_IMPORT,
+        Locale::Chinese => &CHINESE_IMPORT,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Per-host proxy (R5)
 // ---------------------------------------------------------------------------
 
@@ -9988,6 +10133,33 @@ mod ux_tests {
             assert_ne!(en, zh, "{en} is not translated");
             for name in ["{name}", "{reason}", "{target}", "{program}", "{line}"] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_import_tables_are_complete_and_translated() {
+        let english = ENGLISH_IMPORT.all();
+        let chinese = CHINESE_IMPORT.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for slot in [
+                "{client}",
+                "{columns}",
+                "{chosen}",
+                "{duplicates}",
+                "{blocked}",
+                "{name}",
+                "{row}",
+                "{path}",
+                "{tags}",
+                "{count}",
+                "{reason}",
+                "{list}",
+            ] {
+                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
             }
         }
     }

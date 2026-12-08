@@ -31,8 +31,8 @@ use shellune_core::{
 use shellune_ssh::RemoteEvent;
 use shellune_ssh::{AgentForwardStatus, PtySize, X11Status};
 use shellune_storage::{
-    AiHistoryStore, AiProviderStore, BookError, ForwardStore, GroupService, HostBook, HostKey,
-    HostStore, HostTrust, ImportOutcome, ImportPreview, ImportedHost, McpSettingsStore, NoteStore,
+    AiHistoryStore, AiProviderStore, BookError, GroupService, HostBook, HostKey, HostStore,
+    HostTrust, ImportOutcome, ImportPreview, ImportedHost, McpSettingsStore, NoteStore,
     PreferencesProblem, PreferencesStore, SecretStore, SnippetStore, StorageError, TrustStore,
 };
 use shellune_terminal::GridSize;
@@ -112,6 +112,7 @@ mod files_menu;
 mod forwarding;
 pub(crate) mod home;
 mod host_dialog;
+mod import;
 mod mcp;
 mod notes;
 mod overlays;
@@ -6759,11 +6760,8 @@ impl ShelluneView {
         // The import panel's two fields live only while it is open (T9: a language
         // switch with the panel open left both in the old language).
         let import = [
-            (&self.import_path, strings.import_path_placeholder),
-            (
-                &self.import_search,
-                copy::ux_for(self.workspace.locale()).import_search_placeholder,
-            ),
+            (&self.import_path, self.import_path_placeholder()),
+            (&self.import_search, self.import_search_placeholder()),
         ];
         for (field, label) in import {
             if let Some(field) = field {
@@ -10633,6 +10631,12 @@ impl ShelluneView {
             return;
         }
         self.security_reset_reveal();
+        // The first start's pull waits for the sync settings to be saved; leaving the
+        // settings without saving them calls it off, so a later save does not pull
+        // over hosts made in the meantime (R4).
+        if destination != Destination::Settings {
+            self.forget_home_pull();
+        }
         // A capture layer that is still open belongs to the page that opened it; leaving
         // it behind would keep taking every key.
         if self.key_capture.is_some() {
@@ -12673,27 +12677,27 @@ impl ShelluneView {
     }
 
     fn open_import_at(&mut self, path: String, cx: &mut Context<Self>) {
+        self.open_import_on(crate::app::hosts::ImportSource::SshConfig, path, cx);
+    }
+
+    /// Opens the import panel on a source and a path, with fresh path and search fields.
+    pub(super) fn open_import_on(
+        &mut self,
+        source: crate::app::hosts::ImportSource,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
         if !self.import.is_open() {
             self.remember_tool_focus_pending = true;
         }
         self.close_editors_for_replacement(cx);
-        self.import.open(path);
+        self.import.open_on(source, path);
         self.hosts.clear_message();
-        let placeholder = self.strings().import_path_placeholder;
-        let text = self.import.path().to_owned();
-        self.import_path = Some(cx.new(|cx| {
-            let mut field = TextField::with_text(placeholder, text, cx);
-            field.set_browse(Browse::File, cx);
-            field
-        }));
-        self.bind_import_path(cx);
+        self.rebuild_import_path_field(cx);
         // The preview can describe thousands of hosts, so it is narrowed by the same
         // idea the servers page uses: type, and the rows answer (R18).
         let search = cx.new(|cx| {
-            let mut field = TextField::new(
-                copy::ux_for(self.workspace.locale()).import_search_placeholder,
-                cx,
-            );
+            let mut field = TextField::new(self.import_search_placeholder(), cx);
             field.set_leading_icon(Icon::Search, cx);
             field.set_clearable(true, cx);
             field
@@ -12708,6 +12712,24 @@ impl ShelluneView {
         .detach();
         self.import_search = Some(search);
         cx.notify();
+    }
+
+    /// Makes the path field for the panel's source: its text, its placeholder and
+    /// whether its browse button picks a file or a folder.
+    pub(super) fn rebuild_import_path_field(&mut self, cx: &mut Context<Self>) {
+        let placeholder = self.import_path_placeholder();
+        let text = self.import.path().to_owned();
+        let browse = if self.import.source().reads_folders() {
+            Browse::Directory
+        } else {
+            Browse::File
+        };
+        self.import_path = Some(cx.new(|cx| {
+            let mut field = TextField::with_text(placeholder, text, cx);
+            field.set_browse(browse, cx);
+            field
+        }));
+        self.bind_import_path(cx);
     }
 
     /// Closes the import panel without touching the saved hosts.
@@ -12725,6 +12747,10 @@ impl ShelluneView {
     /// A failure keeps the reason the importer produced, including the line that
     /// could not be parsed, and leaves the saved hosts alone.
     fn preview_import(&mut self, cx: &mut Context<Self>) {
+        if let crate::app::hosts::ImportSource::Client(client) = self.import.source() {
+            self.preview_client_import(client, cx);
+            return;
+        }
         let path = self.import.path().trim().to_owned();
         if path.is_empty() {
             self.import.set_error(self.strings().import_path_required);
@@ -12739,7 +12765,15 @@ impl ShelluneView {
     }
 
     /// Saves the hosts the preview offers, and says what it did not save.
+    ///
+    /// The hosts and the forwarding rules they bring are written as one change (R4):
+    /// when a write fails, every file already written is put back, and the preview
+    /// stays so the same hosts can be applied again.
     fn apply_import(&mut self, cx: &mut Context<Self>) {
+        if self.import.source() != crate::app::hosts::ImportSource::SshConfig {
+            self.apply_client_import(cx);
+            return;
+        }
         let Some(preview) = self.import.preview().cloned() else {
             return;
         };
@@ -12770,105 +12804,37 @@ impl ShelluneView {
         let (message, incomplete) =
             import_message(self.strings(), imported, review, skipped, &withheld);
 
-        let mut next = self.book.clone();
-        if let Err(error) = plan.apply(&mut next) {
-            self.import.set_apply_error(error.to_string());
-            cx.notify();
-            return;
-        }
-
-        match self.write_hosts_file(&next) {
+        let mut transaction = self.import_transaction();
+        let applied = match transaction.apply_ssh_plan(&plan) {
+            Ok(applied) => applied,
+            Err(error) => {
+                self.import.set_apply_error(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        match self.commit_import(transaction, applied.hosts > 0, cx) {
             Ok(()) => {
-                self.book = next;
-                // The hosts are written; the forwarding rules below are a second file,
-                // and either way what is on disk now travels.
-                self.note_data_changed(cx);
-                let items = self.book.hosts().to_vec();
-                self.workspace.replace_hosts(SectionStatus::Ready, items);
-                self.recheck_open_hosts();
-                if let Err(error) = self.write_import_forwards(&plan) {
-                    // The host file changed. The preview stays, and the message does
-                    // not describe that partial write as a complete import.
-                    self.import.set_apply_error(format!(
-                        "{} {error}",
-                        self.strings().import_forwards_failed
-                    ));
-                    cx.notify();
-                    return;
-                }
-                // While writes are held back the rules are already in the window, and
-                // the file still has the old ones until the held edits are written.
-                if !self.data_writes_held() {
-                    self.reload_forwards();
-                }
                 // A finished import still names every host and rule that did not land.
                 // The flag stays a failure while any of those remain, so the line is
                 // not the success text of a complete import.
                 self.hosts.set_message(message, incomplete);
-                self.import.close();
-                self.import_path = None;
-                self.import_search = None;
-                self.modal_focus_captured = false;
-                self.restore_focus_pending = true;
+                self.finish_import(cx);
             }
-            // The file did not change, so the preview stays: the same hosts can be
-            // applied again once the write is possible. Forwarding rules are not
-            // written when the hosts were not.
-            Err(error) => self.import.set_apply_error(error.to_string()),
+            // Nothing changed on disk, so the preview stays: the same hosts can be
+            // applied again once the write is possible.
+            Err(reason) => self.import.set_apply_error(reason),
         }
         cx.notify();
     }
 
-    /// Writes the forwarding rules the plan listed, after the hosts are on disk.
-    ///
-    /// An empty plan does not create a forwarding file. A failure leaves the preview
-    /// in place; the caller has already adopted the host book.
-    fn write_import_forwards(&mut self, plan: &shellune_storage::ImportPlan) -> Result<(), String> {
-        if plan.forwards().is_empty() {
-            return Ok(());
-        }
-        // While writes are held back the file may be another writer's; the rules the
-        // window holds are the ones the held edits build on.
-        let mut book = if self.data_writes_held() {
-            self.forwards.book().clone()
-        } else {
-            ForwardStore::at(self.store.root())
-                .load()
-                .map_err(|error| error.to_string())?
-        };
-        let mut added = false;
-        for planned in plan.forwards() {
-            let host = self
-                .book
-                .hosts()
-                .iter()
-                .find(|host| host.name().eq_ignore_ascii_case(planned.alias()))
-                .ok_or_else(|| format!("forwarding for {} has no saved host", planned.alias()))?;
-            let rule = planned
-                .forward()
-                .rule(host.id())
-                .map_err(|error| error.to_string())?;
-            let already = book.rules().iter().any(|saved| {
-                saved.host() == host.id()
-                    && saved.kind() == rule.kind()
-                    && saved.listen() == rule.listen()
-                    && saved.target() == rule.target()
-            });
-            if already {
-                continue;
-            }
-            book.insert(rule).map_err(|error| error.to_string())?;
-            added = true;
-        }
-        if added {
-            self.write_forwards_file(&book)
-                .map_err(|error| error.to_string())?;
-            if self.data_writes_held() {
-                self.forwards.adopt(book);
-                self.sync_forward_section();
-            }
-        }
-        Ok(())
+    /// Puts the import panel away after a written import.
+    pub(super) fn finish_import(&mut self, _cx: &mut Context<Self>) {
+        self.import.close();
+        self.import_path = None;
+        self.import_search = None;
+        self.modal_focus_captured = false;
+        self.restore_focus_pending = true;
     }
 
     // -----------------------------------------------------------------------
@@ -18086,6 +18052,14 @@ impl ShelluneView {
         // A file that could not be read holds the import back; the panel says so
         // before anything is chosen (R7).
         let guard = self.data_guard_banner("hosts.import.guard", cx);
+        let source = self.import.source();
+        let path_label = match source {
+            crate::app::hosts::ImportSource::SshConfig => strings.import_path_label,
+            _ if source.reads_folders() => {
+                copy::import_for(self.workspace.locale()).path_label_folder
+            }
+            _ => copy::import_for(self.workspace.locale()).path_label_file,
+        };
         // The dialog around the panel carries its title and close button.
         let mut card = div()
             .flex()
@@ -18094,8 +18068,9 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::SNUG + 2.0))
             .debug_selector(|| "hosts.import.panel".to_owned())
             .children(guard)
+            .child(self.import_source_chooser(cx))
             .child(
-                components::field_row(strings.import_path_label, metrics)
+                components::field_row(path_label, metrics)
                     .child(path_field)
                     .child(self.text_button(
                         SharedString::from("hosts.import.preview"),
@@ -18105,6 +18080,10 @@ impl ShelluneView {
                         |view, cx| view.preview_import(cx),
                     )),
             );
+
+        if source != crate::app::hosts::ImportSource::SshConfig {
+            return self.client_import_body(card, cx);
+        }
 
         if let Some(error) = self.import.error() {
             card = card.child(
@@ -18158,6 +18137,16 @@ impl ShelluneView {
                 ),
         );
 
+        // An SSH configuration has no row choice (R4): the note says the whole file
+        // is imported, and that a host already saved by name is skipped.
+        card = card.child(
+            div()
+                .debug_selector(|| "hosts.import.ssh_whole".to_owned())
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(copy::import_for(self.workspace.locale()).ssh_whole),
+        );
         card = card.child(self.import_limits(preview));
 
         // A file can describe thousands of hosts, so the rows are narrowed by a phrase
@@ -18225,6 +18214,9 @@ impl ShelluneView {
     /// should never need a scroll to be found. Before a preview there is nothing to
     /// apply, so the row only offers the way out.
     pub(super) fn import_actions(&self, cx: &mut Context<Self>) -> Div {
+        if self.import.source() != crate::app::hosts::ImportSource::SshConfig {
+            return self.client_import_actions(cx);
+        }
         let metrics = self.metrics();
         let strings = self.strings();
         let cancel = self.text_button(

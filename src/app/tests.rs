@@ -8880,7 +8880,7 @@ async fn an_import_whose_write_fails_keeps_the_preview_and_adds_nothing(cx: &mut
 }
 
 #[gpui::test]
-async fn a_forward_write_failure_stays_on_the_same_preview_until_the_rules_land(
+async fn a_forward_write_failure_saves_nothing_and_the_same_preview_lands_later(
     cx: &mut TestAppContext,
 ) {
     let dir = TempDir::new("import-forward-retry");
@@ -8910,36 +8910,37 @@ Host web
     let forward_path = ForwardStore::at(dir.path()).path();
     std::fs::create_dir(&forward_path).expect("the forwarding path blocks the write");
 
+    // The hosts and their rules are one change (R4): the host is not saved without
+    // the rules it came with.
     click(cx, "hosts.import.apply");
     cx.update(|_window, app| {
         let view = view.read(app);
-        assert_eq!(
-            view.book().hosts().len(),
-            1,
-            "the host file was saved before the forwarding write failed"
+        assert!(
+            view.book().hosts().is_empty(),
+            "no host is saved while its rules cannot be"
         );
         assert!(
             view.import_state().is_open() && view.import_state().keeps_preview(),
-            "the preview stays so the same rules can be written again"
+            "the preview stays so the same hosts and rules can be written again"
         );
         let error = view
             .import_state()
             .error()
             .expect("the forwarding failure is shown");
         assert!(
-            error.contains("not written"),
-            "the message is the forwarding failure, not a completed import: {error}"
+            error.contains("Nothing was imported") && error.contains("forwards"),
+            "the message says nothing was written, and which file stopped it: {error}"
         );
         assert!(
             view.hosts_state()
                 .message()
                 .is_none_or(|message| message.failed()),
-            "a partial write is not reported as success"
+            "a failed import is not reported as success"
         );
     });
     assert!(
-        ForwardStore::at(dir.path()).load().is_err(),
-        "the rules are not in the store while the path cannot be written"
+        !dir.file().exists(),
+        "the host file was not written without the rules"
     );
 
     std::fs::remove_dir(&forward_path).expect("the blocker is removed");
@@ -8948,17 +8949,23 @@ Host web
         let view = view.read(app);
         assert!(
             view.import_state().preview().is_none(),
-            "the preview closes once the rules are stored"
+            "the preview closes once the hosts and the rules are stored"
         );
+        assert_eq!(view.book().hosts().len(), 1);
     });
     let rules = ForwardStore::at(dir.path())
         .load()
         .expect("the forwarding file loads after the retry")
         .rules()
         .len();
+    assert_eq!(rules, 3, "the same preview writes the host and its rules");
     assert_eq!(
-        rules, 3,
-        "the same preview writes the rules the first apply missed"
+        HostStore::at(dir.path())
+            .load()
+            .expect("reads")
+            .hosts()
+            .len(),
+        1
     );
 }
 
@@ -9018,6 +9025,542 @@ Host bare
             message.text()
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// Importing from other clients (R4)
+// ---------------------------------------------------------------------------
+
+/// A text file as Windows tools save it: UTF-16LE with a byte-order mark.
+fn utf16le(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// The rows the open import dialog reviews: name, target, group, chosen.
+fn review_rows(
+    view: &Entity<ShelluneView>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, String, Option<String>, bool)> {
+    cx.update(|_window, app| {
+        view.read(app)
+            .import_state()
+            .review()
+            .expect("the source was read")
+            .rows()
+            .iter()
+            .map(|row| {
+                let candidate = row.candidate();
+                (
+                    candidate.name().to_owned(),
+                    candidate.target(),
+                    candidate.group().map(ToString::to_string),
+                    row.is_selected(),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Opens the import dialog on a client's file and reads it.
+fn preview_client(
+    view: &Entity<ShelluneView>,
+    cx: &mut VisualTestContext,
+    client: shellune_storage::ImportClient,
+    path: &std::path::Path,
+) {
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_client_import_for_test(client, &path.display().to_string(), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "hosts.import.preview");
+}
+
+#[gpui::test]
+async fn each_client_source_previews_the_sessions_as_its_file_holds_them(cx: &mut TestAppContext) {
+    use shellune_storage::ImportClient;
+    let dir = TempDir::new("import-clients");
+    let source = TempDir::new("import-clients-src");
+    let (view, cx) = hosts_view(cx, dir.store());
+
+    // PuTTY: a .reg export, as regedit writes it (UTF-16LE).
+    let reg = source.path().join("putty.reg");
+    std::fs::write(
+        &reg,
+        utf16le(
+            "Windows Registry Editor Version 5.00\r\n\r\n\
+[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\db%20primary]\r\n\
+\"HostName\"=\"db1.example.com\"\r\n\
+\"PortNumber\"=dword:00000d3d\r\n\
+\"Protocol\"=\"ssh\"\r\n\
+\"UserName\"=\"postgres\"\r\n\
+\r\n\
+[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\router]\r\n\
+\"HostName\"=\"192.168.0.1\"\r\n\
+\"PortNumber\"=dword:00000017\r\n\
+\"Protocol\"=\"telnet\"\r\n\
+\r\n\
+[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\raw]\r\n\
+\"HostName\"=\"10.0.0.1\"\r\n\
+\"Protocol\"=\"raw\"\r\n",
+        ),
+    )
+    .expect("the export is written");
+    preview_client(&view, cx, ImportClient::Putty, &reg);
+    assert_eq!(
+        review_rows(&view, cx),
+        vec![
+            (
+                "db primary".to_owned(),
+                "postgres@db1.example.com:3389".to_owned(),
+                None,
+                true
+            ),
+            ("router".to_owned(), "192.168.0.1:23".to_owned(), None, true),
+        ]
+    );
+    assert!(
+        cx.debug_bounds("hosts.import.skipped").is_some(),
+        "the raw session is listed as not imported, with why"
+    );
+
+    // Xshell: a session folder whose sub-folders become groups.
+    let xshell = source.path().join("xshell");
+    std::fs::create_dir_all(xshell.join("Prod").join("Web")).expect("folders");
+    std::fs::write(
+        xshell.join("Prod").join("Web").join("web-1.xsh"),
+        utf16le("[CONNECTION]\r\nHost=10.0.1.1\r\nPort=2222\r\nProtocol=SSH\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=deploy\r\nPassword=ENCRYPTED\r\n"),
+    )
+    .expect("a session");
+    preview_client(&view, cx, ImportClient::Xshell, &xshell);
+    assert_eq!(
+        review_rows(&view, cx),
+        vec![(
+            "web-1".to_owned(),
+            "deploy@10.0.1.1:2222".to_owned(),
+            Some("Prod/Web".to_owned()),
+            true
+        )]
+    );
+
+    // MobaXterm: SubRep folders, and a session type that is not imported.
+    let moba = source.path().join("export.mxtsessions");
+    std::fs::write(
+        &moba,
+        b"[Bookmarks]\r\nSubRep=\r\nImgNum=42\r\n\r\n[Bookmarks_1]\r\nSubRep=Clients\\Acme\r\nImgNum=41\r\nacme-ssh=#109#0%203.0.113.5%2022%acme%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1#MobaFont%10#0# #-1\r\nacme-rdp=#91#4%203.0.113.6%3389%admin%%-1%0#MobaFont#0# #-1\r\nacme-ftp=#130#6%203.0.113.7%21%%#MobaFont#0# #-1\r\n",
+    )
+    .expect("the export is written");
+    preview_client(&view, cx, ImportClient::MobaXterm, &moba);
+    assert_eq!(
+        review_rows(&view, cx),
+        vec![
+            (
+                "acme-ssh".to_owned(),
+                "acme@203.0.113.5:2022".to_owned(),
+                Some("Clients/Acme".to_owned()),
+                true
+            ),
+            (
+                "acme-rdp".to_owned(),
+                "admin@203.0.113.6:3389".to_owned(),
+                Some("Clients/Acme".to_owned()),
+                true
+            ),
+        ]
+    );
+
+    // SecureCRT: a session folder; the default session and folder data are not hosts.
+    let crt = source.path().join("crt");
+    std::fs::create_dir_all(crt.join("Core")).expect("folders");
+    std::fs::write(
+        crt.join("Default.ini"),
+        b"S:\"Protocol Name\"=SSH2\r\nS:\"Hostname\"=\r\n",
+    )
+    .expect("default");
+    std::fs::write(
+        crt.join("Core").join("gw.ini"),
+        b"S:\"Protocol Name\"=SSH2\r\nS:\"Hostname\"=gw.example\r\nS:\"Username\"=net\r\nD:\"[SSH2] Port\"=00000016\r\nS:\"Password V2\"=02:abcdef\r\n",
+    )
+    .expect("a session");
+    preview_client(&view, cx, ImportClient::SecureCrt, &crt);
+    assert_eq!(
+        review_rows(&view, cx),
+        vec![(
+            "gw".to_owned(),
+            "net@gw.example:22".to_owned(),
+            Some("Core".to_owned()),
+            true
+        )]
+    );
+
+    // CSV, chosen and typed the way a person does.
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        "name,protocol,host,port,user,group,tags,identity_file\n\
+         lab-vnc,vnc,192.168.1.30,5901,,Lab,,\n\
+         console,serial,COM3,115200,,Lab,,\n",
+    )
+    .expect("the file is written");
+    click(cx, "hosts.import.source.csv");
+    assert!(
+        cx.update(|_window, app| view.read(app).import_state().review().is_none()),
+        "another source drops what the last one showed"
+    );
+    assert!(
+        cx.debug_bounds("hosts.import.csv").is_some(),
+        "the columns are named"
+    );
+    type_into(cx, "hosts.import.path", &csv.display().to_string());
+    click(cx, "hosts.import.preview");
+    assert_eq!(
+        review_rows(&view, cx),
+        vec![
+            (
+                "lab-vnc".to_owned(),
+                "192.168.1.30:5901".to_owned(),
+                Some("Lab".to_owned()),
+                true
+            ),
+            (
+                "console".to_owned(),
+                "COM3".to_owned(),
+                Some("Lab".to_owned()),
+                true
+            ),
+        ]
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).book().records().is_empty()),
+        "a preview writes nothing"
+    );
+    assert!(!dir.file().exists(), "a preview creates no host file");
+}
+
+#[gpui::test]
+async fn a_client_import_leaves_duplicates_unchosen_and_imports_only_the_chosen_rows(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("import-choose");
+    let source = TempDir::new("import-choose-src");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let key = source.path().join("id_ed25519");
+    std::fs::write(&key, "not really a key").expect("the key file is written");
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        format!(
+            "name,protocol,host,port,user,group,tags,identity_file\n\
+             web,ssh,10.9.9.9,22,x,,,\n\
+             other,ssh,10.0.0.5,22,deploy,,,\n\
+             office,rdp,192.168.1.20,3389,alice,Office,,\n\
+             lab,telnet,192.168.1.2,23,admin,Network,,\n\
+             keyed,ssh,10.0.0.7,22,ops,Prod/Web,web;nginx,{}\n\
+             plain,ssh,10.0.0.9,22,ops,,,\n\
+             nouser,ssh,10.0.0.8,22,,,,\n",
+            key.display()
+        ),
+    )
+    .expect("the file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_client(&view, cx, shellune_storage::ImportClient::Csv, &csv);
+
+    // Duplicates by name and by address+port+user are marked and start unchosen; a
+    // row that cannot be imported cannot be chosen.
+    let chosen: Vec<bool> = review_rows(&view, cx)
+        .into_iter()
+        .map(|(_, _, _, chosen)| chosen)
+        .collect();
+    assert_eq!(chosen, [false, false, true, true, true, true, false]);
+    assert!(cx.debug_bounds("hosts.import.duplicate.0").is_some());
+    assert!(cx.debug_bounds("hosts.import.duplicate.1").is_some());
+    assert!(cx.debug_bounds("hosts.import.duplicate.2").is_none());
+    // Passwords are never imported: a connection with no key to sign in with says so.
+    assert!(
+        cx.debug_bounds("hosts.import.credential.2").is_some(),
+        "RDP"
+    );
+    assert!(
+        cx.debug_bounds("hosts.import.credential.3").is_none(),
+        "Telnet signs in at the prompt"
+    );
+    assert!(
+        cx.debug_bounds("hosts.import.credential.4").is_none(),
+        "the key file is here"
+    );
+    assert!(
+        cx.debug_bounds("hosts.import.credential.5").is_some(),
+        "SSH without a key"
+    );
+    let selected = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.read(app)
+                .import_state()
+                .review()
+                .map_or(0, shellune_storage::ImportReview::selected_count)
+        })
+    };
+    assert_eq!(selected(cx), 4);
+
+    // Rows are chosen and left out one by one; the blocked row stays out.
+    click(cx, "hosts.import.check.3");
+    click(cx, "hosts.import.check.0");
+    click(cx, "hosts.import.check.6");
+    assert_eq!(
+        selected(cx),
+        4,
+        "lab out, the duplicate web in, nouser stays out"
+    );
+    click(cx, "hosts.import.select_none");
+    assert_eq!(selected(cx), 0);
+    // The footer has nothing to import and says so (drawn bounds are kept across
+    // frames in tests, so the reason appearing is what is checked).
+    assert!(
+        cx.debug_bounds("hosts.import.nothing").is_some(),
+        "with nothing chosen the footer says why there is nothing to import"
+    );
+    click(cx, "hosts.import.select_all");
+    assert_eq!(selected(cx), 6, "every importable row, duplicates included");
+    click(cx, "hosts.import.check.1");
+    click(cx, "hosts.import.check.3");
+    assert_eq!(selected(cx), 4);
+
+    let before = cx.update(|_window, app| view.read(app).book().records().len());
+    click(cx, "hosts.import.apply");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        let records = view.book().records();
+        assert_eq!(
+            records.len(),
+            before + 4,
+            "the import adds exactly the chosen rows"
+        );
+        let names: std::collections::BTreeSet<&str> =
+            records.iter().map(|record| record.name()).collect();
+        for name in ["web", "web (2)", "office", "keyed", "plain"] {
+            assert!(names.contains(name), "{name} is saved: {names:?}");
+        }
+        assert!(!names.contains("lab") && !names.contains("other"));
+        assert!(
+            view.groups()
+                .contains(&GroupPath::parse("Prod/Web").expect("a path")),
+            "the group the row named is created"
+        );
+        assert!(!view.import_state().is_open(), "the dialog closes");
+        let message = view.hosts_state().message().expect("the result is stated");
+        assert!(!message.failed(), "{}", message.text());
+        assert!(message.text().contains("CSV"), "{}", message.text());
+        assert!(
+            message.text().contains("need a credential"),
+            "the result says which connections will ask for a credential: {}",
+            message.text()
+        );
+    });
+    let saved = dir.store().load().expect("the book reads back");
+    assert_eq!(saved.records().len(), before + 4, "and it is on disk");
+    let text = std::fs::read_to_string(dir.file()).expect("the host file reads");
+    assert!(!text.contains("nginx"), "tags are shown, not saved");
+}
+
+#[gpui::test]
+async fn a_damaged_client_file_names_its_source_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = TempDir::new("import-damaged");
+    let source = TempDir::new("import-damaged-src");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let before = std::fs::read(dir.file()).expect("the host file reads");
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        "name,host,port\nok,10.0.0.1,22\nbad,10.0.0.2,notaport\n",
+    )
+    .expect("the file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_client(&view, cx, shellune_storage::ImportClient::Csv, &csv);
+    assert!(cx.debug_bounds("hosts.import.error").is_some());
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        let error = view.import_state().error().expect("the reason is shown");
+        assert!(error.contains("CSV"), "the client is named: {error}");
+        assert!(error.contains("hosts.csv"), "the file is named: {error}");
+        assert!(error.contains("line 3"), "the line is named: {error}");
+        assert!(view.import_state().review().is_none(), "no row is offered");
+        assert_eq!(view.book().records().len(), 1);
+    });
+    assert!(cx.debug_bounds("hosts.import.apply").is_none());
+    assert!(cx.debug_bounds("hosts.import.row.0").is_none());
+    assert_eq!(
+        std::fs::read(dir.file()).expect("reads"),
+        before,
+        "the saved hosts are as they were"
+    );
+
+    // A folder that is not a Xshell export, and an Xshell file in no known encoding.
+    let broken = source.path().join("broken.xsh");
+    std::fs::write(&broken, [0xFF, 0xFE, 0x41]).expect("written");
+    preview_client(&view, cx, shellune_storage::ImportClient::Xshell, &broken);
+    cx.update(|_window, app| {
+        let error = view
+            .read(app)
+            .import_state()
+            .error()
+            .map(str::to_owned)
+            .expect("the reason is shown");
+        assert!(
+            error.contains("Xshell") && error.contains("broken.xsh"),
+            "{error}"
+        );
+    });
+    assert_eq!(std::fs::read(dir.file()).expect("reads"), before);
+}
+
+#[gpui::test]
+async fn a_client_import_whose_write_fails_puts_every_file_back(cx: &mut TestAppContext) {
+    let dir = TempDir::new("import-client-fail");
+    let source = TempDir::new("import-client-fail-src");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let before = std::fs::read(dir.file()).expect("the host file reads");
+    let csv = source.path().join("hosts.csv");
+    std::fs::write(
+        &csv,
+        "name,host,user,group\nnew-1,10.0.0.2,ops,New/Sub\nnew-2,10.0.0.3,ops,\n",
+    )
+    .expect("the file is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_client(&view, cx, shellune_storage::ImportClient::Csv, &csv);
+
+    // The groups file cannot be written: the import touches hosts and groups, and
+    // neither may change without the other.
+    let groups = dir.path().join(shellune_storage::GROUP_FILE_NAME);
+    let _ = std::fs::remove_file(&groups);
+    std::fs::create_dir(&groups).expect("the groups path blocks the write");
+    click(cx, "hosts.import.apply");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        let error = view.import_state().error().expect("the failure is shown");
+        assert!(error.contains("Nothing was imported"), "{error}");
+        assert!(
+            view.import_state().keeps_preview(),
+            "the same rows can be imported again"
+        );
+        assert_eq!(view.book().records().len(), 1, "nothing was added");
+        assert!(
+            !view
+                .groups()
+                .contains(&GroupPath::parse("New/Sub").expect("a path"))
+        );
+    });
+    assert_eq!(
+        std::fs::read(dir.file()).expect("reads"),
+        before,
+        "the host file is as it was"
+    );
+
+    std::fs::remove_dir(&groups).expect("the blocker is removed");
+    click(cx, "hosts.import.apply");
+    assert_eq!(dir.store().load().expect("reads").records().len(), 3);
+    assert!(
+        shellune_storage::GroupStore::at(dir.path())
+            .load()
+            .expect("the groups read")
+            .contains(&GroupPath::parse("New/Sub").expect("a path"))
+    );
+}
+
+#[gpui::test]
+async fn pulling_from_webdav_on_the_first_start_pulls_at_once_when_set_up(cx: &mut TestAppContext) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let machine_a = TempDir::new("home-pull-a");
+    seed(
+        &machine_a.store(),
+        vec![stored_host("alpha", "10.0.0.1", 22, "root", None)],
+    );
+    let _ = other_machine(&machine_a, &server)
+        .sync()
+        .expect("A uploads");
+
+    // B has a server saved, without automatic sync: the tile pulls straight away.
+    let machine_b = TempDir::new("home-pull-b");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    configure_sync(&machine_b, &secrets, &server, false);
+    let (view, cx) = sync_window(cx, &machine_b, &secrets, Destination::Hosts);
+    assert!(
+        host_names(&view, cx).is_empty(),
+        "nothing is pulled by itself"
+    );
+    click(cx, "hosts.empty.pull");
+    cx.run_until_parked();
+    assert_eq!(host_names(&view, cx), vec!["alpha"], "the tile pulled");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts,
+        "a set-up sync pulls without leaving the page"
+    );
+}
+
+#[gpui::test]
+async fn pulling_from_webdav_before_it_is_set_up_opens_the_settings_and_pulls_once_saved(
+    cx: &mut TestAppContext,
+) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let machine_a = TempDir::new("home-pull-setup-a");
+    seed(
+        &machine_a.store(),
+        vec![stored_host("alpha", "10.0.0.1", 22, "root", None)],
+    );
+    let _ = other_machine(&machine_a, &server)
+        .sync()
+        .expect("A uploads");
+
+    let machine_b = TempDir::new("home-pull-setup-b");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &machine_b, &secrets, Destination::Hosts);
+    click(cx, "hosts.empty.pull");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Settings
+    );
+    assert!(
+        cx.debug_bounds("settings.card.sync").is_some(),
+        "the sync settings open"
+    );
+    assert!(cx.update(|_window, app| view.read(app).sync_pull_after_save_for_test()));
+    assert!(host_names(&view, cx).is_empty());
+
+    type_into(cx, "settings.sync.url", &server.url());
+    type_into(cx, "settings.sync.username", SYNC_USER);
+    type_into(cx, "settings.sync.password", SYNC_PASSWORD);
+    click(cx, "settings.sync.save");
+    cx.run_until_parked();
+    assert_eq!(host_names(&view, cx), vec!["alpha"], "saving pulled");
+    assert!(!cx.update(|_window, app| view.read(app).sync_pull_after_save_for_test()));
+}
+
+#[gpui::test]
+async fn leaving_the_sync_settings_unsaved_calls_off_the_first_start_pull(cx: &mut TestAppContext) {
+    let machine = TempDir::new("home-pull-leave");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &machine, &secrets, Destination::Hosts);
+    click(cx, "hosts.empty.pull");
+    assert!(cx.update(|_window, app| view.read(app).sync_pull_after_save_for_test()));
+    go(cx, GoToHosts);
+    assert!(
+        !cx.update(|_window, app| view.read(app).sync_pull_after_save_for_test()),
+        "a later save of the settings does not pull over hosts made meanwhile"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -30508,6 +31051,8 @@ async fn a_small_book_sits_on_a_short_panel_and_offers_the_other_ways_to_start(
     for tile in [
         "home.more.quick",
         "home.more.import",
+        "home.more.clients",
+        "home.more.pull",
         "home.more.local",
         "home.more.restore",
     ] {
@@ -38350,14 +38895,17 @@ async fn the_row_facts_stand_in_columns_whether_or_not_a_row_has_them(cx: &mut T
 }
 
 #[gpui::test]
-async fn an_empty_book_is_welcomed_with_four_ways_to_start(cx: &mut TestAppContext) {
+async fn an_empty_book_is_welcomed_with_six_ways_to_start(cx: &mut TestAppContext) {
     let empty = TempDir::new("home-empty-book");
     seed(&empty.store(), Vec::new());
-    let (_view, cx) = hosts_view_with_trust(cx, &empty);
+    let (view, cx) = hosts_view_with_trust(cx, &empty);
     for part in [
         "hosts.empty",
         "hosts.empty.new",
+        "hosts.empty.quick",
         "hosts.import.open",
+        "hosts.empty.clients",
+        "hosts.empty.pull",
         "hosts.empty.local",
         "hosts.empty.restore",
         "home.sidebar",
@@ -38366,6 +38914,62 @@ async fn an_empty_book_is_welcomed_with_four_ways_to_start(cx: &mut TestAppConte
         assert!(cx.debug_bounds(part).is_some(), "{part} is drawn");
     }
     assert!(cx.debug_bounds("hosts.row.0").is_none());
+
+    // A narrow window wraps the six tiles onto more lines: each is whole, inside the
+    // window, and none covers another (R4).
+    for window in [narrow_window(), compact_window()] {
+        cx.simulate_resize(window);
+        cx.run_until_parked();
+        let tiles = [
+            "hosts.empty.quick",
+            "hosts.import.open",
+            "hosts.empty.clients",
+            "hosts.empty.pull",
+            "hosts.empty.local",
+            "hosts.empty.restore",
+        ];
+        let bounds: Vec<gpui::Bounds<Pixels>> =
+            tiles.iter().map(|tile| bounds_of(cx, tile)).collect();
+        for (tile, bound) in tiles.iter().zip(&bounds) {
+            assert_within_width(*bound, window, tile);
+        }
+        for (index, first) in bounds.iter().enumerate() {
+            for second in &bounds[index + 1..] {
+                assert!(
+                    !first.intersects(second),
+                    "two tiles overlap in {window:?}: {first:?} {second:?}"
+                );
+            }
+        }
+        let rows: std::collections::BTreeSet<i32> = bounds
+            .iter()
+            .map(|bound| f32::from(bound.top()).round() as i32)
+            .collect();
+        assert!(rows.len() >= 2, "the tiles wrap onto lines: {rows:?}");
+    }
+
+    // "Import from other clients" opens the import on the sources of other clients.
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    click(cx, "hosts.empty.clients");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(view.import_state().is_open());
+        assert_eq!(
+            view.import_state().source(),
+            crate::app::hosts::ImportSource::Client(shellune_storage::ImportClient::Putty)
+        );
+    });
+    for selector in [
+        "hosts.import.source.ssh",
+        "hosts.import.source.putty",
+        "hosts.import.source.xshell",
+        "hosts.import.source.mobaxterm",
+        "hosts.import.source.securecrt",
+        "hosts.import.source.csv",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} is offered");
+    }
 }
 
 #[gpui::test]

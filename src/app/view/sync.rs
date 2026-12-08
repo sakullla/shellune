@@ -251,6 +251,9 @@ pub(super) struct SyncCenter {
     /// Sync is paused: the last attempt met data a newer build wrote, on this side
     /// (R7). Nothing automatic starts until a sync the user asked for ends otherwise.
     paused: Option<FormatSide>,
+    /// The first start asked to pull from WebDAV before a server was saved (R4): the
+    /// next successful save of the sync settings pulls.
+    pull_after_save: bool,
     /// The tests stop a finished job before the window takes it in, to act in between.
     #[cfg(test)]
     hold_finish: bool,
@@ -791,6 +794,7 @@ impl SyncCenter {
             retry_delay: RETRY_FIRST,
             retry_generation: 0,
             paused: None,
+            pull_after_save: false,
             #[cfg(test)]
             hold_finish: false,
             #[cfg(test)]
@@ -1914,6 +1918,10 @@ impl ShelluneView {
                 }
                 self.toast(Tone::Positive, strings.saved, None, cx);
                 self.publish_hub_sync_state(cx);
+                // A first start that asked to pull from WebDAV before a server was
+                // saved pulls now, instead of the comparison an automatic sync makes:
+                // a new computer is there to receive the data, not to offer its own.
+                let pull = std::mem::take(&mut self.sync.pull_after_save);
                 if self.sync.automatic() {
                     if crate::app::hub::AppHub::is_sync_leader(
                         self.window_id,
@@ -1922,7 +1930,12 @@ impl ShelluneView {
                     ) {
                         self.ensure_sync_polling(cx);
                     }
-                    self.run_sync_job(SyncJob::Auto, cx);
+                    if !pull {
+                        self.run_sync_job(SyncJob::Auto, cx);
+                    }
+                }
+                if pull {
+                    self.run_sync_job(SyncJob::Pull, cx);
                 }
             }
             Err(reason) => {
@@ -2080,6 +2093,49 @@ impl ShelluneView {
     /// Whether the conflict question is on screen.
     pub(super) fn sync_dialog_open(&self) -> bool {
         self.sync.dialog && self.sync.conflict.is_some()
+    }
+
+    /// The first start's "Pull from WebDAV sync" (R4): with a server saved the pull
+    /// starts at once; without one the sync settings open, and saving them pulls.
+    pub(super) fn pull_from_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync.configured() {
+            self.sync.pull_after_save = false;
+            self.request_sync(SyncJob::Pull, cx);
+            return;
+        }
+        self.sync.pull_after_save = true;
+        self.open_sync_settings(window, cx);
+        let words = copy::import_for(self.workspace.locale());
+        self.toast(
+            Tone::Neutral,
+            words.pull_setup,
+            Some(words.pull_setup_detail.to_owned()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Calls off the pull the first start asked for before a server was saved.
+    pub(super) fn forget_home_pull(&mut self) {
+        self.sync.pull_after_save = false;
+    }
+
+    /// Marks the documents an import changed as edited while saves are held back, so
+    /// they are merged onto the files once the writer is done. Returns whether saves
+    /// are held (and nothing may be written now).
+    pub(super) fn hold_import_documents(
+        &mut self,
+        hosts: bool,
+        groups: bool,
+        forwards: bool,
+    ) -> bool {
+        let Some(gate) = self.sync.gate.as_mut() else {
+            return false;
+        };
+        gate.touched.hosts |= hosts;
+        gate.touched.groups |= groups;
+        gate.touched.forwards |= forwards;
+        true
     }
 
     /// Opens the sync category of the settings.
@@ -3417,6 +3473,13 @@ impl ShelluneView {
             .passphrase
             .update(cx, |f, cx| f.set_text(passphrase.to_owned(), cx));
         cx.notify();
+    }
+
+    /// Whether saving the sync settings will pull, as the first start asked (R4).
+    #[cfg(test)]
+    #[must_use]
+    pub fn sync_pull_after_save_for_test(&self) -> bool {
+        self.sync.pull_after_save
     }
 
     /// The current inline form problem on the sync settings page, if any.

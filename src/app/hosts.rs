@@ -30,8 +30,8 @@ use shellune_core::{
     TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
 };
 use shellune_storage::{
-    DEFAULT_CONFIG_TEXT, HostBook, HostEdit, ImportOutcome, ImportPlan, ImportPreview,
-    ImportedHost, host_matches,
+    DEFAULT_CONFIG_TEXT, HostBook, HostEdit, ImportCandidate, ImportClient, ImportOutcome,
+    ImportPlan, ImportPreview, ImportReview, ImportedHost, ReviewRow, host_matches,
 };
 
 use crate::app::copy::{Strings, UxStrings};
@@ -2908,17 +2908,83 @@ impl HostsPanel {
     }
 }
 
-/// The import panel: which configuration to read, and what reading it showed.
+/// Where an import reads from (R4): an SSH configuration, or the saved sessions of
+/// another client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSource {
+    /// An OpenSSH configuration file, imported as a whole.
+    SshConfig,
+    /// Another client's sessions, chosen row by row.
+    Client(ImportClient),
+}
+
+impl ImportSource {
+    /// Every source, in the order the chooser lists them.
+    pub const ALL: [Self; 6] = [
+        Self::SshConfig,
+        Self::Client(ImportClient::Putty),
+        Self::Client(ImportClient::Xshell),
+        Self::Client(ImportClient::MobaXterm),
+        Self::Client(ImportClient::SecureCrt),
+        Self::Client(ImportClient::Csv),
+    ];
+
+    /// The stable part of the selectors that name this source.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::SshConfig => "ssh",
+            Self::Client(ImportClient::Putty) => "putty",
+            Self::Client(ImportClient::Xshell) => "xshell",
+            Self::Client(ImportClient::MobaXterm) => "mobaxterm",
+            Self::Client(ImportClient::SecureCrt) => "securecrt",
+            Self::Client(ImportClient::Csv) => "csv",
+        }
+    }
+
+    /// The client, when the source is one.
+    #[must_use]
+    pub fn client(self) -> Option<ImportClient> {
+        match self {
+            Self::SshConfig => None,
+            Self::Client(client) => Some(client),
+        }
+    }
+
+    /// Whether the source is usually a folder of session files rather than one file.
+    #[must_use]
+    pub fn reads_folders(self) -> bool {
+        matches!(
+            self,
+            Self::Client(ImportClient::Xshell | ImportClient::SecureCrt)
+        )
+    }
+
+    /// Whether an empty path reads this computer's own store of the client's sessions
+    /// (PuTTY's registry, on Windows).
+    #[must_use]
+    pub fn reads_registry_when_empty(self) -> bool {
+        cfg!(windows) && self == Self::Client(ImportClient::Putty)
+    }
+}
+
+/// The import panel: which source to read, and what reading it showed.
 ///
 /// The panel holds the result of one read rather than a live view of the file.
-/// Changing the path drops the previous preview, so the hosts that can be applied are
-/// always the ones that were shown for that path; the file itself is never opened for
-/// writing, which is why nothing here has a save path of its own.
+/// Changing the source or the path drops the previous result, so the hosts that can be
+/// applied are always the ones that were shown for that source; the file itself is
+/// never opened for writing, which is why nothing here has a save path of its own.
+///
+/// An SSH configuration is read into an [`ImportPreview`] and imported as a whole. The
+/// sessions of another client are read into an [`ImportReview`], whose rows are chosen
+/// one by one; a row that repeats a saved connection or an earlier row starts unchosen.
 #[derive(Debug)]
 pub struct ImportPanel {
     open: bool,
+    source: ImportSource,
     path: String,
     preview: Option<ImportPreview>,
+    review: Option<ImportReview>,
     error: Option<String>,
     /// The phrase the preview is narrowed by (R18).
     ///
@@ -2931,8 +2997,10 @@ impl Default for ImportPanel {
     fn default() -> Self {
         Self {
             open: false,
+            source: ImportSource::SshConfig,
             path: DEFAULT_CONFIG_TEXT.to_owned(),
             preview: None,
+            review: None,
             error: None,
             search: String::new(),
         }
@@ -2956,15 +3024,44 @@ impl ImportPanel {
     pub fn open(&mut self, path: impl Into<String>) {
         self.open = true;
         self.path = path.into();
-        self.preview = None;
-        self.error = None;
+        self.drop_result();
+    }
+
+    /// Opens the panel on a source and a path, dropping whatever was shown before.
+    pub fn open_on(&mut self, source: ImportSource, path: impl Into<String>) {
+        self.source = source;
+        self.open(path);
     }
 
     /// Closes the panel. The path is kept for the next time it is opened.
     pub fn close(&mut self) {
         self.open = false;
+        self.drop_result();
+    }
+
+    fn drop_result(&mut self) {
         self.preview = None;
+        self.review = None;
         self.error = None;
+    }
+
+    /// Where the panel reads from.
+    #[must_use]
+    pub fn source(&self) -> ImportSource {
+        self.source
+    }
+
+    /// Switches to another source with its own path, dropping the previous result.
+    /// Returns whether the source changed.
+    pub fn set_source(&mut self, source: ImportSource, path: impl Into<String>) -> bool {
+        if source == self.source {
+            return false;
+        }
+        self.source = source;
+        self.path = path.into();
+        self.search.clear();
+        self.drop_result();
+        true
     }
 
     /// The path the user typed.
@@ -2978,12 +3075,11 @@ impl ImportPanel {
         let path = path.into();
         if path != self.path {
             self.path = path;
-            self.preview = None;
-            self.error = None;
+            self.drop_result();
         }
     }
 
-    /// What the last read showed.
+    /// What the last read of an SSH configuration showed.
     #[must_use]
     pub fn preview(&self) -> Option<&ImportPreview> {
         self.preview.as_ref()
@@ -2992,7 +3088,41 @@ impl ImportPanel {
     /// Adopts a preview as the result to show.
     pub fn set_preview(&mut self, preview: ImportPreview) {
         self.preview = Some(preview);
+        self.review = None;
         self.error = None;
+    }
+
+    /// What the last read of another client's sessions showed, with the rows chosen.
+    #[must_use]
+    pub fn review(&self) -> Option<&ImportReview> {
+        self.review.as_ref()
+    }
+
+    /// Adopts a review of another client's sessions as the result to show.
+    pub fn set_review(&mut self, review: ImportReview) {
+        self.review = Some(review);
+        self.preview = None;
+        self.error = None;
+    }
+
+    /// Chooses or leaves out one row of the review. Returns whether it is now chosen.
+    pub fn toggle_row(&mut self, row: usize) -> bool {
+        let Some(review) = self.review.as_mut() else {
+            return false;
+        };
+        let chosen = review.rows().get(row).is_some_and(ReviewRow::is_selected);
+        review.set_selected(row, !chosen)
+    }
+
+    /// Chooses every importable row of the review, or leaves every row out.
+    pub fn select_all_rows(&mut self, chosen: bool) {
+        if let Some(review) = self.review.as_mut() {
+            if chosen {
+                review.select_all();
+            } else {
+                review.select_none();
+            }
+        }
     }
 
     /// Why the file could not be read or parsed.
@@ -3029,10 +3159,25 @@ impl ImportPanel {
             .collect()
     }
 
+    /// The rows of the review the phrase keeps, with their position in the source.
+    #[must_use]
+    pub fn matching_rows(&self) -> Vec<(usize, &ReviewRow)> {
+        let Some(review) = &self.review else {
+            return Vec::new();
+        };
+        review
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| candidate_matches(row.candidate(), &self.search))
+            .collect()
+    }
+
     /// Reports a read or parse failure, which no preview can survive.
     pub fn set_error(&mut self, reason: impl Into<String>) {
         self.error = Some(reason.into());
         self.preview = None;
+        self.review = None;
     }
 
     /// Reports a failure that happened after the file was read.
@@ -3046,7 +3191,49 @@ impl ImportPanel {
     /// Whether the reason on screen belongs to a read that did produce a preview.
     #[must_use]
     pub fn keeps_preview(&self) -> bool {
-        self.preview.is_some()
+        self.preview.is_some() || self.review.is_some()
+    }
+}
+
+/// Whether one session of another client survives the phrase typed into the import
+/// dialog: its name, its target, its group and where it was found, as the row shows them.
+#[must_use]
+pub fn candidate_matches(candidate: &ImportCandidate, phrase: &str) -> bool {
+    let phrase = phrase.trim().to_lowercase();
+    if phrase.is_empty() {
+        return true;
+    }
+    candidate.name().to_lowercase().contains(&phrase)
+        || candidate.target().to_lowercase().contains(&phrase)
+        || candidate
+            .group()
+            .is_some_and(|group| group.to_string().to_lowercase().contains(&phrase))
+        || candidate.origin().to_lowercase().contains(&phrase)
+}
+
+/// Whether a session will have no credential once imported (R4).
+///
+/// Passwords are never imported. A session that dials a protocol which signs in with a
+/// secret (SSH, RDP, VNC) and has no private key that exists here, or whose source
+/// held a password that was left behind, arrives without a way to sign in: the
+/// preview marks it, so nobody expects the source's saved password to come along.
+/// `key_missing` answers whether a key path names no file here (the window's cached
+/// [`KeyPresence`], so a long list does not ask the file system every frame).
+#[must_use]
+pub fn import_credential_missing(
+    candidate: &ImportCandidate,
+    key_missing: &dyn Fn(&str) -> bool,
+) -> bool {
+    if !candidate.is_importable() {
+        return false;
+    }
+    if candidate.credential_dropped() {
+        return true;
+    }
+    match candidate.protocol() {
+        ProtocolKind::Ssh => candidate.identity_file().is_none_or(key_missing),
+        ProtocolKind::Rdp | ProtocolKind::Vnc => true,
+        ProtocolKind::Telnet | ProtocolKind::Serial => false,
     }
 }
 
@@ -3149,6 +3336,58 @@ pub fn import_message(
         message.push_str(reason);
         message.push(';');
     }
+    (message, true)
+}
+
+/// The message an import from another client leaves behind, and whether it is a
+/// failure (R4).
+///
+/// It names the client and how many connections were written, then what a person has
+/// to know about them: the ones saved under another name, the ones that will ask for a
+/// credential, and every chosen row that could not be saved, with its reason. A chosen
+/// row that was not saved makes the result a failure, like the SSH import's.
+#[must_use]
+pub fn client_import_message(
+    strings: &crate::app::copy::ImportStrings,
+    client: ImportClient,
+    imported: usize,
+    renamed: usize,
+    credentials: usize,
+    skipped: &[shellune_storage::SkippedSession],
+) -> (String, bool) {
+    use crate::app::copy::fill;
+    let mut message = fill(
+        strings.result,
+        &[("count", &imported.to_string()), ("client", client.label())],
+    );
+    if renamed > 0 {
+        message.push_str(" · ");
+        message.push_str(&fill(
+            strings.result_renamed,
+            &[("count", &renamed.to_string())],
+        ));
+    }
+    if credentials > 0 {
+        message.push_str(" · ");
+        message.push_str(&fill(
+            strings.result_credentials,
+            &[("count", &credentials.to_string())],
+        ));
+    }
+    if skipped.is_empty() {
+        return (message, false);
+    }
+    let list: Vec<String> = skipped
+        .iter()
+        .map(|row| {
+            fill(
+                strings.skipped_line,
+                &[("name", row.name()), ("reason", row.reason())],
+            )
+        })
+        .collect();
+    message.push_str(" · ");
+    message.push_str(&fill(strings.result_skipped, &[("list", &list.join("; "))]));
     (message, true)
 }
 
@@ -6586,6 +6825,141 @@ mod tests {
             panel.path(),
             "C:/Users/example/other-config",
             "the path is kept for the next time the panel opens"
+        );
+    }
+
+    fn csv_review(text: &str, book: &HostBook) -> ImportReview {
+        let preview = shellune_storage::import::csv::from_bytes("t.csv", text.as_bytes())
+            .expect("the CSV parses");
+        ImportReview::new(preview, book)
+    }
+
+    #[test]
+    fn switching_the_import_source_drops_what_the_last_one_showed() {
+        let mut panel = ImportPanel::new();
+        panel.open("config");
+        assert_eq!(panel.source(), ImportSource::SshConfig);
+        panel.set_review(csv_review(
+            "name,host,user\nweb,10.0.0.1,ops\n",
+            &HostBook::new(),
+        ));
+        assert!(panel.review().is_some() && panel.keeps_preview());
+        panel.set_search("web");
+
+        assert!(
+            !panel.set_source(ImportSource::SshConfig, "config"),
+            "the same source"
+        );
+        assert!(panel.set_source(ImportSource::Client(ImportClient::Csv), ""));
+        assert_eq!(panel.source(), ImportSource::Client(ImportClient::Csv));
+        assert!(panel.review().is_none() && panel.preview().is_none());
+        assert_eq!(panel.path(), "");
+        assert_eq!(
+            panel.search(),
+            "",
+            "a phrase for another source starts empty"
+        );
+
+        panel.set_review(csv_review(
+            "name,host,user\nweb,10.0.0.1,ops\n",
+            &HostBook::new(),
+        ));
+        panel.set_error("broken");
+        assert!(
+            panel.review().is_none(),
+            "a read failure leaves nothing to import"
+        );
+        assert_eq!(ImportSource::ALL.len(), 6);
+        assert!(ImportSource::Client(ImportClient::Xshell).reads_folders());
+        assert!(!ImportSource::Client(ImportClient::Csv).reads_folders());
+    }
+
+    #[test]
+    fn rows_of_a_review_are_chosen_one_by_one_and_all_at_once() {
+        let mut book = HostBook::new();
+        book.insert(HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid"))
+            .expect("inserted");
+        let mut panel = ImportPanel::new();
+        panel.open_on(ImportSource::Client(ImportClient::Csv), "t.csv");
+        panel.set_review(csv_review(
+            "name,host,user\nweb,10.9.9.9,x\nfresh,10.0.0.7,ops\nnouser,10.0.0.8,\n",
+            &book,
+        ));
+        let chosen = |panel: &ImportPanel| -> Vec<bool> {
+            panel
+                .review()
+                .expect("reviewed")
+                .rows()
+                .iter()
+                .map(ReviewRow::is_selected)
+                .collect()
+        };
+        assert_eq!(chosen(&panel), [false, true, false]);
+        assert!(panel.toggle_row(0), "a duplicate can be chosen on purpose");
+        assert!(!panel.toggle_row(1));
+        assert!(
+            !panel.toggle_row(2),
+            "a row without a user cannot be chosen"
+        );
+        assert_eq!(chosen(&panel), [true, false, false]);
+        panel.select_all_rows(true);
+        assert_eq!(chosen(&panel), [true, true, false]);
+        panel.select_all_rows(false);
+        assert_eq!(chosen(&panel), [false, false, false]);
+
+        panel.set_search("10.0.0.7");
+        let rows: Vec<usize> = panel
+            .matching_rows()
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(rows, [1], "the row keeps its position in the source");
+    }
+
+    #[test]
+    fn a_session_without_a_way_to_sign_in_is_marked_credential_missing() {
+        let review = csv_review(
+            "name,protocol,host,user,identity_file\n\
+             a,ssh,10.0.0.1,ops,\n\
+             b,ssh,10.0.0.2,ops,~/.ssh/here\n\
+             c,ssh,10.0.0.3,ops,~/.ssh/gone\n\
+             d,rdp,10.0.0.4,ops,\n\
+             e,telnet,10.0.0.5,ops,\n\
+             f,serial,COM3,,\n\
+             g,ssh,10.0.0.6,,\n",
+            &HostBook::new(),
+        );
+        let missing = |path: &str| path.ends_with("gone");
+        let marked: Vec<bool> = review
+            .rows()
+            .iter()
+            .map(|row| import_credential_missing(row.candidate(), &missing))
+            .collect();
+        assert_eq!(
+            marked,
+            [true, false, true, true, false, false, false],
+            "SSH without a key here and RDP are marked; Telnet, serial and rows that cannot be imported are not"
+        );
+    }
+
+    #[test]
+    fn a_client_import_message_names_the_client_and_what_needs_a_look() {
+        let strings = &crate::app::copy::ENGLISH_IMPORT;
+        let (message, failed) = client_import_message(strings, ImportClient::Putty, 3, 1, 2, &[]);
+        assert!(!failed);
+        assert!(
+            message.contains("PuTTY") && message.contains('3'),
+            "{message}"
+        );
+        assert!(
+            message.contains("renamed") && message.contains("credential"),
+            "{message}"
+        );
+        let (message, failed) = client_import_message(strings, ImportClient::Csv, 0, 0, 0, &[]);
+        assert!(!failed);
+        assert!(
+            !message.contains("renamed") && !message.contains("credential"),
+            "{message}"
         );
     }
 
