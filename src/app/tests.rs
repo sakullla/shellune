@@ -82489,3 +82489,290 @@ async fn the_list_narrows_to_a_tag_and_browses_a_folder(cx: &mut TestAppContext)
     click(cx, "snippets.folder.all");
     assert_eq!(rows(cx), [true, true, true]);
 }
+
+#[gpui::test]
+async fn a_variable_with_a_default_never_stops_the_command(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-vars-defaults");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let id = seed_snippet(&dir, "list", "ls {{flags:}} {{dir:/srv}}");
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, session);
+    let before = snippet_sent(cx, &view, session);
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.use_snippet(id, false, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        fill_values(cx, &view),
+        Some(vec![
+            ("flags".to_owned(), String::new()),
+            ("dir".to_owned(), "/srv".to_owned()),
+        ]),
+        "an empty default leaves its field empty"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).snippet_fill_complete_for_test(app)),
+        "an empty default is a value: the command can be sent at once"
+    );
+    assert!(
+        cx.debug_bounds("snippet.fill.confirm.unavailable")
+            .is_none(),
+        "the send button is not marked unavailable"
+    );
+
+    // Emptying a field whose default is /srv falls back to it instead of stopping.
+    clear_field(cx, "snippet.fill.field.1", 8);
+    assert_eq!(
+        fill_values(cx, &view),
+        Some(vec![
+            ("flags".to_owned(), String::new()),
+            ("dir".to_owned(), String::new()),
+        ])
+    );
+    assert!(cx.update(|_window, app| view.read(app).snippet_fill_complete_for_test(app)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(fill_values(cx, &view), None, "the form sent and closed");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_fill_missing_for_test()),
+        None
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&snippet_sent(cx, &view, session)[before.len()..]),
+        "ls  /srv",
+        "the empty default and the fallback default are what is sent"
+    );
+}
+
+#[gpui::test]
+async fn a_filled_in_command_reaches_a_batch_task_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-vars-batch-keys");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web", "10.0.0.5", 22, "deploy", None),
+            stored_host("db", "10.0.0.6", 22, "deploy", None),
+        ],
+    );
+    let id = seed_snippet(&dir, "service", "systemctl {{action:restart}} {{service}}");
+    let (view, cx) = snippet_view(cx, &dir);
+    let batch_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).snippet_fill_batch_focused_for_test(window))
+    };
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.use_snippet(id, true, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        fill_focus(cx, &view),
+        Some(1),
+        "the keyboard starts at the service"
+    );
+
+    // Tab walks the fields and then reaches the batch button, and wraps round.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(
+        batch_focused(cx),
+        "Tab from the last field reaches the batch button"
+    );
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        fill_focus(cx, &view),
+        Some(0),
+        "Tab from the button wraps to the first field"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert!(batch_focused(cx), "Shift+Tab goes back to the button");
+
+    // Pressing it while the service is missing names it and takes the keyboard there.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(fill_values(cx, &view).is_some(), "nothing was opened");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_fill_missing_for_test()),
+        Some(1)
+    );
+    assert_eq!(fill_focus(cx, &view), Some(1));
+    assert!(
+        !cx.update(|_window, app| view.read(app).batch_panel().view().is_open()),
+        "no batch task without the service"
+    );
+
+    cx.simulate_input("nginx");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(batch_focused(cx));
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(
+        fill_values(cx, &view),
+        None,
+        "the form gives way to the editor"
+    );
+    assert!(cx.update(|_window, app| view.read(app).batch_panel().view().is_editor()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).batch_panel().commands(app)),
+        vec!["systemctl restart nginx".to_owned()],
+        "the step is the filled-in command"
+    );
+
+    // The batch editor's own picker fills a command in the same way: no `{{service}}`
+    // reaches the hosts as typed.
+    click(cx, "batch.step.snippet.0");
+    click(cx, "batch.snippet.option.0");
+    assert!(
+        !cx.update(|_window, app| view.read(app).batch_snippet_picker_open_for_test()),
+        "the picker gives way to the form"
+    );
+    assert_eq!(
+        fill_values(cx, &view),
+        Some(vec![
+            ("action".to_owned(), "restart".to_owned()),
+            ("service".to_owned(), String::new()),
+        ])
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).snippet_fill_offers_batch_for_test()),
+        "a command already bound for a step does not offer another batch task"
+    );
+    assert_eq!(fill_focus(cx, &view), Some(1));
+    cx.simulate_input("redis");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(fill_values(cx, &view), None);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).batch_panel().commands(app)),
+        vec!["systemctl restart nginx && systemctl restart redis".to_owned()],
+        "the filled-in command is added after what the step held"
+    );
+    assert!(
+        cx.update(|window, app| {
+            view.read(app)
+                .batch_panel()
+                .steps()
+                .first()
+                .is_some_and(|field| field.read(app).focus_handle().is_focused(window))
+        }),
+        "the keyboard is back in the step"
+    );
+}
+
+#[gpui::test]
+async fn the_tag_and_folder_filters_are_chosen_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-filter-keys");
+    let mut book = shellune_core::SnippetBook::new();
+    let web = book
+        .create("restart web", "systemctl restart web")
+        .expect("a command");
+    let db = book.create("vacuum", "psql -c vacuum").expect("a command");
+    book.create("plain", "ls").expect("a command");
+    book.set_labels(
+        web,
+        ["web"],
+        Some(shellune_core::GroupPath::parse("Ops/Web").expect("folder")),
+    )
+    .expect("labels");
+    book.set_labels(
+        db,
+        ["db"],
+        Some(shellune_core::GroupPath::parse("Ops").expect("folder")),
+    )
+    .expect("labels");
+    seed_snippet_book(&dir, &book);
+    let (view, cx) = snippet_view(cx, &dir);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(false, cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    let rows = |cx: &mut VisualTestContext| {
+        redraw(cx);
+        let shown = cx.update(|_window, app| {
+            let view = view.read(app);
+            view.snippet_panel()
+                .filtered_indices(view.snippets().snippets())
+        });
+        (0..3)
+            .map(|index| shown.contains(&index))
+            .collect::<Vec<_>>()
+    };
+    let stop = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).focused_snippet_filter_for_test(window))
+    };
+    let search_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.read(app)
+                .snippet_panel()
+                .search_field()
+                .is_some_and(|field| field.read(app).focus_handle().is_focused(window))
+        })
+    };
+    assert!(search_focused(cx), "the search holds the keyboard first");
+
+    // Tab reaches the tags; the arrows choose at once: db, then web.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(stop(cx), Some("tags"));
+    cx.simulate_keystrokes("right");
+    assert_eq!(rows(cx), [false, true, false], "the db command");
+    cx.simulate_keystrokes("right");
+    assert_eq!(rows(cx), [true, false, false], "the web command");
+    cx.simulate_keystrokes("right");
+    assert_eq!(rows(cx), [true, false, false], "the last choice stays");
+    cx.simulate_keystrokes("home");
+    assert_eq!(rows(cx), [true, true, true], "Home is every tag again");
+    cx.simulate_keystrokes("end");
+    assert_eq!(rows(cx), [true, false, false]);
+    cx.simulate_keystrokes("left");
+    assert_eq!(rows(cx), [false, true, false]);
+    cx.simulate_keystrokes("left");
+    assert_eq!(rows(cx), [true, true, true]);
+    // Up and Down still walk the list from here.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_panel().selected()),
+        1
+    );
+    assert_eq!(
+        stop(cx),
+        Some("tags"),
+        "walking the list keeps the row's keyboard"
+    );
+
+    // Tab goes on to the folders, browsed as the tree they are: Ops, then Ops/Web.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(stop(cx), Some("folders"));
+    cx.simulate_keystrokes("right");
+    assert_eq!(rows(cx), [true, true, false], "Ops and what is under it");
+    cx.simulate_keystrokes("right");
+    assert_eq!(rows(cx), [true, false, false], "Ops/Web");
+    cx.simulate_keystrokes("home");
+    assert_eq!(rows(cx), [true, true, true]);
+
+    // The ring wraps to the search and walks back with Shift+Tab.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(
+        search_focused(cx),
+        "Tab from the folders wraps to the search"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert_eq!(stop(cx), Some("folders"));
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert_eq!(stop(cx), Some("tags"));
+    assert!(
+        cx.update(|_window, app| view.read(app).tool_for_test())
+            == Some(crate::app::view::Tool::Snippets),
+        "the manager stays open throughout"
+    );
+}

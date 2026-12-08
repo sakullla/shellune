@@ -1148,6 +1148,10 @@ pub struct ShelluneView {
     /// The manager's own keyboard target, so its list answers the arrow keys while no
     /// field of the editor is open.
     snippet_focus: FocusHandle,
+    /// The keyboard stop of the manager's tag filter: the arrows choose a tag (R2).
+    snippet_tag_focus: FocusHandle,
+    /// The keyboard stop of the manager's folder filter: the arrows choose a folder (R2).
+    snippet_folder_focus: FocusHandle,
     forward_label: Entity<TextField>,
     forward_search: Entity<TextField>,
     forward_listen_host: Entity<TextField>,
@@ -3894,6 +3898,8 @@ impl ShelluneView {
             }),
             key_presence: crate::app::hosts::KeyPresence::new(),
             snippet_focus: cx.focus_handle(),
+            snippet_tag_focus: cx.focus_handle(),
+            snippet_folder_focus: cx.focus_handle(),
             forward_label,
             forward_search,
             forward_listen_host,
@@ -19133,6 +19139,8 @@ impl ShelluneView {
     /// Whether `handle` belongs to a persistent overlay/modal control rather than page content.
     pub(super) fn is_overlay_internal_focus(&self, handle: &FocusHandle, cx: &gpui::App) -> bool {
         handle == &self.snippet_focus
+            || handle == &self.snippet_tag_focus
+            || handle == &self.snippet_folder_focus
             || handle == &self.transfer_inspection.center_focus
             || handle == &self.paste_focus
             || self

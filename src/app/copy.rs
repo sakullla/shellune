@@ -7156,6 +7156,8 @@ snippet_var_strings! {
     /// The variables the command asks for
     variables_found: "Variables: {names}. They are filled in each time the command is used.",
         "变量：{names}。每次使用时填写。";
+    /// How to write a literal `{{`, kept beside the variables and the problems
+    escape_hint: "\\{{ types {{ as it is.", "\\{{ 会原样输出 {{。";
     /// Chip of a command with variables
     variables_chip: "{count} variables", "{count} 个变量";
     /// List filter: every tag
@@ -7166,13 +7168,18 @@ snippet_var_strings! {
     filter_all_folders: "All folders", "全部目录";
     /// List filter label: folders
     filter_folders: "Folders", "目录";
+    /// Added to the manager's key hint when it has filters
+    filter_keys: "Tab ←→ filter", "Tab ←→ 筛选";
     /// Title of the form that fills in a command's variables, before inserting it
     fill_title_insert: "Fill in {name}", "填写 {name}";
     /// Title of the form when the command will run
     fill_title_run: "Run {name}", "执行 {name}";
     /// Under the title of the form
-    fill_hint: "Fill in each value. Tab moves to the next field; Enter in the last one sends.",
-        "依次填写各项值。Tab 切换到下一项，在最后一项按 Enter 发送。";
+    fill_hint: "Fill in each value; an empty field uses its default. Tab moves on, up to Run on multiple hosts; Enter in the last field sends.",
+        "依次填写各项值，留空则使用默认值。Tab 依次切换，直到“在多台主机上执行”；在最后一项按 Enter 发送。";
+    /// Under the title of the form, when the command goes into a batch step
+    fill_hint_step: "Fill in each value; an empty field uses its default. Tab moves to the next field; Enter in the last one adds the command to the step.",
+        "依次填写各项值，留空则使用默认值。Tab 切换到下一项，在最后一项按 Enter 填入步骤。";
     /// Default of a variable, beside its field
     fill_default: "Default: {value}", "默认值：{value}";
     /// A value still missing
@@ -7183,6 +7190,8 @@ snippet_var_strings! {
     fill_insert: "Fill in", "填入";
     /// Button: run the filled-in command
     fill_run: "Run", "执行";
+    /// Button: add the filled-in command to a batch step
+    fill_to_step: "Add to step", "填入步骤";
     /// Button: send the filled-in command to a batch task
     fill_batch: "Run on multiple hosts…", "在多台主机上执行…";
     /// Tooltip of that button

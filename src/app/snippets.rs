@@ -605,33 +605,50 @@ pub fn template_preview(body: &str, values: &HashMap<String, String>) -> String 
     out
 }
 
+/// Whether a field holding `text` leaves `variable` without a value (R2): only a
+/// variable with no default can be missing, and only while its field is empty.
+#[must_use]
+pub fn value_missing(variable: &TemplateVariable, text: &str) -> bool {
+    text.is_empty() && variable.default.is_none()
+}
+
+/// The values `variables` are filled in with (R2): what each field holds, or the
+/// variable's default for a field left empty. A variable with neither is left out, so
+/// it reads as missing. A default may itself be empty (`{{flags:}}`).
+#[must_use]
+pub fn filled_values(
+    variables: &[TemplateVariable],
+    typed: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    variables
+        .iter()
+        .filter_map(|variable| {
+            let value = typed
+                .get(&variable.name)
+                .filter(|value| !value.is_empty())
+                .or(variable.default.as_ref())?;
+            Some((variable.name.clone(), value.clone()))
+        })
+        .collect()
+}
+
 /// The body with every variable replaced by the value filled in for it (R2).
 ///
-/// Values are inserted as typed and are not read again. A broken `{{...}}` is kept as
-/// written, as the editor warned.
+/// A value left empty falls back to the variable's default, as R2 asks: only a
+/// variable that has neither a value nor a default stops the command. Values are
+/// inserted as typed and are not read again. A broken `{{...}}` is kept as written, as
+/// the editor warned.
 ///
 /// # Errors
 ///
-/// Returns the first variable that has no value.
+/// Returns the first variable that has no value and no default.
 pub fn render_template(
     body: &str,
     values: &HashMap<String, String>,
 ) -> Result<String, TemplateError> {
-    // A value left empty is missing even when the body gives a default: the form shows
-    // the default in the field, so an emptied field is a choice the user still has to
-    // make, not a silent fallback.
     let template = Template::parse_lenient(body);
-    for part in template.parts() {
-        if let TemplatePart::Variable { name, range, .. } = part
-            && values.get(name).is_none_or(String::is_empty)
-        {
-            return Err(TemplateError {
-                kind: shellune_core::TemplateErrorKind::MissingValue { name: name.clone() },
-                range: range.clone(),
-            });
-        }
-    }
-    template.render(values)
+    let filled = filled_values(&template.variables(), values);
+    template.render(&filled)
 }
 
 /// Checks a command as the editor would, without saving it.
@@ -906,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_is_filled_in_with_its_values_and_an_empty_value_is_missing() {
+    fn a_body_is_filled_in_with_its_values_and_only_an_empty_value_without_a_default_is_missing() {
         let body = "ssh {{user:root}}@{{host}} && echo {{host}}";
         let variables = template_variables(body);
         assert_eq!(
@@ -929,9 +946,32 @@ mod tests {
                 name: "host".to_owned()
             }
         );
-        assert!(
-            render_template(body, &values(&[("user", ""), ("host", "web1")])).is_err(),
-            "an emptied field is missing even when the body has a default"
+        assert_eq!(
+            render_template(body, &values(&[("user", ""), ("host", "web1")])),
+            Ok("ssh root@web1 && echo web1".to_owned()),
+            "an emptied field falls back to the variable's default"
+        );
+        assert_eq!(
+            render_template("ls {{flags:}} /srv", &values(&[("flags", "")])),
+            Ok("ls  /srv".to_owned()),
+            "an empty default is a value"
+        );
+        assert_eq!(
+            render_template("ls {{flags:}} /srv", &values(&[("flags", "-la")])),
+            Ok("ls -la /srv".to_owned())
+        );
+        let [user, host] = variables.as_slice() else {
+            panic!("two variables");
+        };
+        assert!(!value_missing(user, ""), "a default answers an empty field");
+        assert!(value_missing(host, ""));
+        assert!(!value_missing(host, "web1"));
+        let flags = &template_variables("ls {{flags:}}")[0];
+        assert!(!value_missing(flags, ""), "so does an empty default");
+        assert_eq!(
+            filled_values(&variables, &values(&[("user", ""), ("host", "")])),
+            values(&[("user", "root")]),
+            "the default stands in for the user and the host stays missing"
         );
         assert_eq!(
             template_preview(body, &values(&[("user", "admin")])),

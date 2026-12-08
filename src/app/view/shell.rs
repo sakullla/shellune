@@ -19,6 +19,7 @@ use gpui::{
 use shellune_core::{SessionId, SessionState, SnippetId};
 use shellune_ssh::{AgentForwardStatus, X11Status};
 
+use super::proxy_form::StopKey;
 use super::{ShelluneView, SnippetNote, brand_mark, files_focus_ring, host_avatar, may_reconnect};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
@@ -30,9 +31,18 @@ use crate::app::snippets::{SnippetEditor, SnippetSaveError, body_preview};
 use crate::app::terminal;
 use crate::app::terminal::SnippetOffer;
 use crate::app::text_area::TextArea;
-use crate::app::text_field::TextField;
+use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, ThemeChoice, Tone, palette, radius, spacing};
 use crate::app::workspace::{AttentionKind, NotifyKind, SectionState};
+
+/// One of the manager's two filter rows (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnippetFilter {
+    /// The tags.
+    Tag,
+    /// The folders.
+    Folder,
+}
 
 /// The least width a saved command's name and preview keep before its actions wrap.
 const SNIPPET_DETAIL_MIN_WIDTH: f32 = 160.0;
@@ -2665,6 +2675,19 @@ impl ShelluneView {
                 }
             })
             .detach();
+            // Tab from the search reaches the tag and folder filters, which answer their
+            // own Tab with the same ring (R2).
+            let ring_view = cx.entity().downgrade();
+            TextField::wire_dynamic_tab_stops(
+                std::slice::from_ref(&field),
+                move |app| {
+                    ring_view
+                        .upgrade()
+                        .map(|view| view.read(app).snippet_list_tab_stops())
+                        .unwrap_or_default()
+                },
+                cx,
+            );
             self.snippet_panel.set_search_field(field);
         } else if let Some(field) = self.snippet_panel.search_field().cloned() {
             field.update(cx, |field, cx| field.set_text("", cx));
@@ -3095,6 +3118,13 @@ impl ShelluneView {
             }
             return;
         }
+        // A tag or folder filter with the keyboard takes its own keys first; what it
+        // leaves (Up, Down, Enter...) works on the list as anywhere else in it.
+        if let Some(filter) = self.focused_snippet_filter(window)
+            && self.snippet_filter_key(filter, event, window, cx)
+        {
+            return;
+        }
         let filtered = self
             .snippet_panel
             .filtered_indices(self.snippets.snippets());
@@ -3261,7 +3291,7 @@ impl ShelluneView {
                 );
             }
             if count > 0 {
-                body = body.children(self.snippet_filters(cx));
+                body = body.children(self.snippet_filters(window, cx));
             }
             let mut list = div()
                 .id("snippets.list.scroll")
@@ -3317,10 +3347,15 @@ impl ShelluneView {
                     &format!("{}-n", platform.keystroke_modifier()),
                     platform,
                 );
-                let keys_hint = copy::fill(
+                let mut keys_hint = copy::fill(
                     ux.snippet_keys_hint,
                     &[("run_key", &run_key), ("new_key", &new_key)],
                 );
+                // The filters are reached with Tab and chosen with the arrows (R2).
+                if self.snippet_list_tab_stops().len() > 1 {
+                    keys_hint.push_str(" · ");
+                    keys_hint.push_str(copy::snippet_vars_for(self.workspace.locale()).filter_keys);
+                }
                 body = body.child(
                     div()
                         .text_size(metrics.caption_size())
@@ -3391,8 +3426,18 @@ impl ShelluneView {
     /// Each is a row of choices with "all" first, so the list can be narrowed to one tag
     /// and browsed by folder - a folder shows what is in it and in the folders under
     /// it - and widened again with one press.
-    fn snippet_filters(&self, cx: &mut Context<Self>) -> Vec<Div> {
+    fn snippet_filters(&self, window: &Window, cx: &mut Context<Self>) -> Vec<Div> {
         let metrics = self.metrics();
+        // Each row is one keyboard stop, as a group of radio buttons is: it is drawn
+        // with the focus ring while it has the keyboard.
+        let ring = |track: Div, handle: &gpui::FocusHandle| {
+            let keyed = handle.is_focused(window);
+            track.track_focus(handle).when(keyed, |track| {
+                track
+                    .border_2()
+                    .border_color(theme::swatch(palette::FOCUS_RING))
+            })
+        };
         let strings = copy::snippet_vars_for(self.workspace.locale());
         let tags = self.snippets.book().tags();
         let folders = crate::app::snippets::browsable_folders(self.snippets.book());
@@ -3438,6 +3483,7 @@ impl ShelluneView {
                         })),
                 );
             }
+            let track = ring(track, &self.snippet_tag_focus);
             rows.push(filter_row(strings.filter_tags, "snippets.tags").child(track));
         }
         if !folders.is_empty() {
@@ -3475,9 +3521,158 @@ impl ShelluneView {
                         })),
                 );
             }
+            let track = ring(track, &self.snippet_folder_focus);
             rows.push(filter_row(strings.filter_folders, "snippets.folders").child(track));
         }
         rows
+    }
+
+    /// The manager's Tab ring while its list is shown: the search, then the tag filter
+    /// and the folder filter when the library uses any (R2).
+    pub(super) fn snippet_list_tab_stops(&self) -> Vec<TabStop> {
+        if self.tool != Some(Tool::Snippets)
+            || self.snippet_panel.is_editing()
+            || self.snippets.snippets().is_empty()
+        {
+            return Vec::new();
+        }
+        let Some(search) = self.snippet_panel.search_field() else {
+            return Vec::new();
+        };
+        let mut stops = vec![TabStop::Field(search.clone())];
+        if self.snippet_filter_count(SnippetFilter::Tag) > 1 {
+            stops.push(TabStop::Control(self.snippet_tag_focus.clone()));
+        }
+        if self.snippet_filter_count(SnippetFilter::Folder) > 1 {
+            stops.push(TabStop::Control(self.snippet_folder_focus.clone()));
+        }
+        stops
+    }
+
+    /// The filter whose row has the keyboard, if one does.
+    fn focused_snippet_filter(&self, window: &Window) -> Option<SnippetFilter> {
+        if self.snippet_tag_focus.is_focused(window) {
+            Some(SnippetFilter::Tag)
+        } else if self.snippet_folder_focus.is_focused(window) {
+            Some(SnippetFilter::Folder)
+        } else {
+            None
+        }
+    }
+
+    /// The keyboard stop of one filter.
+    fn snippet_filter_focus(&self, filter: SnippetFilter) -> &gpui::FocusHandle {
+        match filter {
+            SnippetFilter::Tag => &self.snippet_tag_focus,
+            SnippetFilter::Folder => &self.snippet_folder_focus,
+        }
+    }
+
+    /// How many choices a filter row offers, "all" included.
+    fn snippet_filter_count(&self, filter: SnippetFilter) -> usize {
+        let book = self.snippets.book();
+        1 + match filter {
+            SnippetFilter::Tag => book.tags().len(),
+            SnippetFilter::Folder => crate::app::snippets::browsable_folders(book).len(),
+        }
+    }
+
+    /// The choice a filter row has now: 0 is "all", then each tag or folder in the
+    /// order the row draws them.
+    fn snippet_filter_index(&self, filter: SnippetFilter) -> usize {
+        let book = self.snippets.book();
+        match filter {
+            SnippetFilter::Tag => self
+                .snippet_panel
+                .tag_filter()
+                .map(str::to_lowercase)
+                .and_then(|current| {
+                    book.tags()
+                        .iter()
+                        .position(|tag| tag.to_lowercase() == current)
+                })
+                .map_or(0, |index| index + 1),
+            SnippetFilter::Folder => self
+                .snippet_panel
+                .folder_filter()
+                .and_then(|current| {
+                    crate::app::snippets::browsable_folders(book)
+                        .iter()
+                        .position(|folder| folder == current)
+                })
+                .map_or(0, |index| index + 1),
+        }
+    }
+
+    /// Chooses the `index`th choice of a filter row (0 is "all").
+    fn set_snippet_filter_index(&mut self, filter: SnippetFilter, index: usize) {
+        match filter {
+            SnippetFilter::Tag => {
+                let tag = index
+                    .checked_sub(1)
+                    .and_then(|at| self.snippets.book().tags().get(at).cloned());
+                self.snippet_panel.set_tag_filter(tag);
+            }
+            SnippetFilter::Folder => {
+                let folder = index.checked_sub(1).and_then(|at| {
+                    crate::app::snippets::browsable_folders(self.snippets.book())
+                        .get(at)
+                        .cloned()
+                });
+                self.snippet_panel.set_folder_filter(folder);
+            }
+        }
+    }
+
+    /// A key on a filter row (R2): Left, Right, Home and End choose at once, as in a
+    /// group of radio buttons, and Tab goes on round the manager. Up, Down and Enter are
+    /// left to the list, so a filtered command is walked to and used without leaving
+    /// the row. Returns whether the key was used.
+    fn snippet_filter_key(
+        &mut self,
+        filter: SnippetFilter,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if matches!(event.keystroke.key.as_str(), "up" | "down") {
+            return false;
+        }
+        let Some(key) = StopKey::of(event) else {
+            return false;
+        };
+        match key {
+            StopKey::Choose => false,
+            StopKey::Tab { back } => {
+                cx.stop_propagation();
+                let stops = self.snippet_list_tab_stops();
+                let handle = self.snippet_filter_focus(filter).clone();
+                if let Some(index) = stops.iter().position(|stop| stop.is_control(&handle)) {
+                    TabStop::step(&stops, index, back, window, cx);
+                }
+                cx.notify();
+                true
+            }
+            moving => {
+                cx.stop_propagation();
+                let count = self.snippet_filter_count(filter);
+                let next = moving.moved(self.snippet_filter_index(filter), count);
+                self.set_snippet_filter_index(filter, next);
+                self.snippet_panel.scroll_to_selected();
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// The filter row of the manager that holds the keyboard, for the tests.
+    #[cfg(test)]
+    pub(crate) fn focused_snippet_filter_for_test(&self, window: &Window) -> Option<&'static str> {
+        self.focused_snippet_filter(window)
+            .map(|filter| match filter {
+                SnippetFilter::Tag => "tags",
+                SnippetFilter::Folder => "folders",
+            })
     }
 
     /// One saved command: what it is, what it runs and what can be done with it.
@@ -3835,7 +4030,8 @@ impl ShelluneView {
 
     /// What the editor says under a command about its variables (R2): the first broken
     /// `{{...}}` with its line and column, or the variables it asks for, or how to write
-    /// one.
+    /// one. How to write a literal `{{` stays in every one of them: it matters most once
+    /// the command has variables or a broken one.
     fn snippet_template_note(&self, body: &str) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
@@ -3843,7 +4039,11 @@ impl ShelluneView {
         if let Some(problem) = crate::app::snippets::template_problem(body) {
             return self
                 .notice_line(
-                    copy::template_problem_text(&problem, body, locale),
+                    format!(
+                        "{} {}",
+                        copy::template_problem_text(&problem, body, locale),
+                        strings.escape_hint
+                    ),
                     Tone::Warning,
                 )
                 .debug_selector(|| "snippet.editor.template".to_owned());
@@ -3859,7 +4059,11 @@ impl ShelluneView {
             .collect::<Vec<_>>()
             .join(", ");
         components::form_hint(
-            copy::fill(strings.variables_found, &[("names", &names)]),
+            format!(
+                "{} {}",
+                copy::fill(strings.variables_found, &[("names", &names)]),
+                strings.escape_hint
+            ),
             metrics,
         )
         .debug_selector(|| "snippet.editor.variables".to_owned())

@@ -11,19 +11,23 @@
 use std::collections::HashMap;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, KeyDownEvent, SharedString, Stateful, Window, div, px};
+use gpui::{
+    Context, Div, Entity, FocusHandle, KeyDownEvent, SharedString, Stateful, Window, div, px,
+};
 use shellune_core::{SnippetId, TemplateVariable};
 
 use super::ShelluneView;
+use super::proxy_form::StopKey;
 use super::shell::{ModalBehaviour, ModalContent, Tool};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::icons::Icon;
 use crate::app::snippets::{
-    body_preview, matches_query, render_template, template_preview, template_variables,
+    body_preview, filled_values, matches_query, render_template, template_preview,
+    template_variables, value_missing,
 };
 use crate::app::terminal::monospace_family;
-use crate::app::text_field::TextField;
+use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, Tone, palette, radius, spacing};
 
 /// The widest the chooser is drawn, in logical pixels before zoom.
@@ -48,6 +52,15 @@ pub(crate) struct SnippetPicker {
     cursor: usize,
 }
 
+/// Where a filled-in command goes (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FillTarget {
+    /// The terminal on screen, submitted when `execute` is set.
+    Terminal { execute: bool },
+    /// One step of the open batch editor, after what the step already holds.
+    BatchStep(usize),
+}
+
 /// The form that fills in the variables of one command before it is used (R2).
 pub(crate) struct SnippetFill {
     /// The command being used.
@@ -57,8 +70,8 @@ pub(crate) struct SnippetFill {
     name: String,
     /// Its body as it was when the form opened.
     body: String,
-    /// Whether the command is submitted once it is written.
-    execute: bool,
+    /// Where the filled-in command goes.
+    target: FillTarget,
     /// The variables, once each, in the order they first appear.
     variables: Vec<TemplateVariable>,
     /// One field per variable, prefilled with its default.
@@ -67,6 +80,9 @@ pub(crate) struct SnippetFill {
     missing: Option<usize>,
     /// The field that takes the keyboard on the next draw.
     focus_pending: Option<usize>,
+    /// The keyboard stop of "Run on multiple hosts…", the last stop of the Tab ring, so
+    /// a batch task is reached without a pointer.
+    batch_focus: FocusHandle,
 }
 
 impl SnippetFill {
@@ -79,11 +95,34 @@ impl SnippetFill {
             .collect()
     }
 
-    /// The first field that is still empty.
+    /// The values the command is filled in with: a field left empty stands for its
+    /// variable's default, and a variable with neither is left out.
+    fn filled(&self, cx: &gpui::App) -> HashMap<String, String> {
+        filled_values(&self.variables, &self.values(cx))
+    }
+
+    /// The first field whose variable is still without a value: empty, and with no
+    /// default to fall back to (R2).
     fn first_missing(&self, cx: &gpui::App) -> Option<usize> {
-        self.fields
+        self.variables
             .iter()
-            .position(|field| field.read(cx).text().is_empty())
+            .zip(self.fields.iter())
+            .position(|(variable, field)| value_missing(variable, field.read(cx).text()))
+    }
+
+    /// Whether the batch button is offered: only a command bound for a terminal can
+    /// become a new batch task.
+    fn offers_batch(&self) -> bool {
+        matches!(self.target, FillTarget::Terminal { .. })
+    }
+
+    /// The Tab ring of the form: its fields, then the batch button when it is offered.
+    fn tab_stops(&self) -> Vec<TabStop> {
+        let mut stops: Vec<TabStop> = self.fields.iter().cloned().map(TabStop::Field).collect();
+        if self.offers_batch() {
+            stops.push(TabStop::Control(self.batch_focus.clone()));
+        }
+        stops
     }
 }
 
@@ -117,7 +156,37 @@ impl ShelluneView {
             snippet.name().to_owned(),
             snippet.body().to_owned(),
             variables,
-            execute,
+            FillTarget::Terminal { execute },
+            cx,
+        );
+    }
+
+    /// Adds one saved command to step `step_index` of the open batch editor (R2).
+    ///
+    /// It is the same command a terminal would get: a body with variables is filled in
+    /// first, so no `{{name}}` reaches the hosts as typed; a body without them goes in
+    /// exactly as before.
+    pub(super) fn use_snippet_in_batch_step(
+        &mut self,
+        step_index: usize,
+        id: SnippetId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snippet) = self.snippets.get(id).cloned() else {
+            return;
+        };
+        let variables = template_variables(snippet.body());
+        if variables.is_empty() {
+            self.insert_snippet_into_batch_step(step_index, snippet.body(), cx);
+            return;
+        }
+        self.batch_snippet_picker = None;
+        self.open_snippet_fill(
+            id,
+            snippet.name().to_owned(),
+            snippet.body().to_owned(),
+            variables,
+            FillTarget::BatchStep(step_index),
             cx,
         );
     }
@@ -129,7 +198,7 @@ impl ShelluneView {
         name: String,
         body: String,
         variables: Vec<TemplateVariable>,
-        execute: bool,
+        target: FillTarget,
         cx: &mut Context<Self>,
     ) {
         // The form takes the manager's place: the command was chosen, and the dialog it
@@ -149,7 +218,24 @@ impl ShelluneView {
                 cx.new(move |cx| TextField::with_text(placeholder, default, cx))
             })
             .collect();
-        TextField::wire_tab_ring(&fields, cx);
+        // Tab walks the fields and then the batch button, which answers its own Tab with
+        // the same ring (see `snippet_fill_batch_key`).
+        let ring_view = cx.entity().downgrade();
+        TextField::wire_dynamic_tab_stops(
+            &fields,
+            move |app| {
+                ring_view
+                    .upgrade()
+                    .and_then(|view| {
+                        view.read(app)
+                            .snippet_fill
+                            .as_ref()
+                            .map(SnippetFill::tab_stops)
+                    })
+                    .unwrap_or_default()
+            },
+            cx,
+        );
         let count = fields.len();
         for (index, field) in fields.iter().enumerate() {
             let next = (index + 1 < count).then(|| fields[index + 1].downgrade());
@@ -172,7 +258,8 @@ impl ShelluneView {
             });
             cx.observe(field, |view, field, cx| {
                 // A value typed into the field that was found missing answers it: the
-                // mark and the note go with it.
+                // mark and the note go with it. (Only a field without a default is ever
+                // found missing, so an empty one still is.)
                 if field.read(cx).text().is_empty() {
                     cx.notify();
                     return;
@@ -193,11 +280,12 @@ impl ShelluneView {
             id,
             name,
             body,
-            execute,
+            target,
             variables,
             fields,
             missing: None,
             focus_pending: None,
+            batch_focus: cx.focus_handle(),
         };
         // The keyboard starts at the first value still to be given, so a command whose
         // every variable has a default can be sent at once and one that has none starts
@@ -216,11 +304,30 @@ impl ShelluneView {
         let Some(fill) = self.snippet_fill.take() else {
             return;
         };
-        if self.shows_terminal(self.workspace.destination()) {
-            self.pane_focus_pending = self.active;
+        match fill.target {
+            FillTarget::Terminal { execute } => {
+                if self.shows_terminal(self.workspace.destination()) {
+                    self.pane_focus_pending = self.active;
+                }
+                self.offer_snippet_text(text, execute, cx);
+            }
+            FillTarget::BatchStep(step_index) => {
+                // The editor may have closed under the form; the step is then gone and
+                // the text with it, as a pick from a closed picker would be.
+                if self.batch.view().is_editor() {
+                    self.insert_snippet_into_batch_step(step_index, &text, cx);
+                    self.focus_batch_step(step_index, cx);
+                }
+            }
         }
-        self.offer_snippet_text(text, fill.execute, cx);
         cx.notify();
+    }
+
+    /// Gives the keyboard back to one step of the batch editor on the next draw.
+    fn focus_batch_step(&mut self, step_index: usize, cx: &gpui::App) {
+        if let Some(field) = self.batch.steps().get(step_index) {
+            self.snippet_focus_pending = Some(field.read(cx).focus_handle().clone());
+        }
     }
 
     /// The filled-in text, or `None` after marking the first empty field and giving it
@@ -240,8 +347,9 @@ impl ShelluneView {
         match render_template(&fill.body, &values) {
             Ok(text) => Some(text),
             Err(_) => {
-                // Every field holds a value, so this cannot be a missing one; a body that
-                // changed under the form is read again by its next opening.
+                // Every variable has a value or a default, so this cannot be a missing
+                // one; a body that changed under the form is read again by its next
+                // opening.
                 fill.missing = Some(0);
                 fill.focus_pending = Some(0);
                 cx.notify();
@@ -255,6 +363,13 @@ impl ShelluneView {
     /// The hosts are chosen in the batch editor, which confirms before anything runs,
     /// like every batch task.
     pub(super) fn snippet_fill_to_batch(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .snippet_fill
+            .as_ref()
+            .is_some_and(SnippetFill::offers_batch)
+        {
+            return;
+        }
         let Some(text) = self.filled_snippet_text(cx) else {
             return;
         };
@@ -286,13 +401,52 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Closes the fill-in form without using the command.
+    /// Closes the fill-in form without using the command. The keyboard goes back to
+    /// where the command was chosen for: the terminal, or the batch step.
     pub(super) fn close_snippet_fill(&mut self, cx: &mut Context<Self>) {
-        if self.snippet_fill.take().is_some() {
-            if self.shows_terminal(self.workspace.destination()) {
-                self.pane_focus_pending = self.active;
+        let Some(fill) = self.snippet_fill.take() else {
+            return;
+        };
+        match fill.target {
+            FillTarget::Terminal { .. } => {
+                if self.shows_terminal(self.workspace.destination()) {
+                    self.pane_focus_pending = self.active;
+                }
             }
-            cx.notify();
+            FillTarget::BatchStep(step_index) => self.focus_batch_step(step_index, cx),
+        }
+        cx.notify();
+    }
+
+    /// A key on the batch button: Enter or Space presses it, Tab and Shift+Tab go on
+    /// round the form. The arrows have nothing to point at here.
+    fn snippet_fill_batch_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        match key {
+            StopKey::Choose => {
+                cx.stop_propagation();
+                self.snippet_fill_to_batch(cx);
+            }
+            StopKey::Tab { back } => {
+                cx.stop_propagation();
+                let Some(fill) = self.snippet_fill.as_ref() else {
+                    return;
+                };
+                let stops = fill.tab_stops();
+                let handle = fill.batch_focus.clone();
+                if let Some(index) = stops.iter().position(|stop| stop.is_control(&handle)) {
+                    TabStop::step(&stops, index, back, window, cx);
+                }
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -328,9 +482,11 @@ impl ShelluneView {
         cx: &gpui::App,
     ) -> bool {
         self.snippet_fill.as_ref().is_some_and(|fill| {
-            fill.fields
-                .iter()
-                .any(|field| field.read(cx).focus_handle() == handle)
+            &fill.batch_focus == handle
+                || fill
+                    .fields
+                    .iter()
+                    .any(|field| field.read(cx).focus_handle() == handle)
         }) || self
             .snippet_picker
             .as_ref()
@@ -363,28 +519,30 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::snippet_vars_for(self.workspace.locale());
         let title = copy::fill(
-            if fill.execute {
+            if fill.target == (FillTarget::Terminal { execute: true }) {
                 strings.fill_title_run
             } else {
                 strings.fill_title_insert
             },
             &[("name", &fill.name)],
         );
+        let hint = if fill.offers_batch() {
+            strings.fill_hint
+        } else {
+            strings.fill_hint_step
+        };
         let (header, subtitle) = self.modal_header(
             Some(Icon::Terminal),
             title,
-            Some(strings.fill_hint.to_owned()),
+            Some(hint.to_owned()),
             "snippet.fill.close",
             cx,
             |this, cx| this.close_snippet_fill(cx),
         );
-        let values = fill.values(cx);
-        let given: HashMap<String, String> = values
-            .iter()
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        let complete = given.len() == values.len();
+        // A field left empty stands for its default in the preview too, so what is
+        // shown is what is sent.
+        let given = fill.filled(cx);
+        let complete = fill.first_missing(cx).is_none();
 
         let mut fields = div()
             .flex()
@@ -501,10 +659,10 @@ impl ShelluneView {
             )
             .into_any_element();
 
-        let confirm_label = if fill.execute {
-            strings.fill_run
-        } else {
-            strings.fill_insert
+        let confirm_label = match fill.target {
+            FillTarget::Terminal { execute: true } => strings.fill_run,
+            FillTarget::Terminal { execute: false } => strings.fill_insert,
+            FillTarget::BatchStep(_) => strings.fill_to_step,
         };
         let state = if complete {
             components::ControlState::Resting
@@ -526,18 +684,38 @@ impl ShelluneView {
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.confirm_snippet_fill(cx);
                 }));
-        let batch = components::compact_button_with_state(
-            strings.fill_batch,
-            Variant::Secondary,
-            state,
-            metrics,
-        )
-        .id("snippet.fill.batch")
-        .debug_selector(|| "snippet.fill.batch".to_owned())
-        .tooltip(components::tooltip(strings.fill_batch_hint))
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.snippet_fill_to_batch(cx);
-        }));
+        // The batch button is the last keyboard stop of the form; with the keyboard on
+        // it, it is drawn focused even while a value is still missing, so it is clear
+        // where Enter goes (pressing it then names the missing value).
+        let batch = fill.offers_batch().then(|| {
+            let keyed = fill.batch_focus.is_focused(window);
+            let batch_state = if keyed {
+                components::ControlState::Focused
+            } else {
+                state
+            };
+            components::compact_button_with_state(
+                strings.fill_batch,
+                Variant::Secondary,
+                batch_state,
+                metrics,
+            )
+            .id("snippet.fill.batch")
+            .debug_selector(|| "snippet.fill.batch".to_owned())
+            .track_focus(&fill.batch_focus)
+            .when(keyed, |button| {
+                button
+                    .border_2()
+                    .border_color(theme::swatch(palette::FOCUS_RING))
+            })
+            .tooltip(components::tooltip(strings.fill_batch_hint))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.snippet_fill_batch_key(event, window, cx);
+            }))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.snippet_fill_to_batch(cx);
+            }))
+        });
         let footer = components::modal_footer(metrics)
             .child(self.text_button(
                 SharedString::from("snippet.fill.cancel"),
@@ -546,7 +724,7 @@ impl ShelluneView {
                 cx,
                 |this, cx| this.close_snippet_fill(cx),
             ))
-            .child(batch)
+            .children(batch)
             .child(confirm);
         Some(self.modal_with(
             window,
@@ -901,6 +1079,27 @@ impl ShelluneView {
         fill.fields
             .iter()
             .position(|field| field.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// Whether the fill-in form's batch button holds the keyboard.
+    pub fn snippet_fill_batch_focused_for_test(&self, window: &Window) -> bool {
+        self.snippet_fill
+            .as_ref()
+            .is_some_and(|fill| fill.batch_focus.is_focused(window))
+    }
+
+    /// Whether the fill-in form offers to open a batch task.
+    pub fn snippet_fill_offers_batch_for_test(&self) -> bool {
+        self.snippet_fill
+            .as_ref()
+            .is_some_and(SnippetFill::offers_batch)
+    }
+
+    /// Whether the fill-in form's send button is offered as available.
+    pub fn snippet_fill_complete_for_test(&self, cx: &gpui::App) -> bool {
+        self.snippet_fill
+            .as_ref()
+            .is_some_and(|fill| fill.first_missing(cx).is_none())
     }
 
     /// The variable the fill-in form says is missing, if it says so.

@@ -2243,7 +2243,7 @@ impl ShelluneView {
             for (s_index, snippet) in matching.into_iter().enumerate() {
                 let name = snippet.name().to_owned();
                 let preview = crate::app::snippets::body_preview(snippet.body(), 64);
-                let body = snippet.body().to_owned();
+                let id = snippet.id();
                 list = list.child(
                     div()
                         .id(SharedString::from(format!(
@@ -2278,7 +2278,9 @@ impl ShelluneView {
                                 .child(SharedString::from(preview)),
                         )
                         .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.insert_snippet_into_batch_step(step_index, &body, cx);
+                            // A command with variables is filled in first, as it is for a
+                            // terminal (R2).
+                            this.use_snippet_in_batch_step(step_index, id, cx);
                         })),
                 );
             }
@@ -2311,7 +2313,7 @@ impl ShelluneView {
             .child(list)
     }
 
-    fn insert_snippet_into_batch_step(
+    pub(super) fn insert_snippet_into_batch_step(
         &mut self,
         step_index: usize,
         snippet_body: &str,
