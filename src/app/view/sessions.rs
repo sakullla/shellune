@@ -758,6 +758,11 @@ impl ShelluneView {
                 Icon::Terminal,
             ),
             BarControl::Files => (strings.files_open, "session.more.files", Icon::Folder),
+            BarControl::Snippets => (
+                crate::app::copy::snippet_vars_for(self.workspace.locale()).picker_title,
+                "session.more.bar_snippets",
+                Icon::Play,
+            ),
             BarControl::Notes => (
                 crate::app::copy::notes_for(self.workspace.locale()).title,
                 "session.more.notes",
@@ -783,6 +788,7 @@ impl ShelluneView {
                             this.reclaim_focus(window, cx);
                         }
                     }
+                    BarControl::Snippets => this.open_snippet_picker_for(id, cx),
                     BarControl::Notes => this.toggle_notes_side_panel(cx),
                     BarControl::Ai => this.toggle_ai_side_panel(cx),
                 }

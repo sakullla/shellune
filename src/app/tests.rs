@@ -42117,6 +42117,7 @@ fn bar_entry_selector(control: &'static str) -> &'static str {
         "pane.split.down" => "session.more.split_down",
         "session.notes" => "session.more.notes",
         "session.ai" => "session.more.ai",
+        "session.snippets" => "session.more.bar_snippets",
         other => panic!("no menu entry is known for {other}"),
     }
 }
@@ -82049,4 +82050,442 @@ async fn closing_a_broadcasting_tab_raises_no_ended_notice(cx: &mut TestAppConte
         toasts_titled(&view, cx, ended).is_empty(),
         "closing the tab is not a group falling apart"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Parameterised shortcut commands (R2)
+// ---------------------------------------------------------------------------
+
+/// Writes a library a previous run would have left.
+fn seed_snippet_book(dir: &TempDir, book: &shellune_core::SnippetBook) {
+    shellune_storage::SnippetStore::at(dir.path())
+        .save(book)
+        .expect("the library saves");
+}
+
+/// What the open fill-in form asks for and holds, variable by variable.
+fn fill_values(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) -> Option<Vec<(String, String)>> {
+    cx.update(|_window, app| view.read(app).snippet_fill_values_for_test(app))
+}
+
+/// The field of the fill-in form that holds the keyboard.
+fn fill_focus(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<usize> {
+    cx.update(|window, app| view.read(app).snippet_fill_focused_for_test(window, app))
+}
+
+#[gpui::test]
+async fn a_command_with_variables_is_filled_in_before_it_reaches_the_terminal(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("snippet-vars");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let id = seed_snippet(&dir, "login", "ssh {{user:root}}@{{host}}");
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, session);
+    let before = snippet_sent(cx, &view, session);
+
+    // The palette finds the command by its name, and Enter on it asks for the values
+    // first: one field per variable, the default already in place.
+    cx.simulate_keystrokes(palette_keystroke());
+    cx.run_until_parked();
+    cx.simulate_input("login");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("snippet.fill").is_some(),
+        "the fill-in form is drawn"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_fill_id_for_test()),
+        Some(id)
+    );
+    assert_eq!(
+        fill_values(cx, &view),
+        Some(vec![
+            ("user".to_owned(), "root".to_owned()),
+            ("host".to_owned(), String::new()),
+        ]),
+        "two fields, the user prefilled with its default and the host empty"
+    );
+    assert!(
+        cx.debug_bounds("snippet.fill.default.0").is_some()
+            && cx.debug_bounds("snippet.fill.default.1").is_none(),
+        "only the variable with a default says what it is"
+    );
+    assert_eq!(
+        fill_focus(cx, &view),
+        Some(1),
+        "the keyboard starts at the value still to be given"
+    );
+    assert!(
+        cx.debug_bounds("snippet.fill.confirm.unavailable")
+            .is_some(),
+        "fill in is unavailable while the host is empty"
+    );
+    assert_eq!(
+        snippet_sent(cx, &view, session),
+        before,
+        "nothing reaches the terminal while the form is open"
+    );
+
+    // Pressing it anyway sends nothing: it names the missing value and puts the
+    // keyboard there.
+    click(cx, "snippet.fill.confirm");
+    redraw(cx);
+    assert!(cx.debug_bounds("snippet.fill.missing").is_some());
+    assert_eq!(fill_focus(cx, &view), Some(1));
+    assert_eq!(snippet_sent(cx, &view, session), before);
+
+    // Typing the host makes the command complete; Enter in the last field sends it.
+    cx.simulate_input("web1");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_fill_missing_for_test()),
+        None,
+        "the note about the missing value goes once it is given"
+    );
+    assert_eq!(
+        fill_values(cx, &view),
+        Some(vec![
+            ("user".to_owned(), "root".to_owned()),
+            ("host".to_owned(), "web1".to_owned()),
+        ]),
+        "the value went into the field that was named"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(fill_values(cx, &view), None, "the form closes once it sent");
+    let sent = snippet_sent(cx, &view, session);
+    assert_eq!(
+        String::from_utf8_lossy(&sent[before.len()..]),
+        "ssh root@web1",
+        "the terminal receives the filled-in text, inserted and not submitted"
+    );
+    assert!(
+        cx.update(|window, app| {
+            view.read(app)
+                .pane_of(session)
+                .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+        }),
+        "the keyboard is back in the terminal"
+    );
+}
+
+#[gpui::test]
+async fn a_filled_in_block_still_waits_for_the_paste_confirmation(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-vars-block");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let id = seed_snippet(&dir, "inspect", "cd {{dir}}\nls -la");
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, session);
+    let before = snippet_sent(cx, &view, session);
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.use_snippet(id, true, cx)));
+    cx.run_until_parked();
+    assert_eq!(fill_focus(cx, &view), Some(0));
+    cx.simulate_input("/srv/app");
+    cx.run_until_parked();
+    click(cx, "snippet.fill.confirm");
+    assert_eq!(fill_values(cx, &view), None);
+    assert!(
+        cx.update(|_window, app| view.read(app).paste_prompt_open_for_test(app)),
+        "a filled-in block is confirmed like any other block"
+    );
+    assert_eq!(
+        snippet_sent(cx, &view, session),
+        before,
+        "nothing is written before the confirmation"
+    );
+    click(cx, "terminal.paste.confirm");
+    let sent = snippet_sent(cx, &view, session);
+    let text = String::from_utf8_lossy(&sent[before.len()..]).into_owned();
+    assert!(
+        text.contains("cd /srv/app") && text.contains("ls -la") && text.ends_with('\r'),
+        "confirming writes the filled-in block and runs it: {text:?}"
+    );
+}
+
+#[gpui::test]
+async fn cancelling_the_form_sends_nothing(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-vars-cancel");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let id = seed_snippet(&dir, "login", "ssh {{user:root}}@{{host}}");
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, session);
+    let before = snippet_sent(cx, &view, session);
+    cx.update(|_window, app| view.update(app, |view, cx| view.use_snippet(id, true, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("web1");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(fill_values(cx, &view), None, "Escape closes the form");
+    assert_eq!(snippet_sent(cx, &view, session), before);
+}
+
+#[gpui::test]
+async fn a_filled_in_command_becomes_the_step_of_a_batch_task(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-vars-batch");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web", "10.0.0.5", 22, "deploy", None),
+            stored_host("db", "10.0.0.6", 22, "deploy", None),
+        ],
+    );
+    let id = seed_snippet(&dir, "restart", "systemctl restart {{service:nginx}}");
+    let (view, cx) = snippet_view(cx, &dir);
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.use_snippet(id, true, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        fill_values(cx, &view),
+        Some(vec![("service".to_owned(), "nginx".to_owned())])
+    );
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("-proxy");
+    cx.run_until_parked();
+    click(cx, "snippet.fill.batch");
+    assert_eq!(
+        fill_values(cx, &view),
+        None,
+        "the form gives way to the editor"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).batch_panel().view().is_editor()),
+        "the batch editor is open"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).batch_panel().commands(app)),
+        vec!["systemctl restart nginx-proxy".to_owned()],
+        "its one step is the filled-in command"
+    );
+}
+
+#[gpui::test]
+async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-picker");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let mut book = shellune_core::SnippetBook::new();
+    book.create("check disk", "df -h").expect("a command");
+    let mem = book.create("check mem", "free -m").expect("a command");
+    book.set_labels(mem, ["ops"], None).expect("labels");
+    seed_snippet_book(&dir, &book);
+    let (view, cx) = snippet_view(cx, &dir);
+    let session = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, session);
+    let before = snippet_sent(cx, &view, session);
+
+    assert_pointer_target(cx, "session.snippets");
+    click(cx, "session.snippets");
+    assert!(
+        cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()),
+        "the bar's button opens the chooser"
+    );
+    assert!(cx.debug_bounds("snippet.picker").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_picker_names_for_test()),
+        vec!["check disk".to_owned(), "check mem".to_owned()]
+    );
+
+    // Typing goes to its search, which reads tags too; Enter fills the match in.
+    cx.simulate_input("ops");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).snippet_picker_names_for_test()),
+        vec!["check mem".to_owned()]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()));
+    assert_eq!(
+        fill_values(cx, &view),
+        None,
+        "a command without variables asks for nothing"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&snippet_sent(cx, &view, session)[before.len()..]),
+        "free -m"
+    );
+    assert!(
+        cx.update(|window, app| {
+            view.read(app)
+                .pane_of(session)
+                .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+        }),
+        "the keyboard is back in the terminal"
+    );
+
+    // Escape closes it and sends nothing.
+    let before = snippet_sent(cx, &view, session);
+    click(cx, "session.snippets");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).snippet_picker_open_for_test()));
+    assert_eq!(snippet_sent(cx, &view, session), before);
+}
+
+#[gpui::test]
+async fn the_editor_files_a_command_and_points_at_a_broken_variable(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-labels");
+    let (view, cx) = snippet_view(cx, &dir);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(true, cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("snippet.editor.syntax").is_some(),
+        "an empty command says how a variable is written"
+    );
+    type_into(cx, "snippet.editor.name", "login");
+    type_into(cx, "snippet.editor.body", "ssh {{host");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("snippet.editor.template").is_some(),
+        "an unclosed variable is pointed at under the command"
+    );
+    let problem = shellune_core::Template::parse_lenient("ssh {{host").errors()[0].clone();
+    assert!(
+        copy::template_problem_text(&problem, "ssh {{host", Locale::Chinese)
+            .contains("第 1 行第 5 列"),
+        "the note says where it is"
+    );
+    cx.simulate_input("}}");
+    cx.run_until_parked();
+    redraw(cx);
+    let body = cx.update(|_window, app| {
+        view.read(app)
+            .snippet_panel()
+            .editor()
+            .map(|editor| editor.body.read(app).text().to_owned())
+    });
+    assert_eq!(body.as_deref(), Some("ssh {{host}}"));
+    assert_eq!(
+        crate::app::snippets::template_problem("ssh {{host}}"),
+        None,
+        "a closed variable is no problem any more"
+    );
+    assert!(
+        cx.debug_bounds("snippet.editor.variables").is_some(),
+        "the variables the command asks for are listed"
+    );
+    type_into(cx, "snippet.editor.tags", "web, prod");
+    type_into(cx, "snippet.editor.folder", "Ops/Deploy");
+    click(cx, "snippet.editor.save");
+    redraw(cx);
+    let saved = cx.update(|_window, app| view.read(app).snippets().snippets().to_vec());
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].body(), "ssh {{host}}");
+    assert_eq!(saved[0].tags(), ["web".to_owned(), "prod".to_owned()]);
+    assert_eq!(
+        saved[0]
+            .folder()
+            .map(shellune_core::GroupPath::to_canonical),
+        Some("Ops/Deploy".to_owned())
+    );
+    assert!(
+        cx.debug_bounds("snippet.marks.0").is_some()
+            && cx.debug_bounds("snippet.variables.0").is_some(),
+        "the row shows the folder, the tags and that it asks for a value"
+    );
+
+    // A folder the group rule refuses keeps the draft open and says why.
+    click(cx, "snippet.edit.0");
+    redraw(cx);
+    clear_field(cx, "snippet.editor.folder", 20);
+    type_into(cx, "snippet.editor.folder", "Ops//Deploy");
+    click(cx, "snippet.editor.save");
+    assert!(
+        cx.update(|_window, app| view.read(app).snippet_panel().is_editing()),
+        "a refused folder keeps the editor open"
+    );
+    let still = cx.update(|_window, app| view.read(app).snippets().snippets()[0].clone());
+    assert_eq!(
+        still.folder().map(shellune_core::GroupPath::to_canonical),
+        Some("Ops/Deploy".to_owned()),
+        "nothing was saved"
+    );
+}
+
+#[gpui::test]
+async fn the_list_narrows_to_a_tag_and_browses_a_folder(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snippet-filters");
+    let mut book = shellune_core::SnippetBook::new();
+    let web = book
+        .create("restart web", "systemctl restart web")
+        .expect("a command");
+    let db = book.create("vacuum", "psql -c vacuum").expect("a command");
+    book.create("plain", "ls").expect("a command");
+    book.set_labels(
+        web,
+        ["web"],
+        Some(shellune_core::GroupPath::parse("Ops/Web").expect("folder")),
+    )
+    .expect("labels");
+    book.set_labels(
+        db,
+        ["db"],
+        Some(shellune_core::GroupPath::parse("Ops").expect("folder")),
+    )
+    .expect("labels");
+    seed_snippet_book(&dir, &book);
+    let (view, cx) = snippet_view(cx, &dir);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(false, cx)));
+    cx.run_until_parked();
+    // The rows the list draws. A row drawn earlier keeps its bound in the test window's
+    // map, so the list is read from the panel that draws it.
+    let rows = |cx: &mut VisualTestContext| {
+        redraw(cx);
+        let shown = cx.update(|_window, app| {
+            let view = view.read(app);
+            view.snippet_panel()
+                .filtered_indices(view.snippets().snippets())
+        });
+        (0..3)
+            .map(|index| shown.contains(&index))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(cx), [true, true, true]);
+
+    // Tags are listed in order: db, web.
+    click(cx, "snippets.tag.1");
+    assert_eq!(rows(cx), [true, false, false], "only the web command");
+    click(cx, "snippets.tag.1");
+    assert_eq!(
+        rows(cx),
+        [true, true, true],
+        "a second press widens it again"
+    );
+    click(cx, "snippets.tag.0");
+    assert_eq!(rows(cx), [false, true, false]);
+    click(cx, "snippets.tag.all");
+
+    // Folders read as a tree: Ops, then Ops/Web inside it.
+    click(cx, "snippets.folder.0");
+    assert_eq!(
+        rows(cx),
+        [true, true, false],
+        "a folder shows what is in it and under it"
+    );
+    click(cx, "snippets.folder.1");
+    assert_eq!(rows(cx), [true, false, false]);
+    click(cx, "snippets.folder.all");
+    assert_eq!(rows(cx), [true, true, true]);
 }

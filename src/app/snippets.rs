@@ -14,9 +14,14 @@
 //!   library is in that state, because an unreadable library is somebody's data, not an
 //!   empty one.
 
+use std::collections::HashMap;
+
 use gpui::{Entity, ScrollHandle};
 
-use shellune_core::{Snippet, SnippetBook, SnippetId, SnippetProblem};
+use shellune_core::{
+    GroupPath, GroupPathError, Snippet, SnippetBook, SnippetId, SnippetProblem, Template,
+    TemplateError, TemplatePart, TemplateVariable,
+};
 use shellune_storage::SnippetStore;
 
 use crate::app::copy::{self, Locale};
@@ -168,33 +173,56 @@ impl SnippetLibrary {
         self.write_problem.as_deref()
     }
 
-    /// Adds a command and returns its id.
+    /// Adds a command without tags or a folder and returns its id.
     ///
     /// # Errors
     ///
     /// Returns [`SnippetSaveError`] when the name or body is unusable, or when the file
     /// could not be written. Nothing changes in either case.
+    #[cfg(test)]
     pub fn create(&mut self, name: &str, body: &str) -> Result<SnippetId, SnippetSaveError> {
+        self.create_labelled(name, body, &[], None)
+    }
+
+    /// Adds a command with its tags and folder in one write (R2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnippetSaveError`] when the name, the body or a tag is unusable, or
+    /// when the file could not be written. Nothing changes in either case.
+    pub fn create_labelled(
+        &mut self,
+        name: &str,
+        body: &str,
+        tags: &[String],
+        folder: Option<GroupPath>,
+    ) -> Result<SnippetId, SnippetSaveError> {
         let mut next = self.book.clone();
         let id = next.create(name, body).map_err(SnippetSaveError::Problem)?;
+        next.set_labels(id, tags.iter().cloned(), folder)
+            .map_err(SnippetSaveError::Problem)?;
         self.commit(next)?;
         Ok(id)
     }
 
-    /// Changes one command, keeping its id and its place in the list.
+    /// Changes one command's name, body, tags and folder in one write (R2).
     ///
     /// # Errors
     ///
-    /// Returns [`SnippetSaveError`] when the record is gone, the new name or body is
-    /// unusable, or the file could not be written. Nothing changes in those cases.
-    pub fn replace(
+    /// Returns [`SnippetSaveError`] when the record is gone, a field is unusable, or the
+    /// file could not be written. Nothing changes in those cases.
+    pub fn replace_labelled(
         &mut self,
         id: SnippetId,
         name: &str,
         body: &str,
+        tags: &[String],
+        folder: Option<GroupPath>,
     ) -> Result<(), SnippetSaveError> {
         let mut next = self.book.clone();
         next.replace(id, name, body)
+            .map_err(SnippetSaveError::Problem)?;
+        next.set_labels(id, tags.iter().cloned(), folder)
             .map_err(SnippetSaveError::Problem)?;
         self.commit(next)
     }
@@ -252,6 +280,10 @@ pub struct SnippetEditor {
     pub name: Entity<TextField>,
     /// The multi-line body editor.
     pub body: Entity<TextArea>,
+    /// The tags, separated by commas (R2).
+    pub tags: Entity<TextField>,
+    /// The folder, levels separated by `/` (R2).
+    pub folder: Entity<TextField>,
     /// Why the last save was refused, in the interface language.
     pub problem: Option<String>,
 }
@@ -274,6 +306,10 @@ pub struct SnippetsPanel {
     search: Option<Entity<TextField>>,
     query: String,
     scroll: ScrollHandle,
+    /// The tag the list is narrowed to (R2).
+    tag: Option<String>,
+    /// The folder the list is browsing, with everything under it (R2).
+    folder: Option<GroupPath>,
 }
 
 impl SnippetsPanel {
@@ -287,6 +323,36 @@ impl SnippetsPanel {
             search: None,
             query: String::new(),
             scroll: ScrollHandle::new(),
+            tag: None,
+            folder: None,
+        }
+    }
+
+    /// The tag the list is narrowed to, if any (R2).
+    #[must_use]
+    pub fn tag_filter(&self) -> Option<&str> {
+        self.tag.as_deref()
+    }
+
+    /// Narrows the list to one tag, or shows every tag again with `None`.
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        if self.tag != tag {
+            self.tag = tag;
+            self.selected = 0;
+        }
+    }
+
+    /// The folder the list is browsing, if any (R2).
+    #[must_use]
+    pub fn folder_filter(&self) -> Option<&GroupPath> {
+        self.folder.as_ref()
+    }
+
+    /// Browses one folder (and its sub-folders), or every folder again with `None`.
+    pub fn set_folder_filter(&mut self, folder: Option<GroupPath>) {
+        if self.folder != folder {
+            self.folder = folder;
+            self.selected = 0;
         }
     }
 
@@ -326,16 +392,16 @@ impl SnippetsPanel {
     /// Indices into `snippets` that match the current search phrase.
     #[must_use]
     pub fn filtered_indices(&self, snippets: &[Snippet]) -> Vec<usize> {
-        let needle = self.query.trim().to_lowercase();
-        if needle.is_empty() {
-            return (0..snippets.len()).collect();
-        }
         snippets
             .iter()
             .enumerate()
             .filter(|(_, snippet)| {
-                snippet.name().to_lowercase().contains(&needle)
-                    || snippet.body().to_lowercase().contains(&needle)
+                self.tag.as_deref().is_none_or(|tag| has_tag(snippet, tag))
+                    && self
+                        .folder
+                        .as_ref()
+                        .is_none_or(|folder| in_folder(snippet, folder))
+                    && matches_query(snippet, &self.query)
             })
             .map(|(index, _)| index)
             .collect()
@@ -427,6 +493,145 @@ pub fn body_preview(body: &str, max_chars: usize) -> String {
         }
     }
     preview
+}
+
+/// Whether `snippet` carries `tag`, compared without regard to case (R2).
+#[must_use]
+pub fn has_tag(snippet: &Snippet, tag: &str) -> bool {
+    let tag = tag.to_lowercase();
+    snippet.tags().iter().any(|own| own.to_lowercase() == tag)
+}
+
+/// Whether `snippet` is filed in `folder` or in a folder under it (R2).
+#[must_use]
+pub fn in_folder(snippet: &Snippet, folder: &GroupPath) -> bool {
+    snippet.folder().is_some_and(|own| own.starts_with(folder))
+}
+
+/// Whether every word of `query` is in the name, the body, a tag or the folder of
+/// `snippet`. An empty query matches everything.
+#[must_use]
+pub fn matches_query(snippet: &Snippet, query: &str) -> bool {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return true;
+    }
+    let mut haystack = format!("{}\n{}", snippet.name(), snippet.body());
+    for tag in snippet.tags() {
+        haystack.push('\n');
+        haystack.push_str(tag);
+    }
+    if let Some(folder) = snippet.folder() {
+        haystack.push('\n');
+        haystack.push_str(&folder.to_canonical());
+    }
+    let haystack = haystack.to_lowercase();
+    words.iter().all(|word| haystack.contains(word.as_str()))
+}
+
+/// Every folder the list can browse: each folder in use and every folder above one,
+/// sorted so a folder comes right before what is inside it (R2).
+#[must_use]
+pub fn browsable_folders(book: &SnippetBook) -> Vec<GroupPath> {
+    let mut folders: Vec<GroupPath> = Vec::new();
+    for folder in book.folders() {
+        let mut current = Some(folder);
+        while let Some(path) = current {
+            current = path.parent();
+            if !folders.contains(&path) {
+                folders.push(path);
+            }
+        }
+    }
+    folders.sort();
+    folders
+}
+
+/// The tags typed into the editor: separated by commas (`,` or `，`), trimmed, blanks
+/// dropped. The library still checks and de-duplicates them on save.
+#[must_use]
+pub fn parse_tags(text: &str) -> Vec<String> {
+    text.split([',', '，'])
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The folder typed into the editor: empty means none, otherwise a `/` separated path
+/// checked by the same rule as a host group.
+///
+/// # Errors
+///
+/// Returns the reason the path is refused.
+pub fn parse_folder(text: &str) -> Result<Option<GroupPath>, GroupPathError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    GroupPath::parse(text).map(Some)
+}
+
+/// The first problem in a body's variables, which the editor shows under the body (R2).
+#[must_use]
+pub fn template_problem(body: &str) -> Option<TemplateError> {
+    Template::parse_lenient(body).errors().first().cloned()
+}
+
+/// The variables a body asks for, once each, in the order they first appear (R2).
+#[must_use]
+pub fn template_variables(body: &str) -> Vec<TemplateVariable> {
+    Template::parse_lenient(body).variables()
+}
+
+/// The body with each variable that has a value replaced by it; a variable still
+/// without one is shown as `{{name}}`, so a preview says what is missing (R2).
+#[must_use]
+pub fn template_preview(body: &str, values: &HashMap<String, String>) -> String {
+    let template = Template::parse_lenient(body);
+    let mut out = String::new();
+    for part in template.parts() {
+        match part {
+            TemplatePart::Text(text) => out.push_str(text),
+            TemplatePart::Variable { name, .. } => match values.get(name) {
+                Some(value) => out.push_str(value),
+                None => {
+                    out.push_str("{{");
+                    out.push_str(name);
+                    out.push_str("}}");
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The body with every variable replaced by the value filled in for it (R2).
+///
+/// Values are inserted as typed and are not read again. A broken `{{...}}` is kept as
+/// written, as the editor warned.
+///
+/// # Errors
+///
+/// Returns the first variable that has no value.
+pub fn render_template(
+    body: &str,
+    values: &HashMap<String, String>,
+) -> Result<String, TemplateError> {
+    // A value left empty is missing even when the body gives a default: the form shows
+    // the default in the field, so an emptied field is a choice the user still has to
+    // make, not a silent fallback.
+    let template = Template::parse_lenient(body);
+    for part in template.parts() {
+        if let TemplatePart::Variable { name, range, .. } = part
+            && values.get(name).is_none_or(String::is_empty)
+        {
+            return Err(TemplateError {
+                kind: shellune_core::TemplateErrorKind::MissingValue { name: name.clone() },
+                range: range.clone(),
+            });
+        }
+    }
+    template.render(values)
 }
 
 /// Checks a command as the editor would, without saving it.
@@ -588,5 +793,167 @@ mod tests {
         assert_eq!(body_preview(chinese, 10), chinese);
         assert_eq!(body_preview(chinese, 5), "一二三四五…");
         assert_eq!(body_preview("部署\n重启服务", 6), "部署\\n重启…");
+    }
+
+    fn values(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_labelled_command_is_saved_with_its_tags_and_folder_in_format_two() {
+        let dir = scratch("labels");
+        let mut library = SnippetLibrary::load(SnippetStore::at(&dir));
+        let folder = parse_folder("Ops/Deploy").expect("a usable folder");
+        let id = library
+            .create_labelled(
+                "deploy",
+                "ssh {{user:root}}@{{host}}",
+                &parse_tags("web, prod， web"),
+                folder.clone(),
+            )
+            .expect("saved");
+        let restarted = SnippetLibrary::load(SnippetStore::at(&dir));
+        let snippet = restarted.get(id).expect("read back");
+        assert_eq!(snippet.tags(), ["web".to_owned(), "prod".to_owned()]);
+        assert_eq!(snippet.folder(), folder.as_ref());
+        assert_eq!(restarted.book().effective_version(), 2);
+
+        // Clearing both labels writes the older format again.
+        let mut library = restarted;
+        library
+            .replace_labelled(id, "deploy", "make deploy", &[], None)
+            .expect("saved");
+        let text = std::fs::read_to_string(SnippetStore::at(&dir).path()).expect("file");
+        assert!(text.contains("\"version\": 1"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_bad_tag_changes_neither_the_list_nor_the_file() {
+        let dir = scratch("bad-tag");
+        let mut library = SnippetLibrary::load(SnippetStore::at(&dir));
+        let long = "t".repeat(shellune_core::MAX_SNIPPET_TAG_CHARS + 1);
+        let error = library
+            .create_labelled("deploy", "make deploy", &[long], None)
+            .expect_err("a long tag is refused");
+        assert!(matches!(
+            error,
+            SnippetSaveError::Problem(SnippetProblem::TagTooLong { .. })
+        ));
+        assert!(library.snippets().is_empty());
+        assert!(!SnippetStore::at(&dir).path().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tags_and_folders_are_read_from_what_the_editor_holds() {
+        assert_eq!(parse_tags(" a ,, b，c "), ["a", "b", "c"]);
+        assert!(parse_tags("  ").is_empty());
+        assert_eq!(parse_folder("  "), Ok(None));
+        let folder = parse_folder("Ops / Deploy").expect("usable").expect("some");
+        assert_eq!(folder.segments(), ["Ops".to_owned(), "Deploy".to_owned()]);
+        assert!(parse_folder("Ops//Deploy").is_err());
+    }
+
+    #[test]
+    fn the_list_filters_by_tag_and_browses_a_folder_with_its_sub_folders() {
+        let mut book = SnippetBook::new();
+        let a = book
+            .create("restart web", "systemctl restart web")
+            .expect("a");
+        let b = book.create("tail logs", "journalctl -f").expect("b");
+        let c = book.create("plain", "ls").expect("c");
+        book.set_labels(a, ["Web"], parse_folder("Ops/Web").expect("folder"))
+            .expect("labels");
+        book.set_labels(b, ["logs"], parse_folder("Ops").expect("folder"))
+            .expect("labels");
+        let _ = c;
+        let snippets = book.snippets();
+        let mut panel = SnippetsPanel::new();
+        assert_eq!(panel.filtered_indices(snippets), [0, 1, 2]);
+        panel.set_tag_filter(Some("web".to_owned()));
+        assert_eq!(
+            panel.filtered_indices(snippets),
+            [0],
+            "tags match without case"
+        );
+        panel.set_tag_filter(None);
+        panel.set_folder_filter(parse_folder("Ops").expect("folder"));
+        assert_eq!(
+            panel.filtered_indices(snippets),
+            [0, 1],
+            "a folder shows what is under it too"
+        );
+        panel.set_folder_filter(parse_folder("Ops/Web").expect("folder"));
+        assert_eq!(panel.filtered_indices(snippets), [0]);
+        panel.set_folder_filter(None);
+        panel.set_query("logs");
+        assert_eq!(panel.filtered_indices(snippets), [1], "search reads tags");
+        panel.set_query("ops web");
+        assert_eq!(
+            panel.filtered_indices(snippets),
+            [0],
+            "search reads folders, every word"
+        );
+        let folders: Vec<String> = browsable_folders(&book)
+            .iter()
+            .map(GroupPath::to_canonical)
+            .collect();
+        assert_eq!(folders, ["Ops", "Ops/Web"]);
+    }
+
+    #[test]
+    fn a_body_is_filled_in_with_its_values_and_an_empty_value_is_missing() {
+        let body = "ssh {{user:root}}@{{host}} && echo {{host}}";
+        let variables = template_variables(body);
+        assert_eq!(
+            variables
+                .iter()
+                .map(|variable| (variable.name.as_str(), variable.default.as_deref()))
+                .collect::<Vec<_>>(),
+            [("user", Some("root")), ("host", None)],
+            "a name used twice is asked for once"
+        );
+        assert_eq!(
+            render_template(body, &values(&[("user", "root"), ("host", "web1")])),
+            Ok("ssh root@web1 && echo web1".to_owned())
+        );
+        let missing = render_template(body, &values(&[("user", "root"), ("host", "")]))
+            .expect_err("an empty host is missing");
+        assert_eq!(
+            missing.kind,
+            shellune_core::TemplateErrorKind::MissingValue {
+                name: "host".to_owned()
+            }
+        );
+        assert!(
+            render_template(body, &values(&[("user", ""), ("host", "web1")])).is_err(),
+            "an emptied field is missing even when the body has a default"
+        );
+        assert_eq!(
+            template_preview(body, &values(&[("user", "admin")])),
+            "ssh admin@{{host}} && echo {{host}}"
+        );
+        assert_eq!(
+            render_template("echo \\{{x}} {{x}}", &values(&[("x", "{{y}}")])),
+            Ok("echo {{x}} {{y}}".to_owned()),
+            "an escape is literal and a value is not read again"
+        );
+    }
+
+    #[test]
+    fn a_broken_variable_is_reported_where_it_is() {
+        let body = "echo ok\necho {{host";
+        let problem = template_problem(body).expect("an unclosed variable");
+        assert_eq!(problem.line_column(body), (2, 6));
+        assert_eq!(template_problem("echo {{ok}}"), None);
+        assert_eq!(
+            render_template("echo {{9x}} {{a}}", &values(&[("a", "1")])),
+            Ok("echo {{9x}} 1".to_owned()),
+            "a broken variable is sent as typed"
+        );
     }
 }

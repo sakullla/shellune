@@ -7095,6 +7095,131 @@ pub fn broadcast_for(locale: Locale) -> &'static BroadcastStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Parameterised shortcut commands (R2)
+// ---------------------------------------------------------------------------
+
+/// Declares [`SnippetVarStrings`] and its two tables from one list, so a phrase cannot
+/// be added in one language and forgotten in the other.
+macro_rules! snippet_var_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of tags, folders and variables of shortcut commands (R2).
+        pub struct SnippetVarStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl SnippetVarStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The shortcut command strings in English.
+        pub static ENGLISH_SNIPPET_VARS: SnippetVarStrings =
+            SnippetVarStrings { $($field: $en,)* };
+        /// The shortcut command strings in Chinese.
+        pub static CHINESE_SNIPPET_VARS: SnippetVarStrings =
+            SnippetVarStrings { $($field: $zh,)* };
+    };
+}
+
+snippet_var_strings! {
+    /// Editor field: the tags
+    field_tags: "Tags", "标签";
+    /// Placeholder of the tags field
+    tags_placeholder: "deploy, web", "部署, web";
+    /// Editor field: the folder
+    field_folder: "Folder", "目录";
+    /// Placeholder of the folder field
+    folder_placeholder: "Ops/Deploy", "运维/部署";
+    /// Under the tags and the folder
+    labels_hint: "Separate tags with commas. Levels of a folder are separated by /.",
+        "多个标签用逗号分隔，目录层级用 / 分隔。";
+    /// A folder that cannot be used
+    folder_invalid: "The folder cannot be used: {reason}", "目录无法使用：{reason}";
+    /// How variables are written, under the command
+    syntax_hint: "Write {{name}} or {{name:default}} for a value filled in each time it is used; \\{{ types {{ as it is.",
+        "用 {{name}} 或 {{name:默认值}} 表示每次使用时填写的值；\\{{ 会原样输出 {{。";
+    /// A problem in a variable, at its place in the command
+    template_problem: "Line {line}, column {column}: {reason}. This part is sent exactly as typed.",
+        "第 {line} 行第 {column} 列：{reason}。这部分会按原文发送。";
+    /// Reason: `{{` without `}}`
+    problem_unclosed: "the variable has no closing }}", "变量缺少结尾的 }}";
+    /// Reason: `{{}}`
+    problem_empty_name: "the variable has no name", "变量没有名称";
+    /// Reason: a name with other characters
+    problem_invalid_name: "a variable name uses letters, digits, _ and - and starts with a letter or _",
+        "变量名只能使用字母、数字、_ 和 -，并以字母或 _ 开头";
+    /// The variables the command asks for
+    variables_found: "Variables: {names}. They are filled in each time the command is used.",
+        "变量：{names}。每次使用时填写。";
+    /// Chip of a command with variables
+    variables_chip: "{count} variables", "{count} 个变量";
+    /// List filter: every tag
+    filter_all_tags: "All tags", "全部标签";
+    /// List filter label: tags
+    filter_tags: "Tags", "标签";
+    /// List filter: every folder
+    filter_all_folders: "All folders", "全部目录";
+    /// List filter label: folders
+    filter_folders: "Folders", "目录";
+    /// Title of the form that fills in a command's variables, before inserting it
+    fill_title_insert: "Fill in {name}", "填写 {name}";
+    /// Title of the form when the command will run
+    fill_title_run: "Run {name}", "执行 {name}";
+    /// Under the title of the form
+    fill_hint: "Fill in each value. Tab moves to the next field; Enter in the last one sends.",
+        "依次填写各项值。Tab 切换到下一项，在最后一项按 Enter 发送。";
+    /// Default of a variable, beside its field
+    fill_default: "Default: {value}", "默认值：{value}";
+    /// A value still missing
+    fill_missing: "Fill in {name} to continue.", "请先填写 {name}。";
+    /// Heading of the preview
+    fill_preview: "Will be sent", "将发送";
+    /// Button: insert the filled-in command
+    fill_insert: "Fill in", "填入";
+    /// Button: run the filled-in command
+    fill_run: "Run", "执行";
+    /// Button: send the filled-in command to a batch task
+    fill_batch: "Run on multiple hosts…", "在多台主机上执行…";
+    /// Tooltip of that button
+    fill_batch_hint: "Opens a batch task with this command as its step; choose the hosts there.",
+        "打开批量任务，以此命令作为步骤，在其中选择主机。";
+    /// Button: close the form
+    fill_cancel: "Cancel", "取消";
+    /// A batch task is already running, so no new one is opened
+    batch_busy: "A batch task is running. Open it when it is done to run this command on more hosts.",
+        "已有批量任务在运行，请在其结束后再在多台主机上执行此命令。";
+    /// Tooltip of the toolbar button that opens the picker
+    toolbar: "Shortcut commands", "快捷命令";
+    /// Title of the picker
+    picker_title: "Insert a shortcut command", "插入快捷命令";
+    /// Under the title of the picker
+    picker_hint: "Search by name, command, tag or folder. Enter fills in; {run_key} runs.",
+        "按名称、命令、标签或目录搜索。Enter 填入，{run_key} 执行。";
+    /// Placeholder of the picker's search field
+    picker_search: "Search shortcut commands…", "搜索快捷命令…";
+    /// The library is empty
+    picker_empty: "No shortcut commands yet. Manage them to add one.", "还没有快捷命令，可在管理中新建。";
+    /// Nothing matches the search
+    picker_no_match: "No shortcut command matches.", "没有匹配的快捷命令。";
+    /// Button: open the manager
+    picker_manage: "Manage…", "管理…";
+}
+
+/// The shortcut command strings of one language (R2).
+#[must_use]
+pub fn snippet_vars_for(locale: Locale) -> &'static SnippetVarStrings {
+    match locale {
+        Locale::English => &ENGLISH_SNIPPET_VARS,
+        Locale::Chinese => &CHINESE_SNIPPET_VARS,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Updates (R2, R3)
 // ---------------------------------------------------------------------------
 
@@ -9324,8 +9449,7 @@ pub fn snippet_problem_text(problem: &SnippetProblem, locale: Locale) -> String 
             fill(ux.snippet_problem_body_long, &[("max", &max.to_string())])
         }
         SnippetProblem::Unknown { .. } => ux.snippet_problem_unknown.to_owned(),
-        // Tags arrive with the snippet library's labels (R2); until the editor offers
-        // them these read the domain's own sentence in English and a Chinese one.
+        // Tags are the snippet library's labels (R2), entered in the editor.
         SnippetProblem::TagTooLong { max } => match locale {
             Locale::English => format!("A tag is limited to {max} characters."),
             Locale::Chinese => format!("标签最多 {max} 个字符。"),
@@ -9339,6 +9463,33 @@ pub fn snippet_problem_text(problem: &SnippetProblem, locale: Locale) -> String 
             Locale::Chinese => format!("每条快捷命令最多 {max} 个标签。"),
         },
     }
+}
+
+/// A problem in a shortcut command's variables, with the line and column it is at in
+/// `body`, in the interface language (R2).
+#[must_use]
+pub fn template_problem_text(
+    error: &shellune_core::TemplateError,
+    body: &str,
+    locale: Locale,
+) -> String {
+    use shellune_core::TemplateErrorKind;
+    let strings = snippet_vars_for(locale);
+    let (line, column) = error.line_column(body);
+    let reason = match &error.kind {
+        TemplateErrorKind::Unclosed => strings.problem_unclosed.to_owned(),
+        TemplateErrorKind::EmptyName => strings.problem_empty_name.to_owned(),
+        TemplateErrorKind::InvalidName => strings.problem_invalid_name.to_owned(),
+        TemplateErrorKind::MissingValue { name } => fill(strings.fill_missing, &[("name", name)]),
+    };
+    fill(
+        strings.template_problem,
+        &[
+            ("line", &line.to_string()),
+            ("column", &column.to_string()),
+            ("reason", &reason),
+        ],
+    )
 }
 
 /// The name of one tab colour in a language.
@@ -9576,6 +9727,29 @@ mod ux_tests {
             assert_ne!(en, zh, "{en} is not translated");
             for slot in ["{count}", "{live}", "{position}"] {
                 assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_snippet_variable_tables_are_complete_and_translated() {
+        let english = ENGLISH_SNIPPET_VARS.all();
+        let chinese = CHINESE_SNIPPET_VARS.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for slot in [
+                "{count}",
+                "{name}",
+                "{names}",
+                "{line}",
+                "{column}",
+                "{reason}",
+                "{value}",
+                "{run_key}",
+            ] {
+                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
             }
         }
     }

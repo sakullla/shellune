@@ -1,0 +1,928 @@
+//! Using a shortcut command (R2): the chooser a terminal's bar opens, and the form that
+//! fills in a command's variables before it reaches a terminal or a batch task.
+//!
+//! A body is the single source of truth for its variables (`{{name}}`,
+//! `{{name:default}}`): nothing about them is stored, so the form is built from the body
+//! each time it is used. A body without variables never sees the form and is offered to
+//! the terminal exactly as before. The filled-in text goes through the same path as any
+//! other command: the pane's own confirmation for a multi-line or risky body, and the
+//! broadcast group when the pane broadcasts (R1).
+
+use std::collections::HashMap;
+
+use gpui::prelude::*;
+use gpui::{Context, Div, Entity, KeyDownEvent, SharedString, Stateful, Window, div, px};
+use shellune_core::{SnippetId, TemplateVariable};
+
+use super::ShelluneView;
+use super::shell::{ModalBehaviour, ModalContent, Tool};
+use crate::app::components::{self, Variant};
+use crate::app::copy;
+use crate::app::icons::Icon;
+use crate::app::snippets::{
+    body_preview, matches_query, render_template, template_preview, template_variables,
+};
+use crate::app::terminal::monospace_family;
+use crate::app::text_field::TextField;
+use crate::app::theme::{self, Tone, palette, radius, spacing};
+
+/// The widest the chooser is drawn, in logical pixels before zoom.
+const PICKER_WIDTH: f32 = 520.0;
+
+/// The widest the fill-in form is drawn.
+const FILL_WIDTH: f32 = 520.0;
+
+/// The tallest the chooser's list grows before it scrolls.
+const PICKER_LIST_MAX_HEIGHT: f32 = 300.0;
+
+/// The tallest the preview of the filled-in command grows before it scrolls.
+const PREVIEW_MAX_HEIGHT: f32 = 140.0;
+
+/// The searchable chooser of shortcut commands a terminal's bar opens (R2).
+pub(crate) struct SnippetPicker {
+    /// The search field, which holds the keyboard while the chooser is open.
+    search: Entity<TextField>,
+    /// What the search field holds.
+    query: String,
+    /// The row the keyboard is on, among the rows that match.
+    cursor: usize,
+}
+
+/// The form that fills in the variables of one command before it is used (R2).
+pub(crate) struct SnippetFill {
+    /// The command being used.
+    #[cfg_attr(not(test), allow(dead_code))]
+    id: SnippetId,
+    /// Its name, for the title.
+    name: String,
+    /// Its body as it was when the form opened.
+    body: String,
+    /// Whether the command is submitted once it is written.
+    execute: bool,
+    /// The variables, once each, in the order they first appear.
+    variables: Vec<TemplateVariable>,
+    /// One field per variable, prefilled with its default.
+    fields: Vec<Entity<TextField>>,
+    /// The variable the last attempt found empty, named under the fields.
+    missing: Option<usize>,
+    /// The field that takes the keyboard on the next draw.
+    focus_pending: Option<usize>,
+}
+
+impl SnippetFill {
+    /// The values typed into the fields, by variable name.
+    fn values(&self, cx: &gpui::App) -> HashMap<String, String> {
+        self.variables
+            .iter()
+            .zip(self.fields.iter())
+            .map(|(variable, field)| (variable.name.clone(), field.read(cx).text().to_owned()))
+            .collect()
+    }
+
+    /// The first field that is still empty.
+    fn first_missing(&self, cx: &gpui::App) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|field| field.read(cx).text().is_empty())
+    }
+}
+
+impl ShelluneView {
+    // -----------------------------------------------------------------------
+    // Using a command
+    // -----------------------------------------------------------------------
+
+    /// Offers one saved command to the terminal on screen (R2, R6).
+    ///
+    /// A body with variables opens the fill-in form first; the filled-in text is then
+    /// offered like any other command. A body without them is offered at once, exactly
+    /// as before variables existed.
+    pub(crate) fn use_snippet(&mut self, id: SnippetId, execute: bool, cx: &mut Context<Self>) {
+        let Some(snippet) = self.snippets.get(id).cloned() else {
+            self.toast(
+                Tone::Danger,
+                copy::ux().snippet_problem_unknown.to_owned(),
+                None,
+                cx,
+            );
+            return;
+        };
+        let variables = template_variables(snippet.body());
+        if variables.is_empty() {
+            self.offer_snippet_text(snippet.body().to_owned(), execute, cx);
+            return;
+        }
+        self.open_snippet_fill(
+            id,
+            snippet.name().to_owned(),
+            snippet.body().to_owned(),
+            variables,
+            execute,
+            cx,
+        );
+    }
+
+    /// Opens the fill-in form for a command with variables (R2).
+    fn open_snippet_fill(
+        &mut self,
+        id: SnippetId,
+        name: String,
+        body: String,
+        variables: Vec<TemplateVariable>,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // The form takes the manager's place: the command was chosen, and the dialog it
+        // was chosen in has done its work.
+        if self.tool == Some(Tool::Snippets) {
+            self.tool = None;
+            self.remember_tool_focus_pending = false;
+            self.snippet_panel.keep();
+            self.snippet_panel.end_edit();
+        }
+        self.snippet_picker = None;
+        let fields: Vec<Entity<TextField>> = variables
+            .iter()
+            .map(|variable| {
+                let default = variable.default.clone().unwrap_or_default();
+                let placeholder = variable.name.clone();
+                cx.new(move |cx| TextField::with_text(placeholder, default, cx))
+            })
+            .collect();
+        TextField::wire_tab_ring(&fields, cx);
+        let count = fields.len();
+        for (index, field) in fields.iter().enumerate() {
+            let next = (index + 1 < count).then(|| fields[index + 1].downgrade());
+            let view = cx.entity().downgrade();
+            field.update(cx, |field, _cx| {
+                field.on_submit(move |_text, window, app| {
+                    if let Some(next) = next.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                        let handle = next.read(app).focus_handle().clone();
+                        window.focus(&handle);
+                        return false;
+                    }
+                    // The field is still being updated while it reports the key, so the
+                    // form reads the fields once that is over.
+                    let view = view.clone();
+                    app.defer(move |app| {
+                        let _ = view.update(app, |view, cx| view.confirm_snippet_fill(cx));
+                    });
+                    false
+                });
+            });
+            cx.observe(field, |view, field, cx| {
+                // A value typed into the field that was found missing answers it: the
+                // mark and the note go with it.
+                if field.read(cx).text().is_empty() {
+                    cx.notify();
+                    return;
+                }
+                field.update(cx, |field, cx| field.set_invalid(false, cx));
+                if let Some(fill) = view.snippet_fill.as_mut()
+                    && fill
+                        .missing
+                        .is_some_and(|index| fill.fields.get(index) == Some(&field))
+                {
+                    fill.missing = None;
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+        let mut fill = SnippetFill {
+            id,
+            name,
+            body,
+            execute,
+            variables,
+            fields,
+            missing: None,
+            focus_pending: None,
+        };
+        // The keyboard starts at the first value still to be given, so a command whose
+        // every variable has a default can be sent at once and one that has none starts
+        // where typing is needed.
+        fill.focus_pending = Some(fill.first_missing(cx).unwrap_or(0));
+        self.snippet_fill = Some(fill);
+        cx.notify();
+    }
+
+    /// Sends the filled-in command to the terminal, or points at the value still
+    /// missing (R2).
+    pub(super) fn confirm_snippet_fill(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.filled_snippet_text(cx) else {
+            return;
+        };
+        let Some(fill) = self.snippet_fill.take() else {
+            return;
+        };
+        if self.shows_terminal(self.workspace.destination()) {
+            self.pane_focus_pending = self.active;
+        }
+        self.offer_snippet_text(text, fill.execute, cx);
+        cx.notify();
+    }
+
+    /// The filled-in text, or `None` after marking the first empty field and giving it
+    /// the keyboard.
+    fn filled_snippet_text(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let fill = self.snippet_fill.as_mut()?;
+        if let Some(index) = fill.first_missing(cx) {
+            if let Some(field) = fill.fields.get(index).cloned() {
+                field.update(cx, |field, cx| field.set_invalid(true, cx));
+            }
+            fill.missing = Some(index);
+            fill.focus_pending = Some(index);
+            cx.notify();
+            return None;
+        }
+        let values = fill.values(cx);
+        match render_template(&fill.body, &values) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                // Every field holds a value, so this cannot be a missing one; a body that
+                // changed under the form is read again by its next opening.
+                fill.missing = Some(0);
+                fill.focus_pending = Some(0);
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    /// Opens a batch task whose step is the filled-in command (R2).
+    ///
+    /// The hosts are chosen in the batch editor, which confirms before anything runs,
+    /// like every batch task.
+    pub(super) fn snippet_fill_to_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.filled_snippet_text(cx) else {
+            return;
+        };
+        self.snippet_fill = None;
+        self.open_snippet_text_as_batch(&text, cx);
+    }
+
+    /// Opens the batch editor with `text` as its one step, unless a run is going.
+    pub(super) fn open_snippet_text_as_batch(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.batch.active_run().is_some() {
+            let strings = copy::snippet_vars_for(self.workspace.locale());
+            self.toast(Tone::Warning, strings.batch_busy.to_owned(), None, cx);
+            return;
+        }
+        self.open_batch_tool(cx);
+        if !self.batch.view().is_editor() {
+            // A finished run was put back on screen; the command needs the editor.
+            self.open_batch_preview(cx);
+        }
+        let command = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" && ");
+        if let Some(field) = self.batch.steps().first().cloned() {
+            field.update(cx, |field, cx| field.set_text(command, cx));
+        }
+        cx.notify();
+    }
+
+    /// Closes the fill-in form without using the command.
+    pub(super) fn close_snippet_fill(&mut self, cx: &mut Context<Self>) {
+        if self.snippet_fill.take().is_some() {
+            if self.shows_terminal(self.workspace.destination()) {
+                self.pane_focus_pending = self.active;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether the fill-in form is open.
+    pub(super) fn snippet_fill_open(&self) -> bool {
+        self.snippet_fill.is_some()
+    }
+
+    /// Gives the keyboard to the field the form asked for, once it is drawn.
+    pub(super) fn settle_snippet_fill_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fill) = self.snippet_fill.as_mut() else {
+            return;
+        };
+        let Some(index) = fill.focus_pending.take() else {
+            return;
+        };
+        if let Some(field) = fill.fields.get(index) {
+            let handle = field.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
+    }
+
+    /// Whether `handle` is a field of the fill-in form or the chooser's search.
+    pub(super) fn snippet_use_owns_focus(
+        &self,
+        handle: &gpui::FocusHandle,
+        cx: &gpui::App,
+    ) -> bool {
+        self.snippet_fill.as_ref().is_some_and(|fill| {
+            fill.fields
+                .iter()
+                .any(|field| field.read(cx).focus_handle() == handle)
+        }) || self
+            .snippet_picker
+            .as_ref()
+            .is_some_and(|picker| picker.search.read(cx).focus_handle() == handle)
+    }
+
+    /// The field that should hold the keyboard while the form or the chooser is open.
+    pub(super) fn snippet_use_focus(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        if let Some(fill) = self.snippet_fill.as_ref() {
+            let index = fill.missing.unwrap_or(0);
+            return fill
+                .fields
+                .get(index)
+                .or_else(|| fill.fields.first())
+                .map(|field| field.read(cx).focus_handle().clone());
+        }
+        self.snippet_picker
+            .as_ref()
+            .map(|picker| picker.search.read(cx).focus_handle().clone())
+    }
+
+    /// The fill-in form (R2): one field per variable, the text that will be sent, and
+    /// what to do with it.
+    pub(super) fn snippet_fill_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let fill = self.snippet_fill.as_ref()?;
+        let metrics = self.metrics();
+        let strings = copy::snippet_vars_for(self.workspace.locale());
+        let title = copy::fill(
+            if fill.execute {
+                strings.fill_title_run
+            } else {
+                strings.fill_title_insert
+            },
+            &[("name", &fill.name)],
+        );
+        let (header, subtitle) = self.modal_header(
+            Some(Icon::Terminal),
+            title,
+            Some(strings.fill_hint.to_owned()),
+            "snippet.fill.close",
+            cx,
+            |this, cx| this.close_snippet_fill(cx),
+        );
+        let values = fill.values(cx);
+        let given: HashMap<String, String> = values
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let complete = given.len() == values.len();
+
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "snippet.fill.fields".to_owned());
+        for (index, (variable, field)) in fill.variables.iter().zip(fill.fields.iter()).enumerate()
+        {
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .child(
+                    components::field_row(variable.name.clone(), metrics).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(metrics.control_height())
+                            .debug_selector(move || format!("snippet.fill.field.{index}"))
+                            .child(field.clone()),
+                    ),
+                );
+            if let Some(default) = variable.default.as_ref() {
+                column = column.child(
+                    components::form_hint(
+                        copy::fill(strings.fill_default, &[("value", default)]),
+                        metrics,
+                    )
+                    .debug_selector(move || format!("snippet.fill.default.{index}")),
+                );
+            }
+            fields = fields.child(column);
+        }
+
+        let preview = template_preview(&fill.body, &given);
+        let preview = crate::app::snippets::body_for_terminal(&preview).to_owned();
+        let mut preview_box = div()
+            .id("snippet.fill.preview")
+            .debug_selector(|| "snippet.fill.preview".to_owned())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .max_h(metrics.scale(PREVIEW_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .p(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::CANVAS))
+            .font_family(monospace_family())
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_PRIMARY));
+        for line in preview.split('\n') {
+            preview_box = preview_box.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(SharedString::from(line.trim_end_matches('\r').to_owned())),
+            );
+        }
+
+        let missing_line = fill.missing.and_then(|index| {
+            let name = fill.variables.get(index)?.name.clone();
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Danger.text())
+                    .debug_selector(|| "snippet.fill.missing".to_owned())
+                    .child(SharedString::from(copy::fill(
+                        strings.fill_missing,
+                        &[("name", &name)],
+                    ))),
+            )
+        });
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .px(metrics.scale(spacing::LOOSE))
+            .pb(metrics.scale(spacing::LOOSE))
+            .gap(metrics.scale(spacing::SNUG))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let modifiers = &event.keystroke.modifiers;
+                if event.keystroke.key == "enter"
+                    && modifiers.number_of_modifiers() == 1
+                    && modifiers.secondary()
+                {
+                    cx.stop_propagation();
+                    this.confirm_snippet_fill(cx);
+                }
+            }))
+            .child(fields)
+            .children(missing_line)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(components::section_label(strings.fill_preview, metrics))
+                    .child(preview_box),
+            )
+            .into_any_element();
+
+        let confirm_label = if fill.execute {
+            strings.fill_run
+        } else {
+            strings.fill_insert
+        };
+        let state = if complete {
+            components::ControlState::Resting
+        } else {
+            components::ControlState::Disabled
+        };
+        // A press on the button while a value is missing does not send: it takes the
+        // keyboard to that field and names it, so the reason it is unavailable is where
+        // the user is looking.
+        let confirm =
+            components::compact_button_with_state(confirm_label, Variant::Primary, state, metrics)
+                .id("snippet.fill.confirm")
+                .debug_selector(|| "snippet.fill.confirm".to_owned())
+                .when(!complete, |button| {
+                    button.child(
+                        div().debug_selector(|| "snippet.fill.confirm.unavailable".to_owned()),
+                    )
+                })
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.confirm_snippet_fill(cx);
+                }));
+        let batch = components::compact_button_with_state(
+            strings.fill_batch,
+            Variant::Secondary,
+            state,
+            metrics,
+        )
+        .id("snippet.fill.batch")
+        .debug_selector(|| "snippet.fill.batch".to_owned())
+        .tooltip(components::tooltip(strings.fill_batch_hint))
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.snippet_fill_to_batch(cx);
+        }));
+        let footer = components::modal_footer(metrics)
+            .child(self.text_button(
+                SharedString::from("snippet.fill.cancel"),
+                strings.fill_cancel,
+                Variant::Ghost,
+                cx,
+                |this, cx| this.close_snippet_fill(cx),
+            ))
+            .child(batch)
+            .child(confirm);
+        Some(self.modal_with(
+            window,
+            "snippet.fill",
+            FILL_WIDTH,
+            ModalContent {
+                header,
+                subtitle,
+                body,
+                footer: Some(footer),
+            },
+            ModalBehaviour::default(),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // The chooser on a terminal's bar
+    // -----------------------------------------------------------------------
+
+    /// Opens the chooser for the terminal of session `id`, which becomes the active
+    /// pane, so what is chosen is typed where the button was pressed (R2).
+    pub(super) fn open_snippet_picker_for(
+        &mut self,
+        id: shellune_core::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.layout_mut().focus_session(id) {
+            self.active = Some(id);
+        }
+        self.open_snippet_picker(cx);
+    }
+
+    /// Opens the searchable chooser of shortcut commands over the terminal on screen
+    /// (R2). The search field takes the keyboard.
+    pub(crate) fn open_snippet_picker(&mut self, cx: &mut Context<Self>) {
+        self.session_more = None;
+        self.session_menu = None;
+        self.tab_menu = None;
+        let strings = copy::snippet_vars_for(self.workspace.locale());
+        let search = cx.new(|cx| {
+            let mut field = TextField::new(strings.picker_search, cx);
+            field.set_leading_icon(Icon::Search, cx);
+            field.set_clearable(true, cx);
+            field
+        });
+        cx.observe(&search, |view, field, cx| {
+            let query = field.read(cx).text().to_owned();
+            if let Some(picker) = view.snippet_picker.as_mut()
+                && picker.query != query
+            {
+                picker.query = query;
+                picker.cursor = 0;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.snippet_focus_pending = Some(search.read(cx).focus_handle().clone());
+        self.snippet_picker = Some(SnippetPicker {
+            search,
+            query: String::new(),
+            cursor: 0,
+        });
+        cx.notify();
+    }
+
+    /// Closes the chooser and gives the keyboard back to the terminal.
+    pub(super) fn close_snippet_picker(&mut self, cx: &mut Context<Self>) {
+        if self.snippet_picker.take().is_some() {
+            if self.shows_terminal(self.workspace.destination()) {
+                self.pane_focus_pending = self.active;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether the chooser is open.
+    pub(super) fn snippet_picker_open(&self) -> bool {
+        self.snippet_picker.is_some()
+    }
+
+    /// The commands the chooser lists for what is typed, in library order.
+    fn snippet_picker_matches(&self) -> Vec<SnippetId> {
+        let query = self
+            .snippet_picker
+            .as_ref()
+            .map_or("", |picker| picker.query.as_str());
+        self.snippets
+            .snippets()
+            .iter()
+            .filter(|snippet| matches_query(snippet, query))
+            .map(shellune_core::Snippet::id)
+            .collect()
+    }
+
+    /// Uses one command from the chooser, which closes it.
+    fn pick_snippet(&mut self, id: SnippetId, execute: bool, cx: &mut Context<Self>) {
+        self.close_snippet_picker(cx);
+        self.use_snippet(id, execute, cx);
+    }
+
+    /// The keys of the chooser: the arrows walk the rows, Enter fills the command in,
+    /// Cmd/Ctrl+Enter runs it, Escape closes. Typing goes to the search field.
+    fn snippet_picker_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(cursor) = self.snippet_picker.as_ref().map(|picker| picker.cursor) else {
+            return;
+        };
+        let modifiers = &event.keystroke.modifiers;
+        let plain = !modifiers.modified();
+        let secondary = modifiers.number_of_modifiers() == 1 && modifiers.secondary();
+        let matches = self.snippet_picker_matches();
+        let count = matches.len();
+        let next = match event.keystroke.key.as_str() {
+            "down" if plain => Some(crate::app::palette::step(cursor, 1, count)),
+            "up" if plain => Some(crate::app::palette::step(cursor, -1, count)),
+            "enter" if plain || secondary => {
+                cx.stop_propagation();
+                if let Some(id) = matches.get(cursor.min(count.saturating_sub(1))).copied() {
+                    self.pick_snippet(id, secondary, cx);
+                }
+                return;
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.close_snippet_picker(cx);
+                return;
+            }
+            _ => return,
+        };
+        if let (Some(next), Some(picker)) = (next, self.snippet_picker.as_mut()) {
+            picker.cursor = next;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The chooser (R2): a search field over the saved commands, one row each.
+    pub(super) fn snippet_picker_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let picker = self.snippet_picker.as_ref()?;
+        let metrics = self.metrics();
+        let strings = copy::snippet_vars_for(self.workspace.locale());
+        let platform = crate::app::nav::Platform::current();
+        let run_key = crate::app::keymap::keystroke_label(
+            &format!("{}-enter", platform.keystroke_modifier()),
+            platform,
+        );
+        let (header, subtitle) = self.modal_header(
+            Some(Icon::Play),
+            strings.picker_title.to_owned(),
+            Some(copy::fill(strings.picker_hint, &[("run_key", &run_key)])),
+            "snippet.picker.close",
+            cx,
+            |this, cx| this.close_snippet_picker(cx),
+        );
+        let matches = self.snippet_picker_matches();
+        let cursor = picker.cursor.min(matches.len().saturating_sub(1));
+        let focused = picker.search.read(cx).focus_handle().is_focused(window);
+        let search = div()
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "snippet.picker.search".to_owned())
+            .child(components::search_field(
+                picker.search.clone().into_any_element(),
+                None,
+                None,
+                if focused {
+                    components::ControlState::Focused
+                } else {
+                    components::ControlState::Resting
+                },
+                metrics,
+            ));
+        let mut list = div()
+            .id("snippet.picker.list")
+            .debug_selector(|| "snippet.picker.list".to_owned())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .max_h(metrics.scale(PICKER_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .gap(metrics.scale(spacing::HAIRLINE));
+        if matches.is_empty() {
+            let empty = if self.snippets.snippets().is_empty() {
+                strings.picker_empty
+            } else {
+                strings.picker_no_match
+            };
+            list = list.child(
+                div()
+                    .py(metrics.scale(spacing::SNUG))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "snippet.picker.empty".to_owned())
+                    .child(empty),
+            );
+        }
+        for (index, id) in matches.iter().copied().enumerate() {
+            list = list.child(self.snippet_picker_row(index, id, index == cursor, cx));
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::SNUG))
+            .px(metrics.scale(spacing::LOOSE))
+            .pb(metrics.scale(spacing::LOOSE))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.snippet_picker_key(event, cx);
+            }))
+            .child(search)
+            .child(list)
+            .into_any_element();
+        let footer = components::modal_footer(metrics)
+            .justify_between()
+            .child(self.text_button(
+                SharedString::from("snippet.picker.manage"),
+                strings.picker_manage,
+                Variant::Ghost,
+                cx,
+                |this, cx| {
+                    this.snippet_picker = None;
+                    this.open_snippets(false, cx);
+                },
+            ));
+        let dismiss = cx.listener(|this, _event, _window, cx| this.close_snippet_picker(cx));
+        Some(self.modal_with(
+            window,
+            "snippet.picker",
+            PICKER_WIDTH,
+            ModalContent {
+                header,
+                subtitle,
+                body,
+                footer: Some(footer),
+            },
+            ModalBehaviour {
+                dismiss: Some(Box::new(dismiss)),
+                ..ModalBehaviour::default()
+            },
+        ))
+    }
+
+    /// One row of the chooser: the name, the start of the command, its tags.
+    fn snippet_picker_row(
+        &self,
+        index: usize,
+        id: SnippetId,
+        on_keyboard: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let strings = copy::snippet_vars_for(self.workspace.locale());
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        let selector = format!("snippet.picker.row.{index}");
+        let row = div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(px(components::HAIRLINE_WIDTH))
+            .px(metrics.scale(spacing::TIGHT + 2.0))
+            .py(metrics.scale(spacing::HALF))
+            .rounded(px(radius::SMALL))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .when(on_keyboard, |row| {
+                row.bg(theme::swatch(palette::SURFACE_SELECTED))
+            })
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.pick_snippet(id, false, cx);
+            }));
+        let Some(snippet) = self.snippets.get(id) else {
+            return row;
+        };
+        let variables = template_variables(snippet.body()).len();
+        let mut marks = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF));
+        if let Some(folder) = snippet.folder() {
+            marks = marks.child(components::chip(
+                folder.to_canonical(),
+                Tone::Neutral,
+                metrics,
+            ));
+        }
+        for tag in snippet.tags() {
+            marks = marks.child(components::chip(format!("#{tag}"), Tone::Accent, metrics));
+        }
+        if variables > 0 {
+            marks = marks.child(components::chip(
+                copy::fill(strings.variables_chip, &[("count", &variables.to_string())]),
+                Tone::Neutral,
+                metrics,
+            ));
+        }
+        row.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(SharedString::from(snippet.name().to_owned())),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .font_family(monospace_family())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(SharedString::from(body_preview(snippet.body(), 96))),
+        )
+        .when(
+            snippet.folder().is_some() || !snippet.tags().is_empty() || variables > 0,
+            |row| row.child(marks),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test hooks
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+impl ShelluneView {
+    /// The variables the open fill-in form asks for, with what each field holds.
+    pub fn snippet_fill_values_for_test(&self, cx: &gpui::App) -> Option<Vec<(String, String)>> {
+        let fill = self.snippet_fill.as_ref()?;
+        Some(
+            fill.variables
+                .iter()
+                .zip(fill.fields.iter())
+                .map(|(variable, field)| (variable.name.clone(), field.read(cx).text().to_owned()))
+                .collect(),
+        )
+    }
+
+    /// The field of the fill-in form that holds the keyboard, if one does.
+    pub fn snippet_fill_focused_for_test(&self, window: &Window, cx: &gpui::App) -> Option<usize> {
+        let fill = self.snippet_fill.as_ref()?;
+        fill.fields
+            .iter()
+            .position(|field| field.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// The variable the fill-in form says is missing, if it says so.
+    pub fn snippet_fill_missing_for_test(&self) -> Option<usize> {
+        self.snippet_fill.as_ref().and_then(|fill| fill.missing)
+    }
+
+    /// The command the fill-in form is for.
+    pub fn snippet_fill_id_for_test(&self) -> Option<SnippetId> {
+        self.snippet_fill.as_ref().map(|fill| fill.id)
+    }
+
+    /// Whether the chooser is open.
+    pub fn snippet_picker_open_for_test(&self) -> bool {
+        self.snippet_picker.is_some()
+    }
+
+    /// The names the chooser lists for what is typed.
+    pub fn snippet_picker_names_for_test(&self) -> Vec<String> {
+        self.snippet_picker_matches()
+            .into_iter()
+            .filter_map(|id| self.snippets.get(id).map(|s| s.name().to_owned()))
+            .collect()
+    }
+}

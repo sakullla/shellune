@@ -121,6 +121,7 @@ mod sessions;
 pub(crate) mod settings;
 mod shell;
 mod shell_profiles;
+mod snippet_use;
 mod startup;
 mod sync;
 mod telnet;
@@ -1431,6 +1432,10 @@ pub struct ShelluneView {
     /// The keyboard target of the member picker, so its rows are walked and ticked
     /// without a pointer and no key reaches a terminal behind it (R1).
     broadcast_focus: FocusHandle,
+    /// The searchable chooser of shortcut commands opened from a terminal's bar (R2).
+    snippet_picker: Option<snippet_use::SnippetPicker>,
+    /// The form that fills in a shortcut command's variables before it is used (R2).
+    snippet_fill: Option<snippet_use::SnippetFill>,
     /// Whether the list of every open tab is open.
     tab_list_open: bool,
     /// Search input inside the all-tabs overlay, present while the overlay is open.
@@ -3999,6 +4004,8 @@ impl ShelluneView {
             broadcasts: Vec::new(),
             broadcast_picker: None,
             broadcast_focus: cx.focus_handle(),
+            snippet_picker: None,
+            snippet_fill: None,
             tab_list_open: false,
             tab_list_search: None,
             tab_list_query: String::new(),
@@ -5118,6 +5125,8 @@ impl ShelluneView {
     pub(super) fn hosts_keys_blocked(&self) -> bool {
         self.palette.is_some()
             || self.tool.is_some()
+            || self.snippet_picker_open()
+            || self.snippet_fill_open()
             || self.batch.view().is_open()
             || self.custom_shell_open
             || self.tab_rename.is_some()
@@ -19214,6 +19223,11 @@ impl ShelluneView {
                 .iter()
                 .any(|weak| weak.upgrade().as_ref() == Some(handle))
             || self.security_dialog_owns_focus(handle, cx)
+            || self.snippet_use_owns_focus(handle, cx)
+            || self.snippet_panel.editor().is_some_and(|editor| {
+                editor.tags.read(cx).focus_handle() == handle
+                    || editor.folder.read(cx).focus_handle() == handle
+            })
     }
 
     /// Whether a dialog that sits above the AI and notes panels is open. Their pickers
@@ -19232,6 +19246,8 @@ impl ShelluneView {
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
+            || self.snippet_picker_open()
+            || self.snippet_fill_open()
             || self.batch.view().is_open()
             || self.import.is_open()
             || self.quick_open
@@ -19274,6 +19290,9 @@ impl ShelluneView {
         }
         if self.broadcast_picker_open() {
             return self.broadcast_focus.clone();
+        }
+        if let Some(handle) = self.snippet_use_focus(cx) {
+            return handle;
         }
         if self.security_dialog_open()
             || self.backup.is_some()
@@ -19969,6 +19988,16 @@ impl ShelluneView {
         }
         if self.tool == Some(shell::Tool::Transfers) && self.close_transfer_detail(None, window, cx)
         {
+            return true;
+        }
+        // The fill-in form and the chooser of shortcut commands each close on their own
+        // (R2).
+        if self.snippet_fill_open() {
+            self.close_snippet_fill(cx);
+            return true;
+        }
+        if self.snippet_picker_open() {
+            self.close_snippet_picker(cx);
             return true;
         }
         // Parameter-fill dialog for a Runbook `{{var}}` code block closes before the
@@ -22066,6 +22095,8 @@ impl ShelluneView {
     fn markdown_surface_visible(&self, cx: &gpui::App) -> bool {
         if self.palette.is_some()
             || self.notes_panel.template_fill.is_some()
+            || self.snippet_picker_open()
+            || self.snippet_fill_open()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -30714,6 +30745,9 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
+        // The fill-in form of a shortcut command gives the keyboard to the field it
+        // asked for: the first value to give, or the one a send found missing (R2).
+        self.settle_snippet_fill_focus(window, cx);
         // Auto-focus the first parameter input when a Runbook `{{var}}` fill dialog opens.
         if let Some(dialog) = self.notes_panel.template_fill.as_mut()
             && std::mem::take(&mut dialog.focus_pending)
@@ -31271,6 +31305,8 @@ impl Render for ShelluneView {
             self.tool_overlay(window, cx),
             self.notes_template_fill_overlay(window, cx),
             self.batch_overlay(window, cx),
+            self.snippet_picker_overlay(window, cx),
+            self.snippet_fill_overlay(window, cx),
             host_dialog,
             connection_dialog,
             self.group_dialog_overlay(window, cx),

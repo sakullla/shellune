@@ -551,6 +551,15 @@ impl ShelluneView {
                     &[("count", &lines.to_string())],
                 ));
             }
+            // Its folder and tags are part of what the palette searches (R2).
+            if let Some(folder) = snippet.folder() {
+                detail.push_str(" · ");
+                detail.push_str(&folder.to_canonical());
+            }
+            for tag in snippet.tags() {
+                detail.push_str(" #");
+                detail.push_str(tag);
+            }
             entries.push(Entry {
                 command: Command::InsertSnippet(id),
                 group: Group::Snippets,

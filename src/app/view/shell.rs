@@ -105,6 +105,8 @@ pub enum BarControl {
     Close,
     /// The terminal/files switch.
     Files,
+    /// Open the searchable chooser of shortcut commands for the terminal (R2).
+    Snippets,
     /// Toggle the Runbook notes session side panel (R1, R2).
     Notes,
     /// Toggle the Built-in AI Assistant session side panel (R1, R5).
@@ -719,6 +721,28 @@ impl ShelluneView {
         if let Some(button) = files_button {
             right.push(button.into_any_element());
         }
+        // The saved commands, one press from the terminal they are typed into (R2). Like
+        // every control here it gives way whole in a narrow pane, and the session's menu
+        // then offers it.
+        if kinds.contains(&BarControl::Snippets) {
+            let tooltip = copy::snippet_vars_for(self.workspace.locale())
+                .toolbar
+                .to_owned();
+            right.push(
+                self.bar_icon(
+                    "session.snippets",
+                    Icon::Play,
+                    tooltip,
+                    self.snippet_picker_open(),
+                )
+                .size(metrics.hit_target())
+                .flex_none()
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    view.open_snippet_picker_for(id, cx);
+                }))
+                .into_any_element(),
+            );
+        }
         // One combined side-panel button on the session bar: the side panel itself
         // switches between AI Assistant and Runbook Notes, while Split Right/Down and
         // direct Notes access live cleanly in `session.more`.
@@ -837,6 +861,9 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
+        if self.pane_for(id).is_some() {
+            controls.push(BarControl::Snippets);
+        }
         if self.ai_enabled {
             controls.push(BarControl::Ai);
         } else if self.notes_enabled {
@@ -874,6 +901,7 @@ impl ShelluneView {
                 BarControl::SaveHost => "session.save_host",
                 BarControl::Close => "session.close",
                 BarControl::Files => "session.files",
+                BarControl::Snippets => "session.snippets",
                 BarControl::Notes => "session.notes",
                 BarControl::Ai => "session.ai",
             })
@@ -2617,6 +2645,11 @@ impl ShelluneView {
     pub(crate) fn open_snippets(&mut self, new: bool, cx: &mut Context<Self>) {
         self.open_tool(Tool::Snippets, cx);
         self.snippet_panel.keep();
+        self.snippet_picker = None;
+        // The list opens whole: a tag or folder chosen last time would hide commands
+        // without saying why.
+        self.snippet_panel.set_tag_filter(None);
+        self.snippet_panel.set_folder_filter(None);
         if self.snippet_panel.search_field().is_none() {
             let placeholder = copy::ux_for(self.workspace.locale()).snippet_search_placeholder;
             let field = cx.new(|cx| {
@@ -2667,12 +2700,24 @@ impl ShelluneView {
     /// belongs.
     fn open_snippet_editor(&mut self, id: Option<SnippetId>, cx: &mut Context<Self>) {
         let ux = copy::ux();
+        let labels = copy::snippet_vars_for(self.workspace.locale());
         let metrics = self.metrics();
-        let (name_text, body_text) = match id.and_then(|id| self.snippets.get(id).cloned()) {
-            Some(snippet) => (snippet.name().to_owned(), snippet.body().to_owned()),
-            None => (String::new(), String::new()),
-        };
+        let (name_text, body_text, tags_text, folder_text) =
+            match id.and_then(|id| self.snippets.get(id).cloned()) {
+                Some(snippet) => (
+                    snippet.name().to_owned(),
+                    snippet.body().to_owned(),
+                    snippet.tags().join(", "),
+                    snippet
+                        .folder()
+                        .map(shellune_core::GroupPath::to_canonical)
+                        .unwrap_or_default(),
+                ),
+                None => (String::new(), String::new(), String::new(), String::new()),
+            };
         let name = cx.new(|cx| TextField::with_text(ux.snippet_name_placeholder, &name_text, cx));
+        let tags = cx.new(|cx| TextField::with_text(labels.tags_placeholder, &tags_text, cx));
+        let folder = cx.new(|cx| TextField::with_text(labels.folder_placeholder, &folder_text, cx));
         let body = cx.new(|cx| {
             let mut area = TextArea::new(&body_text, metrics.scale(SNIPPET_BODY_MAX_HEIGHT), cx);
             area.set_placeholder(ux.snippet_body_placeholder, cx);
@@ -2680,41 +2725,70 @@ impl ShelluneView {
         });
         // Enter in the name field saves; inside the multi-line body, Enter inserts a new
         // line and Cmd/Ctrl+Enter saves via `snippet_panel_key`.
+        // Enter in the tags or the folder saves too: they are one-line fields like the
+        // name.
         let view = cx.entity().downgrade();
-        name.update(cx, |field, _cx| {
-            let view = view.clone();
-            field.on_submit(move |_text, _window, app| {
-                view.update(app, |view, cx| {
-                    view.save_snippet_editor(cx);
+        for field in [&name, &tags, &folder] {
+            field.update(cx, |field, _cx| {
+                let view = view.clone();
+                field.on_submit(move |_text, _window, app| {
+                    let view = view.clone();
+                    // The field is still being updated while it reports the key, and the
+                    // save reads every field, so it runs once that is over.
+                    app.defer(move |app| {
+                        let _ = view.update(app, |view, cx| view.save_snippet_editor(cx));
+                    });
                     false
-                })
-                .unwrap_or(false)
+                });
             });
-        });
+        }
+        // Tab walks name, command, tags, folder and back round; Shift+Tab the other way.
         let name_focus = name.read(cx).focus_handle().clone();
         let body_focus = body.read(cx).focus_handle().clone();
+        let tags_focus = tags.read(cx).focus_handle().clone();
+        let folder_focus = folder.read(cx).focus_handle().clone();
         name.update(cx, |field, _cx| {
-            let body_focus = body_focus.clone();
-            field.on_tab(move |_back, window, _app| {
-                window.focus(&body_focus);
+            let (body_focus, folder_focus) = (body_focus.clone(), folder_focus.clone());
+            field.on_tab(move |back, window, _app| {
+                window.focus(if back { &folder_focus } else { &body_focus });
                 true
             });
         });
         body.update(cx, |area, _cx| {
-            let name_focus = name_focus.clone();
-            area.on_tab(move |_back, window, _app| {
-                window.focus(&name_focus);
+            let (name_focus, tags_focus) = (name_focus.clone(), tags_focus.clone());
+            area.on_tab(move |back, window, _app| {
+                window.focus(if back { &name_focus } else { &tags_focus });
                 true
             });
         });
-        // The dialog redraws as the draft changes, so the length warning appears while
-        // the text can still be shortened rather than only after a refused save.
+        tags.update(cx, |field, _cx| {
+            let (body_focus, folder_focus) = (body_focus.clone(), folder_focus.clone());
+            field.on_tab(move |back, window, _app| {
+                window.focus(if back { &body_focus } else { &folder_focus });
+                true
+            });
+        });
+        folder.update(cx, |field, _cx| {
+            let (tags_focus, name_focus) = (tags_focus.clone(), name_focus.clone());
+            field.on_tab(move |back, window, _app| {
+                window.focus(if back { &tags_focus } else { &name_focus });
+                true
+            });
+        });
+        // The dialog redraws as the draft changes, so the length warning and a broken
+        // variable appear while the text can still be changed rather than only after a
+        // refused save.
         cx.observe(&name, |_view, _field, cx| cx.notify()).detach();
         cx.observe(&body, |_view, _area, cx| cx.notify()).detach();
+        cx.observe(&tags, |_view, _field, cx| cx.notify()).detach();
+        cx.observe(&folder, |_view, _field, cx| cx.notify())
+            .detach();
         self.snippet_panel.begin_edit(SnippetEditor {
             id,
             name,
             body,
+            tags,
+            folder,
             problem: None,
         });
         // The keyboard goes to the first field on the next draw, which is the only place
@@ -2749,12 +2823,38 @@ impl ShelluneView {
         let id = editor.id;
         let name_field = editor.name.clone();
         let body_field = editor.body.clone();
+        let tags_field = editor.tags.clone();
+        let folder_field = editor.folder.clone();
         let name = name_field.read(cx).text().to_owned();
         let body = body_field.read(cx).text().to_owned();
+        let tags = crate::app::snippets::parse_tags(tags_field.read(cx).text());
         let locale = self.workspace.locale();
+        let folder = match crate::app::snippets::parse_folder(folder_field.read(cx).text()) {
+            Ok(folder) => folder,
+            Err(error) => {
+                // A folder is a path like a host group, and refused by the same rule; the
+                // draft stays on screen with the field marked.
+                folder_field.update(cx, |field, cx| field.set_invalid(true, cx));
+                let strings = copy::snippet_vars_for(locale);
+                if let Some(editor) = self.snippet_panel.editor_mut() {
+                    editor.problem = Some(copy::fill(
+                        strings.folder_invalid,
+                        &[("reason", &error.to_string())],
+                    ));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        folder_field.update(cx, |field, cx| field.set_invalid(false, cx));
         let outcome = match id {
-            Some(id) => self.snippets.replace(id, &name, &body),
-            None => self.snippets.create(&name, &body).map(|_id| ()),
+            Some(id) => self
+                .snippets
+                .replace_labelled(id, &name, &body, &tags, folder),
+            None => self
+                .snippets
+                .create_labelled(&name, &body, &tags, folder)
+                .map(|_id| ()),
         };
         match outcome {
             Ok(()) => {
@@ -2775,10 +2875,12 @@ impl ShelluneView {
                         | shellune_core::SnippetProblem::BodyTooLong { .. } => {
                             body_field.update(cx, |area, cx| area.set_invalid(true, cx));
                         }
-                        shellune_core::SnippetProblem::Unknown { .. }
-                        | shellune_core::SnippetProblem::TagTooLong { .. }
+                        shellune_core::SnippetProblem::TagTooLong { .. }
                         | shellune_core::SnippetProblem::InvalidTag
-                        | shellune_core::SnippetProblem::TooManyTags { .. } => {}
+                        | shellune_core::SnippetProblem::TooManyTags { .. } => {
+                            tags_field.update(cx, |field, cx| field.set_invalid(true, cx));
+                        }
+                        shellune_core::SnippetProblem::Unknown { .. } => {}
                     }
                 }
                 if let Some(editor) = self.snippet_panel.editor_mut() {
@@ -2841,17 +2943,16 @@ impl ShelluneView {
     /// pane is reported as inserted or sent; a body held behind the paste prompt is not,
     /// because nothing has been written yet and cancelling writes nothing — the prompt in
     /// the pane is the only place that completion can come from.
-    pub(crate) fn use_snippet(&mut self, id: SnippetId, execute: bool, cx: &mut Context<Self>) {
+    ///
+    /// `body` is the text to offer: a saved body, or one whose variables were filled in
+    /// (R2).
+    pub(super) fn offer_snippet_text(
+        &mut self,
+        body: String,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) {
         let ux = copy::ux();
-        let Some(body) = self.snippets.get(id).map(|s| s.body().to_owned()) else {
-            self.toast(
-                Tone::Danger,
-                ux.snippet_problem_unknown.to_owned(),
-                None,
-                cx,
-            );
-            return;
-        };
         let pane = self
             .shows_terminal(self.workspace.destination())
             .then(|| self.active_pane().cloned())
@@ -3159,6 +3260,9 @@ impl ShelluneView {
                         .child(search),
                 );
             }
+            if count > 0 {
+                body = body.children(self.snippet_filters(cx));
+            }
             let mut list = div()
                 .id("snippets.list.scroll")
                 .track_scroll(self.snippet_panel.scroll())
@@ -3282,6 +3386,100 @@ impl ShelluneView {
         )
     }
 
+    /// The tag and folder filters over the list (R2), when the library uses any.
+    ///
+    /// Each is a row of choices with "all" first, so the list can be narrowed to one tag
+    /// and browsed by folder - a folder shows what is in it and in the folders under
+    /// it - and widened again with one press.
+    fn snippet_filters(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let metrics = self.metrics();
+        let strings = copy::snippet_vars_for(self.workspace.locale());
+        let tags = self.snippets.book().tags();
+        let folders = crate::app::snippets::browsable_folders(self.snippets.book());
+        let mut rows = Vec::new();
+        let filter_row = |label: &'static str, selector: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::TIGHT))
+                .debug_selector(move || selector.to_owned())
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(label),
+                )
+        };
+        if !tags.is_empty() {
+            let current = self.snippet_panel.tag_filter().map(str::to_lowercase);
+            let mut track = components::segmented(metrics).child(
+                components::segment(strings.filter_all_tags, current.is_none(), metrics)
+                    .id("snippets.tag.all")
+                    .debug_selector(|| "snippets.tag.all".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.snippet_panel.set_tag_filter(None);
+                        cx.notify();
+                    })),
+            );
+            for (index, tag) in tags.into_iter().enumerate() {
+                let selected = current.as_deref() == Some(tag.to_lowercase().as_str());
+                let chosen = tag.clone();
+                track = track.child(
+                    components::segment(format!("#{tag}"), selected, metrics)
+                        .id(SharedString::from(format!("snippets.tag.{index}")))
+                        .debug_selector(move || format!("snippets.tag.{index}"))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            let next = (!selected).then(|| chosen.clone());
+                            this.snippet_panel.set_tag_filter(next);
+                            cx.notify();
+                        })),
+                );
+            }
+            rows.push(filter_row(strings.filter_tags, "snippets.tags").child(track));
+        }
+        if !folders.is_empty() {
+            let current = self.snippet_panel.folder_filter().cloned();
+            let mut track = components::segmented(metrics).child(
+                components::segment(strings.filter_all_folders, current.is_none(), metrics)
+                    .id("snippets.folder.all")
+                    .debug_selector(|| "snippets.folder.all".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.snippet_panel.set_folder_filter(None);
+                        cx.notify();
+                    })),
+            );
+            for (index, folder) in folders.into_iter().enumerate() {
+                let selected = current.as_ref() == Some(&folder);
+                // A folder inside another is drawn by its own name after a step for
+                // each level above it, so the row reads as the tree it is.
+                let label = format!(
+                    "{}{}",
+                    "› ".repeat(folder.depth().saturating_sub(1)),
+                    folder.leaf()
+                );
+                let chosen = folder.clone();
+                track = track.child(
+                    components::segment(label, selected, metrics)
+                        .id(SharedString::from(format!("snippets.folder.{index}")))
+                        .debug_selector(move || format!("snippets.folder.{index}"))
+                        .tooltip(components::tooltip(SharedString::from(
+                            folder.to_canonical(),
+                        )))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            let next = (!selected).then(|| chosen.clone());
+                            this.snippet_panel.set_folder_filter(next);
+                            cx.notify();
+                        })),
+                );
+            }
+            rows.push(filter_row(strings.filter_folders, "snippets.folders").child(track));
+        }
+        rows
+    }
+
     /// One saved command: what it is, what it runs and what can be done with it.
     fn snippet_row(
         &self,
@@ -3341,6 +3539,45 @@ impl ShelluneView {
                     move || selector.clone()
                 }),
             );
+        }
+        // Where the command is filed, what it is tagged with and how many values it asks
+        // for, as marks under its preview (R2).
+        let variables = crate::app::snippets::template_variables(snippet.body()).len();
+        if snippet.folder().is_some() || !snippet.tags().is_empty() || variables > 0 {
+            let strings = copy::snippet_vars_for(self.workspace.locale());
+            let mut marks = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::HALF))
+                .debug_selector({
+                    let selector = format!("snippet.marks.{index}");
+                    move || selector.clone()
+                });
+            if let Some(folder) = snippet.folder() {
+                marks = marks.child(components::chip(
+                    folder.to_canonical(),
+                    Tone::Neutral,
+                    metrics,
+                ));
+            }
+            for tag in snippet.tags() {
+                marks = marks.child(components::chip(format!("#{tag}"), Tone::Accent, metrics));
+            }
+            if variables > 0 {
+                marks = marks.child(
+                    components::chip(
+                        copy::fill(strings.variables_chip, &[("count", &variables.to_string())]),
+                        Tone::Neutral,
+                        metrics,
+                    )
+                    .debug_selector({
+                        let selector = format!("snippet.variables.{index}");
+                        move || selector.clone()
+                    }),
+                );
+            }
+            detail = detail.child(marks);
         }
         let state = if selected {
             components::ControlState::Selected
@@ -3451,6 +3688,7 @@ impl ShelluneView {
     fn snippet_editor_form(&self, editor: &SnippetEditor, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
+        let labels = copy::snippet_vars_for(self.workspace.locale());
         let form = div()
             .flex()
             .flex_col()
@@ -3487,6 +3725,34 @@ impl ShelluneView {
                 components::FORM_FIELD_MIN_WIDTH,
                 metrics,
             ))
+            // Variables are checked where they are written: the first broken one is
+            // named with its line and column right under the command, and the ones that
+            // work are listed, so the form they will open is no surprise (R2).
+            .child(self.snippet_template_note(editor.body.read(cx).text()))
+            .child(
+                components::form_row(metrics)
+                    .child(components::form_field(
+                        labels.field_tags,
+                        div()
+                            .h(metrics.control_height())
+                            .debug_selector(|| "snippet.editor.tags".to_owned())
+                            .child(editor.tags.clone()),
+                        1.0,
+                        components::FORM_FIELD_MIN_WIDTH,
+                        metrics,
+                    ))
+                    .child(components::form_field(
+                        labels.field_folder,
+                        div()
+                            .h(metrics.control_height())
+                            .debug_selector(|| "snippet.editor.folder".to_owned())
+                            .child(editor.folder.clone()),
+                        1.0,
+                        components::FORM_FIELD_MIN_WIDTH,
+                        metrics,
+                    )),
+            )
+            .child(components::form_hint(labels.labels_hint, metrics))
             .child(components::form_hint(
                 {
                     let platform = Platform::current();
@@ -3565,6 +3831,38 @@ impl ShelluneView {
                 .child(cancel)
                 .child(save),
         )
+    }
+
+    /// What the editor says under a command about its variables (R2): the first broken
+    /// `{{...}}` with its line and column, or the variables it asks for, or how to write
+    /// one.
+    fn snippet_template_note(&self, body: &str) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::snippet_vars_for(locale);
+        if let Some(problem) = crate::app::snippets::template_problem(body) {
+            return self
+                .notice_line(
+                    copy::template_problem_text(&problem, body, locale),
+                    Tone::Warning,
+                )
+                .debug_selector(|| "snippet.editor.template".to_owned());
+        }
+        let variables = crate::app::snippets::template_variables(body);
+        if variables.is_empty() {
+            return components::form_hint(strings.syntax_hint, metrics)
+                .debug_selector(|| "snippet.editor.syntax".to_owned());
+        }
+        let names = variables
+            .iter()
+            .map(|variable| variable.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        components::form_hint(
+            copy::fill(strings.variables_found, &[("names", &names)]),
+            metrics,
+        )
+        .debug_selector(|| "snippet.editor.variables".to_owned())
     }
 
     /// The question that stands between a command and its deletion.
