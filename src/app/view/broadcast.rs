@@ -29,6 +29,40 @@ const BADGE_HEIGHT: f32 = 20.0;
 /// The edge of the icon inside a broadcast mark.
 const BADGE_ICON: f32 = 12.0;
 
+/// How much more readily a pane's name and its "Active" chip give way than the
+/// broadcast mark beside them, as a flex-shrink factor: in a narrow pane head they
+/// shorten first, so the mark - and the count the pane with the keys shows - stays
+/// whole for as long as the head has room for it (R1).
+const BROADCAST_YIELD: f32 = 1000.0;
+
+/// How one part of a broadcast mark gives way when its pane head is narrow (R1).
+#[derive(Clone, Copy)]
+enum Give {
+    /// Shortens first, as readily as the pane's name: the leading words.
+    First,
+    /// Shortens once the leading words are gone: the unit after the count.
+    Last,
+    /// Never shortens: the count and the skipped state.
+    Never,
+}
+
+impl Give {
+    /// The last part of the debug selector of a part of the mark.
+    fn part(self) -> &'static str {
+        match self {
+            Self::First => "lead",
+            Self::Last => "unit",
+            Self::Never => "count",
+        }
+    }
+}
+
+/// Lets a pane head item give way before the broadcast mark (R1).
+pub(super) fn yields_to_broadcast<E: Styled>(mut element: E) -> E {
+    element.style().flex_shrink = Some(BROADCAST_YIELD);
+    element
+}
+
 /// One tab's broadcast group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BroadcastGroup {
@@ -67,6 +101,9 @@ struct PickerRow {
     session: Option<SessionId>,
     /// What the pane is called on its own header.
     name: String,
+    /// Where the pane sits in the tab and, when it has one, the address it shows, so
+    /// two panes of the same shell or host are told apart.
+    place: String,
     /// Whether the pane can be in the group at all.
     selectable: bool,
     /// Whether it is in the group now.
@@ -386,8 +423,17 @@ impl ShelluneView {
         let group = self.broadcast_group(tab);
         leaves
             .into_iter()
-            .map(|leaf| {
-                let (name, _, _, _) = self.leaf_identity(leaf);
+            .enumerate()
+            .map(|(index, leaf)| {
+                let (name, detail, _, _) = self.leaf_identity(leaf);
+                let position = copy::fill(
+                    strings.picker_position,
+                    &[("position", &(index + 1).to_string())],
+                );
+                let place = match detail {
+                    Some(detail) => format!("{position} \u{b7} {detail}"),
+                    None => position,
+                };
                 let session = leaf.session();
                 let capable = session.is_some_and(|id| self.broadcast_capable(id));
                 let member = session.is_some_and(|id| group.is_some_and(|group| group.has(id)));
@@ -409,6 +455,7 @@ impl ShelluneView {
                 PickerRow {
                     session,
                     name,
+                    place,
                     selectable: capable && !desktop,
                     member,
                     note,
@@ -607,8 +654,9 @@ impl ShelluneView {
         ))
     }
 
-    /// One row of the member picker: a box, the pane's name and, when it has one, why
-    /// it cannot be chosen or that it would be skipped.
+    /// One row of the member picker: a box, the pane's name, where it sits and what it
+    /// is connected to and, when it has one, why it cannot be chosen or that it would be
+    /// skipped.
     fn broadcast_picker_row(
         &self,
         tab: TabId,
@@ -680,6 +728,16 @@ impl ShelluneView {
                             }))
                             .child(SharedString::from(row.name.clone())),
                     )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(move || format!("broadcast.picker.place.{index}"))
+                            .child(SharedString::from(row.place.clone())),
+                    )
                     .children(row.note.map(|note| {
                         div()
                             .w_full()
@@ -693,9 +751,78 @@ impl ShelluneView {
             )
     }
 
-    /// The mark a member's pane head carries (R1): an icon and words, never a colour
-    /// alone. The pane the keys are in says how many panes its input reaches; a member
-    /// that is not connected says it is skipped.
+    /// How far input given in a group reaches now: its members that are live, and all
+    /// of its members. A member that is not live is skipped, so it is not counted as
+    /// reached (R1).
+    pub(super) fn broadcast_reach(&self, group: &BroadcastGroup, cx: &gpui::App) -> (usize, usize) {
+        let live = group
+            .members
+            .iter()
+            .filter(|id| self.broadcast_live(**id, cx))
+            .count();
+        (live, group.len())
+    }
+
+    /// The number a mark gives for how far input reaches: "3" when every member is
+    /// live, "2/3" when one of three is skipped (R1).
+    pub(super) fn broadcast_reach_number(&self, group: &BroadcastGroup, cx: &gpui::App) -> String {
+        match self.broadcast_reach(group, cx) {
+            (live, total) if live == total => total.to_string(),
+            (live, total) => format!("{live}/{total}"),
+        }
+    }
+
+    /// Says how far input given in a group reaches: `whole` when every member is
+    /// live, `partial` ("2 of 3") when some are skipped (R1).
+    fn broadcast_reach_label(
+        &self,
+        group: &BroadcastGroup,
+        whole: &str,
+        partial: &str,
+        cx: &gpui::App,
+    ) -> String {
+        let (live, total) = self.broadcast_reach(group, cx);
+        let total_text = total.to_string();
+        if live == total {
+            copy::fill(whole, &[("count", &total_text)])
+        } else {
+            copy::fill(
+                partial,
+                &[("live", &live.to_string()), ("count", &total_text)],
+            )
+        }
+    }
+
+    /// What the paste dialog of `id` says about where a broadcast paste goes, when the
+    /// paste waiting in `pane` answers for its group (R1).
+    pub(super) fn broadcast_paste_receivers(
+        &self,
+        id: SessionId,
+        pane: &Entity<TerminalPane>,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        if !pane.read(cx).pending_paste_broadcasts() {
+            return None;
+        }
+        let group = self.broadcast_group_of(id)?;
+        let strings = copy::broadcast_for(self.workspace.locale());
+        Some(self.broadcast_reach_label(
+            group,
+            strings.paste_receivers,
+            strings.paste_receivers_partial,
+            cx,
+        ))
+    }
+
+    /// The mark a member's pane carries (R1): an icon and words, never a colour alone.
+    /// The pane the keys are in says how many panes its input reaches - only the live
+    /// ones, "2/3" when one of three is skipped; a member that is not connected says
+    /// it is skipped.
+    ///
+    /// The mark is the last thing on a pane head to give way: the pane's name and its
+    /// "Active" chip yield first ([`BROADCAST_YIELD`]). When the mark itself has to
+    /// shorten, its leading words go and the count or the state after them stays: only
+    /// a head too narrow for the icon, that tail and the pane's own buttons cuts it.
     pub(super) fn broadcast_badge(
         &self,
         session: SessionId,
@@ -706,54 +833,127 @@ impl ShelluneView {
         let strings = copy::broadcast_for(self.workspace.locale());
         let metrics = self.metrics();
         let live = self.broadcast_live(session, cx);
-        let (label, tone, tip, state) = if !live {
+        // The words of the mark, in the order they are drawn, each with how it gives
+        // way in a narrow head.
+        let (segments, tone, tip, state): (Vec<(String, Give)>, Tone, SharedString, &str) = if !live
+        {
             (
-                strings.badge_skipped.to_owned(),
+                vec![
+                    (strings.badge_member.to_owned(), Give::First),
+                    (strings.badge_skipped.to_owned(), Give::Never),
+                ],
                 Tone::Neutral,
-                strings.badge_skipped_tip,
+                SharedString::from(strings.badge_skipped_tip),
                 "skipped",
             )
         } else if active {
+            let (reached, _) = self.broadcast_reach(group, cx);
             (
-                copy::fill(strings.badge_focus, &[("count", &group.len().to_string())]),
+                vec![
+                    (strings.badge_focus_lead.to_owned(), Give::First),
+                    (self.broadcast_reach_number(group, cx), Give::Never),
+                    (strings.badge_focus_unit.to_owned(), Give::Last),
+                ],
                 Tone::Warning,
-                strings.badge_tip,
+                SharedString::from(copy::fill(
+                    strings.badge_focus_tip,
+                    &[("count", &reached.to_string())],
+                )),
                 "focus",
             )
         } else {
             (
-                strings.badge_member.to_owned(),
+                vec![(strings.badge_member.to_owned(), Give::First)],
                 Tone::Warning,
-                strings.badge_tip,
+                SharedString::from(strings.badge_tip),
                 "member",
             )
         };
+        let parts = segments.len();
+        let badge = div()
+            .id(SharedString::from(format!("pane.broadcast.{session:?}")))
+            .debug_selector(move || format!("pane.broadcast.{state}"))
+            .flex()
+            .flex_initial()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .h(metrics.scale(BADGE_HEIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .rounded_full()
+            .bg(tone.chip_background())
+            .border_1()
+            .border_color(theme::faded(tone.text(), 0.16))
+            .text_size(metrics.caption_size())
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(tone.text())
+            .tooltip(components::tooltip(tip))
+            .child(
+                div()
+                    .flex_none()
+                    .mr(metrics.scale(spacing::NARROW))
+                    .child(icons::icon(
+                        Icon::Broadcast,
+                        metrics.scale(BADGE_ICON),
+                        tone.text(),
+                    )),
+            )
+            .children(
+                segments
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(index, (text, give))| {
+                        let last = index + 1 == parts;
+                        let part = give.part();
+                        // The space between two parts belongs to the part that gives way, so
+                        // it goes with that part instead of being kept as a gap beside a part
+                        // that has shrunk to nothing.
+                        let text = match give {
+                            Give::First if !last => format!("{text}\u{a0}"),
+                            Give::Last => format!("\u{a0}{text}"),
+                            _ => text,
+                        };
+                        let segment = div()
+                            .debug_selector(move || format!("pane.broadcast.{state}.{part}"))
+                            .child(SharedString::from(text));
+                        match give {
+                            Give::Never => segment.flex_none().whitespace_nowrap(),
+                            Give::Last => segment.flex_initial().min_w_0().truncate(),
+                            Give::First => {
+                                yields_to_broadcast(segment.flex_initial().min_w_0().truncate())
+                            }
+                        }
+                    }),
+            );
+        Some(badge)
+    }
+
+    /// The broadcast mark of a member pane in focus mode, where pane heads are hidden
+    /// (R1).
+    ///
+    /// It floats in the top-right corner of the pane, inside the strip every terminal
+    /// keeps clear at its top in focus mode, so it covers no overlay of the terminal and
+    /// the grid keeps its size: turning broadcast on or off never resizes a session.
+    pub(super) fn broadcast_corner_mark(
+        &self,
+        session: SessionId,
+        active: bool,
+        cx: &gpui::App,
+    ) -> Option<Div> {
+        let badge = self.broadcast_badge(session, active, cx)?;
+        let metrics = self.metrics();
+        let strip = metrics.scale(crate::app::terminal::FOCUS_EXIT_BAR_HEIGHT);
+        let top = ((strip - metrics.scale(BADGE_HEIGHT)) / 2.0).max(px(0.0));
         Some(
             div()
-                .id(SharedString::from(format!("pane.broadcast.{session:?}")))
-                .debug_selector(move || format!("pane.broadcast.{state}"))
+                .absolute()
+                .top(top)
+                .left(metrics.scale(spacing::TIGHT))
+                .right(metrics.scale(spacing::TIGHT))
                 .flex()
-                .flex_initial()
-                .items_center()
-                .min_w_0()
-                .overflow_hidden()
-                .gap(metrics.scale(spacing::NARROW))
-                .h(metrics.scale(BADGE_HEIGHT))
-                .px(metrics.scale(spacing::TIGHT))
-                .rounded_full()
-                .bg(tone.chip_background())
-                .border_1()
-                .border_color(theme::faded(tone.text(), 0.16))
-                .text_size(metrics.caption_size())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(tone.text())
-                .tooltip(components::tooltip(tip))
-                .child(icons::icon(
-                    Icon::Broadcast,
-                    metrics.scale(BADGE_ICON),
-                    tone.text(),
-                ))
-                .child(div().min_w_0().truncate().child(SharedString::from(label))),
+                .justify_end()
+                .debug_selector(|| "pane.broadcast.corner".to_owned())
+                .child(badge.occlude()),
         )
     }
 
@@ -779,6 +979,23 @@ impl ShelluneView {
             self.close_broadcast_picker(window, cx);
         }
         Ok(())
+    }
+
+    /// Puts the window in focus mode for a capture, the way its shortcut does.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_enter_focus_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.focus_mode {
+            self.toggle_focus_mode(window, cx);
+        }
+        if self.focus_mode {
+            Ok(())
+        } else {
+            Err("the window did not enter focus mode".to_owned())
+        }
     }
 
     /// What a capture reads to confirm a broadcast shot arrived: how many panes are in
@@ -827,6 +1044,34 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn broadcast_group_count_for_test(&self) -> usize {
         self.broadcasts.len()
+    }
+
+    /// Saves a command into the library, for tests.
+    #[cfg(test)]
+    pub fn add_snippet_for_test(&mut self, name: &str, body: &str) -> shellune_core::SnippetId {
+        self.snippets
+            .create(name, body)
+            .expect("the command is saved")
+    }
+
+    /// The number the mark of the pane with the keys gives, for tests.
+    #[cfg(test)]
+    pub fn broadcast_focus_count_for_test(&self, cx: &gpui::App) -> Option<String> {
+        let group = self.broadcast_group_of(self.active?)?;
+        Some(self.broadcast_reach_number(group, cx))
+    }
+
+    /// What the paste dialog says about the panes a broadcast paste goes to, for tests.
+    #[cfg(test)]
+    pub fn broadcast_paste_receivers_for_test(&self, cx: &gpui::App) -> Option<String> {
+        let (id, pane) = self.paste_prompt(cx)?;
+        self.broadcast_paste_receivers(id, &pane, cx)
+    }
+
+    /// Closes a whole tab the way its menu does, for tests.
+    #[cfg(test)]
+    pub fn close_tab_for_test(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        self.close_tab_by_id(tab, cx);
     }
 }
 

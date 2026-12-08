@@ -3945,20 +3945,18 @@ impl ShelluneView {
         let (id, pane) = self.paste_prompt(cx)?;
         let metrics = self.metrics();
         let strings = self.strings();
-        let (target, text, runs, broadcasts) = {
+        let (target, text, runs) = {
             let pane = pane.read(cx);
             (
                 pane.pending_paste_target()?.to_owned(),
                 pane.pending_paste_text()?.to_owned(),
                 pane.pending_paste_runs(),
-                pane.pending_paste_broadcasts(),
             )
         };
         // A paste offered while broadcasting is answered once for every member: the
-        // dialog says how many panes the answer writes into (R1).
-        let receivers = broadcasts
-            .then(|| self.broadcast_group_of(id).map(|group| group.len()))
-            .flatten();
+        // dialog says how many panes the answer writes into - the live ones, since a
+        // member that is not connected is skipped (R1).
+        let receivers = self.broadcast_paste_receivers(id, &pane, cx);
         let ux = copy::ux();
         // What will be written is the editor's text when the user changed it.
         let editor = self
@@ -4086,11 +4084,7 @@ impl ShelluneView {
                         )
                         .debug_selector(|| "terminal.paste.lines".to_owned()),
                     )
-                    .when_some(receivers, |row, count| {
-                        let label = copy::fill(
-                            copy::broadcast_for(self.workspace.locale()).paste_receivers,
-                            &[("count", &count.to_string())],
-                        );
+                    .when_some(receivers, |row, label| {
                         row.child(
                             div()
                                 .debug_selector(|| "terminal.paste.broadcast".to_owned())

@@ -81641,41 +81641,344 @@ async fn a_tab_moved_out_of_the_window_stops_broadcasting(cx: &mut TestAppContex
     drop(detached);
 }
 
+/// The width `text` takes on one line in a broadcast mark: caption size, medium weight,
+/// shaped by the window's own text system.
+fn broadcast_mark_text_width(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    text: &str,
+) -> Pixels {
+    cx.update(|window, app| {
+        let metrics = view.read(app).workspace().metrics();
+        let mut style = window.text_style();
+        style.font_weight = gpui::FontWeight::MEDIUM;
+        let run = style.to_run(text.len());
+        window
+            .text_system()
+            .layout_line(text, metrics.caption_size(), &[run], None)
+            .width
+    })
+}
+
+/// The mark of the pane with the keys is whole on its head: its count is drawn at its
+/// full width inside the mark, the mark ends before the pane's zoom button, and the
+/// buttons stay inside the pane. With `words`, the words before and after the count
+/// are whole too.
+fn assert_focus_mark_whole(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    count_text: &str,
+    words: Option<(&str, &str)>,
+    what: &str,
+) {
+    let mark = bounds_of(cx, "pane.broadcast.focus");
+    let count = bounds_of(cx, "pane.broadcast.focus.count");
+    let frame = bounds_of(cx, "pane.active");
+    let zoom = bounds_of(cx, "pane.zoom");
+    let close = bounds_of(cx, "pane.close");
+    let natural = broadcast_mark_text_width(cx, view, count_text);
+    assert!(
+        count.size.width + px(1.0) >= natural,
+        "{what}: the count {count_text:?} is drawn {count:?} but needs {natural:?}"
+    );
+    assert!(
+        count.left() >= mark.left() - px(0.5) && count.right() <= mark.right() + px(0.5),
+        "{what}: the count {count:?} is cut by its mark {mark:?}"
+    );
+    assert!(
+        mark.right() <= zoom.left() + px(0.5),
+        "{what}: the mark {mark:?} runs under the zoom button {zoom:?}"
+    );
+    for (button, name) in [(zoom, "zoom"), (close, "close")] {
+        assert!(
+            button.left() >= frame.left() - px(0.5) && button.right() <= frame.right() + px(0.5),
+            "{what}: the {name} button {button:?} leaves its pane {frame:?}"
+        );
+    }
+    if let Some((lead, unit)) = words {
+        for (selector, text) in [
+            ("pane.broadcast.focus.lead", lead),
+            ("pane.broadcast.focus.unit", unit),
+        ] {
+            let drawn = bounds_of(cx, selector);
+            let natural = broadcast_mark_text_width(cx, view, text);
+            assert!(
+                drawn.size.width + px(1.0) >= natural,
+                "{what}: the words {text:?} are drawn {drawn:?} but need {natural:?}"
+            );
+            assert!(
+                drawn.right() <= mark.right() + px(0.5),
+                "{what}: the words {text:?} at {drawn:?} are cut by the mark {mark:?}"
+            );
+        }
+    }
+}
+
 /// The picker and the marks keep their words whole in both languages in the smallest
-/// window (R1).
+/// window, at the regular and the larger text. The pane with the keys keeps its count
+/// whole even in the narrowest pane of the tab, where its name and "Active" chip give
+/// way first; in a pane with room the whole mark is drawn (R1).
 #[gpui::test]
 async fn the_broadcast_picker_and_marks_fit_the_small_window_in_both_languages(
     cx: &mut TestAppContext,
 ) {
     let BroadcastTab {
-        view, cx, _scripts, ..
+        view,
+        cx,
+        ssh,
+        _scripts,
+        ..
     } = broadcast_tab(cx);
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
-    for locale in [Locale::English, Locale::Chinese] {
-        if cx.update(|_window, app| view.read(app).workspace().locale()) != locale {
-            go(cx, ToggleLanguage);
-        }
-        cx.simulate_keystrokes(&broadcast_key());
+    for zoom in [Zoom::Regular, Zoom::Comfortable] {
+        cx.update(|_window, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
         cx.run_until_parked();
-        let viewport = cx.update(|window, _app| window.viewport_size());
-        for selector in [
-            "broadcast.picker.rows",
-            "broadcast.picker.row.0",
-            "broadcast.picker.row.3",
-            "broadcast.picker.note.3",
-            "broadcast.picker.stop",
-            "broadcast.picker.done",
-        ] {
-            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+        for locale in [Locale::English, Locale::Chinese] {
+            if cx.update(|_window, app| view.read(app).workspace().locale()) != locale {
+                go(cx, ToggleLanguage);
+            }
+            let what = format!("{locale:?} at {zoom:?}");
+            focus_broadcast_pane(cx, &view, ssh[0]);
+            cx.simulate_keystrokes(&broadcast_key());
+            cx.run_until_parked();
+            let viewport = cx.update(|window, _app| window.viewport_size());
+            for selector in [
+                "broadcast.picker.rows",
+                "broadcast.picker.row.0",
+                "broadcast.picker.row.3",
+                "broadcast.picker.place.0",
+                "broadcast.picker.note.3",
+                "broadcast.picker.stop",
+                "broadcast.picker.done",
+            ] {
+                assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+            }
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            for selector in ["pane.broadcast.focus", "pane.broadcast.member"] {
+                assert_fits_inside(bounds_of(cx, selector), viewport, selector);
+            }
+            let strings = copy::broadcast_for(locale);
+            // The widest pane, half the window: the whole mark.
+            assert_focus_mark_whole(
+                cx,
+                &view,
+                "3",
+                Some((strings.badge_focus_lead, strings.badge_focus_unit)),
+                &format!("{what}, wide pane"),
+            );
+            // The narrowest, a quarter of the window: the count at least.
+            focus_broadcast_pane(cx, &view, ssh[1]);
+            assert_focus_mark_whole(cx, &view, "3", None, &format!("{what}, narrow pane"));
+            focus_broadcast_pane(cx, &view, ssh[0]);
+            cx.simulate_keystrokes(&broadcast_key());
+            cx.run_until_parked();
+            assert!(broadcast_members(cx, &view).is_empty());
         }
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        for selector in ["pane.broadcast.focus", "pane.broadcast.member"] {
-            assert_fits_inside(bounds_of(cx, selector), viewport, selector);
-        }
-        cx.simulate_keystrokes(&broadcast_key());
-        cx.run_until_parked();
-        assert!(broadcast_members(cx, &view).is_empty());
     }
+}
+
+/// Focus mode hides the pane heads but not the broadcast: every member carries its
+/// mark over its corner, the pane with the keys with its count, and starting or
+/// stopping the broadcast there does not resize any session (R1).
+///
+/// Only marks drawn are checked here, never marks missing: the bounds a test reads
+/// are kept from earlier frames, so an absence cannot be seen through them.
+#[gpui::test]
+async fn broadcast_stays_marked_in_focus_mode(cx: &mut TestAppContext) {
+    use crate::app::keymap::ToggleFocusMode;
+
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    cx.dispatch_action(ToggleFocusMode);
+    cx.run_until_parked();
+    redraw(cx);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).focus_mode()));
+    assert!(cx.debug_bounds("focus.mode.exit").is_some());
+    let grids = |cx: &mut VisualTestContext| -> Vec<_> {
+        panes
+            .iter()
+            .map(|pane| cx.update(|_window, app| pane.read(app).grid()))
+            .collect()
+    };
+    let before = grids(cx);
+
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    cx.run_until_parked();
+    assert_eq!(broadcast_members(cx, &view), ssh);
+    let frame = bounds_of(cx, "pane.active");
+    let mark = bounds_of(cx, "pane.broadcast.focus");
+    assert!(
+        mark.left() >= frame.left() - px(0.5)
+            && mark.right() <= frame.right() + px(0.5)
+            && mark.top() >= frame.top() - px(0.5),
+        "the mark {mark:?} sits inside its pane {frame:?}"
+    );
+    let strip = cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .metrics()
+            .scale(crate::app::terminal::FOCUS_EXIT_BAR_HEIGHT)
+    });
+    assert!(
+        mark.bottom() <= frame.top() + strip + px(0.5),
+        "the mark {mark:?} stays in the strip the terminal keeps clear ({strip:?})"
+    );
+    let count = bounds_of(cx, "pane.broadcast.focus.count");
+    assert!(
+        count.right() <= mark.right() + px(0.5),
+        "the count {count:?} is whole inside {mark:?}"
+    );
+    assert!(cx.debug_bounds("pane.broadcast.member").is_some());
+    assert!(cx.debug_bounds("pane.broadcast.corner").is_some());
+    assert_eq!(
+        grids(cx),
+        before,
+        "starting the broadcast resized no session"
+    );
+
+    // Typing still goes to every member, mark and all.
+    type_into_pane(cx, &panes[0], "w");
+    cx.run_until_parked();
+    for pane in &panes {
+        assert!(typed(cx, pane).ends_with('w'));
+    }
+
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.run_until_parked();
+    redraw(cx);
+    cx.run_until_parked();
+    for pane in &panes {
+        assert!(!broadcasting(cx, pane), "the marks go with the broadcast");
+    }
+    assert_eq!(grids(cx), before, "stopping it resized none either");
+}
+
+/// The pane with the keys counts only the members its input reaches: with one member
+/// disconnected it says "2 of 3", and so does the dialog of a paste (R1).
+#[gpui::test]
+async fn the_broadcast_count_leaves_out_skipped_members(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let strings = copy::broadcast_for(Locale::English);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().locale()),
+        Locale::English
+    );
+    assert!(cx.debug_bounds("pane.broadcast.focus.count").is_some());
+    assert_eq!(
+        broadcast_mark_count_text(cx, &view),
+        "3",
+        "every member is connected"
+    );
+
+    lose_pane_with(&view, cx, ssh[2], "connection reset");
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    redraw(cx);
+    assert_eq!(broadcast_mark_count_text(cx, &view), "2/3");
+
+    cx.update(|_window, app| {
+        panes[0].update(app, |pane, cx| pane.stage_paste("echo one\necho two\n", cx));
+    });
+    cx.run_until_parked();
+    let dialog = copy::fill(
+        strings.paste_receivers_partial,
+        &[("live", "2"), ("count", "3")],
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).broadcast_paste_receivers_for_test(app)),
+        Some(dialog)
+    );
+}
+
+/// What the count of the mark of the pane with the keys says.
+fn broadcast_mark_count_text(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> String {
+    cx.update(|_window, app| view.read(app).broadcast_focus_count_for_test(app))
+        .expect("the pane with the keys is in a group")
+}
+
+/// A saved command inserted from a member whose own session ended still reaches the
+/// members that are connected, as typing and pasting from it do (R1).
+#[gpui::test]
+async fn a_saved_command_from_a_disconnected_member_reaches_the_others(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view,
+        cx,
+        ssh,
+        panes,
+        _scripts,
+        ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    lose_pane_with(&view, cx, ssh[0], "connection reset");
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    let snippet = cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.add_snippet_for_test("uptime", "uptime")
+        })
+    });
+    let before: Vec<usize> = panes.iter().map(|pane| typed(cx, pane).len()).collect();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.use_snippet(snippet, true, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        typed(cx, &panes[0]).len(),
+        before[0],
+        "the ended pane takes nothing"
+    );
+    for (pane, before) in panes.iter().zip(&before).skip(1) {
+        assert_eq!(&typed(cx, pane)[*before..], "uptime\r");
+    }
+}
+
+/// Closing a whole broadcasting tab ends its group quietly: the group went with the
+/// tab, so no "broadcast ended" notice is raised while it closes (R1).
+#[gpui::test]
+async fn closing_a_broadcasting_tab_raises_no_ended_notice(cx: &mut TestAppContext) {
+    let BroadcastTab {
+        view, cx, _scripts, ..
+    } = broadcast_tab(cx);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let tab = cx
+        .update(|_window, app| view.read(app).workspace().layout().active_tab_id())
+        .expect("a tab");
+    cx.update(|_window, app| view.update(app, |view, cx| view.close_tab_for_test(tab, cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+        0
+    );
+    let ended = copy::broadcast_for(Locale::English).ended;
+    assert!(
+        toasts_titled(&view, cx, ended).is_empty(),
+        "closing the tab is not a group falling apart"
+    );
 }

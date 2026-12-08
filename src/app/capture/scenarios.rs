@@ -229,7 +229,9 @@ impl Scenario {
                 variant.zoom = Zoom::Comfortable;
                 crate::app::DEFAULT_WINDOW_SIZE
             }
-            "terminal-overlay-busy-minimum" | "terminal-broadcast-picker-narrow" => {
+            "terminal-overlay-busy-minimum"
+            | "terminal-broadcast-picker-narrow"
+            | "terminal-broadcast-narrow" => {
                 variant.zoom = Zoom::Comfortable;
                 (720.0, 480.0)
             }
@@ -1919,6 +1921,17 @@ fn show_terminal_broadcast(
     show_broadcast_tab(false, view, window, cx)
 }
 
+/// The broadcast tab in focus mode, where the pane heads are hidden and each member
+/// carries its mark over its corner (R1).
+fn show_terminal_broadcast_focus(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_broadcast_tab(false, view, window, cx)?;
+    view.capture_enter_focus_mode(window, cx)
+}
+
 fn show_terminal_broadcast_picker(
     view: &mut ShelluneView,
     window: &mut Window,
@@ -3207,6 +3220,15 @@ fn broadcast_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
             "the group holds {members} pane(s) and the picker open is {picker}, not three \
              members with the picker closed"
         )),
+    }
+}
+
+fn broadcast_focus_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    broadcast_ready(view, cx)?;
+    if view.focus_mode() {
+        Ok(())
+    } else {
+        Err("the window is not in focus mode".to_owned())
     }
 }
 
@@ -4521,6 +4543,31 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_terminal_broadcast,
         ready: broadcast_ready,
+    },
+    Scenario {
+        id: "terminal-broadcast-narrow",
+        title: "终端 · 广播输入 · 720×480",
+        category: Category::Terminal,
+        fixture: "the terminal-broadcast fixture in the minimum 720x480 window at 115% text",
+        evidence: "shows whether the count on the pane with the keys and the marks of the \
+                   other members stay whole on narrow pane heads, the name and the Active \
+                   chip giving way first",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_broadcast,
+        ready: broadcast_ready,
+    },
+    Scenario {
+        id: "terminal-broadcast-focus",
+        title: "终端 · 广播输入 · 专注模式",
+        category: Category::Terminal,
+        fixture: "the terminal-broadcast fixture with the window in focus mode",
+        evidence: "shows that every member keeps its broadcast mark, and the pane with the \
+                   keys its count, over its corner while focus mode hides the pane heads",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_broadcast_focus,
+        ready: broadcast_focus_ready,
     },
     Scenario {
         id: "terminal-broadcast-picker-narrow",

@@ -7027,10 +7027,16 @@ macro_rules! broadcast_strings {
 broadcast_strings! {
     /// The mark of a pane that receives broadcast input
     badge_member: "Broadcast", "广播";
-    /// The mark of the pane the keys are in, while it broadcasts
-    badge_focus: "Broadcast to {count} panes", "广播至 {count} 个窗格";
-    /// The mark of a member whose session is not live, so input skips it
-    badge_skipped: "Broadcast · skipped", "广播 · 已跳过";
+    /// The words of the mark of the pane the keys are in, before its count; they give
+    /// way first in a narrow pane, so the count stays whole
+    badge_focus_lead: "Broadcast to", "广播至";
+    /// The words after that count ("3", or "2/3" when one is skipped)
+    badge_focus_unit: "panes", "个窗格";
+    /// Tooltip of the mark of the pane the keys are in
+    badge_focus_tip: "Typing, pastes and saved commands in this pane reach {count} panes of this tab. Disconnected panes are skipped.",
+        "在此窗格中的键入、粘贴和 Snippet 会发送到本标签页的 {count} 个窗格；未连接的窗格会被跳过。";
+    /// The state of the mark of a member whose session is not live, so input skips it
+    badge_skipped: "skipped", "已跳过";
     /// Tooltip of the mark of a member
     badge_tip: "What is typed, pasted or inserted in a selected pane of this tab is sent to every selected pane.",
         "在本标签页任一选中窗格中的键入、粘贴和 Snippet 插入会发送到全部选中窗格。";
@@ -7073,6 +7079,10 @@ broadcast_strings! {
         "广播输入已结束：组内已不足两个窗格。";
     /// The paste dialog of a broadcast paste
     paste_receivers: "Sent to {count} panes", "将发送到 {count} 个窗格";
+    /// The paste dialog of a broadcast paste when some members are skipped
+    paste_receivers_partial: "Sent to {live} of {count} panes", "将发送到 {live}/{count} 个窗格";
+    /// The position of a pane in the member picker, before its address
+    picker_position: "Pane {position}", "窗格 {position}";
 }
 
 /// The broadcast strings of one language.
@@ -9564,11 +9574,9 @@ mod ux_tests {
         for (en, zh) in english.iter().zip(chinese.iter()) {
             assert!(!en.trim().is_empty() && !zh.trim().is_empty());
             assert_ne!(en, zh, "{en} is not translated");
-            assert_eq!(
-                en.contains("{count}"),
-                zh.contains("{count}"),
-                "{en} / {zh}"
-            );
+            for slot in ["{count}", "{live}", "{position}"] {
+                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}");
+            }
         }
     }
 

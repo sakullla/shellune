@@ -2037,6 +2037,14 @@ impl ShelluneView {
         if !solo && !self.focus_mode {
             frame = frame.child(self.leaf_header(leaf, active, cx));
         }
+        // Focus mode hides the pane heads, not the broadcast: a member still says so,
+        // in a mark over its corner, so keys are never sent to several sessions with
+        // nothing on screen to show it (R1).
+        let corner_mark = if self.focus_mode {
+            session.and_then(|id| self.broadcast_corner_mark(id, active, cx))
+        } else {
+            None
+        };
         if leaf.is_pending() {
             frame = frame.child(self.pending_card(leaf, cx));
         } else if let Some(id) = session
@@ -2098,6 +2106,9 @@ impl ShelluneView {
                 SharedString::from(format!("pane.state.{pane}")),
                 card.map(|card| self.entering_status_card(id, card)),
             ));
+        }
+        if let Some(mark) = corner_mark {
+            frame = frame.relative().child(mark);
         }
         div()
             .flex()
@@ -2259,7 +2270,9 @@ impl ShelluneView {
                     .debug_selector(move || format!("pane.status.{pane}"))
                     .child(crate::app::components::status_dot(tone, metrics))
             }))
-            .child(
+            // The name and the "Active" chip give way before a broadcast mark, so the
+            // count the pane with the keys shows is never the part cut (R1).
+            .child(super::broadcast::yields_to_broadcast(
                 div()
                     .id(SharedString::from(format!("pane.slot.{pane}")))
                     .flex_shrink()
@@ -2279,7 +2292,7 @@ impl ShelluneView {
                         identity_tooltip,
                     )))
                     .child(SharedString::from(heading_label)),
-            )
+            ))
             // The word, not only the accent: which pane holds the keys is never said by
             // colour alone (R8). When zoomed, the chip also states that other panes are
             // hidden behind this one.
@@ -2293,10 +2306,8 @@ impl ShelluneView {
                 } else {
                     SharedString::from(strings.pane_active)
                 };
-                row.child(crate::app::components::chip_within(
-                    chip_label,
-                    Tone::Accent,
-                    metrics,
+                row.child(super::broadcast::yields_to_broadcast(
+                    crate::app::components::chip_within(chip_label, Tone::Accent, metrics),
                 ))
             })
             // A pane in its tab's broadcast group says so on its head, in words and an

@@ -2866,8 +2866,15 @@ impl ShelluneView {
             return;
         };
         // A pane whose shell has ended keeps its last screen; typing into it would go
-        // nowhere, so nothing is reported as inserted or run.
-        if !pane.read(cx).state().accepts_input() {
+        // nowhere, so nothing is reported as inserted or run. A broadcasting pane is the
+        // exception, as it is for typing and pasting: the other members of its group
+        // that are connected still take the command (R1).
+        let others_take_it = pane.read(cx).is_broadcasting()
+            && self
+                .active
+                .and_then(|id| self.broadcast_group_of(id))
+                .is_some_and(|group| self.broadcast_reach(group, cx).0 > 0);
+        if !pane.read(cx).state().accepts_input() && !others_take_it {
             self.toast(
                 Tone::Warning,
                 ux.snippet_terminal_ended.to_owned(),
