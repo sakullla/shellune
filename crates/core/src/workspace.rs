@@ -58,27 +58,66 @@ pub fn tab_name_in_limits(title: &str) -> String {
 /// The longest title a program can give its tab or window, in characters.
 pub const MAX_PROGRAM_TITLE_CHARS: usize = 128;
 
-/// Whether `c` reorders or hides text without drawing anything: the bidi controls
-/// and the zero-width characters a remote title could use to disguise itself. The
-/// zero-width joiner stays, because emoji sequences need it.
-fn hides_or_reorders(c: char) -> bool {
+/// Whether `c` is an invisible format character (Unicode general category Cf).
+///
+/// The table is written out rather than pulled from a Unicode crate: it covers
+/// every Cf code point, so a title cannot hide or reorder text with one.
+fn is_format_character(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
-            | '\u{200B}'
-            | '\u{200E}'
-            | '\u{200F}'
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
+}
+
+/// Whether `c` takes up a cell or none but draws nothing, though it is neither
+/// whitespace nor a format character: the Hangul fillers, the blank Braille
+/// pattern and the combining grapheme joiner.
+fn is_blank_lookalike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3164}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{FFA0}'
+            | '\u{2800}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{180E}'
+    )
+}
+
+/// Whether `c` hides or reorders text without drawing anything: every format
+/// character and every blank lookalike a remote title could use to disguise
+/// itself or look empty. The zero-width joiner stays, because emoji sequences
+/// need it.
+fn hides_or_reorders(c: char) -> bool {
+    c != '\u{200D}' && (is_format_character(c) || is_blank_lookalike(c))
 }
 
 /// The title a program set with OSC 0/2, made safe to show on a tab or a window.
 ///
-/// Control characters become spaces, bidi controls and zero-width characters are
-/// dropped, runs of whitespace fold into one space, and the result is trimmed and
+/// Control characters become spaces, format characters (bidi controls, zero-width
+/// characters, tags) and blank lookalikes are dropped, runs of whitespace fold into one space, and the result is trimmed and
 /// cut to [`MAX_PROGRAM_TITLE_CHARS`]. `None` when nothing visible is left, which a
 /// caller treats like the program resetting its title.
 #[must_use]
@@ -108,7 +147,8 @@ pub fn program_title_in_limits(raw: &str) -> Option<String> {
         title.push(c);
         chars += 1;
     }
-    (!title.is_empty()).then_some(title)
+    // A joiner on its own draws nothing either.
+    title.chars().any(|c| c != '\u{200D}').then_some(title)
 }
 
 /// A colour a user can give a tab to tell it apart from its neighbours.
@@ -1677,6 +1717,7 @@ mod tests {
         // Nothing visible left is no title.
         assert_eq!(program_title_in_limits(""), None);
         assert_eq!(program_title_in_limits(" \t\u{200B}\u{202E}\x07 "), None);
+        assert_eq!(program_title_in_limits("\u{200D}\u{200D}"), None);
         // Cut to the limit, by characters, without a trailing space.
         let long = "题".repeat(MAX_PROGRAM_TITLE_CHARS + 20);
         assert_eq!(
@@ -1686,6 +1727,103 @@ mod tests {
         let edge = format!("{} b", "a".repeat(MAX_PROGRAM_TITLE_CHARS - 1));
         let cut = program_title_in_limits(&edge).expect("visible");
         assert_eq!(cut, "a".repeat(MAX_PROGRAM_TITLE_CHARS - 1));
+    }
+
+    /// Every format character (Cf) apart from the joiner, and every blank
+    /// lookalike the cleaner knows.
+    const INVISIBLE: &[char] = &[
+        '\u{00AD}',
+        '\u{0600}',
+        '\u{0603}',
+        '\u{0605}',
+        '\u{061C}',
+        '\u{06DD}',
+        '\u{070F}',
+        '\u{0890}',
+        '\u{0891}',
+        '\u{08E2}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200C}',
+        '\u{200E}',
+        '\u{200F}',
+        '\u{202A}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2061}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{FEFF}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{110BD}',
+        '\u{110CD}',
+        '\u{13430}',
+        '\u{1343F}',
+        '\u{1BCA0}',
+        '\u{1BCA3}',
+        '\u{1D173}',
+        '\u{1D17A}',
+        '\u{E0001}',
+        '\u{E0020}',
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{3164}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{FFA0}',
+        '\u{2800}',
+        '\u{034F}',
+    ];
+
+    #[test]
+    fn a_title_of_only_invisible_characters_is_no_title() {
+        for &c in INVISIBLE {
+            let alone = c.to_string();
+            assert_eq!(
+                program_title_in_limits(&alone),
+                None,
+                "U+{:04X} alone must not make a title",
+                u32::from(c)
+            );
+            let padded = format!(" {c}\u{200D}{c} ");
+            assert_eq!(
+                program_title_in_limits(&padded),
+                None,
+                "U+{:04X} with a joiner must not make a title",
+                u32::from(c)
+            );
+        }
+        let all: String = INVISIBLE.iter().collect();
+        assert_eq!(program_title_in_limits(&all), None);
+    }
+
+    #[test]
+    fn invisible_characters_are_dropped_from_a_visible_title() {
+        for &c in INVISIBLE {
+            assert_eq!(
+                program_title_in_limits(&format!("v{c}im")).as_deref(),
+                Some("vim"),
+                "U+{:04X} must be dropped",
+                u32::from(c)
+            );
+        }
+        // A tag sequence (flag of England) loses its tags but keeps the flag.
+        assert_eq!(
+            program_title_in_limits(
+                "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} x"
+            )
+            .as_deref(),
+            Some("\u{1F3F4} x")
+        );
+        // Neighbours of the dropped ranges stay.
+        assert_eq!(
+            program_title_in_limits("\u{0606}\u{2070}\u{FFFC}").as_deref(),
+            Some("\u{0606}\u{2070}\u{FFFC}")
+        );
     }
 
     #[test]

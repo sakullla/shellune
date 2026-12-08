@@ -18551,6 +18551,75 @@ async fn an_ended_session_drops_its_program_title(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_serial_line_reconnected_in_place_shows_the_same_title_again(cx: &mut TestAppContext) {
+    const DEVICE: &str = "/dev/ttyTITLE0";
+    let dir = TempDir::new("program-title-serial-reconnect");
+    let record = serial_record("bench", DEVICE);
+    let host = record.id();
+    seed_connections(&dir.store(), vec![record]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test(DEVICE, link);
+            view.connect_saved_connection(host, cx);
+        });
+    });
+    cx.run_until_parked();
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a serial session");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("a terminal");
+    let label = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id))
+    };
+    let automatic = label(cx);
+
+    let pane_title = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).program_title().map(str::to_owned))
+    };
+
+    feed_session(cx, &view, id, b"\x1b]0;minicom\x07");
+    assert_eq!(label(cx), "minicom");
+
+    // The line is reopened in place at another rate: the program that named the
+    // old link's window is not known to be on the new one.
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test(DEVICE, link);
+            view.switch_serial_baud_for_test(id, 57_600, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).state().accepts_input()),
+        "the line is open again"
+    );
+    assert_eq!(label(cx), automatic, "a reopened line drops the old title");
+    assert_eq!(pane_title(cx), None, "the pane forgets it too");
+    // The same title sent again is news, not a repeat.
+    feed_session(cx, &view, id, b"\x1b]0;minicom\x07");
+    assert_eq!(
+        label(cx),
+        "minicom",
+        "the same title after an in-place reconnect is shown again"
+    );
+
+    // The line is released: the tab and the pane both drop the title.
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.disconnect_serial(cx)));
+    cx.run_until_parked();
+    assert_eq!(label(cx), automatic, "a released line drops the title");
+    assert_eq!(
+        pane_title(cx),
+        None,
+        "the pane forgets the title with the session"
+    );
+}
+
+#[gpui::test]
 async fn control_and_bidi_characters_never_reach_the_tab(cx: &mut TestAppContext) {
     let (view, cx, _first, id) = two_quiet_shells(cx);
     // OSC 0 ends at BEL, so a control inside is sent as C1 or DEL here.
@@ -18574,6 +18643,29 @@ async fn control_and_bidi_characters_never_reach_the_tab(cx: &mut TestAppContext
     assert!(
         cx.update(|_window, app| view.read(app).tab_label_for_test(id))
             .starts_with(&automatic)
+    );
+    // Nor is one of format characters, tags and blank lookalikes.
+    feed_session(cx, &view, id, b"\x1b]0;top\x07");
+    feed_session(
+        cx,
+        &view,
+        id,
+        "\x1b]0;\u{200C}\u{2061}\u{00AD}\u{3164}\u{115F}\u{FFA0}\u{2800}\u{E0041}\u{200D}\x07"
+            .as_bytes(),
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id))
+            .starts_with(&automatic),
+        "a title that only looks blank restores the automatic name"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned)),
+        Some(format!(
+            "{} — {}",
+            cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+            product::NAME
+        )),
+        "the window title is not left blank either"
     );
     // A very long title is cut.
     let long = format!("\x1b]0;{}\x07", "x".repeat(500));

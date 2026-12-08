@@ -16487,6 +16487,10 @@ impl ShelluneView {
                     .session_failure()
                     .unwrap_or(shellune_core::SessionFailure::ProcessExited { code: Some(0) });
                 if self.workspace.session_failed(id, failure) {
+                    // The workspace dropped the program's title with the session; the
+                    // pane forgets it too, so the same title after an in-place
+                    // reconnect is shown again.
+                    pane.update(cx, |pane, _cx| pane.forget_program_title());
                     // The connection is over, so what it owned ends with it: a transfer that
                     // was running on it is failed (never completed, never "cancelled" by
                     // someone who did not cancel it), the file view, the forwardings and the
@@ -16501,6 +16505,7 @@ impl ShelluneView {
                 // the session; what differs is the reason the record now states, and
                 // everything that belonged to the connection goes with it either way.
                 if self.workspace.session_failed(id, failure.clone()) {
+                    pane.update(cx, |pane, _cx| pane.forget_program_title());
                     self.end_session_resources(id, ResourceEnd::ConnectionLost, cx);
                     self.maybe_schedule_auto_reconnect(id, &failure, cx);
                 }

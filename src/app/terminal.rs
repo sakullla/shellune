@@ -3212,6 +3212,7 @@ impl TerminalPane {
         }
         let _ = self.release_serial(cx);
         self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
+        self.forget_program_title();
         if let Some(serial) = self.serial.as_mut() {
             serial.refresh_ports_for(self.locale);
         }
@@ -3247,6 +3248,9 @@ impl TerminalPane {
         // files fail and the keyboard is the terminal's again before the next link opens.
         self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
         let _ = self.release_serial(cx);
+        // The program that named the old link's window is not on the new one, so a
+        // title it sends again after the reconnect is news, not a repeat.
+        self.forget_program_title();
         self.origin = PaneOrigin::Serial {
             device: device.to_owned(),
         };
@@ -4591,6 +4595,16 @@ impl TerminalPane {
     /// The title the program running here gave its window, cleaned, if it gave one.
     pub fn program_title(&self) -> Option<&str> {
         self.program_title.as_deref()
+    }
+
+    /// Forgets the title the program gave its window, because its session ended.
+    ///
+    /// Reported as a change when there was one, so a window that still holds the
+    /// title drops it too; dropping it twice changes nothing.
+    pub fn forget_program_title(&mut self) {
+        if self.program_title.take().is_some() {
+            self.title_changed = true;
+        }
     }
 
     /// Takes a change of [`Self::program_title`] since the last call: `Some(title)`
@@ -14883,6 +14897,44 @@ mod protocol_response_tests {
             !sent.windows(4).any(|part| part == b"\x1b]10"),
             "the old session's foreground answer never reaches the reconnected link"
         );
+    }
+
+    #[gpui::test]
+    fn a_serial_reconnect_reports_the_same_program_title_again(cx: &mut gpui::TestAppContext) {
+        let pane = cx.new(|cx| {
+            TerminalPane::start_serial_with(
+                scripted_serial_link(),
+                "COM3",
+                "115200 8N1, none flow control",
+                false,
+                EventTag::new(shellune_core::SessionId::new(), 0),
+                GridSize::new(80, 24),
+                shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
+                Locale::English,
+                cx,
+            )
+        });
+        pane.update(cx, |pane, cx| {
+            pane.feed_for_test(b"\x1b]0;minicom\x07", cx);
+            assert_eq!(pane.take_title_change(), Some(Some("minicom".to_owned())));
+
+            // The session ends: the title goes with it, and the window hears so.
+            pane.disconnect_serial(cx);
+            assert_eq!(pane.program_title(), None);
+            assert_eq!(pane.take_title_change(), Some(None));
+
+            // On the new link the same title is a change again, not a repeat.
+            pane.reconnect_serial_with("COM3", Ok(scripted_serial_link()), cx);
+            assert_eq!(pane.take_title_change(), None, "nothing left to forget");
+            pane.feed_for_test(b"\x1b]0;minicom\x07", cx);
+            assert_eq!(pane.take_title_change(), Some(Some("minicom".to_owned())));
+
+            // A reconnect straight from a live link forgets it as well.
+            pane.reconnect_serial_with("COM3", Ok(scripted_serial_link()), cx);
+            assert_eq!(pane.program_title(), None);
+            assert_eq!(pane.take_title_change(), Some(None));
+        });
     }
 
     #[gpui::test]
