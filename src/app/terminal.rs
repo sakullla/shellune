@@ -694,7 +694,7 @@ pub struct TerminalStyleConfig {
     pub copy_on_select: bool,
     /// Right-click action when mouse reporting is inactive (default `ContextMenu`).
     pub right_click: TerminalRightClick,
-    /// Whether the font's ligatures (`liga`, `calt`) are drawn (default `false`) (R9).
+    /// Whether the font's ligatures (`liga`, `clig`, `calt`) are drawn (default `false`) (R9).
     pub ligatures: bool,
 }
 
@@ -760,13 +760,20 @@ impl ResolvedTerminalFont {
 ///
 /// Both states are written out: with no features at all, DirectWrite applies the
 /// face's own defaults, and a face such as Cascadia Code joins `->` through `calt`
-/// even though nobody asked for it. Off therefore means `liga=0, calt=0` on every
-/// platform, so a terminal draws one character per cell unless ligatures are chosen.
+/// even though nobody asked for it. Off therefore means `liga=0, clig=0, calt=0` on
+/// every platform, so a terminal draws one character per cell unless ligatures are
+/// chosen.
+///
+/// `clig` is written as well because the vendored DirectWrite backend adds `liga`,
+/// `clig` and `calt` at 1 to every non-empty feature list and only lowers the ones
+/// explicitly set to 0: leaving `clig` out would switch contextual ligatures on
+/// behind the switch's back.
 #[must_use]
 pub fn ligature_features(on: bool) -> gpui::FontFeatures {
     let value = u32::from(on);
     gpui::FontFeatures(std::sync::Arc::new(vec![
         ("liga".to_owned(), value),
+        ("clig".to_owned(), value),
         ("calt".to_owned(), value),
     ]))
 }
@@ -3701,8 +3708,9 @@ impl TerminalPane {
         &self.style_config
     }
 
-    /// Resolved font family and fallback chain currently in use by this pane.
-    #[cfg(test)]
+    /// Resolved font family and fallback chain currently in use by this pane, for the
+    /// tests and for the ligature captures' readiness (R9).
+    #[cfg(any(test, feature = "ui-capture"))]
     #[must_use]
     pub fn resolved_font(&self) -> &ResolvedTerminalFont {
         &self.resolved_font
@@ -15426,21 +15434,26 @@ mod search_isolation_tests {
     #[test]
     fn ligature_features_are_explicit_in_both_states() {
         let features = |font: &gpui::Font| font.features.tag_value_list().to_vec();
+        let all = |value: u32| {
+            vec![
+                ("liga".to_owned(), value),
+                ("clig".to_owned(), value),
+                ("calt".to_owned(), value),
+            ]
+        };
         let off = resolve_terminal_font(Some("JetBrains Mono"), None, false, &[]);
         assert_eq!(
             features(&off.to_gpui_font()),
-            vec![("liga".to_owned(), 0), ("calt".to_owned(), 0)]
+            all(0),
+            "off lowers every ligature feature DirectWrite would otherwise add at 1"
         );
         let on = resolve_terminal_font(Some("JetBrains Mono"), None, true, &[]);
         let font = on.to_gpui_font();
-        assert_eq!(
-            features(&font),
-            vec![("liga".to_owned(), 1), ("calt".to_owned(), 1)]
-        );
+        assert_eq!(features(&font), all(1));
         assert!(font.fallbacks.is_some(), "the fallback chain is kept");
         assert_eq!(
             features(&ResolvedTerminalFont::default().to_gpui_font()),
-            vec![("liga".to_owned(), 0), ("calt".to_owned(), 0)],
+            all(0),
             "a fresh pane draws without ligatures"
         );
     }

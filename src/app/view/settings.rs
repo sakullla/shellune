@@ -4305,6 +4305,24 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Opens one settings page with `item` chosen, scrolled to `top` (an item of the
+    /// same category) rather than to the top of the category, for a capture whose
+    /// subject sits further down a long category: `top` is the first item of the
+    /// subject's card, so the card's heading is in the shot too (R2, R9).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_settings_item(&mut self, item: Item, top: Item, cx: &mut Context<Self>) {
+        let category = item.category();
+        let index = category
+            .items()
+            .iter()
+            .position(|candidate| *candidate == item)
+            .unwrap_or_default();
+        self.settings_nav.category = category;
+        self.settings_nav.set_item(category, index);
+        self.settings_reveal_item(category, top);
+        cx.notify();
+    }
+
     /// Checks the selected item's measured anchor against the settings viewport.
     /// Navigation selection alone does not prove that a capture shows its card.
     #[cfg(feature = "ui-capture")]

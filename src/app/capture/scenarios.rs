@@ -2073,6 +2073,196 @@ fn terminal_block_selection_ready(view: &ShelluneView, cx: &App) -> Result<(), S
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Font ligatures (R9)
+// ---------------------------------------------------------------------------
+
+/// The faces a ligature shot is drawn in, in the order they are tried.
+///
+/// The capture does choose a face: it is written as the terminal font preference,
+/// the same field a person types it into, before the session is attached. Cascadia
+/// Code comes first because Windows 11 and Windows Terminal ship it, and it joins
+/// `->`, `!=`, `=>` and `===` through `calt`, the very case the switch has to hold
+/// off; JetBrains Mono, which joins them the same way, is taken when Cascadia Code
+/// is missing. When the machine has neither, the terminal shots never arrive: the
+/// pane falls back to the default face, and a frame in a face without ligatures
+/// would show the two states alike and prove nothing, so their readiness refuses it
+/// and names the faces to install.
+const LIGATURE_FACES: [&str; 2] = ["Cascadia Code", "JetBrains Mono"];
+
+/// What a ligature shot's terminal shows: code with `->`, `!=`, `=>`, `===` and the
+/// comparison pairs a ligature face joins, one line mixing Chinese and English around
+/// them, and a prompt whose cursor is moved back onto the middle `=` of `===`.
+///
+/// The bytes are a fixture fed to a display-only pane; no shell ran them.
+const LIGATURE_TRANSCRIPT: &str = "\x1b[1;36mdeploy@staging\x1b[0m:\x1b[1;34m~/project/release\x1b[0m$ cat src/route.rs\r\n\
+fn route(code: u16) -> Option<&'static str> {\r\n\
+\x20   if code != 0 && code >= 200 && code <= 299 { Some(\"ok\") } else { None }\r\n\
+}\r\n\
+let verdict = match kind { Kind::Ready => 0, Kind::Busy => 1, _ => 2 };\r\n\
+const same = (left === right) || (left !== undefined); // JS 严格相等\r\n\
+部署 deploy -> 生产 prod => 完成 done != 失败 fail\r\n\
+\x1b[1;36mdeploy@staging\x1b[0m:\x1b[1;34m~/project/release\x1b[0m$ test a === b\x1b[4D";
+
+/// Where the ligature shot's selection starts and ends: on the `>` of `->` and on the
+/// `!` of `!=` in the mixed line, so both of its edges cut through a ligature and the
+/// `=>` between them is wholly inside it.
+const LIGATURE_SELECTION: (&str, &str) = ("> 生产", "done !");
+
+/// Writes the first installed ligature face (the first listed when neither is) and
+/// the switch into the terminal preferences, the way the typography card does (R9).
+fn use_ligature_face(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+    on: bool,
+) {
+    let installed = window.text_system().all_font_names();
+    let face = LIGATURE_FACES
+        .into_iter()
+        .find(|face| crate::app::terminal::font_family_available(face, &installed))
+        .unwrap_or(LIGATURE_FACES[0]);
+    view.set_terminal_font_family(Some(face.to_owned()), cx);
+    view.set_terminal_ligatures(on, cx);
+}
+
+/// A display-only terminal in a ligature face, with ligatures `on` or off, the cursor
+/// on the middle of `===` and a selection whose edges cut through two ligatures (R9).
+fn show_terminal_ligatures(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+    on: bool,
+) -> Result<(), String> {
+    use_ligature_face(view, window, cx, on);
+    add_session(view, window, cx, SHOT_SHELL, LIGATURE_TRANSCRIPT.as_bytes())?;
+    let (from, to) = LIGATURE_SELECTION;
+    view.capture_select_in_terminal(from, to, SelectionType::Simple, cx);
+    Ok(())
+}
+
+fn show_terminal_ligatures_on(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal_ligatures(view, window, cx, true)
+}
+
+fn show_terminal_ligatures_off(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_terminal_ligatures(view, window, cx, false)
+}
+
+/// The face the view would draw a terminal in is a ligature face, with the switch
+/// in the wanted state.
+fn ligature_preference_is(view: &ShelluneView, on: bool) -> Result<(), String> {
+    let config = view.terminal_style_config();
+    if config.ligatures != on {
+        return Err(format!(
+            "the ligature switch is {}, not {}",
+            config.ligatures, on
+        ));
+    }
+    match config.font_family.as_deref() {
+        Some(face) if LIGATURE_FACES.contains(&face) => Ok(()),
+        other => Err(format!(
+            "the terminal font is {other:?}, not one of {LIGATURE_FACES:?}"
+        )),
+    }
+}
+
+fn terminal_ligatures_ready(view: &ShelluneView, cx: &App, on: bool) -> Result<(), String> {
+    capture_terminal_present(view, cx)?;
+    ligature_preference_is(view, on)?;
+    let pane = view
+        .pane()
+        .ok_or_else(|| "the terminal destination has no pane on screen".to_owned())?
+        .read(cx);
+    let text = pane.visible_text().join("\n");
+    for needle in [
+        "->",
+        "!=",
+        "=>",
+        "===",
+        "!==",
+        "部署 deploy",
+        "test a === b",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!(
+                "the terminal does not show {needle:?}, so its grid did not receive the fixture"
+            ));
+        }
+    }
+    let font = pane.resolved_font();
+    if font.ligatures != on {
+        return Err(format!(
+            "the pane draws with ligatures {}, not {on}",
+            font.ligatures
+        ));
+    }
+    let (from, to) = LIGATURE_SELECTION;
+    let selected = view
+        .capture_terminal_selection(cx)
+        .ok_or_else(|| "the terminal has no selection".to_owned())?;
+    if !selected.starts_with(from) || !selected.ends_with(to) {
+        return Err(format!(
+            "the selection is {selected:?}, not the stretch from {from:?} to {to:?}"
+        ));
+    }
+    // Last, so every other part of the state is known to have arrived when this is
+    // the one refusal: the face the pane resolved after the window checked it
+    // against the installed fonts. A missing face draws the default one, which would
+    // be photographed under this scenario's name.
+    if font.primary_missing || !LIGATURE_FACES.contains(&font.primary.as_str()) {
+        return Err(format!(
+            "{LIGATURE_FACE_MISSING}: the pane draws in {:?}; install one of \
+             {LIGATURE_FACES:?} on the capture machine",
+            font.primary
+        ));
+    }
+    Ok(())
+}
+
+/// How the terminal ligature shots say their face is not installed here.
+pub(crate) const LIGATURE_FACE_MISSING: &str = "no ligature face is installed";
+
+fn terminal_ligatures_on_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ligatures_ready(view, cx, true)
+}
+
+fn terminal_ligatures_off_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ligatures_ready(view, cx, false)
+}
+
+/// The typography card scrolled to its first row, in a ligature face with the switch
+/// on and the font item chosen, so the card's heading, the font fields and the
+/// switch are all in the shot (R9).
+///
+/// The terminal preview with its ligature sample heads the whole category, more than
+/// the window's height above the switch, so it is not in this shot; the terminal
+/// ligature shots are what show the joined glyphs.
+fn show_settings_typography_ligatures(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    use_ligature_face(view, window, cx, true);
+    view.capture_settings_item(Item::FontFamily, Item::FontSize, cx);
+    Ok(())
+}
+
+fn settings_typography_ligatures_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    settings_page_is_on(view, ("terminal", "font-family"))?;
+    view.capture_settings_item_visible(Item::FontSize)?;
+    view.capture_settings_item_visible(Item::FontFamily)?;
+    ligature_preference_is(view, true)
+}
+
 fn terminal_search_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     if !view.capture_search_open(cx) {
         return Err("the find bar is not open with a query".to_owned());
@@ -4614,6 +4804,37 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: terminal_block_selection_ready,
     },
     Scenario {
+        id: "terminal-ligatures-on",
+        title: "终端 · 字体连字开启",
+        category: Category::Terminal,
+        fixture: "one display-only session fed code with ->, !=, =>, === and a Chinese and \
+                  English line, drawn in Cascadia Code (JetBrains Mono when it is missing) \
+                  with ligatures on, the cursor on the middle = of === and a selection from \
+                  the > of -> to the ! of !=",
+        evidence: "shows how this machine's shaper joins the pairs when ligatures are on, \
+                   and that the cursor's cell and the selection's edges break a ligature \
+                   instead of being drawn across one; the face is the one installed here, \
+                   so another machine's shaper or font version may draw other glyphs",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_ligatures_on,
+        ready: terminal_ligatures_on_ready,
+    },
+    Scenario {
+        id: "terminal-ligatures-off",
+        title: "终端 · 字体连字关闭",
+        category: Category::Terminal,
+        fixture: "the terminal-ligatures-on fixture, face, cursor and selection with \
+                  ligatures off",
+        evidence: "shows the same pairs drawn one character per cell in a face whose \
+                   defaults would join them, which is what writing liga, clig and calt \
+                   off is for; it proves nothing about faces other than the one drawn",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_ligatures_off,
+        ready: terminal_ligatures_off_ready,
+    },
+    Scenario {
         id: "connect-failed",
         title: "连接 · 认证失败",
         category: Category::Overlay,
@@ -5305,6 +5526,24 @@ pub const SCENARIOS: &[Scenario] = &[
                 Err("the search has not returned both font settings".into())
             }
         },
+    },
+    Scenario {
+        id: "settings-typography-ligatures",
+        title: "设置 · 字体与排版的连字开关",
+        category: Category::Settings,
+        fixture: "the terminal font set to Cascadia Code (JetBrains Mono when it is missing) \
+                  and ligatures switched on through the same setters the card uses, written \
+                  only to the run's temporary preferences",
+        evidence: "shows the typography card with its heading, the font fields holding the \
+                   chosen face and the ligature switch in its on state with its label and \
+                   hint; the preview with the ligature sample heads the category above the \
+                   fold and is not in the frame; the switch was set by the capture, so \
+                   keyboard and pointer use of it are proved by the GPUI tests, not by this \
+                   frame",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: show_settings_typography_ligatures,
+        ready: settings_typography_ligatures_ready,
     },
     Scenario {
         id: "settings-connection",
@@ -6686,6 +6925,30 @@ mod ai_mcp_notes_registry_tests {
             let variant = scenario.variant(Variant::dark());
             assert_eq!((variant.width, variant.height), (720.0, 480.0), "{id}");
             assert_eq!(variant.zoom, Zoom::Comfortable, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_ligature_states_are_registered_at_the_regular_size() {
+        for (id, category) in [
+            ("terminal-ligatures-on", Category::Terminal),
+            ("terminal-ligatures-off", Category::Terminal),
+            ("settings-typography-ligatures", Category::Settings),
+        ] {
+            let scenario = SCENARIOS
+                .iter()
+                .find(|scenario| scenario.id == id)
+                .unwrap_or_else(|| panic!("missing capture scenario {id}"));
+            assert_eq!(scenario.category, category, "{id}");
+            let variant = scenario.variant(Variant::dark());
+            assert_eq!(
+                (variant.width, variant.height),
+                crate::app::DEFAULT_WINDOW_SIZE,
+                "{id}"
+            );
+            assert_eq!(variant.zoom, Zoom::Regular, "{id}");
+            assert!(!scenario.fixture.is_empty(), "{id}");
+            assert!(!scenario.evidence.is_empty(), "{id}");
         }
     }
 
