@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,7 @@ use shellune_inband::{
 };
 use shellune_ssh::TransferCommand;
 
+use crate::app::copy;
 use crate::app::transfers::TransferChannel;
 
 /// How long a trzsz upload started from a drop or the menu waits for `trz` to answer
@@ -125,6 +126,9 @@ pub enum InbandNotice {
     NoTrzsz,
     /// Files were dropped while a transfer already runs in the terminal.
     Busy,
+    /// Files were dropped while a full-screen program (the alternate screen) runs:
+    /// `trz` would be typed into that program, so it was not.
+    FullScreen,
     /// The transfer failed.
     Failed {
         protocol: Protocol,
@@ -804,10 +808,12 @@ impl InbandDriver {
         let Some(save_dir) = active.save_dir.clone() else {
             return active.session.decide_incoming(IncomingDecision::Skip);
         };
-        let mut target = save_dir;
-        for part in &file.path {
-            target.push(part);
-        }
+        // The protocol crate cleans the remote end's path, but what is joined below the
+        // save location is checked again here: a name it let through that still climbs
+        // out, or that Windows reads as a device, is refused before anything is created.
+        let Some(target) = safe_target(&save_dir, &file.path) else {
+            return self.refuse_unsafe(&file, &save_dir, step);
+        };
         if file.is_dir {
             return match std::fs::create_dir_all(&target) {
                 Ok(()) => active.session.decide_incoming(IncomingDecision::ACCEPT),
@@ -864,6 +870,61 @@ impl InbandDriver {
         self.report(task, TransferUpdate::Started, step);
         self.active.as_mut().map_or_else(Vec::new, |active| {
             active.session.decide_incoming(IncomingDecision::ACCEPT)
+        })
+    }
+
+    /// A file or directory whose path is not safe to save: its row in the transfer
+    /// list fails with the reason, and the remote end is told to skip it (trzsz, which
+    /// cannot skip, sends it into nothing).
+    fn refuse_unsafe(
+        &mut self,
+        file: &IncomingFile,
+        save_dir: &Path,
+        step: &mut Step,
+    ) -> Vec<InbandEvent> {
+        let session = self.session.unwrap_or_default();
+        let Some(active) = self.active.as_mut() else {
+            return Vec::new();
+        };
+        let transfer = Transfer::queued_over(
+            session,
+            Self::transfer_protocol(active.protocol),
+            TransferDirection::Download,
+            file.path.join("/"),
+            save_dir.to_string_lossy().into_owned(),
+        );
+        let task = transfer.id();
+        // Kept as a finished, skipped download so the file counts as seen and nothing
+        // the remote end still sends for it is written anywhere.
+        active.downloads.insert(
+            file.index,
+            Download {
+                target: save_dir.to_path_buf(),
+                partial: PathBuf::new(),
+                file: None,
+                task,
+                total: file.size,
+                written: 0,
+                skip: true,
+                awaiting: false,
+                started: false,
+                finished: true,
+            },
+        );
+        self.add_task(transfer, step);
+        self.report(
+            task,
+            TransferUpdate::Failed {
+                failure: TransferFailure::Refused {
+                    reason: copy::UNSAFE_REMOTE_PATH.to_owned(),
+                },
+                residue: None,
+                resume: None,
+            },
+            step,
+        );
+        self.active.as_mut().map_or_else(Vec::new, |active| {
+            active.session.decide_incoming(IncomingDecision::Skip)
         })
     }
 
@@ -1094,6 +1155,73 @@ impl InbandDriver {
             self.report(task, update.clone(), step);
         }
     }
+}
+
+/// Where a file the remote end offers under `parts` is saved below `save_dir`, or
+/// `None` when that path is not safe to write.
+///
+/// Every component must name one ordinary entry ([`safe_component`]), and the joined
+/// path must still lie below `save_dir` with exactly one normal component per part, so
+/// nothing a platform reads differently can climb out of the save location.
+#[must_use]
+pub fn safe_target<S: AsRef<str>>(save_dir: &Path, parts: &[S]) -> Option<PathBuf> {
+    if parts.is_empty() || !parts.iter().all(|part| safe_component(part.as_ref())) {
+        return None;
+    }
+    let mut target = save_dir.to_path_buf();
+    for part in parts {
+        target.push(part.as_ref());
+    }
+    let below = target.strip_prefix(save_dir).ok()?;
+    let normal = below.components().count() == parts.len()
+        && below
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    normal.then_some(target)
+}
+
+/// Whether one component of a remote path names a single ordinary entry on any
+/// platform: not empty, not `.` or `..` (nor only dots and spaces, which Windows trims
+/// to them), no separator, drive colon or control character, not rooted, and not a
+/// Windows device name.
+#[must_use]
+pub fn safe_component(part: &str) -> bool {
+    if part.is_empty()
+        || part
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+        || part.chars().all(|c| c == '.' || c == ' ')
+    {
+        return false;
+    }
+    let path = Path::new(part);
+    if path.is_absolute() || path.has_root() {
+        return false;
+    }
+    !windows_reserved(part)
+}
+
+/// Whether Windows reads `part` as a device (`CON`, `NUL`, `COM1`, `LPT9`, …), with any
+/// extension and in any case.
+fn windows_reserved(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let digit = chars.next();
+    (prefix == "COM" || prefix == "LPT")
+        && chars.next().is_none()
+        && digit.is_some_and(|digit| matches!(digit, '0'..='9' | '¹' | '²' | '³'))
 }
 
 /// Moves a complete download from its partial file onto its target.
@@ -1805,6 +1933,111 @@ mod tests {
         );
         assert_eq!(driver.tick(now + HOLD).terminal, b"**\x18");
         assert!(!driver.needs_ticks());
+    }
+
+    #[test]
+    fn a_remote_path_that_could_leave_the_save_folder_is_refused() {
+        let root = scratch("unsafe-paths");
+        let save = root.join("save");
+        // What the protocol crate's cleaning makes of them, and the raw names.
+        assert_eq!(safe_target(&save, &["..:", ".\u{1}.", "evil.txt"]), None);
+        assert_eq!(safe_target(&save, &["..", "..", "evil.txt"]), None);
+        assert_eq!(safe_target(&save, &[".."]), None);
+        assert_eq!(safe_target(&save, &[".", "a.txt"]), None);
+        assert_eq!(safe_target(&save, &["", "a.txt"]), None);
+        assert_eq!(safe_target(&save, &["..."]), None);
+        assert_eq!(safe_target(&save, &[". ."]), None);
+        assert_eq!(safe_target::<&str>(&save, &[]), None);
+        // Absolute paths and separators inside one component.
+        assert_eq!(safe_target(&save, &["/etc/passwd"]), None);
+        assert_eq!(safe_target(&save, &["/"]), None);
+        assert_eq!(safe_target(&save, &["dir\\..\\x"]), None);
+        assert_eq!(safe_target(&save, &["\\\\server\\share"]), None);
+        // Drive letters and alternate data streams.
+        assert_eq!(safe_target(&save, &["C:"]), None);
+        assert_eq!(safe_target(&save, &["C:\\Windows"]), None);
+        assert_eq!(safe_target(&save, &["c:evil.txt"]), None);
+        assert_eq!(safe_target(&save, &["a.txt:stream"]), None);
+        // Control characters.
+        assert_eq!(safe_target(&save, &["a\u{0}b"]), None);
+        assert_eq!(safe_target(&save, &["line\nbreak"]), None);
+        // Windows device names, in any case and with any extension.
+        for name in [
+            "CON",
+            "con",
+            "Prn",
+            "aux.txt",
+            "NUL.tar.gz",
+            "nul ",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.txt",
+            "CONIN$",
+            "conout$.x",
+        ] {
+            assert_eq!(safe_target(&save, &["ok", name]), None, "{name}");
+        }
+        // Names that only look like them are ordinary.
+        for name in ["CONSOLE", "com10", "lpt", "auxiliary.txt", "nul-device"] {
+            assert_eq!(safe_target(&save, &[name]), Some(save.join(name)), "{name}");
+        }
+        // Ordinary nested directories are kept as they are.
+        assert_eq!(
+            safe_target(&save, &["project", "src", "main.rs"]),
+            Some(save.join("project").join("src").join("main.rs"))
+        );
+        assert_eq!(
+            safe_target(&save, &["..hidden", "a..b", ".config"]),
+            Some(save.join("..hidden").join("a..b").join(".config"))
+        );
+    }
+
+    #[test]
+    fn a_received_file_named_to_climb_out_fails_and_the_rest_still_arrive() {
+        let root = scratch("climb");
+        let save = root.join("save");
+        std::fs::create_dir_all(&save).unwrap();
+        // Each name is cleaned to `..` by the protocol crate.
+        let offered = vec![
+            ("..:", b"one".to_vec()),
+            (".\u{1}.", b"two".to_vec()),
+            ("evil.txt", b"fine".to_vec()),
+            ("NUL.txt", b"device".to_vec()),
+        ];
+        let mut link = Link::new(Peer::sending(&offered), save_into(save.clone()));
+        link.output(&Peer::sz_start());
+        assert!(!link.driver.is_active());
+        // Only the ordinary file was saved, and nothing landed beside the save folder.
+        assert_eq!(std::fs::read(save.join("evil.txt")).unwrap(), b"fine");
+        let saved: Vec<_> = std::fs::read_dir(&save)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(saved, ["evil.txt"]);
+        let beside: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(beside, ["save"]);
+        // The refused files are failed rows that say why; the remote end skipped them.
+        let refused = TransferFailure::Refused {
+            reason: copy::UNSAFE_REMOTE_PATH.to_owned(),
+        };
+        let states = link.states();
+        assert_eq!(states.len(), 4);
+        assert_eq!(states[0].failure(), Some(&refused));
+        assert_eq!(states[1].failure(), Some(&refused));
+        assert_eq!(states[2], TransferState::Completed { bytes: 4 });
+        assert_eq!(states[3].failure(), Some(&refused));
+        assert_eq!(link.peer.outcome, Some(Outcome::Completed { files: 1 }));
+        assert_eq!(link.terminal, b"sz *\r\n\r\nuser@host:~$ ");
+        for locale in copy::Locale::ALL {
+            let reason = copy::transfer_failure_reason(&refused, locale);
+            assert_eq!(reason, copy::inband_for(locale).unsafe_path);
+        }
     }
 
     #[test]

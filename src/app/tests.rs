@@ -85712,6 +85712,185 @@ async fn a_drop_on_a_serial_line_types_trz_for_the_device(cx: &mut TestAppContex
     assert!(inband_status(cx, &pane).awaiting_trz);
 }
 
+/// Files dropped while a full-screen program runs are not typed into it as `trz`: the
+/// user is told why, and the same drop goes through once the program has exited (R8).
+#[gpui::test]
+async fn a_drop_on_a_full_screen_program_does_not_type_trz_into_it(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, prompts, downloads) = inband_window(cx);
+    let file = downloads.join("drop.txt");
+    std::fs::write(&file, b"dropped").unwrap();
+    let dropped = vec![file];
+    // An editor switches to the alternate screen.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\x1b[?1049h", cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        pane.update(app, |pane, cx| {
+            pane.drop_paths_for_test(&dropped, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "nothing was typed into the full-screen program"
+    );
+    assert!(!inband_status(cx, &pane).awaiting_trz);
+    assert!(prompts.pending().is_empty());
+    let strings = copy::inband_for(Locale::English);
+    assert_eq!(
+        toasts_titled(&view, cx, strings.full_screen_title),
+        vec![Some(strings.full_screen_detail.to_owned())]
+    );
+    let chinese = copy::inband_for(Locale::Chinese);
+    assert_eq!(
+        chinese.full_screen_title,
+        "全屏程序运行中，无法通过 trzsz 上传"
+    );
+
+    // The program exits; the shell is back and the drop types `trz`.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\x1b[?1049l", cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        pane.update(app, |pane, cx| {
+            pane.drop_paths_for_test(&dropped, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        b"trz\r"
+    );
+    assert!(inband_status(cx, &pane).awaiting_trz);
+}
+
+/// A serial line keeps listing its ZMODEM and trzsz files across in-place reconnects:
+/// a transfer that runs while the line is reopened ends with the old link and gives
+/// the keyboard back, and after a disconnect and a reconnect the next transfer is a
+/// row of the transfer list again (R8, R21).
+#[gpui::test]
+async fn a_serial_line_reconnected_in_place_still_lists_its_transfers(cx: &mut TestAppContext) {
+    use crate::app::inband::peer::Peer;
+
+    const DEVICE: &str = "/dev/ttyFAKE7";
+    let dir = TempDir::new("inband-serial-reconnect");
+    let record = serial_record("bench", DEVICE);
+    let host = record.id();
+    seed_connections(&dir.store(), vec![record]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let downloads = crate::app::view::scratch_run_root()
+        .join(format!("inband-serial-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&downloads).expect("the downloads folder can be made");
+    crate::app::view::remove_with_this_test(downloads.clone());
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.remember_download_dir_for_test(&downloads);
+            view.queue_scripted_serial_for_test(DEVICE, link);
+            view.connect_saved_connection(host, cx);
+        });
+    });
+    cx.run_until_parked();
+    let id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a serial session");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("a terminal");
+    let live = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| pane.read(app).state().accepts_input())
+    };
+    assert!(live(cx));
+    let save = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.inband_save_location(Some(downloads.clone()), cx);
+            });
+        });
+    };
+
+    // A download half way through when the line is reopened at another baud rate.
+    let mut wire = InbandWire::new(Peer::sending(&inband_files()));
+    wire.run(cx, &pane, &Peer::sz_start());
+    assert_eq!(
+        inband_status(cx, &pane).question,
+        Some(crate::app::inband::Question::SaveLocation)
+    );
+    wire.limit = Some(wire.delivered + 50_000);
+    save(cx);
+    wire.run(cx, &pane, &[]);
+    assert!(inband_status(cx, &pane).active);
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test(DEVICE, link);
+            view.switch_serial_baud_for_test(id, 57_600, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(live(cx), "the line is open again");
+    assert!(
+        !inband_status(cx, &pane).active,
+        "the transfer ended with the link it ran on"
+    );
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    let big = tasks
+        .iter()
+        .find(|task| task.source() == "large.bin")
+        .expect("listed");
+    assert_eq!(
+        big.state().failure(),
+        Some(&shellune_core::TransferFailure::ConnectionLost)
+    );
+    let partial = std::fs::read_dir(&downloads)
+        .unwrap()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".shellune-part-")
+        });
+    assert!(!partial, "no half file is left");
+
+    // Disconnect, then reconnect in place.
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.disconnect_serial(cx)));
+    cx.run_until_parked();
+    assert!(!live(cx), "the line is disconnected");
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test(DEVICE, link);
+            view.switch_serial_device_for_test(id, DEVICE.to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(live(cx), "the line is open again");
+
+    // The next transfer is a row of the list again.
+    let offered = vec![("after.txt", b"after the reconnect".to_vec())];
+    let mut wire = InbandWire::new(Peer::sending(&offered));
+    wire.heard = cx.update(|_window, app| pane.read(app).sent().len());
+    wire.run(cx, &pane, &Peer::sz_start());
+    save(cx);
+    wire.run(cx, &pane, &[]);
+    assert!(!inband_status(cx, &pane).active);
+    assert_eq!(
+        std::fs::read(downloads.join("after.txt")).expect("saved"),
+        b"after the reconnect"
+    );
+    let tasks = cx.update(|_window, app| view.read(app).transfer_tasks());
+    let after = tasks
+        .iter()
+        .find(|task| task.source() == "after.txt")
+        .expect("the transfer after the reconnect is listed");
+    assert!(after.state().is_success(), "{:?}", after.state());
+    assert_eq!(after.session(), id);
+    assert_eq!(after.protocol(), shellune_core::TransferProtocol::Zmodem);
+}
+
 /// An SSH terminal keeps its SFTP drop, and its right-click menu sends with trzsz
 /// instead: the dialog's files answer `trz` (R8).
 #[gpui::test]

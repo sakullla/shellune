@@ -155,6 +155,14 @@ impl ShelluneView {
             InbandNotice::Busy => {
                 self.toast(Tone::Warning, strings.busy_title, None, cx);
             }
+            InbandNotice::FullScreen => {
+                self.toast(
+                    Tone::Warning,
+                    strings.full_screen_title,
+                    Some(strings.full_screen_detail.to_owned()),
+                    cx,
+                );
+            }
             InbandNotice::Failed { protocol, error } => {
                 let name = match protocol {
                     Protocol::Zmodem => "ZMODEM",

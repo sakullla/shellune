@@ -250,6 +250,14 @@ impl TerminalPane {
             )));
             return;
         }
+        if self.alternate_screen() && !self.inband.is_engaged() {
+            // A full-screen program (an editor, a pager) has the keyboard: `trz` would
+            // be typed into it rather than run by the shell (R8).
+            cx.emit(PaneRequest::Inband(InbandRequest::Notice(
+                InbandNotice::FullScreen,
+            )));
+            return;
+        }
         let now = cx.background_executor().now();
         let Some(command) = self.inband.start_trz(paths, now) else {
             cx.emit(PaneRequest::Inband(InbandRequest::Notice(

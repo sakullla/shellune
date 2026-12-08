@@ -22997,8 +22997,14 @@ impl ShelluneView {
         self.cleanup_remote_edits_for_session(id);
         // A transfer of this session has nowhere left to go: its connection is the one
         // that just ended, so its tasks are cancelled while the tasks of every other
-        // session keep their state (R10).
-        self.transfers.detach(id);
+        // session keep their state (R10). A terminal that stays open (a lost or
+        // disconnected line it can reconnect in place) keeps its in-band channel: that
+        // belongs to the pane and is attached only when the pane is mounted (R8).
+        if self.pane_for(id).is_some() {
+            self.transfers.detach_connection(id);
+        } else {
+            self.transfers.detach(id);
+        }
         self.sync_transfer_section();
     }
 

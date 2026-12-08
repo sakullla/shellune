@@ -1103,13 +1103,30 @@ impl TransferViews {
     ///
     /// Returns how many tasks were stopped.
     pub fn detach(&mut self, session: SessionId) -> usize {
+        self.end_session(session, true)
+    }
+
+    /// Ends the transfers of a session whose connection ended while its terminal pane
+    /// stays open, as [`Self::detach`] does, but keeps the pane's in-band channel (R8).
+    ///
+    /// The channel belongs to the pane, not to the connection: a serial line
+    /// disconnected and reconnected in place is the same pane with the same in-band
+    /// driver, and it is attached only when the pane is mounted, so removing it here
+    /// would leave every later ZMODEM or trzsz file of that pane out of the list.
+    pub fn detach_connection(&mut self, session: SessionId) -> usize {
+        self.end_session(session, false)
+    }
+
+    fn end_session(&mut self, session: SessionId, pane_closed: bool) -> usize {
         self.overwrite_all.remove(&session);
         let cancelled = self.queue.cancel_session(session);
         for id in &cancelled {
             self.dispatch(session, TransferCommand::Cancel { transfer: *id });
         }
-        // The pane goes with the session; its terminal stream carries nothing more.
-        self.inband.remove(&session);
+        if pane_closed {
+            // The pane goes with the session; its terminal stream carries nothing more.
+            self.inband.remove(&session);
+        }
         self.note_settlement(session, cancelled.clone());
         self.pump();
         cancelled.len()

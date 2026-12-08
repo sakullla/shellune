@@ -3108,6 +3108,10 @@ impl TerminalPane {
     /// the sentence about what remained is the one a close states.
     pub fn release_serial(&mut self, cx: &mut Context<Self>) -> Option<CloseNotice> {
         self.serial.as_ref()?;
+        // A ZMODEM or trzsz transfer cannot outlive the link it ran on: the window's
+        // in-place reconnect releases the port before the next open, and the transfer
+        // must not keep the keyboard (or write into no link) for that long (R8).
+        self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
         // Protocol answers belong to the link that was open when their queries were
         // read. Releasing the port ends that link even when the tab stays behind for
         // a reconnect, so neither the bytes nor their retry may cross into the next
@@ -3168,6 +3172,9 @@ impl TerminalPane {
         if self.serial.is_none() {
             return;
         }
+        // A transfer that ran on the old link ends with it, as a disconnect ends it: its
+        // files fail and the keyboard is the terminal's again before the next link opens.
+        self.inband_session_ended(shellune_core::TransferFailure::ConnectionLost, cx);
         let _ = self.release_serial(cx);
         self.origin = PaneOrigin::Serial {
             device: device.to_owned(),

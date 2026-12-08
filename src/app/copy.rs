@@ -22,11 +22,19 @@ pub enum Locale {
     Chinese,
 }
 
+/// The reason an in-band download is refused with when the remote end named a path
+/// that is not safe to save (R8). It is a marker, not a sentence: the transfer list
+/// shows [`InbandStrings::unsafe_path`] in the interface language instead.
+pub const UNSAFE_REMOTE_PATH: &str = "shellune.inband.unsafe-remote-path";
+
 /// A transfer rejection can include the server's own diagnostic in either language.
 pub fn transfer_failure_reason(failure: &shellune_core::TransferFailure, locale: Locale) -> String {
     use shellune_core::{ResumeRefusal, TransferFailure};
     let strings = locale.strings();
     match failure {
+        TransferFailure::Refused { reason } if reason == UNSAFE_REMOTE_PATH => {
+            inband_for(locale).unsafe_path
+        }
         TransferFailure::ResumeRefused { reason } => match reason {
             ResumeRefusal::SourceChanged => strings.transfers_resume_source,
             ResumeRefusal::Unverifiable => strings.transfers_resume_unverifiable,
@@ -7881,6 +7889,16 @@ inband_strings! {
     error_local: "A local file could not be read or written: {reason}", "无法读写本地文件：{reason}";
     /// The overwrite question's third answer, for a protocol that can write elsewhere
     overwrite_rename: "Rename", "重命名";
+    /// Why a received file was refused: its path would leave the save folder or names
+    /// something this system cannot save safely
+    unsafe_path: "The remote end named an unsafe path (outside the save folder, or a reserved name), so this file was not saved.",
+        "远端给出的路径不安全（位于保存文件夹之外或为系统保留名称），未保存此文件。";
+    /// Toast: files were dropped while a full-screen program runs
+    full_screen_title: "A full-screen program is running, so files cannot be uploaded with trzsz",
+        "全屏程序运行中，无法通过 trzsz 上传";
+    /// Toast detail: why trz was not typed
+    full_screen_detail: "Typing trz would go to that program. Exit it, then drop the files again.",
+        "键入的 trz 会发给该程序。请先退出它，再重新拖入文件。";
 }
 
 /// The in-band transfer strings of one language.
