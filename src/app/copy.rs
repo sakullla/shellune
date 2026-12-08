@@ -9273,6 +9273,36 @@ ai_strings! {
     pick_note_to_append: "Choose a note to append to", "选择要追加的目标笔记";
     /// No notes to append to
     no_notes_to_append: "No existing notes — use Save as note first.", "暂无已有笔记，请先保存为新笔记。";
+    /// The button under a reply that opens where to save it (R3, R5)
+    save_to_note: "Save to note", "保存到笔记";
+    /// Save menu: a new note, opened in the editor for review before it is saved
+    save_note_edit: "Save as new note…", "保存为新笔记…";
+    /// Save menu: a new note, saved at once
+    save_note_now: "Save directly", "直接保存";
+    /// Save menu group of the two ways to make a new note
+    save_group_new: "New note", "新建笔记";
+    /// Save menu group of the notes a reply can be appended to
+    append_group: "Append to existing note", "追加到已有笔记";
+    /// Toast after a reply was saved as a new note
+    toast_saved_note: "Saved as note \"{title}\"", "已保存为笔记“{title}”";
+    /// Tooltip and menu entry of a reply's copy button
+    copy_reply: "Copy reply", "复制回答";
+    /// Tooltip of the composer's attach button
+    attach_hint: "Attach context", "附加上下文";
+    /// Tooltip of the conversation menu beside the thread switcher
+    conversation_actions: "Conversation actions", "对话操作";
+    /// Conversation menu group: what is done to this conversation
+    conversation_group: "This conversation", "当前对话";
+    /// Conversation menu group: how the assistant works
+    assistant_group: "Assistant", "助手设置";
+    /// Keyboard menu group of one code block of a reply
+    code_block_group: "Code block {n} · {language}", "代码块 {n} · {language}";
+    /// Keyboard menu group of a reply's own actions
+    reply_group: "Reply", "回答";
+    /// Transient label of the save button after a reply was saved
+    saved_short: "Saved", "已保存";
+    /// The composer's way to a model when none is configured
+    configure_model: "Set up a model", "配置模型";
     /// Suggested command insert (R6)
     insert_command: "Insert", "插入（不执行）";
     /// Suggested command confirm-run (R6)
@@ -9897,16 +9927,15 @@ shared_strings! {
     /// Copy button of a rendered code block
     code_copy: "Copy", "复制";
     /// Tooltip of a code block's copy button
-    code_copy_hint: "Copy the code", "复制代码";
+    code_copy_hint: "Copy code", "复制代码";
     /// Insert button of a rendered code block
     code_insert: "Insert", "插入";
     /// Tooltip of a code block's insert button
-    code_insert_hint: "Type into the active terminal without running it",
-        "输入到当前终端，不执行";
+    code_insert_hint: "Insert into the terminal (not run)", "插入到终端（不执行）";
     /// Run button of a rendered code block
     code_run: "Run…", "运行…";
     /// Tooltip of a code block's run button
-    code_run_hint: "Run in the active terminal after you confirm", "确认后在当前终端运行";
+    code_run_hint: "Run… (runs after you confirm)", "运行…（确认后执行）";
     /// Tooltip of insert/run while no terminal can take the code
     code_no_terminal: "Open a live terminal session to insert or run code",
         "打开一个已连接的终端会话后才能插入或运行";
@@ -9924,6 +9953,8 @@ shared_strings! {
     toast_open_note: "Open note", "打开笔记";
     /// Transient copied label on copy buttons
     copied_short: "Copied", "已复制";
+    /// Tooltip of a side panel's close button
+    close_panel: "Close panel", "关闭面板";
     /// Side panel drag divider tooltip
     side_panel_divider_hint: "Drag to resize · Double-click to reset", "拖拽调整宽度 · 双击重置";
     /// Pop out side panel into standalone dialog

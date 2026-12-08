@@ -808,6 +808,40 @@ fn show_tabs_overflow(
     Ok(())
 }
 
+/// The title the program in the current tab of the program-title shot gives itself.
+const PROGRAM_TAB_TITLE: &str = "✳ Claude Code";
+
+/// The title the remote program of the program-title shot gives itself: a disguise
+/// as a local shell, which the tooltip and the palette see through.
+const REMOTE_PROGRAM_TITLE: &str = "vim /etc/nginx/nginx.conf";
+
+/// Three tabs whose labels come from three places: the current one titled by its
+/// program (OSC 0), a plain shell keeping its automatic name, and a saved host's tab
+/// titled by the program running there (R2).
+fn show_tabs_program_title(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let titled = format!("\x1b]0;{PROGRAM_TAB_TITLE}\x07{TRANSCRIPT}");
+    let first = add_session(view, window, cx, SHOT_SHELL, titled.as_bytes())?;
+    add_session(
+        view,
+        window,
+        cx,
+        SHOT_SPLIT_SHELL,
+        SPLIT_TRANSCRIPT.as_bytes(),
+    )?;
+    let host = saved_hosts()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the host fixture is empty".to_owned())?;
+    let remote = format!("\x1b]2;{REMOTE_PROGRAM_TITLE}\x07$ ");
+    view.attach_capture_remote_session(&host, remote.as_bytes(), Some(window), cx);
+    view.activate(first, cx);
+    Ok(())
+}
+
 /// A shell with a long name beside a saved host's tab that is connecting again (R2).
 fn show_tabs_connecting(
     view: &mut ShelluneView,
@@ -3351,6 +3385,25 @@ fn tabs_overflow_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     }
 }
 
+fn tabs_program_title_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_ready(view, cx)?;
+    let titles: Vec<&str> = view
+        .workspace()
+        .sessions()
+        .items()
+        .iter()
+        .filter_map(|session| view.workspace().program_title(session.id()))
+        .collect();
+    for wanted in [PROGRAM_TAB_TITLE, REMOTE_PROGRAM_TITLE] {
+        if !titles.contains(&wanted) {
+            return Err(format!(
+                "no tab is titled {wanted:?} by its program yet: {titles:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn tabs_connecting_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     terminal_ready(view, cx)?;
     let connecting = view
@@ -4963,6 +5016,20 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: tabs_overflow_ready,
     },
     Scenario {
+        id: "tabs-program-title",
+        title: "终端 · 程序设置的标签标题",
+        category: Category::Terminal,
+        fixture: "two display-only shells and one saved host's terminal; the current shell's \
+                  program titled its window with OSC 0 and the remote program with OSC 2",
+        evidence: "proves a tab shows the title its program set (OSC 0/2) in place of the \
+                   automatic name, a tab without one keeps its own name, and the window is \
+                   named after the current tab; no shell or SSH session is running behind it",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: show_tabs_program_title,
+        ready: tabs_program_title_ready,
+    },
+    Scenario {
         id: "tabs-connecting",
         title: "终端 · 标签连接中与长标题",
         category: Category::Terminal,
@@ -5225,7 +5292,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 空对话",
         category: Category::Overlay,
         fixture: "two static provider records and no conversation history; no model or network client is started",
-        evidence: "shows the empty AI dialog and provider-aware composer; the provider records contain no API keys and no request was sent",
+        evidence: "shows the empty AI dialog and the composer card with attach, the quiet model drop-down and the send arrow in its bottom row; the provider records contain no API keys and no request was sent",
         start: || page(Destination::Hosts),
         prepare: seed_ai_providers,
         install: show_ai_empty,
@@ -5236,7 +5303,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 历史对话与 Markdown",
         category: Category::Overlay,
         fixture: "a fixed user question and assistant Markdown reply loaded from isolated ai_history.json",
-        evidence: "shows the existing transcript and code actions using static text; it is not evidence of a model response, streaming or command execution",
+        evidence: "shows the existing transcript, the last reply's action row (copy, regenerate, save to note) and the code blocks' same-size icon buttons using static text; it is not evidence of a model response, streaming or command execution",
         start: || page(Destination::Hosts),
         prepare: seed_ai_history,
         install: show_ai_empty,
@@ -5350,7 +5417,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 长回复与代码块",
         category: Category::Overlay,
         fixture: "the fixed first turn plus a second question and a long static Markdown answer with an unbroken code line, loaded from isolated ai_history.json",
-        evidence: "shows how a long reply wraps and scrolls inside the transcript; static text, not a model response or a stream",
+        evidence: "shows how a long reply wraps and scrolls inside the transcript, and that its unbroken code line scrolls sideways inside its block instead of being cut; static text, not a model response or a stream",
         start: || page(Destination::Hosts),
         prepare: seed_ai_long,
         install: show_ai_conversation,
@@ -5426,7 +5493,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 会话侧栏（窄窗口大字号）",
         category: Category::Terminal,
         fixture: "one display-only terminal session with the AI side panel holding the long conversation copied in memory, at 720×480 and 115% text",
-        evidence: "shows the side panel's transcript and composer beside the terminal; no PTY, model or request ran",
+        evidence: "shows the side panel's thread bar with its conversation menu, the transcript and the one-card composer beside the terminal; no PTY, model or request ran",
         start: || page(Destination::LocalShells),
         prepare: seed_ai_long,
         install: show_ai_side,

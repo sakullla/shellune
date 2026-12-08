@@ -820,6 +820,18 @@ pub fn icon_label_button(
     variant: Variant,
     metrics: Metrics,
 ) -> Div {
+    icon_label_button_sized(icon, label, variant, ButtonSize::Regular, metrics)
+}
+
+/// [`icon_label_button`] at one of the three [`ButtonSize`]s: a compact one sits in a
+/// toolbar or under a reply beside square icon buttons of the same height.
+pub fn icon_label_button_sized(
+    icon: Icon,
+    label: impl Into<SharedString>,
+    variant: Variant,
+    size: ButtonSize,
+    metrics: Metrics,
+) -> Div {
     let color = variant_text(variant);
     let hover_text = theme::swatch(button_face(variant, ControlState::Hovered).text_token());
     let drawing = icons::icon(icon, metrics.small_icon_size(), color);
@@ -828,16 +840,16 @@ pub fn icon_label_button(
     } else {
         drawing
     };
-    let base = button_frame(
-        ButtonSize::Regular,
-        button_face(variant, ControlState::Resting),
-        metrics,
-    )
-    .group(ICON_GROUP)
-    .pl(metrics.scale(spacing::SNUG - spacing::HALF))
-    .cursor_pointer()
-    .child(drawing)
-    .child(label.into());
+    let lead = match size {
+        ButtonSize::Compact => spacing::TIGHT,
+        ButtonSize::Regular | ButtonSize::Large => spacing::SNUG - spacing::HALF,
+    };
+    let base = button_frame(size, button_face(variant, ControlState::Resting), metrics)
+        .group(ICON_GROUP)
+        .pl(metrics.scale(lead))
+        .cursor_pointer()
+        .child(drawing)
+        .child(label.into());
     lifted(base, variant).hover(hover_style(button_face(variant, ControlState::Hovered)))
 }
 
@@ -845,6 +857,91 @@ pub fn icon_label_button(
 pub fn icon_only_button(icon: Icon, metrics: Metrics) -> Div {
     let hovered = button_face(Variant::Icon, ControlState::Hovered);
     icon_only_button_hover(icon, metrics, hovered.fill_color(), hovered.text_color())
+}
+
+/// [`icon_only_button`] in a state the caller owns. A disabled one keeps its place in
+/// the disabled ink and takes no pointer, so its tooltip can still say why; a focused
+/// one carries the focus ring the keyboard follows.
+pub fn icon_only_button_with_state(icon: Icon, state: ControlState, metrics: Metrics) -> Div {
+    match state {
+        ControlState::Disabled => {
+            let size = metrics.hit_target();
+            let ink = theme::swatch(palette::DISABLED_TEXT);
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(size)
+                .h(size)
+                .rounded(px(radius::MEDIUM))
+                .text_color(ink)
+                .child(icons::icon(icon, metrics.small_icon_size(), ink))
+        }
+        ControlState::Focused => icon_only_button(icon, metrics)
+            .border_2()
+            .border_color(theme::swatch(palette::FOCUS_RING)),
+        _ => icon_only_button(icon, metrics),
+    }
+}
+
+/// [`icon_only_button`] showing that its action just worked: a check in the positive
+/// colour, for the moment after Copy or Save, then the caller draws it as before.
+pub fn done_icon_button(metrics: Metrics) -> Div {
+    let hovered = button_face(Variant::Icon, ControlState::Hovered);
+    let ink = theme::swatch(palette::POSITIVE);
+    let size = metrics.hit_target();
+    let hover = hovered.fill_color();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(size)
+        .h(size)
+        .rounded(px(radius::MEDIUM))
+        .text_color(ink)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(icons::icon(Icon::Check, metrics.small_icon_size(), ink))
+}
+
+/// A square button holding one icon in the face of `variant` and `state`: the
+/// composer's send arrow (primary) and its stop square (danger). A disabled one is
+/// drawn in the disabled face and takes no pointer.
+pub fn variant_icon_button(
+    icon: Icon,
+    variant: Variant,
+    state: ControlState,
+    metrics: Metrics,
+) -> Div {
+    let face = button_face(variant, state);
+    let hovered = button_face(variant, ControlState::Hovered);
+    let ink = face.text_color();
+    let size = metrics.hit_target();
+    let base = painted(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(size)
+            .h(size)
+            .rounded(px(radius::MEDIUM)),
+        face,
+    )
+    .child(icons::icon(icon, metrics.small_icon_size(), ink));
+    if state == ControlState::Disabled {
+        base
+    } else {
+        base.cursor_pointer().hover(hover_style(hovered))
+    }
+}
+
+/// [`primary_icon_button`] in a state the caller owns: a disabled one drops the
+/// accent for the disabled face, so "cannot send yet" is told by the button itself.
+pub fn primary_icon_button_with_state(icon: Icon, state: ControlState, metrics: Metrics) -> Div {
+    variant_icon_button(icon, Variant::Primary, state, metrics)
 }
 
 /// [`icon_only_button`] for a destructive action: it warns in the danger colour under
@@ -2761,11 +2858,16 @@ pub fn search_field(
 /// header keeps one line however many values the list holds. An unavailable trigger
 /// is drawn in the disabled face and takes no pointer; the caller names it, opens the
 /// list on a press and draws the list (see the view's picker).
+///
+/// A `quiet` trigger lies flat like a ghost button - no fill and no edge - until the
+/// pointer is on it or its list is open, for a value that sits inside a card of its own
+/// (the composer's model).
 pub fn select_trigger(
     label: impl Into<SharedString>,
     sublabel: Option<SharedString>,
     open: bool,
     enabled: bool,
+    quiet: bool,
     metrics: Metrics,
 ) -> Div {
     let state = if !enabled {
@@ -2775,7 +2877,14 @@ pub fn select_trigger(
     } else {
         ControlState::Resting
     };
-    let face = field_face(state);
+    let face = if quiet && state == ControlState::Resting {
+        button_face(Variant::Ghost, ControlState::Resting)
+    } else if quiet && state == ControlState::Disabled {
+        ControlFace::new(None, None, palette::DISABLED_TEXT)
+    } else {
+        field_face(state)
+    };
+    let hover_fill = theme::swatch(palette::SURFACE_HOVER);
     let hover_border = theme::swatch(palette::BORDER_STRONG);
     let muted = theme::swatch(if enabled {
         palette::TEXT_MUTED
@@ -2799,7 +2908,10 @@ pub fn select_trigger(
     )
     .when(enabled, |trigger| {
         trigger.cursor_pointer().when(!open, |trigger| {
-            trigger.hover(move |style| style.border_color(hover_border))
+            trigger.hover(move |style| {
+                let style = style.border_color(hover_border);
+                if quiet { style.bg(hover_fill) } else { style }
+            })
         })
     })
     .child(div().flex_shrink().min_w_0().truncate().child(label.into()))

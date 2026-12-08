@@ -22,7 +22,7 @@ use shellune_ai::{
     HostMetadataContext, NoteContext, StreamEvent, StreamResponse,
 };
 use shellune_core::{
-    AiProtocol, AiProviderConfig, AiProviderId, NoteId, SecretString,
+    AiProtocol, AiProviderConfig, AiProviderId, MdBlock, NoteId, SecretString,
     ai_requires_insecure_http_confirmation,
 };
 use shellune_storage::{AiHistoryMessage, AiMessageRole};
@@ -36,10 +36,10 @@ use crate::app::ai::{
     AiProviderSaveError, AiStreamState, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL,
     default_base_url_for_protocol, is_protocol_default_base_url,
 };
-use crate::app::components::{self, ControlState, Variant};
+use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
-use crate::app::markdown::{MarkdownOptions, parse_markdown_cached, render_markdown};
+use crate::app::markdown::{CodeAction, MarkdownOptions, parse_markdown_cached, render_markdown};
 use crate::app::nav::Destination;
 use crate::app::notes::now_unix;
 use crate::app::text_area::TextArea;
@@ -83,6 +83,10 @@ const AI_FOLLOW_SLACK: f32 = 24.0;
 
 /// The widest a message bubble is drawn, as a share of the transcript.
 const AI_BUBBLE_SHARE: f32 = 0.88;
+
+/// The most of the composer's bottom row the model drop-down takes, so attach and
+/// Send always keep their room beside a long provider and model name.
+const AI_MODEL_SHARE: f32 = 0.7;
 
 /// Minimum interval between intermediate streaming UI repaints (~30 fps).
 /// First token and stream completion always paint immediately with zero delay.
@@ -138,6 +142,38 @@ fn ai_slash_commands(locale: copy::Locale) -> [AiSlashCommand; 5] {
             prompt: strings.slash_summarize_prompt,
         },
     ]
+}
+
+/// Action backing each row of the conversation menu beside the thread switcher.
+#[derive(Clone, Copy, Debug)]
+enum AiMoreAction {
+    Rename,
+    Delete,
+    Clear,
+    SendOnEnter,
+    Settings,
+}
+
+/// Action backing each row of a reply's save menu (R3, R5).
+#[derive(Clone, Copy, Debug)]
+enum AiSaveAction {
+    /// Open the note editor pre-filled with the reply, saved after review.
+    Draft,
+    /// Save the reply as a new note at once.
+    Now,
+    /// Append the reply to this note.
+    Append(NoteId),
+}
+
+/// Action backing each row of a reply's keyboard menu.
+#[derive(Clone, Copy, Debug)]
+enum AiReplyAction {
+    Copy,
+    Save(AiSaveAction),
+    /// Open the save menu on the append group.
+    AppendMenu,
+    Regenerate,
+    Code(CodeAction, usize),
 }
 
 /// Action backing each row in the grouped `+ Attach` picker (R5).
@@ -871,7 +907,8 @@ impl ShelluneView {
                     | PickerKind::AiThread
                     | PickerKind::AiAttach
                     | PickerKind::AiMore
-                    | PickerKind::AiAppendNote(_)
+                    | PickerKind::AiSaveNote(_)
+                    | PickerKind::AiReplyActions(_)
             )
         ) {
             self.open_picker = None;
@@ -1910,9 +1947,18 @@ impl ShelluneView {
                     && modifiers.number_of_modifiers() == 0
                 {
                     if let Some(area) = this.ai_panel.prompt.as_ref() {
+                        this.ai_panel.keyboard_reply = None;
                         window.focus(area.read(cx).focus_handle());
                         cx.stop_propagation();
                     }
+                    return;
+                }
+                // ↑/↓ walk the replies and Enter opens every action of the one the
+                // keyboard is on, so nothing under a reply needs the pointer.
+                if modifiers.number_of_modifiers() == 0
+                    && this.ai_transcript_reply_key(event.keystroke.key.as_str(), window, cx)
+                {
+                    cx.stop_propagation();
                     return;
                 }
                 let max = this.ai_panel.scroll.max_offset().height;
@@ -1951,8 +1997,19 @@ impl ShelluneView {
                     .child(self.ai_empty_state(cx)),
             );
         } else {
+            let last_reply = messages
+                .iter()
+                .rposition(|msg| msg.role == AiMessageRole::Assistant);
+            let keyboard = self.ai_keyboard_reply();
             for (idx, msg) in messages.iter().enumerate() {
-                lines = lines.child(self.render_ai_message(idx, msg, cx));
+                let pinned = self.ai_reply_actions_pinned(idx, last_reply, keyboard);
+                lines = lines.child(self.render_ai_message(
+                    idx,
+                    msg,
+                    pinned,
+                    keyboard == Some(idx),
+                    cx,
+                ));
             }
         }
         if let Some(stream) = self
@@ -2110,11 +2167,7 @@ impl ShelluneView {
             );
         }
 
-        root.child(
-            input
-                .child(self.ai_composer(&conv_id, active_provider.is_some(), cx))
-                .child(self.ai_toolbar(!messages.is_empty(), cx)),
-        )
+        root.child(input.child(self.ai_composer(&conv_id, active_provider.is_some(), cx)))
     }
 
     /// The way back to the newest text, drawn over the bottom of the transcript: it
@@ -2211,47 +2264,54 @@ impl ShelluneView {
         }
 
         let has_stored_thread = stored_active.is_some();
-        let rename_btn = if has_stored_thread {
-            components::icon_only_button(Icon::Pencil, metrics)
-                .flex_none()
-                .id("ai.thread.rename")
-                .debug_selector(|| "ai.thread.rename".to_owned())
-                .tooltip(components::tooltip(strings.rename_thread))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.ai_start_rename_thread(cx);
-                }))
-        } else {
-            ai_disabled_icon_button(Icon::Pencil, metrics)
-                .id("ai.thread.rename")
-                .debug_selector(|| "ai.thread.rename".to_owned())
-                .tooltip(components::tooltip(strings.rename_thread))
-        };
-
+        let has_messages = stored_active.is_some_and(|conv| !conv.messages.is_empty());
+        // The conversation's own actions live together in one menu beside the
+        // switcher: renaming, deleting and clearing it, then how the assistant works.
+        let more = [
+            (
+                PickerItem::new("ai.thread.rename", strings.rename_thread)
+                    .icon(Icon::Pencil)
+                    .group(strings.conversation_group)
+                    .enabled(has_stored_thread),
+                AiMoreAction::Rename,
+            ),
+            (
+                PickerItem::new("ai.thread.delete", strings.delete_thread)
+                    .icon(Icon::Trash)
+                    .group(strings.conversation_group)
+                    .enabled(has_stored_thread),
+                AiMoreAction::Delete,
+            ),
+            (
+                PickerItem::new("ai.clear_chat", strings.clear_chat)
+                    .icon(Icon::Close)
+                    .group(strings.conversation_group)
+                    .enabled(has_messages),
+                AiMoreAction::Clear,
+            ),
+            (
+                PickerItem::new("ai.more.send_on_enter", strings.send_on_enter_toggle)
+                    .group(strings.assistant_group)
+                    .chosen(self.ai_send_on_enter),
+                AiMoreAction::SendOnEnter,
+            ),
+            (
+                PickerItem::new("ai.more.settings", strings.provider_settings)
+                    .icon(Icon::Settings)
+                    .group(strings.assistant_group),
+                AiMoreAction::Settings,
+            ),
+        ];
+        let (more_items, more_actions): (Vec<PickerItem>, Vec<AiMoreAction>) =
+            more.into_iter().unzip();
+        let more_count = more_items.len();
         let delete_target = conv_id.to_owned();
-        let delete_btn = if has_stored_thread {
-            components::danger_icon_button(Icon::Trash, metrics)
-                .flex_none()
-                .id("ai.thread.delete")
-                .debug_selector(|| "ai.thread.delete".to_owned())
-                .tooltip(components::tooltip(strings.delete_thread))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_panel.pending_delete_thread = Some(delete_target.clone());
-                    this.ai_panel.renaming_thread = None;
-                    this.ai_panel.pending_clear = false;
-                    cx.notify();
-                }))
-        } else {
-            ai_disabled_icon_button(Icon::Trash, metrics)
-                .id("ai.thread.delete")
-                .debug_selector(|| "ai.thread.delete".to_owned())
-                .tooltip(components::tooltip(strings.delete_thread))
-        };
 
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.scale(spacing::TIGHT))
             .w_full()
             .min_w_0()
             .pb(metrics.scale(spacing::TIGHT))
@@ -2280,17 +2340,56 @@ impl ShelluneView {
                     )),
             )
             .child(
-                components::icon_only_button(Icon::Plus, metrics)
+                div()
+                    .relative()
+                    .flex()
                     .flex_none()
-                    .id("ai.thread.new")
-                    .debug_selector(|| "ai.thread.new".to_owned())
-                    .tooltip(components::tooltip(strings.new_chat))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        let _ = this.ai_new_thread(cx);
-                    })),
+                    .items_center()
+                    .h(metrics.compact_control_height())
+                    .gap(metrics.scale(spacing::HALF))
+                    .child(
+                        components::icon_only_button(Icon::Plus, metrics)
+                            .id("ai.thread.new")
+                            .debug_selector(|| "ai.thread.new".to_owned())
+                            .tooltip(components::tooltip(strings.new_chat))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                let _ = this.ai_new_thread(cx);
+                            })),
+                    )
+                    .child(
+                        components::icon_only_button(Icon::More, metrics)
+                            .id("ai.more")
+                            .debug_selector(|| "ai.more".to_owned())
+                            .tooltip(components::tooltip(strings.conversation_actions))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_picker(PickerKind::AiMore, more_count, window, cx);
+                            })),
+                    )
+                    .children(self.picker_popover(
+                        PickerKind::AiMore,
+                        more_items,
+                        move |this, index, _window, cx| match more_actions.get(index) {
+                            Some(AiMoreAction::Rename) => this.ai_start_rename_thread(cx),
+                            Some(AiMoreAction::Delete) => {
+                                this.ai_panel.pending_delete_thread = Some(delete_target.clone());
+                                this.ai_panel.renaming_thread = None;
+                                this.ai_panel.pending_clear = false;
+                                cx.notify();
+                            }
+                            Some(AiMoreAction::Clear) => {
+                                this.ai_panel.pending_clear = true;
+                                cx.notify();
+                            }
+                            Some(AiMoreAction::SendOnEnter) => {
+                                this.set_ai_send_on_enter(!this.ai_send_on_enter, cx);
+                            }
+                            Some(AiMoreAction::Settings) => this.open_ai_provider_settings(cx),
+                            None => {}
+                        },
+                        cx,
+                    )),
             )
-            .child(rename_btn)
-            .child(delete_btn)
     }
 
     /// Inline rename bar for the active conversation thread (R4).
@@ -2367,62 +2466,53 @@ impl ShelluneView {
             )
     }
 
-    /// The panel's provider row: which provider answers, and the more-actions menu.
-    fn ai_toolbar(&self, has_messages: bool, cx: &mut Context<Self>) -> Div {
+    /// The composer card's bottom row: attach on the left, the model in a quiet
+    /// drop-down, and Send (or Stop) on the right. It sits inside the card, so the
+    /// panel spends no row of its own on it (R4, R5).
+    fn ai_composer_bar(&self, action_button: impl IntoElement, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let mut bar = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.scale(spacing::HALF))
             .w_full()
             .min_w_0()
-            .debug_selector(|| "ai.toolbar".to_owned());
+            .px(metrics.scale(spacing::TIGHT))
+            .pb(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "ai.toolbar".to_owned())
+            .child(self.ai_attach_button(cx));
 
         if self.ai_providers.providers().is_empty() {
-            bar = bar
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .debug_selector(|| "ai.no_providers".to_owned())
-                        .child(
-                            icons::icon(
-                                Icon::Sparkle,
-                                metrics.small_icon_size(),
-                                theme::swatch(palette::TEXT_MUTED),
-                            )
-                            .flex_none(),
+            // Nothing can answer yet: the place of the model is the way to set one up,
+            // and its tooltip says why.
+            bar = bar.child(
+                div()
+                    .id("ai.no_providers")
+                    .debug_selector(|| "ai.no_providers".to_owned())
+                    .flex()
+                    .min_w_0()
+                    .tooltip(components::tooltip(strings.no_providers))
+                    .child(
+                        components::icon_label_button_sized(
+                            Icon::Sparkle,
+                            strings.configure_model,
+                            Variant::Ghost,
+                            ButtonSize::Compact,
+                            metrics,
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(strings.no_providers),
-                        ),
-                )
-                .child(
-                    components::compact_button(
-                        strings.open_provider_settings,
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .flex_none()
-                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.45))
-                    .text_color(theme::swatch(palette::ACCENT))
-                    .id("ai.open_settings")
-                    .debug_selector(|| "ai.open_settings".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.open_ai_provider_settings(cx);
-                    })),
-                );
+                        .flex_shrink()
+                        .min_w_0()
+                        .id("ai.open_settings")
+                        .debug_selector(|| "ai.open_settings".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.open_ai_provider_settings(cx);
+                            },
+                        )),
+                    ),
+            );
         } else {
             let active = self.active_ai_provider();
             let selected_id = active.map(AiProviderConfig::id);
@@ -2453,65 +2543,34 @@ impl ShelluneView {
                     .chosen(selected_id == Some(provider.id()))
                 })
                 .collect();
-            bar = bar.child(div().flex_1().min_w_0().child(self.select_control(
-                PickerKind::AiProvider,
-                "ai.provider.trigger",
-                label,
-                model,
-                true,
-                items,
-                |this, index, _window, cx| {
-                    if let Some(id) = this
-                        .ai_providers
-                        .providers()
-                        .get(index)
-                        .map(AiProviderConfig::id)
-                    {
-                        this.ai_select_provider(id, cx);
-                    }
-                },
-                cx,
-            )));
+            bar = bar.child(
+                div()
+                    .flex_shrink()
+                    .min_w_0()
+                    .max_w(relative(AI_MODEL_SHARE))
+                    .child(self.select_control_styled(
+                        PickerKind::AiProvider,
+                        "ai.provider.trigger",
+                        label,
+                        model,
+                        true,
+                        true,
+                        items,
+                        |this, index, _window, cx| {
+                            if let Some(id) = this
+                                .ai_providers
+                                .providers()
+                                .get(index)
+                                .map(AiProviderConfig::id)
+                            {
+                                this.ai_select_provider(id, cx);
+                            }
+                        },
+                        cx,
+                    )),
+            );
         }
-
-        let more_items = vec![
-            PickerItem::new("ai.more.settings", strings.provider_settings).icon(Icon::Settings),
-            PickerItem::new("ai.more.send_on_enter", strings.send_on_enter_toggle)
-                .chosen(self.ai_send_on_enter),
-            PickerItem::new("ai.clear_chat", strings.clear_chat)
-                .icon(Icon::Trash)
-                .enabled(has_messages),
-        ];
-        let count = more_items.len();
-        bar.child(
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .child(
-                    components::icon_only_button(Icon::More, metrics)
-                        .id("ai.more")
-                        .debug_selector(|| "ai.more".to_owned())
-                        .tooltip(components::tooltip(strings.more_actions))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_picker(PickerKind::AiMore, count, window, cx);
-                        })),
-                )
-                .children(self.picker_popover(
-                    PickerKind::AiMore,
-                    more_items,
-                    |this, index, _window, cx| match index {
-                        0 => this.open_ai_provider_settings(cx),
-                        1 => this.set_ai_send_on_enter(!this.ai_send_on_enter, cx),
-                        _ => {
-                            this.ai_panel.pending_clear = true;
-                            cx.notify();
-                        }
-                    },
-                    cx,
-                )),
-        )
+        bar.child(div().flex_1()).child(action_button)
     }
 
     /// The question before the conversation is cleared.
@@ -2741,7 +2800,8 @@ impl ShelluneView {
         )
     }
 
-    /// Compact `+ Attach` trigger button with its grouped context popover (R5).
+    /// The composer's attach button - a `+` named by its tooltip - with its grouped
+    /// context popover (R5).
     fn ai_attach_button(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
@@ -2755,9 +2815,10 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .child(
-                components::compact_button(strings.attach_menu, Variant::Ghost, metrics)
+                components::icon_only_button(Icon::Plus, metrics)
                     .id("ai.attach.trigger")
                     .debug_selector(|| "ai.attach.trigger".to_owned())
+                    .tooltip(components::tooltip(strings.attach_hint))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         cx.stop_propagation();
                         let count = this.ai_attach_items(cx).0.len();
@@ -3257,37 +3318,28 @@ impl ShelluneView {
 
         let elsewhere = self.ai_panel.streaming_elsewhere(conversation);
         let action_button = if self.ai_panel.is_streaming() && !elsewhere {
-            components::compact_button(strings.stop, Variant::Danger, metrics)
-                .flex_none()
-                .id("ai.cancel")
-                .debug_selector(|| "ai.cancel".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.ai_cancel_stream(cx);
-                }))
+            components::variant_icon_button(
+                Icon::Stop,
+                Variant::Danger,
+                ControlState::Resting,
+                metrics,
+            )
+            .id("ai.cancel")
+            .debug_selector(|| "ai.cancel".to_owned())
+            .tooltip(components::tooltip(strings.stop))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.ai_cancel_stream(cx);
+            }))
         } else {
-            let blocked = if elsewhere {
-                Some(strings.streaming_elsewhere)
-            } else if !has_provider {
-                Some(strings.send_needs_provider)
-            } else if !has_text && self.ai_panel.context.is_empty() {
-                Some(strings.send_needs_text)
-            } else {
-                None
-            };
+            let blocked = self.ai_send_blocked(conversation, has_provider, has_text);
             let state = if blocked.is_some() {
                 ControlState::Disabled
             } else {
                 ControlState::Resting
             };
-            let send = components::compact_button_with_state(
-                strings.send,
-                Variant::Primary,
-                state,
-                metrics,
-            )
-            .flex_none()
-            .id("ai.send")
-            .debug_selector(|| "ai.send".to_owned());
+            let send = components::primary_icon_button_with_state(Icon::ArrowUp, state, metrics)
+                .id("ai.send")
+                .debug_selector(|| "ai.send".to_owned());
             match blocked {
                 Some(reason) => send.tooltip(components::tooltip(reason)),
                 None => send
@@ -3318,21 +3370,7 @@ impl ShelluneView {
                     .child(area.clone()),
             );
         }
-        card = card.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
-                .w_full()
-                .min_w_0()
-                .px(metrics.scale(spacing::TIGHT))
-                .pb(metrics.scale(spacing::TIGHT))
-                .pt(metrics.scale(spacing::HAIRLINE))
-                .child(self.ai_attach_button(cx))
-                .child(action_button),
-        );
+        card = card.child(self.ai_composer_bar(action_button, cx));
 
         div()
             .flex()
@@ -3397,6 +3435,26 @@ impl ShelluneView {
             .child(card)
     }
 
+    /// Why Send cannot send now, or `None` when it can: another conversation is
+    /// streaming, no provider is set up, or there is nothing to send.
+    fn ai_send_blocked(
+        &self,
+        conversation: &str,
+        has_provider: bool,
+        has_text: bool,
+    ) -> Option<&'static str> {
+        let strings = copy::ai_for(self.workspace.locale());
+        if self.ai_panel.streaming_elsewhere(conversation) {
+            Some(strings.streaming_elsewhere)
+        } else if !has_provider {
+            Some(strings.send_needs_provider)
+        } else if !has_text && self.ai_panel.context.is_empty() {
+            Some(strings.send_needs_text)
+        } else {
+            None
+        }
+    }
+
     /// Hover tooltip for the Send button summarizing the active send/newline/slash shortcuts.
     fn ai_send_shortcut_tooltip(&self) -> String {
         let strings = copy::ai_for(self.workspace.locale());
@@ -3421,7 +3479,14 @@ impl ShelluneView {
         )
     }
 
-    fn render_ai_message(&self, idx: usize, msg: &AiHistoryMessage, cx: &mut Context<Self>) -> Div {
+    fn render_ai_message(
+        &self,
+        idx: usize,
+        msg: &AiHistoryMessage,
+        always_show_actions: bool,
+        keyboard_on: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
@@ -3433,20 +3498,19 @@ impl ShelluneView {
             strings.role_user
         };
         let content = SharedString::new(msg.content.as_str());
-        let copied = content.clone();
-        let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
-        let is_copied = self.is_copied_feedback(copy_key.as_ref());
+        let group = SharedString::from(format!("ai-msg-{idx}"));
         let timestamp = (msg.created_unix > 0)
             .then(|| copy::relative_time(msg.created_unix, now_unix(), locale));
         let streaming = self.ai_panel.is_streaming();
-        let can_regenerate = is_assistant && !msg.cancelled && !streaming;
         let can_edit = !is_assistant && !streaming;
 
+        // The head only says who wrote it and when; a reply's actions sit under it.
         let header = div()
             .flex()
             .items_center()
             .w_full()
             .min_w_0()
+            .min_h(metrics.compact_control_height())
             .gap(metrics.scale(spacing::TIGHT))
             .child(
                 div()
@@ -3474,56 +3538,61 @@ impl ShelluneView {
                 ))
             })
             .child(div().flex_1())
-            .when(can_edit, |row| {
+            // The user's own words keep Edit (and Copy) in the head, shown under the
+            // pointer so a long conversation is not a column of icons.
+            .when(!is_assistant, |row| {
+                let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
+                let is_copied = self.is_copied_feedback(copy_key.as_ref());
+                let copied = content.clone();
                 row.child(
-                    components::icon_only_button(Icon::Pencil, metrics)
+                    div()
+                        .flex()
                         .flex_none()
-                        .id(("ai.msg.edit", idx))
-                        .debug_selector(move || format!("ai.msg.{idx}.edit"))
-                        .tooltip(components::tooltip(strings.edit_and_resend))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.ai_start_edit_turn(idx, window, cx);
-                        })),
+                        .items_center()
+                        .gap(metrics.scale(spacing::HALF))
+                        .opacity(0.0)
+                        .group_hover(group.clone(), |style| style.opacity(1.0))
+                        .when(can_edit, |tools| {
+                            tools.child(
+                                components::icon_only_button(Icon::Pencil, metrics)
+                                    .id(("ai.msg.edit", idx))
+                                    .debug_selector(move || format!("ai.msg.{idx}.edit"))
+                                    .tooltip(components::tooltip(strings.edit_and_resend))
+                                    .on_click(cx.listener(move |this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.ai_start_edit_turn(idx, window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            if is_copied {
+                                components::done_icon_button(metrics)
+                            } else {
+                                components::icon_only_button(Icon::Copy, metrics)
+                            }
+                            .id(("ai.msg.copy", idx))
+                            .debug_selector(move || format!("ai.msg.{idx}.copy"))
+                            .tooltip(components::tooltip(if is_copied {
+                                shared.copied_short
+                            } else {
+                                strings.copy_message
+                            }))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_text_with_feedback(
+                                        copied.to_string(),
+                                        copy_key.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
                 )
-            })
-            .when(can_regenerate, |row| {
-                row.child(
-                    components::icon_only_button(Icon::Refresh, metrics)
-                        .flex_none()
-                        .id(("ai.msg.regenerate", idx))
-                        .debug_selector(move || format!("ai.msg.{idx}.regenerate"))
-                        .tooltip(components::tooltip(strings.regenerate))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.ai_regenerate_message(idx, cx);
-                        })),
-                )
-            })
-            .child({
-                let copy_key_click = copy_key.clone();
-                components::icon_only_button(
-                    if is_copied { Icon::Check } else { Icon::Copy },
-                    metrics,
-                )
-                .flex_none()
-                .id(("ai.msg.copy", idx))
-                .debug_selector(move || format!("ai.msg.{idx}.copy"))
-                .when(is_copied, |btn| {
-                    btn.text_color(theme::swatch(palette::POSITIVE))
-                })
-                .tooltip(components::tooltip(if is_copied {
-                    shared.copied_short
-                } else {
-                    strings.copy_message
-                }))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.copy_text_with_feedback(copied.to_string(), copy_key_click.clone(), cx);
-                }))
             });
 
         let mut bubble = ai_bubble(is_assistant, metrics)
+            .group(group.clone())
             .debug_selector(move || format!("ai.msg.{idx}"))
             .child(header);
 
@@ -3561,85 +3630,478 @@ impl ShelluneView {
         let blocks = parse_markdown_cached(&content);
         let options = self.markdown_options(format!("ai.msg.{idx}"), cx);
         bubble = bubble.child(render_markdown(&blocks, &options, metrics));
-
-        // R3, R5: Save AI reply as new note (pre-filled editor for review) or append to existing note.
-        if self.notes_enabled {
-            bubble = bubble.child(self.ai_note_actions(idx, content, cx));
-        }
-        ai_bubble_row(true).child(bubble)
+        let can_regenerate = !msg.cancelled && !streaming;
+        bubble = bubble.child(self.ai_reply_actions(
+            idx,
+            content,
+            can_regenerate,
+            always_show_actions,
+            cx,
+        ));
+        // The reply the keyboard is on carries the focus colour down its edge.
+        ai_bubble_row(true).child(bubble.when(keyboard_on, |bubble| {
+            bubble
+                .border_l_2()
+                .border_color(theme::swatch(palette::FOCUS_RING))
+                .pl(metrics.scale(spacing::TIGHT))
+                .debug_selector(move || format!("ai.msg.{idx}.keyboard"))
+        }))
     }
 
-    /// A reply's quieter actions: save it as a note (opening the pre-filled editor
-    /// for review), or append it to one picked from the notes, latest first (R3, R5).
-    fn ai_note_actions(&self, idx: usize, content: SharedString, cx: &mut Context<Self>) -> Div {
+    /// Whether the actions under reply `idx` are shown without the pointer on it: on
+    /// the last reply, on the one the keyboard is on, and on one whose menu is open.
+    fn ai_reply_actions_pinned(
+        &self,
+        idx: usize,
+        last_reply: Option<usize>,
+        keyboard: Option<usize>,
+    ) -> bool {
+        last_reply == Some(idx)
+            || keyboard == Some(idx)
+            || self.picker_is_open(PickerKind::AiSaveNote(idx))
+            || self.picker_is_open(PickerKind::AiReplyActions(idx))
+    }
+
+    /// The assistant replies of the conversation on screen, by message index.
+    fn ai_reply_indices(&self) -> Vec<usize> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_history
+            .get(&conv_id)
+            .map(|conv| {
+                conv.messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, msg)| msg.role == AiMessageRole::Assistant)
+                    .map(|(idx, _)| idx)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The reply the keyboard is on: the one it moved to, else the last one. Only
+    /// while the transcript has the keys.
+    fn ai_keyboard_reply(&self) -> Option<usize> {
+        if !self.ai_panel.transcript_has_keys {
+            return None;
+        }
+        let replies = self.ai_reply_indices();
+        self.ai_panel
+            .keyboard_reply
+            .filter(|idx| replies.contains(idx))
+            .or_else(|| replies.last().copied())
+    }
+
+    /// The keys the transcript answers for its replies: ↑/↓ move between replies and
+    /// Enter opens every action of the one the keyboard is on. Returns whether the key
+    /// was used.
+    fn ai_transcript_reply_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let replies = self.ai_reply_indices();
+        let Some(&last) = replies.last() else {
+            return false;
+        };
+        let current = self
+            .ai_panel
+            .keyboard_reply
+            .filter(|idx| replies.contains(idx))
+            .unwrap_or(last);
+        let position = replies
+            .iter()
+            .position(|idx| *idx == current)
+            .unwrap_or(replies.len() - 1);
+        match key {
+            "up" | "down" => {
+                let next = if key == "up" {
+                    position.saturating_sub(1)
+                } else {
+                    (position + 1).min(replies.len() - 1)
+                };
+                let target = replies[next];
+                self.ai_panel.keyboard_reply = Some(target);
+                // The transcript's children are its messages, in order.
+                self.ai_panel.scroll.scroll_to_item(target);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.ai_panel.keyboard_reply = Some(current);
+                let count = self.ai_reply_menu_items(current, cx).0.len();
+                self.toggle_picker(PickerKind::AiReplyActions(current), count, window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The row under a reply: copy, regenerate and save to a note. It is shown on
+    /// the last reply, under the pointer, and on the reply the keyboard or an open
+    /// menu is on; otherwise it keeps its room so the transcript does not jump.
+    fn ai_reply_actions(
+        &self,
+        idx: usize,
+        content: SharedString,
+        can_regenerate: bool,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
-        let save_body = content.clone();
-        let kind = PickerKind::AiAppendNote(idx);
-        let has_notes = !self.notes.notes().is_empty();
-        let (items, targets) = if self.picker_is_open(kind) {
-            self.ai_append_targets()
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let count = self.notes.notes().len();
-        let addition = content;
-        let append = components::compact_button_with_state(
-            strings.append_to_note,
-            Variant::Ghost,
-            if has_notes {
-                ControlState::Resting
-            } else {
-                ControlState::Disabled
-            },
-            metrics,
-        )
-        .id(("ai.msg.append_note", idx))
-        .debug_selector(move || format!("ai.msg.{idx}.append_note"));
-        let append = if has_notes {
-            append.on_click(cx.listener(move |this, _event, window, cx| {
-                cx.stop_propagation();
-                this.toggle_picker(kind, count, window, cx);
-            }))
-        } else {
-            append.tooltip(components::tooltip(strings.no_notes_to_append))
-        };
-        div()
+        let shared = copy::shared_for(locale);
+        let group = SharedString::from(format!("ai-msg-{idx}"));
+        let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
+        let is_copied = self.is_copied_feedback(copy_key.as_ref());
+        let copied = content.clone();
+        let save_kind = PickerKind::AiSaveNote(idx);
+        let menu_kind = PickerKind::AiReplyActions(idx);
+
+        let mut row = div()
+            .relative()
             .flex()
-            .flex_wrap()
+            .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .pt(metrics.scale(spacing::HALF))
+            .gap(metrics.scale(spacing::HALF))
+            .mt(metrics.scale(spacing::HAIRLINE))
+            .h(metrics.compact_control_height())
+            .debug_selector(move || format!("ai.msg.{idx}.actions"))
+            .when(!pinned, |row| {
+                row.opacity(0.0)
+                    .group_hover(group, |style| style.opacity(1.0))
+            })
             .child(
-                components::compact_button(strings.save_as_note, Variant::Ghost, metrics)
-                    .id(("ai.msg.save_note", idx))
-                    .debug_selector(move || format!("ai.msg.{idx}.save_note"))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_ai_reply_as_note_draft(
-                            ai_suggested_note_title(&save_body),
-                            save_body.to_string(),
-                            cx,
-                        );
-                    })),
+                if is_copied {
+                    components::done_icon_button(metrics)
+                } else {
+                    components::icon_only_button(Icon::Copy, metrics)
+                }
+                .id(("ai.msg.copy", idx))
+                .debug_selector(move || format!("ai.msg.{idx}.copy"))
+                .tooltip(components::tooltip(if is_copied {
+                    shared.copied_short
+                } else {
+                    strings.copy_reply
+                }))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.copy_text_with_feedback(copied.to_string(), copy_key.clone(), cx);
+                })),
             )
-            .child(
+            .when(can_regenerate, |row| {
+                row.child(
+                    components::icon_only_button(Icon::Refresh, metrics)
+                        .id(("ai.msg.regenerate", idx))
+                        .debug_selector(move || format!("ai.msg.{idx}.regenerate"))
+                        .tooltip(components::tooltip(strings.regenerate))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.ai_regenerate_message(idx, cx);
+                        })),
+                )
+            });
+
+        if self.notes_enabled {
+            let saved = self.is_copied_feedback(&format!("ai.msg.{idx}.saved"));
+            let (items, actions) = if self.picker_is_open(save_kind) {
+                self.ai_save_items(idx, &content)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let body = content.clone();
+            let save = if saved {
+                components::icon_label_button_sized(
+                    Icon::Check,
+                    strings.saved_short,
+                    Variant::Ghost,
+                    ButtonSize::Compact,
+                    metrics,
+                )
+            } else {
+                components::icon_label_button_sized(
+                    Icon::File,
+                    strings.save_to_note,
+                    Variant::Ghost,
+                    ButtonSize::Compact,
+                    metrics,
+                )
+                .child(icons::icon(
+                    Icon::ChevronDown,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_MUTED),
+                ))
+            }
+            .flex_shrink()
+            .min_w_0()
+            .id(("ai.msg.save_note", idx))
+            .debug_selector(move || format!("ai.msg.{idx}.save_note"))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                let count = this.ai_save_items(idx, &body).0.len();
+                this.toggle_picker(save_kind, count, window, cx);
+            }));
+            row = row.child(components::divider_vertical(metrics)).child(
                 div()
                     .relative()
                     .flex()
-                    .flex_none()
-                    .child(append)
+                    .min_w_0()
+                    .child(save)
                     .children(self.picker_popover(
-                        kind,
+                        save_kind,
                         items,
                         move |this, index, _window, cx| {
-                            if let Some(&target) = targets.get(index) {
-                                let _ = this.append_ai_reply_to_note(target, &addition, cx);
+                            if let Some(&action) = actions.get(index) {
+                                this.ai_save_reply(idx, action, cx);
                             }
                         },
                         cx,
                     )),
+            );
+        }
+
+        let (menu_items, menu_actions) = if self.picker_is_open(menu_kind) {
+            self.ai_reply_menu_items(idx, cx)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        row.children(self.picker_popover(
+            menu_kind,
+            menu_items,
+            move |this, index, window, cx| {
+                if let Some(&action) = menu_actions.get(index) {
+                    this.ai_reply_menu_pick(idx, action, window, cx);
+                }
+            },
+            cx,
+        ))
+    }
+
+    /// The choices of a reply's save menu: a new note, reviewed in the editor first or
+    /// saved at once, then every note it can be appended to, latest first (R3, R5).
+    fn ai_save_items(&self, idx: usize, content: &str) -> (Vec<PickerItem>, Vec<AiSaveAction>) {
+        let strings = copy::ai_for(self.workspace.locale());
+        let mut items = vec![
+            PickerItem::new(format!("ai.msg.{idx}.save_edit"), strings.save_note_edit)
+                .icon(Icon::Pencil)
+                .group(strings.save_group_new),
+            PickerItem::new(format!("ai.msg.{idx}.save_new"), strings.save_note_now)
+                .icon(Icon::Plus)
+                .tooltip(ai_suggested_note_title(content))
+                .group(strings.save_group_new),
+        ];
+        let mut actions = vec![AiSaveAction::Draft, AiSaveAction::Now];
+        let (targets, ids) = self.ai_append_targets();
+        if targets.is_empty() {
+            items.push(
+                PickerItem::new("ai.append.none", strings.no_notes_to_append)
+                    .group(strings.append_group)
+                    .enabled(false),
+            );
+            actions.push(AiSaveAction::Draft);
+        } else {
+            for (item, id) in targets.into_iter().zip(ids) {
+                items.push(item.group(strings.append_group));
+                actions.push(AiSaveAction::Append(id));
+            }
+        }
+        (items, actions)
+    }
+
+    /// Saves reply `idx` the way `action` says, and marks its save button as done.
+    fn ai_save_reply(&mut self, idx: usize, action: AiSaveAction, cx: &mut Context<Self>) {
+        let Some(body) = self.ai_reply_text(idx) else {
+            return;
+        };
+        let title = ai_suggested_note_title(&body);
+        let saved = match action {
+            AiSaveAction::Draft => {
+                self.open_ai_reply_as_note_draft(title, body, cx);
+                false
+            }
+            AiSaveAction::Now => self.save_ai_reply_as_note(title, body, cx).is_ok(),
+            AiSaveAction::Append(id) => self.append_ai_reply_to_note(id, &body, cx).is_ok(),
+        };
+        if saved {
+            self.mark_copied_feedback(format!("ai.msg.{idx}.saved"), cx);
+        }
+    }
+
+    /// The text of message `idx` of the conversation on screen.
+    fn ai_reply_text(&self, idx: usize) -> Option<String> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_history
+            .get(&conv_id)
+            .and_then(|conv| conv.messages.get(idx))
+            .map(|msg| msg.content.clone())
+    }
+
+    /// Every action of reply `idx` for the keyboard: its own, then each code block's
+    /// copy, insert and run, grouped by block.
+    fn ai_reply_menu_items(&self, idx: usize, cx: &App) -> (Vec<PickerItem>, Vec<AiReplyAction>) {
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let shared = copy::shared_for(locale);
+        let mut items = Vec::new();
+        let mut actions = Vec::new();
+        let Some(content) = self.ai_reply_text(idx) else {
+            return (items, actions);
+        };
+        let reply = strings.reply_group;
+        items.push(
+            PickerItem::new(format!("ai.msg.{idx}.menu.copy"), strings.copy_reply)
+                .icon(Icon::Copy)
+                .group(reply),
+        );
+        actions.push(AiReplyAction::Copy);
+        if self.notes_enabled {
+            let has_notes = !self.notes.notes().is_empty();
+            items.push(
+                PickerItem::new(
+                    format!("ai.msg.{idx}.menu.save_edit"),
+                    strings.save_note_edit,
+                )
+                .icon(Icon::Pencil)
+                .group(reply),
+            );
+            actions.push(AiReplyAction::Save(AiSaveAction::Draft));
+            items.push(
+                PickerItem::new(format!("ai.msg.{idx}.menu.save_new"), strings.save_note_now)
+                    .icon(Icon::Plus)
+                    .group(reply),
+            );
+            actions.push(AiReplyAction::Save(AiSaveAction::Now));
+            let append = PickerItem::new(
+                format!("ai.msg.{idx}.menu.append"),
+                format!("{}…", strings.append_to_note),
             )
+            .icon(Icon::File)
+            .group(reply)
+            .enabled(has_notes);
+            items.push(if has_notes {
+                append
+            } else {
+                append.tooltip(strings.no_notes_to_append)
+            });
+            actions.push(AiReplyAction::AppendMenu);
+        }
+        let streaming = self.ai_panel.is_streaming();
+        let cancelled = self
+            .ai_history
+            .get(&self.ai_conversation_id())
+            .and_then(|conv| conv.messages.get(idx))
+            .is_some_and(|msg| msg.cancelled);
+        if !streaming && !cancelled {
+            items.push(
+                PickerItem::new(format!("ai.msg.{idx}.menu.regenerate"), strings.regenerate)
+                    .icon(Icon::Refresh)
+                    .group(reply),
+            );
+            actions.push(AiReplyAction::Regenerate);
+        }
+        let live = self.ai_code_terminal_live(cx);
+        let blocks = parse_markdown_cached(&content);
+        let codes = blocks.iter().filter_map(|block| match block {
+            MdBlock::Code(code) => Some(code),
+            _ => None,
+        });
+        for (n, code) in codes.enumerate() {
+            let language = code
+                .language
+                .clone()
+                .unwrap_or_else(|| shared.code_plain.to_owned());
+            let group = copy::fill(
+                strings.code_block_group,
+                &[("n", &(n + 1).to_string()), ("language", &language)],
+            );
+            let block = code.index;
+            for (name, icon, label, action, enabled) in [
+                (
+                    "copy",
+                    Icon::Copy,
+                    shared.code_copy_hint,
+                    CodeAction::Copy,
+                    true,
+                ),
+                (
+                    "insert",
+                    Icon::Terminal,
+                    shared.code_insert_hint,
+                    CodeAction::Insert,
+                    live,
+                ),
+                (
+                    "run",
+                    Icon::Play,
+                    shared.code_run_hint,
+                    CodeAction::Run,
+                    live,
+                ),
+            ] {
+                let item = PickerItem::new(format!("ai.msg.{idx}.menu.code.{block}.{name}"), label)
+                    .icon(icon)
+                    .group(group.clone())
+                    .enabled(enabled);
+                items.push(if enabled {
+                    item
+                } else {
+                    item.tooltip(shared.code_no_terminal)
+                });
+                actions.push(AiReplyAction::Code(action, block));
+            }
+        }
+        (items, actions)
+    }
+
+    /// Whether a code block's Insert and Run can reach a live terminal now.
+    fn ai_code_terminal_live(&self, cx: &App) -> bool {
+        self.shows_terminal(self.workspace.destination())
+            .then(|| self.active_pane())
+            .flatten()
+            .is_some_and(|pane| pane.read(cx).is_live())
+    }
+
+    /// Does what a row of reply `idx`'s keyboard menu says.
+    fn ai_reply_menu_pick(
+        &mut self,
+        idx: usize,
+        action: AiReplyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = self.ai_reply_text(idx) else {
+            return;
+        };
+        match action {
+            AiReplyAction::Copy => {
+                self.copy_text_with_feedback(content, format!("ai.msg.{idx}.copy"), cx);
+            }
+            AiReplyAction::Save(save) => self.ai_save_reply(idx, save, cx),
+            AiReplyAction::AppendMenu => {
+                let count = self.ai_save_items(idx, &content).0.len();
+                self.toggle_picker(PickerKind::AiSaveNote(idx), count, window, cx);
+            }
+            AiReplyAction::Regenerate => self.ai_regenerate_message(idx, cx),
+            AiReplyAction::Code(code_action, block) => {
+                let blocks = parse_markdown_cached(&content);
+                let Some(code) = blocks.iter().find_map(|candidate| match candidate {
+                    MdBlock::Code(code) if code.index == block => Some(code.code.clone()),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                match code_action {
+                    CodeAction::Copy => self.copy_text_with_feedback(
+                        code,
+                        format!("ai.msg.{idx}.code.copy.{block}"),
+                        cx,
+                    ),
+                    CodeAction::Insert => self.stage_terminal_command(&code, false, false, cx),
+                    CodeAction::Run => self.stage_terminal_command(&code, true, true, cx),
+                }
+            }
+        }
     }
 
     /// The notes a reply can be appended to, latest first, with scope badges (R5).
@@ -5463,6 +5925,31 @@ impl ShelluneView {
         Ok(())
     }
 
+    /// Whether the actions under message `idx` show without the pointer, for tests.
+    #[cfg(test)]
+    pub(crate) fn ai_reply_actions_pinned_for_test(&self, idx: usize) -> bool {
+        let last = self.ai_reply_indices().last().copied();
+        self.ai_reply_actions_pinned(idx, last, self.ai_keyboard_reply())
+    }
+
+    /// The reply the keyboard is on while the transcript has the keys, for tests.
+    #[cfg(test)]
+    pub(crate) fn ai_keyboard_reply_for_test(&self) -> Option<usize> {
+        self.ai_keyboard_reply()
+    }
+
+    /// Why Send cannot send now, or `None`, for tests.
+    #[cfg(test)]
+    pub(crate) fn ai_send_blocked_for_test(&self, cx: &App) -> Option<&'static str> {
+        let conversation = self.ai_conversation_id();
+        let has_text = self
+            .ai_panel
+            .prompt
+            .as_ref()
+            .is_some_and(|area| !area.read(cx).text().trim().is_empty());
+        self.ai_send_blocked(&conversation, self.active_ai_provider().is_some(), has_text)
+    }
+
     #[cfg(test)]
     pub(crate) fn ai_providers_book_for_test(&self) -> &shellune_core::AiProviderBook {
         self.ai_providers.book()
@@ -5927,23 +6414,6 @@ fn ai_preset_label(preset: AiProviderPreset, locale: copy::Locale) -> &'static s
         AiProviderPreset::Ollama => strings.preset_ollama,
         AiProviderPreset::Custom => strings.preset_custom,
     }
-}
-
-fn ai_disabled_icon_button(icon: Icon, metrics: Metrics) -> Div {
-    let size = metrics.hit_target();
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .w(size)
-        .h(size)
-        .rounded(px(radius::MEDIUM))
-        .child(icons::icon(
-            icon,
-            metrics.small_icon_size(),
-            theme::swatch(palette::DISABLED_TEXT),
-        ))
 }
 
 fn ai_protocol_label(protocol: AiProtocol, locale: copy::Locale) -> &'static str {

@@ -4198,10 +4198,15 @@ pub(crate) enum PickerKind {
     AiThread,
     /// The AI panel's "+ Attach" menu.
     AiAttach,
-    /// The AI panel's more-actions menu: provider settings, clear the chat.
+    /// The AI panel's conversation menu: rename, delete and clear the conversation,
+    /// Enter to send and the provider settings.
     AiMore,
-    /// The note an AI reply (by message index) is appended to.
-    AiAppendNote(usize),
+    /// Where an AI reply (by message index) is saved: a new note, reviewed first or
+    /// saved at once, or appended to one of the notes.
+    AiSaveNote(usize),
+    /// Every action of an AI reply (by message index) and of its code blocks, for the
+    /// keyboard: the transcript opens it with Enter on the reply it is on.
+    AiReplyActions(usize),
     /// The notes list's group filter.
     NotesGroupFilter,
     /// The notes list's tag filter.
@@ -4217,6 +4222,19 @@ pub(crate) enum PickerKind {
     /// The picker the tests drive directly.
     #[cfg(test)]
     Probe,
+}
+
+impl PickerKind {
+    /// Whether the picker always has a search field, however few its choices: a menu
+    /// whose list grows with the user's data (context to attach, notes to append to)
+    /// is narrowed by typing from the first entry on.
+    #[must_use]
+    pub(crate) fn always_searchable(self) -> bool {
+        matches!(
+            self,
+            Self::AiAttach | Self::AiSaveNote(_) | Self::AiReplyActions(_)
+        )
+    }
 }
 
 /// One choice of a picker.
@@ -4500,7 +4518,7 @@ impl ShelluneView {
         })
         .detach();
         let focus = cx.focus_handle();
-        if count >= PICKER_SEARCH_FROM || kind == PickerKind::AiAttach {
+        if count >= PICKER_SEARCH_FROM || kind.always_searchable() {
             window.focus(query.read(cx).focus_handle());
         } else {
             window.focus(&focus);
@@ -4622,10 +4640,30 @@ impl ShelluneView {
         on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.select_control_styled(
+            kind, selector, label, sublabel, enabled, false, items, on_pick, cx,
+        )
+    }
+
+    /// [`Self::select_control`] with the trigger drawn `quiet` (see
+    /// [`components::select_trigger`]): flat until pointed at or open.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_control_styled(
+        &self,
+        kind: PickerKind,
+        selector: &'static str,
+        label: impl Into<SharedString>,
+        sublabel: Option<SharedString>,
+        enabled: bool,
+        quiet: bool,
+        items: Vec<PickerItem>,
+        on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let open = self.picker_is_open(kind);
         let count = items.len();
-        let trigger = components::select_trigger(label, sublabel, open, enabled, metrics)
+        let trigger = components::select_trigger(label, sublabel, open, enabled, quiet, metrics)
             .id(selector)
             .debug_selector(move || selector.to_owned())
             .when(enabled, |trigger| {
@@ -4661,7 +4699,7 @@ impl ShelluneView {
         let strings = copy::shared_for(self.workspace.locale());
         let on_pick: PickHandler = Rc::new(on_pick);
         let items = Rc::new(items);
-        let searchable = items.len() >= PICKER_SEARCH_FROM || kind == PickerKind::AiAttach;
+        let searchable = items.len() >= PICKER_SEARCH_FROM || kind.always_searchable();
         let query = picker.query.read(cx).text().to_owned();
         let visible = picker_matches(&items, &query);
         #[cfg(test)]

@@ -18265,6 +18265,354 @@ async fn the_tab_menu_names_a_tab_and_restores_its_automatic_title(cx: &mut Test
     assert!(!cx.update(|_window, app| view.read(app).tab_rename_open()));
 }
 
+/// Two display-only local terminals, without a process that could title them.
+fn two_quiet_shells(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ShelluneView>,
+    &mut VisualTestContext,
+    SessionId,
+    SessionId,
+) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let (first, second) = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            let first = view.attach_local_session_for_test(b"one\r\n", None, cx);
+            let second = view.attach_local_session_for_test(b"two\r\n", Some(window), cx);
+            (first, second)
+        })
+    });
+    cx.run_until_parked();
+    (view, cx, first, second)
+}
+
+fn session_title(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id: SessionId) -> String {
+    cx.update(|_window, app| {
+        view.read(app)
+            .workspace()
+            .session(id)
+            .map(|session| session.title().to_owned())
+            .expect("the session exists")
+    })
+}
+
+#[gpui::test]
+async fn a_program_title_names_the_tab_until_the_user_names_it(cx: &mut TestAppContext) {
+    let (view, cx, _first, id) = two_quiet_shells(cx);
+    let label = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id))
+    };
+    let automatic = label(cx);
+
+    feed_session(cx, &view, id, "\x1b]0;✳ Claude Code\x07".as_bytes());
+    assert_eq!(
+        label(cx),
+        "✳ Claude Code",
+        "the program's title names the tab"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned)),
+        Some(format!("✳ Claude Code — {}", product::NAME)),
+        "the window is named after the tab on screen"
+    );
+
+    // The user's own name wins over the program's.
+    let tab = cx
+        .update(|_window, app| view.read(app).workspace().tab_of_session(id))
+        .expect("the session has a tab");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test()
+                .rename_tab(tab, Some("deploy".to_owned()));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(label(cx), "deploy");
+    // A program renaming itself meanwhile does not take the name back.
+    feed_session(cx, &view, id, b"\x1b]2;vim main.rs\x07");
+    assert_eq!(label(cx), "deploy");
+
+    // Back to the automatic title: the program's title shows again.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().rename_tab(tab, None);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(label(cx), "vim main.rs");
+
+    // An empty title, or a reset, hands the tab back to its own name.
+    feed_session(cx, &view, id, b"\x1b]0;\x07");
+    assert_eq!(
+        label(cx),
+        automatic,
+        "an empty title restores the automatic name"
+    );
+    feed_session(cx, &view, id, b"\x1b]0;top\x07");
+    assert_eq!(label(cx), "top");
+    feed_session(cx, &view, id, b"\x1bc");
+    assert_eq!(
+        label(cx),
+        automatic,
+        "a full reset restores the automatic name"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned)),
+        Some(format!("{automatic} — {}", product::NAME))
+    );
+}
+
+#[gpui::test]
+async fn program_titles_are_not_numbered_but_automatic_names_still_are(cx: &mut TestAppContext) {
+    let (view, cx, first, second) = cx_three_quiet_shells(cx);
+    let title = session_title(cx, &view, first);
+    let label = |cx: &mut VisualTestContext, id: SessionId| {
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id))
+    };
+    assert_eq!(label(cx, first), format!("{title} 1"));
+    assert_eq!(label(cx, second), format!("{title} 2"));
+
+    // Two programs with one title are shown as they named themselves.
+    feed_session(cx, &view, first, b"\x1b]0;htop\x07");
+    feed_session(cx, &view, second, b"\x1b]0;htop\x07");
+    assert_eq!(label(cx, first), "htop");
+    assert_eq!(label(cx, second), "htop");
+    // The automatic names behind them keep their numbers while programs rename
+    // themselves, so the tooltip and the prompts never jump.
+    let tooltip = cx.update(|_window, app| view.read(app).tab_tooltip_for_test(second));
+    assert!(
+        tooltip.starts_with(&format!("htop · {title} 2 · ")),
+        "the tooltip writes the automatic name after the program's: {tooltip}"
+    );
+    feed_session(cx, &view, first, b"\x1b]0;\x07");
+    assert_eq!(label(cx, first), format!("{title} 1"));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_trusted_title_for_test(second)),
+        format!("{title} 2")
+    );
+}
+
+fn cx_three_quiet_shells(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ShelluneView>,
+    &mut VisualTestContext,
+    SessionId,
+    SessionId,
+) {
+    let (view, cx, first, second) = two_quiet_shells(cx);
+    // A third tab of the same shell that the user named stays out of the numbering.
+    let third = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_session_for_test(b"three\r\n", Some(window), cx)
+        })
+    });
+    let tab = cx
+        .update(|_window, app| view.read(app).workspace().tab_of_session(third))
+        .expect("the session has a tab");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test()
+                .rename_tab(tab, Some("named".to_owned()));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    (view, cx, first, second)
+}
+
+#[gpui::test]
+async fn a_remote_title_keeps_the_target_in_the_tooltip_palette_and_paste_prompt(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("program-title-remote");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let (view, cx) = snippet_view(cx, &dir);
+    let id = live_remote(cx, &view);
+    let automatic = cx.update(|_window, app| view.read(app).tab_label_for_test(id));
+    // The remote program pretends to be a local shell.
+    feed_session(cx, &view, id, b"\x1b]0;local zsh\x07");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+        "local zsh"
+    );
+    let target = cx.update(|_window, app| view.read(app).session_target_for_test(id));
+    assert!(!target.is_empty());
+    let tooltip = cx.update(|_window, app| view.read(app).tab_tooltip_for_test(id));
+    assert!(
+        tooltip.starts_with(&format!("local zsh · {automatic} · ")) && tooltip.contains(&target),
+        "the tooltip says what the tab really is: {tooltip}"
+    );
+
+    // The palette finds the tab by its automatic name and writes it before the target.
+    go(cx, crate::app::actions::OpenPalette);
+    let details = cx.update(|_window, app| view.read(app).palette_details());
+    let (_, detail) = details
+        .iter()
+        .find(|(title, _)| title == "local zsh")
+        .expect("the palette lists the tab by its label");
+    assert!(
+        detail.starts_with(&format!("{automatic} · ")) && detail.contains(&target),
+        "the palette's detail names the session and its target: {detail}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let listed = cx.update(|_window, app| view.read(app).tab_list_name_for_test(id));
+    assert_eq!(listed, format!("local zsh · {automatic}"));
+
+    // Prompts, notices and the agent's session list keep the session's own name.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_trusted_title_for_test(id)),
+        automatic,
+        "the paste prompt names the destination by the session, not by the program"
+    );
+    let listed = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            format!("{:?}", view.mcp_list_sessions_for_hub(true, cx))
+        })
+    });
+    assert!(
+        !listed.contains("local zsh"),
+        "the agent never reads a program's title as a session name: {listed}"
+    );
+}
+
+#[gpui::test]
+async fn a_program_title_is_never_saved_with_the_layout(cx: &mut TestAppContext) {
+    let (view, cx, _first, id) = two_quiet_shells(cx);
+    feed_session(cx, &view, id, b"\x1b]0;secret-db-prod\x07");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+        "secret-db-prod"
+    );
+    let snapshot = cx
+        .update(|_window, app| view.read(app).workspace().capture_snapshot())
+        .expect("the layout is captured");
+    assert!(
+        !format!("{snapshot:?}").contains("secret-db-prod"),
+        "the program's title is not part of the saved layout"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .workspace()
+            .session(id)
+            .map(|session| session.title().to_owned())),
+        Some(session_title(cx, &view, id)),
+    );
+    assert_ne!(session_title(cx, &view, id), "secret-db-prod");
+}
+
+#[gpui::test]
+async fn an_ended_session_drops_its_program_title(cx: &mut TestAppContext) {
+    let (view, cx, _first, id) = two_quiet_shells(cx);
+    let automatic = cx.update(|_window, app| view.read(app).tab_label_for_test(id));
+    feed_session(cx, &view, id, b"\x1b]0;ssh prod\x07");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+        "ssh prod"
+    );
+    cx.update(|_window, app| {
+        let pane = view
+            .read(app)
+            .pane_for_test(id)
+            .cloned()
+            .expect("the session has a terminal");
+        pane.update(app, |pane, cx| pane.end_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+        automatic,
+        "an ended tab goes back to its own name"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view
+            .read(app)
+            .workspace()
+            .program_title(id)
+            .map(str::to_owned)),
+        None
+    );
+    // A late title from the ended terminal changes nothing.
+    feed_session(cx, &view, id, b"\x1b]0;late\x07");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+        automatic
+    );
+}
+
+#[gpui::test]
+async fn control_and_bidi_characters_never_reach_the_tab(cx: &mut TestAppContext) {
+    let (view, cx, _first, id) = two_quiet_shells(cx);
+    // OSC 0 ends at BEL, so a control inside is sent as C1 or DEL here.
+    feed_session(
+        cx,
+        &view,
+        id,
+        "\x1b]0;  a\u{202E}gpj\u{2066}.exe\u{200B}   \u{9b}b\u{7f}  \x07".as_bytes(),
+    );
+    let label = cx.update(|_window, app| view.read(app).tab_label_for_test(id));
+    assert_eq!(label, "agpj.exe b");
+    assert!(
+        !label
+            .chars()
+            .any(|c| c.is_control() || ('\u{202A}'..='\u{202E}').contains(&c)),
+        "nothing that hides or reorders text reaches the tab: {label:?}"
+    );
+    // A title of nothing but such characters is no title.
+    let automatic = session_title(cx, &view, id);
+    feed_session(cx, &view, id, "\x1b]0;\u{200B}\u{202E}\x07".as_bytes());
+    assert!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id))
+            .starts_with(&automatic)
+    );
+    // A very long title is cut.
+    let long = format!("\x1b]0;{}\x07", "x".repeat(500));
+    feed_session(cx, &view, id, long.as_bytes());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tab_label_for_test(id))
+            .chars()
+            .count(),
+        shellune_core::MAX_PROGRAM_TITLE_CHARS
+    );
+}
+
+#[gpui::test]
+async fn the_window_title_follows_the_current_tab(cx: &mut TestAppContext) {
+    let (view, cx, first, second) = two_quiet_shells(cx);
+    let window_title = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned))
+    };
+    let second_label = cx.update(|_window, app| view.read(app).tab_label_for_test(second));
+    assert_eq!(
+        window_title(cx),
+        Some(format!("{second_label} — {}", product::NAME))
+    );
+    feed_session(cx, &view, first, b"\x1b]0;make test\x07");
+    // A background tab's title does not rename the window.
+    assert_eq!(
+        window_title(cx),
+        Some(format!("{second_label} — {}", product::NAME))
+    );
+    click(cx, "session.tab.0");
+    assert_eq!(
+        window_title(cx),
+        Some(format!("make test — {}", product::NAME))
+    );
+    // Away from the terminals the window is the product's.
+    click(cx, "nav.hosts");
+    assert_eq!(window_title(cx), Some(product::NAME.to_owned()));
+}
+
 #[gpui::test]
 async fn a_tab_colour_is_chosen_and_cleared_without_touching_its_state(cx: &mut TestAppContext) {
     let Some((view, cx)) = two_shells(cx) else {
@@ -66920,13 +67268,21 @@ fn many_providers_share_one_drop_down_and_clearing_the_chat_asks_first(cx: &mut 
     let trigger = bounds_of(cx, "ai.provider.trigger");
     let toolbar = bounds_of(cx, "ai.toolbar");
     assert!(toolbar.size.height <= trigger.size.height * 2.0, "one line");
-    // Every row of the panel spans the dialog's width and stays inside it.
+    // The model sits in the composer card's own bottom row, with attach and Send,
+    // and every part of the panel stays inside the dialog.
     let dialog = bounds_of(cx, "tool.ai");
-    let transcript = bounds_of(cx, "ai.transcript");
+    let composer = bounds_of(cx, "ai.composer");
     for selector in ["ai.toolbar", "ai.composer", "ai.send"] {
         assert_inside_bounds(bounds_of(cx, selector), dialog, selector);
     }
-    assert_eq!(toolbar.size.width, transcript.size.width);
+    for selector in ["ai.provider.trigger", "ai.attach.trigger", "ai.send"] {
+        assert_inside_bounds(bounds_of(cx, selector), toolbar, selector);
+    }
+    assert_inside_bounds(toolbar, composer, "ai.toolbar");
+    assert!(
+        trigger.size.width <= toolbar.size.width * 0.7 + px(1.0),
+        "a long model name leaves attach and Send their room"
+    );
     click(cx, "ai.provider.trigger");
     click(cx, "ai.provider.pick.3");
     assert_eq!(
@@ -67020,12 +67376,20 @@ fn an_ai_reply_is_appended_to_a_searched_note_and_the_toast_opens_it(cx: &mut Te
     });
     cx.run_until_parked();
 
-    click(cx, "ai.msg.0.append_note");
+    click(cx, "ai.msg.0.save_note");
     let (searchable, rows) = cx
         .update(|_window, app| view.read(app).picker_drawn_for_test())
-        .expect("the append list is open");
+        .expect("the save menu is open");
     assert!(searchable);
-    assert_eq!(rows.len(), 9);
+    assert_eq!(
+        rows[..2],
+        [
+            "ai.msg.0.save_edit".to_owned(),
+            "ai.msg.0.save_new".to_owned()
+        ],
+        "the two ways to a new note come first"
+    );
+    assert_eq!(rows.len(), 11, "then every note it can be appended to");
     type_here(cx, "nginx");
     assert_eq!(
         cx.update(|_window, app| view.read(app).picker_drawn_for_test()),
@@ -67054,6 +67418,367 @@ fn an_ai_reply_is_appended_to_a_searched_note_and_the_toast_opens_it(cx: &mut Te
         assert_eq!(view.tool_for_test(), Some(crate::app::view::Tool::Notes));
         assert_eq!(view.shown_note_for_test(), Some(target));
     });
+}
+
+/// Opens the AI dialog on `messages`, alternating question and reply.
+fn ai_with_replies(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    messages: &[(shellune_storage::AiMessageRole, &str)],
+) {
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for (role, text) in messages {
+                view.ai_push_history_for_test("global", *role, text, cx);
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+const AI_CODE_REPLY: &str = "Reload it:\n\n```sh\nsystemctl reload nginx && journalctl -u nginx --since today --no-pager | tail -n 200 | grep -v healthcheck-probe-from-the-load-balancer\n```\n";
+
+#[gpui::test]
+fn ai_code_buttons_are_one_size_icons_with_reasons_and_long_lines_scroll(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-code-icons");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(narrow_window());
+    ai_with_replies(cx, &view, &[(User, "how?"), (Assistant, AI_CODE_REPLY)]);
+
+    // Copy, Insert and Run are three squares of one size in one row.
+    let copy = bounds_of(cx, "ai.msg.1.code.copy.0");
+    let insert = bounds_of(cx, "ai.msg.1.code.insert.0");
+    let run = bounds_of(cx, "ai.msg.1.code.run.0");
+    for (name, button) in [("insert", insert), ("run", run)] {
+        assert_eq!(button.size, copy.size, "{name} is the size of copy");
+        assert!(
+            (button.origin.y - copy.origin.y).abs() < px(0.5),
+            "{name} sits in the row of copy"
+        );
+    }
+    assert!(
+        (copy.size.width - copy.size.height).abs() < px(0.5),
+        "the buttons are square icons: {copy:?}"
+    );
+    assert!(copy.right() <= insert.left() && insert.right() <= run.left());
+    let card = bounds_of(cx, "ai.msg.1.code_block.0");
+    assert!(
+        run.right() <= card.right() + px(0.5),
+        "the buttons stay on the card"
+    );
+    // The dialog is not beside a terminal: Insert and Run stay in place, unavailable.
+    let before = cx.update(|_window, app| view.read(app).toast_titles().len());
+    click(cx, "ai.msg.1.code.run.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles().len()),
+        before,
+        "an unavailable Run does nothing"
+    );
+    // Copy works and says so in place.
+    click(cx, "ai.msg.1.code.copy.0");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(
+            "systemctl reload nginx && journalctl -u nginx --since today --no-pager | tail -n 200 | grep -v healthcheck-probe-from-the-load-balancer"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).copied_feedback_for_test())
+            .as_deref(),
+        Some("ai.msg.1.code.copy.0")
+    );
+    // The long command is not wrapped and not cut: its block scrolls sideways.
+    let room = crate::app::markdown::code_scroll_room_for_test("ai.msg.1", 0);
+    assert!(room > 0.0, "the long line scrolls inside its block: {room}");
+    let body = bounds_of(cx, "ai.msg.1.code.body.0");
+    assert!(body.right() <= card.right() + px(0.5));
+}
+
+#[gpui::test]
+fn an_ai_reply_saves_to_a_new_note_from_its_menu_and_the_toast_opens_it(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-save-now");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(
+        cx,
+        &view,
+        &[
+            (User, "reload?"),
+            (Assistant, "# Reload nginx\n\nRun `nginx -s reload`."),
+        ],
+    );
+    let before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
+
+    click(cx, "ai.msg.1.save_note");
+    click(cx, "ai.msg.1.save_new");
+    let notes = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
+    assert_eq!(notes, before + 1, "Save directly made the note at once");
+    let saved = cx
+        .update(|_window, app| view.read(app).notes_book_for_test().notes().last().cloned())
+        .expect("a note was saved");
+    assert_eq!(saved.title(), "Reload nginx");
+    assert!(saved.body().contains("nginx -s reload"));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_titles()),
+        vec!["Saved as note \"Reload nginx\"".to_owned()]
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).toast_actions()),
+        vec![Some(crate::app::view::ToastAction::OpenNote(saved.id()))]
+    );
+    // The panel stays on the conversation and the button says it saved.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Ai)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).copied_feedback_for_test())
+            .as_deref(),
+        Some("ai.msg.1.saved")
+    );
+
+    click(cx, "toast.action.0");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert_eq!(view.tool_for_test(), Some(crate::app::view::Tool::Notes));
+        assert_eq!(view.shown_note_for_test(), Some(saved.id()));
+    });
+}
+
+#[gpui::test]
+fn the_save_menu_searches_even_two_notes_and_explains_when_there_are_none(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-save-menu");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[(User, "q"), (Assistant, "An answer.")]);
+
+    // With no notes the append group says why it is empty and cannot be taken.
+    click(cx, "ai.msg.1.save_note");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the save menu is open");
+    assert!(searchable, "the save menu always has its search field");
+    assert_eq!(
+        rows,
+        vec![
+            "ai.msg.1.save_edit".to_owned(),
+            "ai.msg.1.save_new".to_owned(),
+            "ai.append.none".to_owned(),
+        ]
+    );
+    click(cx, "ai.append.none");
+    assert!(
+        cx.update(|_window, app| view.read(app).picker_drawn_for_test())
+            .is_some(),
+        "the explanation row is not a choice"
+    );
+    press_key(cx, "escape");
+
+    // Two notes are already searched.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for title in ["Redis failover", "Nginx reload"] {
+                view.notes_create_for_test(
+                    title,
+                    Vec::new(),
+                    shellune_core::NoteScope::Global,
+                    "steps",
+                    cx,
+                )
+                .expect("note created");
+            }
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "ai.msg.1.save_note");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the save menu is open");
+    assert!(searchable);
+    assert_eq!(rows.len(), 4);
+    type_here(cx, "redis");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_drawn_for_test()),
+        Some((true, vec!["ai.append.target.0".to_owned()]))
+    );
+    press_key(cx, "enter");
+    let body = cx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .notes()
+            .first()
+            .map(|note| note.body().to_owned())
+    });
+    assert!(body.is_some_and(|body| body.contains("An answer.")));
+}
+
+#[gpui::test]
+fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-reply-actions-shown");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(
+        cx,
+        &view,
+        &[
+            (User, "one"),
+            (Assistant, "First."),
+            (User, "two"),
+            (Assistant, "Second."),
+        ],
+    );
+    let pinned = |cx: &mut VisualTestContext, idx| {
+        cx.update(|_window, app| view.read(app).ai_reply_actions_pinned_for_test(idx))
+    };
+    assert!(pinned(cx, 3), "the last reply shows its actions");
+    assert!(!pinned(cx, 1), "an earlier reply waits for the pointer");
+    // Every reply keeps the room of its actions, shown or not, so nothing jumps.
+    assert!(cx.debug_bounds("ai.msg.1.actions").is_some());
+    assert!(cx.debug_bounds("ai.msg.3.actions").is_some());
+    assert!(cx.debug_bounds("ai.msg.1.edit").is_none());
+
+    // A menu opened on an earlier reply keeps its row shown.
+    click(cx, "ai.msg.1.save_note");
+    assert!(pinned(cx, 1));
+    press_key(cx, "escape");
+    assert!(!pinned(cx, 1));
+
+    // So does the keyboard: Shift+Tab reaches the transcript on the last reply, ↑
+    // moves to the one before.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "shift-tab");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(3)
+    );
+    assert!(cx.debug_bounds("ai.msg.3.keyboard").is_some());
+    press_key(cx, "up");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        Some(1)
+    );
+    assert!(pinned(cx, 1));
+    assert!(cx.debug_bounds("ai.msg.1.keyboard").is_some());
+    // Tab goes back to the composer and the mark goes with the keys.
+    press_key(cx, "tab");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_keyboard_reply_for_test()),
+        None
+    );
+    assert!(!pinned(cx, 1));
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_every_reply_action_and_code_action(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-reply-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[(User, "how?"), (Assistant, AI_CODE_REPLY)]);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.focus_ai_prompt_for_test(window, cx));
+    });
+    cx.run_until_parked();
+    press_key(cx, "shift-tab");
+    press_key(cx, "enter");
+    let (searchable, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("Enter opens the reply's actions");
+    assert!(searchable);
+    for wanted in [
+        "ai.msg.1.menu.copy",
+        "ai.msg.1.menu.save_edit",
+        "ai.msg.1.menu.save_new",
+        "ai.msg.1.menu.append",
+        "ai.msg.1.menu.regenerate",
+        "ai.msg.1.menu.code.0.copy",
+        "ai.msg.1.menu.code.0.insert",
+        "ai.msg.1.menu.code.0.run",
+    ] {
+        assert!(rows.iter().any(|row| row == wanted), "{wanted} in {rows:?}");
+    }
+    // Typing narrows to the code block's copy; Enter takes it.
+    type_here(cx, "code block copy");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).picker_drawn_for_test()),
+        Some((true, vec!["ai.msg.1.menu.code.0.copy".to_owned()]))
+    );
+    press_key(cx, "enter");
+    assert!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| text.starts_with("systemctl reload nginx")),
+        "the code block was copied"
+    );
+    // The keyboard came back to the transcript; the reply menu copies the reply.
+    press_key(cx, "enter");
+    type_here(cx, "copy reply");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(AI_CODE_REPLY.to_owned())
+    );
+    // And saves it, reviewed first.
+    press_key(cx, "enter");
+    type_here(cx, "save as new note");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        Some(crate::app::view::Tool::Notes),
+        "the draft opens for review"
+    );
+}
+
+#[gpui::test]
+fn send_is_an_icon_disabled_until_there_is_something_to_send(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-send-icon");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let strings = crate::app::copy::ai_for(Locale::English);
+
+    let send = bounds_of(cx, "ai.send");
+    assert!(
+        (send.size.width - send.size.height).abs() < px(0.5),
+        "Send is a square icon: {send:?}"
+    );
+    let attach = bounds_of(cx, "ai.attach.trigger");
+    assert_eq!(attach.size, send.size, "attach and Send are one size");
+    assert!(
+        (attach.center().y - send.center().y).abs() < px(0.5),
+        "one row"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_send_blocked_for_test(app)),
+        Some(strings.send_needs_text)
+    );
+    click(cx, "ai.send");
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test("global"))
+            .is_empty(),
+        "an unavailable Send sends nothing"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.set_ai_prompt_for_test("hello", cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_send_blocked_for_test(app)),
+        None
+    );
 }
 
 #[gpui::test]
@@ -69442,9 +70167,26 @@ fn the_ai_dialog_and_side_panel_fit_the_narrow_chinese_large_text_window(cx: &mu
             "ai.composer",
             "ai.input",
             "ai.send",
+            "ai.attach.trigger",
+            "ai.provider.trigger",
+            "ai.more",
         ] {
             assert_fits_inside(bounds_of(cx, selector), viewport, selector);
         }
+        // The model, attach and Send share one row of the card without overlapping.
+        let attach = bounds_of(cx, "ai.attach.trigger");
+        let model = bounds_of(cx, "ai.provider.trigger");
+        let send = bounds_of(cx, "ai.send");
+        assert!(
+            attach.right() <= model.left() + px(0.5) && model.right() <= send.left() + px(0.5),
+            "{surface}: attach, the model and Send sit side by side: {attach:?} {model:?} {send:?}"
+        );
+        // The 300-character command is reached by scrolling its block, not cut.
+        let room = crate::app::markdown::code_scroll_room_for_test("ai.msg.1", 0);
+        assert!(
+            room > 0.0,
+            "{surface}: the long code line scrolls sideways inside its block: {room}"
+        );
         let transcript = bounds_of(cx, "ai.transcript");
         let lines = bounds_of(cx, "ai.transcript.lines");
         assert!(
@@ -70825,6 +71567,7 @@ fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
     wait_for_ai_stream(cx, &view);
 
     // Rename thread 2 inline and verify persistence.
+    click(cx, "ai.more");
     click(cx, "ai.thread.rename");
     assert!(cx.debug_bounds("ai.thread.rename_bar").is_some());
     press_key(cx, "secondary-a");
@@ -70854,6 +71597,7 @@ fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
         cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
         thread2
     );
+    click(cx, "ai.more");
     click(cx, "ai.thread.delete");
     assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_some());
     click(cx, "ai.thread.delete.cancel");
@@ -70861,6 +71605,7 @@ fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
         cx.update(|_window, app| view.read(app).ai_threads_for_current_scope_for_test().len()),
         2
     );
+    click(cx, "ai.more");
     click(cx, "ai.thread.delete");
     click(cx, "ai.thread.delete.confirm");
     let remaining =
@@ -71238,6 +71983,7 @@ fn t5_ai_grouped_attach_dedup_chip_preview_and_note_review_flow(cx: &mut TestApp
     // Save as note opens the pre-filled Note Editor for review before saving.
     let notes_before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
     click(cx, "ai.msg.0.save_note");
+    click(cx, "ai.msg.0.save_edit");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
         Some(crate::app::view::Tool::Notes)
@@ -71592,6 +72338,7 @@ fn t5_ai_escape_ignores_other_conversations_edit_rename_delete_and_clear_state(
     show_remote_terminal(cx, &view, first);
     cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
     cx.run_until_parked();
+    click(cx, "ai.more");
     click(cx, "ai.thread.rename");
     show_remote_terminal(cx, &view, second);
     cx.update(|window, app| {
@@ -71605,6 +72352,7 @@ fn t5_ai_escape_ignores_other_conversations_edit_rename_delete_and_clear_state(
     show_remote_terminal(cx, &view, first);
     cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
     cx.run_until_parked();
+    click(cx, "ai.more");
     click(cx, "ai.thread.delete");
     show_remote_terminal(cx, &view, second);
     cx.update(|window, app| {
@@ -73641,12 +74389,13 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
         "AI empty state must fill transcript width: empty={empty_chat:?} transcript={transcript:?}"
     );
     assert!(
-        (f32::from(ai_toolbar.size.width) - f32::from(transcript.size.width)).abs() <= 1.0,
-        "AI provider toolbar must match transcript width: toolbar={ai_toolbar:?} transcript={transcript:?}"
+        f32::from(ai_toolbar.size.width) >= f32::from(transcript.size.width) * 0.9,
+        "AI composer's bottom row spans the card: toolbar={ai_toolbar:?} transcript={transcript:?}"
     );
+    assert_inside_bounds(ai_toolbar, composer, "ai.toolbar");
     assert!(
-        !rects_overlap(composer, ai_toolbar),
-        "AI composer card and bottom provider toolbar must not overlap"
+        !rects_overlap(transcript, composer),
+        "AI transcript and composer card must not overlap"
     );
     assert!(
         cx.debug_bounds("ai.send_hint").is_none(),

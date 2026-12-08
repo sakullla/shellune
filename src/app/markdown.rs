@@ -28,7 +28,7 @@ use shellune_core::{
     MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code, parse_markdown,
 };
 
-use crate::app::components::{self, ControlState, Variant};
+use crate::app::components::{self, ControlState};
 use crate::app::copy::{self, Locale};
 use crate::app::icons::{self, Icon};
 use crate::app::terminal::monospace_family;
@@ -133,6 +133,14 @@ fn scroll_handle_for(key: &SharedString) -> ScrollHandle {
         cache.insert(key.clone(), handle.clone(), key.len() + 64);
         handle
     })
+}
+
+/// How far code block `index` of the document named `prefix` can scroll sideways, in
+/// pixels, for the tests that check a long line is reached and not cut.
+#[cfg(test)]
+pub fn code_scroll_room_for_test(prefix: &str, index: usize) -> f32 {
+    let key = SharedString::from(format!("{prefix}.code.body.{index}"));
+    f32::from(scroll_handle_for(&key).max_offset().width)
 }
 
 /// Parses Markdown once for repeated draws of the same source.
@@ -1338,15 +1346,18 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         .language
         .clone()
         .unwrap_or_else(|| strings.code_plain.to_owned());
+    // One compact row: the language on the left and three square buttons of one size
+    // on the right, so Copy, Insert and Run read as a set and none outweighs another.
     let mut header = div()
         .flex()
         .flex_none()
         .items_center()
         .w_full()
         .min_w_0()
-        .gap(metrics.scale(spacing::HAIRLINE))
-        .px(metrics.scale(spacing::TIGHT))
-        .py(metrics.scale(spacing::HALF))
+        .h(metrics.compact_control_height())
+        .gap(metrics.scale(spacing::HALF))
+        .pl(metrics.scale(spacing::TIGHT))
+        .pr(metrics.scale(spacing::HALF))
         .border_b_1()
         .border_color(theme::swatch(palette::BORDER))
         .child({
@@ -1366,14 +1377,16 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         let copy_selector = format!("{prefix}.code.copy.{index}");
         let copied =
             options.copied_key.as_ref().map(SharedString::as_ref) == Some(copy_selector.as_str());
+        let terminal_hint = |hint| {
+            if actions.live_terminal {
+                hint
+            } else {
+                strings.code_no_terminal
+            }
+        };
         header = header
             .child(code_button(
                 CodeAction::Copy,
-                if copied {
-                    strings.copied_short
-                } else {
-                    strings.code_copy
-                },
                 if copied {
                     strings.copied_short
                 } else {
@@ -1381,7 +1394,6 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 },
                 copied,
                 true,
-                Variant::Ghost,
                 &action_block,
                 &prefix,
                 actions,
@@ -1389,15 +1401,9 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
             ))
             .child(code_button(
                 CodeAction::Insert,
-                strings.code_insert,
-                if actions.live_terminal {
-                    strings.code_insert_hint
-                } else {
-                    strings.code_no_terminal
-                },
+                terminal_hint(strings.code_insert_hint),
                 false,
                 actions.live_terminal,
-                Variant::Secondary,
                 &action_block,
                 &prefix,
                 actions,
@@ -1405,15 +1411,9 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
             ))
             .child(code_button(
                 CodeAction::Run,
-                strings.code_run,
-                if actions.live_terminal {
-                    strings.code_run_hint
-                } else {
-                    strings.code_no_terminal
-                },
+                terminal_hint(strings.code_run_hint),
                 false,
                 actions.live_terminal,
-                Variant::Secondary,
                 &action_block,
                 &prefix,
                 actions,
@@ -1457,7 +1457,16 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                         .font_family(monospace_family())
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(selectable_code(code_id, block, options)),
+                        // The code is as wide as its longest line, not as the card: a
+                        // block child would be stretched to the card's width, leave the
+                        // scroller nothing to scroll and cut a long command at the edge.
+                        // Lines are never wrapped, because a command must stay as written.
+                        .flex()
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(selectable_code(code_id, block, options)),
+                        ),
                 )
                 .child(crate::app::scrollbar::bar(vbar_id, scroll_handle.clone()))
                 .child(crate::app::scrollbar::horizontal_bar(
@@ -1467,25 +1476,24 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         )
 }
 
-/// One of a code block's buttons. An unavailable one stays in its place in the
-/// disabled face and its tooltip says why.
+/// One of a code block's buttons: a square icon of the same size as its neighbours,
+/// named by its tooltip. An unavailable one stays in its place in the disabled ink and
+/// its tooltip says why; Copy turns into a check in the positive colour once it copied.
 #[allow(clippy::too_many_arguments)]
 fn code_button(
     action: CodeAction,
-    label: &'static str,
     hint: &'static str,
     show_check: bool,
     enabled: bool,
-    variant: Variant,
     block: &Rc<NoteCodeBlock>,
     prefix: &SharedString,
     actions: &CodeActions,
     metrics: Metrics,
 ) -> AnyElement {
-    let name = match action {
-        CodeAction::Copy => "copy",
-        CodeAction::Insert => "insert",
-        CodeAction::Run => "run",
+    let (name, icon) = match action {
+        CodeAction::Copy => ("copy", Icon::Copy),
+        CodeAction::Insert => ("insert", Icon::Terminal),
+        CodeAction::Run => ("run", Icon::Play),
     };
     let selector = format!("{prefix}.code.{name}.{}", block.index);
     let state = if enabled {
@@ -1494,21 +1502,12 @@ fn code_button(
         ControlState::Disabled
     };
     let button = if show_check {
-        components::compact_button_with_state("", variant, state, metrics)
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .text_color(theme::swatch(palette::POSITIVE))
-            .child(icons::icon(
-                Icon::Check,
-                metrics.small_icon_size(),
-                theme::swatch(palette::POSITIVE),
-            ))
-            .child(SharedString::from(label))
+        components::done_icon_button(metrics)
     } else {
-        components::compact_button_with_state(label, variant, state, metrics)
+        components::icon_only_button_with_state(icon, state, metrics)
     };
     let named = selector.clone();
     let button = button
-        .flex_none()
         .id(SharedString::from(selector))
         .debug_selector(move || named.clone())
         .tooltip(components::tooltip(hint));

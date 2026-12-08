@@ -145,7 +145,10 @@ impl ShelluneView {
             self.ai_panel.strip_note_chips();
             if matches!(
                 self.open_picker_kind(),
-                Some(super::shell::PickerKind::AiAppendNote(_))
+                Some(
+                    super::shell::PickerKind::AiSaveNote(_)
+                        | super::shell::PickerKind::AiReplyActions(_)
+                )
             ) {
                 self.open_picker = None;
             }
@@ -499,8 +502,7 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Creates a new note from an AI reply and opens it in the notes panel (R3).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Creates a new note from an AI reply at once, and offers to open it (R3).
     pub fn save_ai_reply_as_note(
         &mut self,
         title: String,
@@ -530,9 +532,14 @@ impl ShelluneView {
             Ok(id) => {
                 self.note_data_changed(cx);
                 self.notes_panel.selected = Some(id);
+                let title = self
+                    .notes
+                    .get(id)
+                    .map(|note| note.title().to_owned())
+                    .unwrap_or_default();
                 self.toast_with_action(
                     Tone::Positive,
-                    copy::notes_for(locale).toast_saved,
+                    copy::fill(copy::ai_for(locale).toast_saved_note, &[("title", &title)]),
                     None,
                     Some(super::toasts::ToastAction::OpenNote(id)),
                     cx,

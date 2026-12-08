@@ -4385,7 +4385,7 @@ impl ShelluneView {
             self.ai_panel.strip_note_chips();
             if matches!(
                 self.open_picker_kind(),
-                Some(shell::PickerKind::AiAppendNote(_))
+                Some(shell::PickerKind::AiSaveNote(_) | shell::PickerKind::AiReplyActions(_))
             ) {
                 self.open_picker = None;
             }
@@ -22293,6 +22293,7 @@ impl ShelluneView {
                     .flex_none()
                     .id(close_id)
                     .debug_selector(move || close_id.to_owned())
+                    .tooltip(components::tooltip(shared.close_panel))
                     .on_click(cx.listener(move |this, _event, _window, cx| match active {
                         SessionSidePanel::Ai => {
                             this.session_side_panel = None;
@@ -29263,42 +29264,14 @@ impl ShelluneView {
         // them, so a tab and the bar under it cannot disagree (R17).
         let status = SessionStatus::of(session);
         let tone = status.tone();
-        let state_label = status.headline(self.workspace.locale());
         let starting = status.phase() == SessionPhase::Starting
             && self
                 .workspace
                 .connection_wait(id)
                 .is_none_or(|wait| wait.due(cx));
-        let kind_label = match kind {
-            PaneKind::Local => strings.session_kind_local,
-            PaneKind::Remote => strings.session_kind_remote,
-            PaneKind::Desktop => strings.session_kind_desktop,
-            PaneKind::Serial => strings.session_kind_serial,
-            PaneKind::Telnet => "Telnet",
-        };
-        let jump = if index < crate::app::TAB_JUMP_COUNT {
-            keymap::tab_jump_action(index + 1)
-                .and_then(|spec| self.keymap.label(spec.id))
-                .map(|label| format!(" ({label})"))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        // What this tab is carrying from the background (R7): a bell or a command end,
-        // in words, so the mark is read and not only coloured.
         let unread = self.workspace.session_unread(id);
-        let (title, source) = self.tab_label(id);
-        // A program can title its window anything, so a tab named by one also says
-        // what it really is: its automatic name beside the target (R2).
-        let named = match source {
-            TitleSource::Program => format!("{title} · {}", self.tab_auto_title(id)),
-            TitleSource::Custom | TitleSource::Automatic => title.clone(),
-        };
-        let tooltip = format!(
-            "{named} · {kind_label} · {} · {state_label}{jump}{marked}",
-            self.target_of(session),
-            marked = tab_attention_summary(unread, strings)
-        );
+        let title = self.tab_label(id).0;
+        let tooltip = self.tab_tooltip(id, index);
         // The marks are words that cannot shrink, so the tab's own minimum grows by
         // their room: a crowded strip then scrolls rather than letting one tab's marks
         // and close button slide over its neighbour (R4, R7).
@@ -29510,6 +29483,73 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn window_title_for_test(&self) -> Option<&str> {
         self.last_window_title.as_deref()
+    }
+
+    /// What hovering the tab of session `id` at strip position `index` says: its
+    /// label, the kind, the target, the state, the key that reaches it and what it
+    /// carries from the background (R2, R7).
+    ///
+    /// A program can title its window anything, so a tab named by one also says
+    /// what it really is: its automatic name before the target.
+    fn tab_tooltip(&self, id: SessionId, index: usize) -> String {
+        let strings = self.strings();
+        let Some(session) = self.workspace.session(id) else {
+            return String::new();
+        };
+        let kind_label = match PaneKind::of(session.kind()) {
+            PaneKind::Local => strings.session_kind_local,
+            PaneKind::Remote => strings.session_kind_remote,
+            PaneKind::Desktop => strings.session_kind_desktop,
+            PaneKind::Serial => strings.session_kind_serial,
+            PaneKind::Telnet => "Telnet",
+        };
+        let state_label = SessionStatus::of(session).headline(self.workspace.locale());
+        let jump = if index < crate::app::TAB_JUMP_COUNT {
+            keymap::tab_jump_action(index + 1)
+                .and_then(|spec| self.keymap.label(spec.id))
+                .map(|label| format!(" ({label})"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        // What this tab is carrying from the background (R7): a bell or a command end,
+        // in words, so the mark is read and not only coloured.
+        let unread = self.workspace.session_unread(id);
+        let named = match self.tab_label(id) {
+            (title, TitleSource::Program) => format!("{title} · {}", self.tab_auto_title(id)),
+            (title, TitleSource::Custom | TitleSource::Automatic) => title,
+        };
+        format!(
+            "{named} · {kind_label} · {} · {state_label}{jump}{marked}",
+            self.target_of(session),
+            marked = tab_attention_summary(unread, strings)
+        )
+    }
+
+    /// What hovering the tab of session `id` says, for the tests.
+    #[cfg(test)]
+    pub fn tab_tooltip_for_test(&self, id: SessionId) -> String {
+        let index = self
+            .tab_sessions()
+            .iter()
+            .position(|tab| *tab == id)
+            .unwrap_or(0);
+        self.tab_tooltip(id, index)
+    }
+
+    /// The target the tab of session `id` names, for the tests.
+    #[cfg(test)]
+    pub fn session_target_for_test(&self, id: SessionId) -> String {
+        self.workspace
+            .session(id)
+            .map(|session| self.target_of(session))
+            .unwrap_or_default()
+    }
+
+    /// The name prompts and notices give the tab of session `id`, for the tests.
+    #[cfg(test)]
+    pub fn tab_trusted_title_for_test(&self, id: SessionId) -> String {
+        self.tab_trusted_title(id)
     }
 
     /// Whether the strip's tab at `index` is the one on screen.
@@ -30921,6 +30961,12 @@ impl Render for ShelluneView {
         // The system's window list, Dock and Mission Control name the tab on screen,
         // always followed by the product, so a program's title cannot pass for
         // another application's window (R2).
+        // The reply the keyboard is on is marked only while the transcript has the keys.
+        self.ai_panel.transcript_has_keys = self
+            .ai_panel
+            .transcript_focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window));
         let window_title = self.desired_window_title();
         if self.last_window_title.as_deref() != Some(window_title.as_str()) {
             window.set_window_title(&window_title);

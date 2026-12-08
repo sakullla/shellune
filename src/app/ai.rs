@@ -756,6 +756,12 @@ pub struct AiPanelState {
     /// Last offset observed while deciding whether the reader follows the end.
     /// A layout-only height change leaves this unchanged and must not look like a scroll.
     pub last_scroll_offset: Pixels,
+    /// The reply the keyboard is on while the transcript has the keys: ↑/↓ move it
+    /// between replies and Enter opens its actions. `None` means the last reply.
+    pub keyboard_reply: Option<usize>,
+    /// Whether the transcript had the keyboard when the window was last drawn, so
+    /// the reply the keys are on is marked only while they really are there.
+    pub transcript_has_keys: bool,
 }
 
 impl Default for AiPanelState {
@@ -795,6 +801,8 @@ impl AiPanelState {
             scroll: ScrollHandle::new(),
             transcript_focus: None,
             last_scroll_offset: px(0.0),
+            keyboard_reply: None,
+            transcript_has_keys: false,
         }
     }
 
