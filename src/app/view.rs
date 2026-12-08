@@ -5191,6 +5191,9 @@ impl ShelluneView {
             || self.backup.is_some()
             || self.sync_dialog_open()
             || self.security_dialog_open()
+            // The clear-text question, and whatever is drawn above it, holds the keys
+            // even while it is not the topmost layer (R6).
+            || self.telnet_question_open()
     }
 
     /// The hosts page's own keys, once the search or the list holds the keyboard.
@@ -19560,7 +19563,8 @@ impl ShelluneView {
     /// Whether a dialog that sits above the AI and notes panels is open. Their pickers
     /// close when one appears.
     fn dialog_over_pickers_open(&self, cx: &gpui::App) -> bool {
-        self.update_confirm_open()
+        self.telnet_question_open()
+            || self.update_confirm_open()
             || self.sync_dialog_open()
             || self.security_dialog_open()
             || self.backup.is_some()
@@ -19571,7 +19575,8 @@ impl ShelluneView {
 
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
-        self.tool.is_some()
+        self.telnet_question_open()
+            || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
@@ -20142,6 +20147,14 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return true;
         }
+        // The clear-text question before a Telnet connection: whatever the window
+        // draws above it - a sync or update question, a vault or backup dialog, a
+        // menu or a picker - closes first, top down in the order it is drawn; then
+        // Escape is "cancel", and nothing is dialled (R6).
+        if self.telnet_question_open() {
+            self.dismiss_telnet_question_layer(window, cx);
+            return true;
+        }
         // A backup or vault dialog sits above pages and connection editors: Escape closes
         // only the topmost dialog and leaves any underlying draft untouched.
         if self.security_dialog_open() {
@@ -20150,12 +20163,6 @@ impl ShelluneView {
         }
         if self.backup.is_some() {
             self.close_backup(cx);
-            return true;
-        }
-        // The clear-text question before a Telnet connection: Escape is "cancel", and
-        // nothing is dialled (R6).
-        if self.telnet_question_open() {
-            self.cancel_telnet_plaintext(cx);
             return true;
         }
         // A drop-down picker floats over the panel that opened it: Escape closes the
@@ -22695,6 +22702,12 @@ impl ShelluneView {
     /// The mode the file view is drawn in: docked beside the terminal, focused, or one
     /// side at a time in a narrow window (R14).
     fn files_focused(&self) -> bool {
+        self.files_focused
+    }
+
+    /// Whether the file view takes the whole width rather than docking, for the tests.
+    #[cfg(test)]
+    pub fn files_focused_for_test(&self) -> bool {
         self.files_focused
     }
 

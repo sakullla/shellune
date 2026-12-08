@@ -13723,23 +13723,58 @@ fn open_both_sources(
     pump_files(cx, view);
     // R9: Windows >= 760px now default to single-column docked SFTP beside the terminal.
     // Dual-column fixture tests switch to focused full-width mode so both columns are visible.
-    // The switch is pressed only where the bar really shows it. In a window that docks
-    // at its narrowest the terminal's bar is narrower than the view switch, whose
-    // focus button then runs past the bar's control group and is cut off there: a
-    // click at its centre lands on the session's menu beside it, whose card would then
-    // take the test's next clicks (R3, R9). Such a test stays docked.
-    let focus_reachable = match (
-        cx.debug_bounds("files.mode.focus"),
-        cx.debug_bounds("terminal.bar.controls"),
-    ) {
-        (Some(focus), Some(group)) => focus.center().x <= group.right(),
-        (focus, None) => focus.is_some(),
-        (None, Some(_)) => false,
-    };
-    if cx.debug_bounds("files.layout.single").is_some() && focus_reachable {
-        click(cx, "files.mode.focus");
+    if cx.debug_bounds("files.layout.single").is_some() {
+        press_files_focus(cx, view, id);
     }
     (remote, local)
+}
+
+/// Presses "Focus on files" for a docked file view: on the bar when the bar shows the
+/// view switch, whole and inside its control group, or in the session's menu when a
+/// narrow bar left the switch out - never a switch cut through under the menu (R3, R9).
+fn press_files_focus(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id: SessionId) {
+    let switch_hidden = cx.update(|_window, app| {
+        view.read(app)
+            .session_bar_hidden_for_test(id, app)
+            .contains(&"session.files")
+    });
+    if switch_hidden {
+        // A switch the bar has no room for is left out whole - its group is not drawn
+        // and takes no clicks - and the session's menu stands in for all of it.
+        assert!(
+            cx.debug_bounds("session.more").is_some(),
+            "the session's menu stays on the bar"
+        );
+        click(cx, "session.more");
+        assert!(
+            cx.debug_bounds("session.more.files_focus").is_some(),
+            "the session's menu offers focus on files the bar had no room for"
+        );
+        click(cx, "session.more.files_focus");
+    } else {
+        let focus = cx
+            .debug_bounds("files.mode.focus")
+            .expect("a docked file view offers focus on the bar");
+        let switch = cx.debug_bounds("files.close").expect("the switch is drawn");
+        if let Some(group) = cx.debug_bounds("terminal.bar.controls") {
+            assert!(
+                switch.left() >= group.left() - px(1.0) && focus.right() <= group.right() + px(1.0),
+                "the whole switch lies inside the bar's control group: {switch:?} {focus:?} {group:?}"
+            );
+        }
+        if let Some(more) = cx.debug_bounds("session.more") {
+            assert!(
+                focus.right() <= more.left() || focus.top() >= more.bottom(),
+                "the focus button does not run under the session's menu: {focus:?} {more:?}"
+            );
+        }
+        click(cx, "files.mode.focus");
+    }
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).files_focused_for_test()),
+        "the file view took the whole width"
+    );
 }
 
 /// The names the view shows, in the order it lists them.
@@ -83018,6 +83053,112 @@ async fn a_vault_dialog_above_the_telnet_question_receives_the_keys(cx: &mut Tes
     );
 }
 
+/// A sync conflict question that an automatic sync opens over a waiting clear-text
+/// question is drawn above it and gets the keys: Enter does not connect without
+/// encryption, nothing is kept on the record, and Escape closes the sync question
+/// first, then cancels the clear-text one (R6, R10).
+#[gpui::test]
+async fn a_sync_conflict_above_the_telnet_question_receives_the_keys(cx: &mut TestAppContext) {
+    let dir = TempDir::new("telnet-question-under-sync");
+    let record = shellune_core::TelnetConfig::new("switch", "10.0.0.7").expect("telnet");
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    let question = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).telnet_question_for_test())
+    };
+    let sync_open = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).sync_conflict_open_for_test())
+    };
+    let sessions = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).workspace().sessions().count())
+    };
+    let confirmed = || match dir.store().load().expect("the file loads").connection(id) {
+        Some(shellune_core::ConnectionRecord::Telnet(config)) => config.plaintext_confirmed(),
+        other => panic!("the record is still a Telnet one, got {other:?}"),
+    };
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(question(cx), Some(id), "the question waits");
+
+    // An automatic sync finds a conflict and asks about it over the question.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_sync_conflict_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert!(sync_open(cx), "the sync question is on screen");
+
+    press_key(cx, "enter");
+    assert_eq!(question(cx), Some(id), "Enter did not answer the question");
+    assert!(!confirmed(), "nothing was kept on the record");
+    assert_eq!(sessions(cx), 0, "nothing was dialled");
+
+    // Enter is not the sync question's either: it does not pick a side, so the
+    // question is still up for Escape, which closes the topmost dialog only.
+    assert!(sync_open(cx), "the sync question is still up");
+    press_key(cx, "escape");
+    assert!(!sync_open(cx), "Escape closed the sync question");
+    assert_eq!(
+        question(cx),
+        Some(id),
+        "the clear-text question is still there"
+    );
+    press_key(cx, "escape");
+    assert_eq!(question(cx), None, "Escape then cancelled the question");
+    assert!(!confirmed());
+    assert_eq!(sessions(cx), 0);
+}
+
+/// Escape closes the sync question drawn above a waiting clear-text question before
+/// it cancels the question itself (R6, R10).
+#[gpui::test]
+async fn escape_closes_a_sync_conflict_above_the_telnet_question_first(cx: &mut TestAppContext) {
+    let dir = TempDir::new("telnet-question-under-sync-escape");
+    let record = shellune_core::TelnetConfig::new("switch", "10.0.0.7").expect("telnet");
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    let question = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).telnet_question_for_test())
+    };
+    let sync_open = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).sync_conflict_open_for_test())
+    };
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_sync_conflict_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(question(cx), Some(id));
+    assert!(sync_open(cx));
+
+    press_key(cx, "escape");
+    assert!(
+        !sync_open(cx),
+        "the sync question, drawn on top, closed first"
+    );
+    assert_eq!(
+        question(cx),
+        Some(id),
+        "the clear-text question still waits"
+    );
+    press_key(cx, "escape");
+    assert_eq!(question(cx), None, "then the question is cancelled");
+}
+
 /// Preferences that name no default shell clear the one a window held: a removed
 /// default is not written back by another window (R6).
 #[gpui::test]
@@ -83584,6 +83725,98 @@ async fn deleting_a_running_tunnel_while_a_file_is_unreadable_is_refused_and_kee
         guarded_files(&dir),
         before,
         "no data file was written while one could not be read"
+    );
+}
+
+/// Deleting a running tunnel writes the rules without it first and stops the tunnel
+/// only once that write is done: a write that fails on disk leaves the tunnel
+/// listening, the rule listed, and says why; once the file can be written the same
+/// delete removes the rule and stops the tunnel (R7).
+#[gpui::test]
+async fn deleting_a_running_tunnel_whose_rules_cannot_be_written_keeps_it_running(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("forward-delete-write-fails");
+    let web = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    seed(&dir.store(), vec![web.clone()]);
+    let port = layout_port();
+    let rule = ForwardRule::local(
+        web.id(),
+        Endpoint::loopback(port).expect("listen"),
+        Endpoint::new("db.internal", 5432).expect("target"),
+    );
+    let id = rule.id();
+    let mut rules = ForwardBook::new();
+    rules.insert(rule.clone()).expect("rule");
+    let store = ForwardStore::at(dir.path());
+    store.save(&rules).expect("rules");
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    assert!(refusal(&view, cx).is_none(), "every file was read");
+    let mut observed = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let observed =
+                view.install_listening_forward_for_test(SessionId::new(), rule, "127.0.0.1", port);
+            cx.notify();
+            observed
+        })
+    });
+    cx.run_until_parked();
+    right_click(cx, "hosts.row.0");
+    click(cx, "host.menu.forwards");
+    assert!(cx.debug_bounds("forwards.listening.0").is_some());
+
+    // The rules file can no longer be replaced: a directory with something in it
+    // stands where it was.
+    std::fs::remove_file(store.path()).expect("the rules file is removed");
+    std::fs::create_dir(store.path()).expect("a directory takes its place");
+    std::fs::write(store.path().join("keep"), b"x").expect("the directory is not empty");
+
+    click(cx, "forwards.delete.0");
+    click(cx, "forwards.confirm.yes");
+    let error = cx.update(|_window, app| view.read(app).forward_action_error_for_test());
+    let expected = copy::ux_for(cx.update(|_window, app| view.read(app).workspace().locale()))
+        .fwd_delete_unsaved
+        .replace("{reason}", "");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected.trim())),
+        "the delete says it was not saved and why: {error:?}"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
+        "the tunnel is still listening"
+    );
+    assert!(
+        observed.commands().is_empty(),
+        "no stop reached the connection: {:?}",
+        observed.commands()
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).forward_row_summary_for_test(0))
+            .is_some(),
+        "the rule stays listed"
+    );
+
+    // Once the file can be written again, the delete goes through and then stops
+    // the tunnel.
+    std::fs::remove_dir_all(store.path()).expect("the directory is removed");
+    // The notice that said why is put away first; it floats over the list.
+    click(cx, "toast.close.0");
+    click(cx, "forwards.delete.0");
+    click(cx, "forwards.confirm.yes");
+    let commands = observed.commands();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            shellune_ssh::ForwardCommand::Stop { id: stopped } if *stopped == id
+        )),
+        "the saved delete stopped the tunnel: {commands:?}"
+    );
+    assert!(
+        store.load().expect("the rules read").rule(id).is_none(),
+        "the rule is gone from the file"
     );
 }
 
@@ -88360,3 +88593,43 @@ async fn an_ssh_terminal_offers_trzsz_on_its_menu(cx: &mut TestAppContext) {
     );
     assert!(inband_status(cx, &pane).awaiting_trz);
 }
+
+/// In a window that docks the file view at its narrowest, the terminal's bar is
+/// narrower than the terminal/files/focus switch: the switch is left out whole rather
+/// than cut through under the session's menu, and the menu offers focus on files. A
+/// wide window keeps the whole switch on the bar (R3, R9).
+#[gpui::test]
+async fn the_files_switch_is_whole_on_a_narrow_docked_bar_or_in_the_menu(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    for (width, in_menu) in [(DOCK_NARROWEST, true), (DEFAULT_WINDOW_SIZE.0, false)] {
+        cx.simulate_resize(size(px(width), px(DEFAULT_WINDOW_SIZE.1)));
+        cx.run_until_parked();
+        let _ = open_both_sources(cx, &view, id, "/C:/work", &[]);
+        assert!(
+            cx.update(|_window, app| view.read(app).files_focused_for_test()),
+            "focus on files was reached at {width}px"
+        );
+        assert!(
+            cx.debug_bounds("files.mode.dock").is_some(),
+            "the focused view's bar offers docking again at {width}px"
+        );
+        // Back to the docked layout, which the narrow bar again cannot hold whole.
+        click(cx, "files.mode.dock");
+        cx.run_until_parked();
+        assert!(!cx.update(|_window, app| view.read(app).files_focused_for_test()));
+        assert_eq!(
+            cx.update(|_window, app| view
+                .read(app)
+                .session_bar_hidden_for_test(id, app)
+                .contains(&"session.files")),
+            in_menu,
+            "at {width}px the switch is on the bar unless it cannot be whole there"
+        );
+        click(cx, "files.close");
+        cx.run_until_parked();
+    }
+}
+
+/// The narrowest window that docks the file view beside the terminal.
+const DOCK_NARROWEST: f32 = 760.0;

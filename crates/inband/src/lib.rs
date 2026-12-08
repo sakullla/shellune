@@ -616,19 +616,27 @@ impl Watchdog {
 }
 
 /// Cleans a path component the remote end chose so it names one entry inside the
-/// save location: separators split it, `.`, `..` and empty parts are dropped.
+/// save location: separators split it, and every part is cleaned on its own
+/// ([`clean_component`]); a part that names no entry of its own is dropped.
 pub(crate) fn clean_path<'a>(parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     parts
         .into_iter()
         .flat_map(|part| part.split(['/', '\\']))
-        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
-        .map(|part| {
-            part.chars()
-                .filter(|c| !c.is_control() && *c != ':')
-                .collect::<String>()
-        })
-        .filter(|part| !part.is_empty())
+        .filter_map(clean_component)
         .collect()
+}
+
+/// One part of a remote path, cleaned: control characters, drive colons and
+/// separators are taken out, and what is left is judged after that, so `..:` cannot
+/// become `..`. `None` when the cleaned part is empty, `.` or `..`, or only dots
+/// and spaces, which Windows trims to one of those.
+fn clean_component(part: &str) -> Option<String> {
+    let cleaned: String = part
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '/' | '\\'))
+        .collect();
+    let names_nothing = cleaned.is_empty() || cleaned.chars().all(|c| c == '.' || c == ' ');
+    (!names_nothing).then_some(cleaned)
 }
 
 #[cfg(test)]
@@ -641,6 +649,31 @@ mod tests {
         assert_eq!(clean_path(["C:\\x\\..\\y"]), ["C", "x", "y"]);
         assert_eq!(clean_path(["dir", ".", "a.txt"]), ["dir", "a.txt"]);
         assert!(clean_path(["..", ""]).is_empty());
+    }
+
+    #[test]
+    fn a_part_that_cleans_down_to_dots_is_dropped() {
+        for part in [
+            "..:", ":..", ".:.", "..\u{1}", ".\u{7f}", ":", "\u{0}", ". .", "...",
+        ] {
+            assert!(
+                clean_path([part]).is_empty(),
+                "{part:?} names no entry: {:?}",
+                clean_path([part])
+            );
+        }
+        assert_eq!(clean_path(["x/..:/y"]), ["x", "y"]);
+        assert_eq!(clean_path(["x", "..:", "y"]), ["x", "y"]);
+        assert_eq!(clean_path(["C:..\\..:\\f"]), ["C..", "f"]);
+        // An ordinary name keeps its dots.
+        assert_eq!(
+            clean_path(["a..b", ".hidden", "v1."]),
+            ["a..b", ".hidden", "v1."]
+        );
+        for part in clean_path(["..:", "a:b", "..\u{1}x", "./..:/z"]) {
+            assert!(part != "." && part != ".." && !part.is_empty());
+            assert!(!part.contains(['/', '\\']), "{part:?}");
+        }
     }
 
     #[test]

@@ -54,10 +54,17 @@ impl WorkspaceStore {
     /// A missing file is a first run and yields an empty snapshot. Loading does
     /// not restore panes, so it cannot start a shell, a connection or a listener.
     ///
-    /// The format version stays at [`WORKSPACE_FORMAT_VERSION`] while only optional
-    /// tab fields are added: a tab's own name and its distinguishing colour are
-    /// written when they exist and default to "none" when they do not, so a file from
-    /// an older build keeps loading instead of being refused as a newer version.
+    /// A layout snapshot is written in the oldest format that holds it: v2
+    /// ([`WORKSPACE_V2_FORMAT_VERSION`](shellune_core::WORKSPACE_V2_FORMAT_VERSION))
+    /// unless a pane names a shell profile or a Telnet target, which needs v3
+    /// ([`WORKSPACE_FORMAT_VERSION`]). Reading accepts every version up to v3, so a
+    /// file from an older build keeps loading; optional tab fields (a tab's own name
+    /// and its colour) default to "none" when a file does not have them.
+    ///
+    /// A file of a newer version than [`WORKSPACE_FORMAT_VERSION`] is refused as an
+    /// unsupported version rather than read, and it is not overwritten: the window
+    /// that could not read it keeps its layout out of the file, so the newer build's
+    /// layout is still there when that build opens it again.
     ///
     /// # Errors
     ///

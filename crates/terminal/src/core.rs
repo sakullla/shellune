@@ -343,6 +343,12 @@ struct EffectSink {
 }
 
 impl EffectSink {
+    /// Drops a title change reported so far, and nothing else.
+    fn forget_title(&self) {
+        let mut state = self.state.lock().expect("the effect sink is not poisoned");
+        state.effects.title = None;
+    }
+
     fn take_effects(&self) -> (TerminalEffects, Vec<ColorQuery>) {
         let mut state = self.state.lock().expect("the effect sink is not poisoned");
         (
@@ -1435,6 +1441,9 @@ pub struct TerminalCore {
     sink: EffectSink,
     grid: GridSize,
     title: Option<String>,
+    /// Whether the last byte the grid parser was given is ESC, so a `c` that starts
+    /// the next read completes a full reset (RIS) split across two reads.
+    escape_pending: bool,
     /// OSC 133 / 633 markers, held when a chunk splits one.
     splitter: IntegrationSplitter,
     /// The working directory the shell last stated with OSC 7 (R15).
@@ -1545,6 +1554,7 @@ impl TerminalCore {
             sink,
             grid,
             title: None,
+            escape_pending: false,
             splitter: IntegrationSplitter::new(),
             directory: None,
             blocks: BlockBook::new(),
@@ -1788,7 +1798,28 @@ impl TerminalCore {
     }
 
     fn feed_grid(&mut self, bytes: &[u8], plain_ascii: bool) -> TerminalEffects {
-        self.advance_bytes(bytes, plain_ascii);
+        // An ESC that ended the previous read turns a leading `c` into a full reset,
+        // so this read is not escape-free for the parser.
+        let plain_ascii = plain_ascii && !self.escape_pending;
+        let reset_end = if plain_ascii {
+            None
+        } else {
+            last_full_reset_end(bytes, self.escape_pending)
+        };
+        if let Some(last) = bytes.last() {
+            self.escape_pending = *last == 0x1b;
+        }
+        match reset_end {
+            Some(end) => {
+                // A full reset (RIS) forgets the title without telling anyone: a
+                // title named before the last reset of this read is forgotten with
+                // it, and only one named after it is still reported.
+                self.advance_bytes(&bytes[..end], plain_ascii);
+                self.sink.forget_title();
+                self.advance_bytes(&bytes[end..], plain_ascii);
+            }
+            None => self.advance_bytes(bytes, plain_ascii),
+        }
         let (mut effects, queries) = self.sink.take_effects();
         // Later answers first, so each earlier offset still points where it did.
         for query in queries.into_iter().rev() {
@@ -1798,9 +1829,8 @@ impl TerminalCore {
                 effects.writes.splice(at..at, answer.into_bytes());
             }
         }
-        // A full reset (RIS) forgets the title without telling anyone; report it
-        // unless the same chunk named the window again afterwards.
-        if effects.title.is_none() && !plain_ascii && contains_full_reset(bytes) {
+        // Report the reset unless the same read named the window again after it.
+        if effects.title.is_none() && reset_end.is_some() {
             effects.title = Some(TitleUpdate::Reset);
         }
         // An empty title (`OSC 0 ; BEL`) hands the window back like a reset.
@@ -4385,15 +4415,15 @@ fn replace_all(bytes: &mut Vec<u8>, from: &[u8], to: &[u8]) {
 }
 
 /// Whether `bytes` carry a full terminal reset (`ESC c`).
-fn contains_full_reset(bytes: &[u8]) -> bool {
-    let mut at = 0;
-    while let Some(offset) = bytes[at..].iter().position(|byte| *byte == 0x1b) {
-        if bytes.get(at + offset + 1) == Some(&b'c') {
-            return true;
-        }
-        at += offset + 1;
-    }
-    false
+/// Where the last full reset (`ESC c`, RIS) in `bytes` ends: the offset just past
+/// its `c`. With `escape_pending` the previous read ended with ESC, so a `c` that
+/// starts this read is a reset too.
+fn last_full_reset_end(bytes: &[u8], escape_pending: bool) -> Option<usize> {
+    bytes
+        .windows(2)
+        .rposition(|pair| pair == [0x1b, b'c'])
+        .map(|at| at + 2)
+        .or_else(|| (escape_pending && bytes.first() == Some(&b'c')).then_some(1))
 }
 
 fn merge_effects(into: &mut TerminalEffects, next: TerminalEffects) {
@@ -5433,6 +5463,50 @@ mod tests {
         assert_eq!(terminal.title(), Some("after"));
         // Plain output reports nothing.
         assert_eq!(terminal.feed(b"plain").title, None);
+    }
+
+    #[test]
+    fn a_full_reset_after_a_title_in_the_same_chunk_resets_it() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b]0;x\x07\x1bc");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+        // Only what comes after the last reset counts.
+        let effects = terminal.feed(b"\x1b]0;a\x07\x1bc\x1b]0;b\x07\x1bc");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+        let effects = terminal.feed(b"\x1b]0;a\x07\x1bc\x1b]0;b\x07");
+        assert_eq!(effects.title, Some(TitleUpdate::Set("b".into())));
+        assert_eq!(terminal.title(), Some("b"));
+    }
+
+    #[test]
+    fn a_full_reset_split_across_two_chunks_resets_the_title() {
+        let mut terminal = core();
+        let effects = terminal.feed(b"\x1b]0;x\x07\x1b");
+        assert_eq!(effects.title, Some(TitleUpdate::Set("x".into())));
+        assert_eq!(terminal.title(), Some("x"));
+        let effects = terminal.feed(b"c");
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+
+        // A long plain read that starts with the `c` of a split reset is still one.
+        terminal.feed(b"\x1b]0;y\x07\x1b");
+        let mut long = vec![b'c'];
+        long.extend(std::iter::repeat_n(b'a', 400));
+        let effects = terminal.feed(&long);
+        assert_eq!(effects.title, Some(TitleUpdate::Reset));
+        assert_eq!(terminal.title(), None);
+
+        // A `c` after a read that did not end with ESC is only text.
+        terminal.feed(b"\x1b]0;z\x07");
+        assert_eq!(terminal.feed(b"c").title, None);
+        assert_eq!(terminal.title(), Some("z"));
+        // A split reset followed by a new title in the second read keeps the title.
+        terminal.feed(b"\x1b");
+        let effects = terminal.feed(b"c\x1b]0;w\x07");
+        assert_eq!(effects.title, Some(TitleUpdate::Set("w".into())));
+        assert_eq!(terminal.title(), Some("w"));
     }
 
     #[test]

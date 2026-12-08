@@ -452,6 +452,13 @@ impl ShelluneView {
         let show_split_row = has_terminal && self.workspace.layout().active_pane().is_some();
         for control in &hidden {
             menu = menu.child(self.session_more_bar_entry(id, *control, cx));
+            // The bar's files switch carries the focus/dock segment too: left off a
+            // narrow bar, the switch is offered here whole, that segment included.
+            if *control == BarControl::Files
+                && let Some(entry) = self.session_more_files_mode_entry(id, cx)
+            {
+                menu = menu.child(entry);
+            }
         }
         if show_split_row {
             let hover = theme::swatch(palette::SURFACE_HOVER);
@@ -730,6 +737,41 @@ impl ShelluneView {
             ),
         )
     }
+    /// The menu's entry for the focus/dock segment of the files switch, when the bar
+    /// would draw one: the session's files are open in a window with room to dock
+    /// (R9, R14). It says what the press gives, as the segment does.
+    fn session_more_files_mode_entry(
+        &self,
+        id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if !self.files.is_open(id) || !self.files_dock_capable() {
+            return None;
+        }
+        let strings = self.strings();
+        let (label, selector, icon) = if self.files_focused() {
+            (
+                strings.files_mode_dock,
+                "session.more.files_dock",
+                Icon::Terminal,
+            )
+        } else {
+            (
+                strings.files_mode_focus,
+                "session.more.files_focus",
+                Icon::Maximize,
+            )
+        };
+        Some(
+            menu_entry(label, selector, Some(icon), true, false, self.metrics()).on_click(
+                cx.listener(move |this, _event, window, cx| {
+                    this.close_session_more(window, cx);
+                    this.files_toggle_focus(cx);
+                }),
+            ),
+        )
+    }
+
     /// The menu's entry for a control of the bar that the bar had no room for.
     fn session_more_bar_entry(
         &self,

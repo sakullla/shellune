@@ -1998,7 +1998,9 @@ mod tests {
         let root = scratch("climb");
         let save = root.join("save");
         std::fs::create_dir_all(&save).unwrap();
-        // Each name is cleaned to `..` by the protocol crate.
+        // The protocol crate cleans the first two down to `..` and so skips them
+        // itself, as it skips a bare `..`: they never reach the window as a file.
+        // The device name passes the crate and is refused here.
         let offered = vec![
             ("..:", b"one".to_vec()),
             (".\u{1}.", b"two".to_vec()),
@@ -2022,16 +2024,15 @@ mod tests {
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(beside, ["save"]);
-        // The refused files are failed rows that say why; the remote end skipped them.
+        // The refused file is a failed row that says why; the remote end skipped it
+        // and the two the crate skipped.
         let refused = TransferFailure::Refused {
             reason: copy::UNSAFE_REMOTE_PATH.to_owned(),
         };
         let states = link.states();
-        assert_eq!(states.len(), 4);
-        assert_eq!(states[0].failure(), Some(&refused));
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0], TransferState::Completed { bytes: 4 });
         assert_eq!(states[1].failure(), Some(&refused));
-        assert_eq!(states[2], TransferState::Completed { bytes: 4 });
-        assert_eq!(states[3].failure(), Some(&refused));
         assert_eq!(link.peer.outcome, Some(Outcome::Completed { files: 1 }));
         assert_eq!(link.terminal, b"sz *\r\n\r\nuser@host:~$ ");
         for locale in copy::Locale::ALL {

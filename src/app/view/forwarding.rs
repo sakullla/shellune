@@ -611,26 +611,10 @@ impl ShelluneView {
     }
 
     pub(super) fn delete_forward(&mut self, id: ForwardId, cx: &mut Context<Self>) {
-        // A delete that cannot be written is refused before anything changes: the
-        // running tunnel is not stopped for a rule that would stay in the file (R7).
-        if let Some(reason) = self.data_write_refusal() {
-            self.report_forward_action_error(reason, cx);
-            cx.notify();
-            return;
-        }
-        if let Some(session) = self
-            .forwards
-            .rows()
-            .into_iter()
-            .find(|row| row.rule.id() == id)
-            .and_then(|row| match row.phase {
-                ForwardPhase::Listening { session, .. }
-                | ForwardPhase::Starting { session, .. } => Some(session),
-                _ => None,
-            })
-        {
-            let _ = self.forwards.send(session, ForwardCommand::Stop { id });
-        }
+        // The rules without this one are written first, and only a saved delete stops
+        // the tunnel: a delete that cannot be written - refused while a data file
+        // could not be read, or failing on disk - leaves the rule in the file and its
+        // tunnel running, and says why (R7).
         let book = match self.forwards.without(id) {
             Ok(book) => book,
             Err(error) => {
@@ -639,10 +623,27 @@ impl ShelluneView {
                 return;
             }
         };
+        let running = self
+            .forwards
+            .rows()
+            .into_iter()
+            .find(|row| row.rule.id() == id)
+            .and_then(|row| match row.phase {
+                ForwardPhase::Listening { session, .. }
+                | ForwardPhase::Starting { session, .. } => Some(session),
+                _ => None,
+            });
         if let Err(error) = self.write_forwards_file(&book) {
-            self.report_forward_action_error(error.to_string(), cx);
+            let reason = copy::fill(
+                copy::ux_for(self.workspace.locale()).fwd_delete_unsaved,
+                &[("reason", &error.to_string())],
+            );
+            self.report_forward_action_error(reason, cx);
             cx.notify();
             return;
+        }
+        if let Some(session) = running {
+            let _ = self.forwards.send(session, ForwardCommand::Stop { id });
         }
         self.forwards.adopt(book);
         self.sync_forward_section();

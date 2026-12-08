@@ -610,6 +610,12 @@ impl ShelluneView {
             components::segmented(metrics)
                 .flex_none()
                 .flex_nowrap()
+                // The track keeps the width of its segments rather than the bar's: a
+                // track capped to a narrow group would let its last segment run past
+                // it, under the session's menu, while the bar measured it as fitting.
+                // Measured whole, a switch the group has no room for is left out whole
+                // and the session's menu offers it, focus and dock included (R3, R9).
+                .max_w(gpui::Length::Auto)
                 .p(metrics.scale(VIEW_TRACK_PADDING))
                 .child(
                     view_segment(

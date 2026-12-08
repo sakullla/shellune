@@ -172,15 +172,93 @@ impl ShelluneView {
     }
 
     /// Whether the clear-text question is the dialog the keys are meant for: no
-    /// question or dialog that is drawn above it is open.
+    /// question, dialog, menu or picker that is drawn above it is open.
+    ///
+    /// A paste confirmation is drawn above it too; it needs the app to be read, so
+    /// the callers that route keys look at it first.
     pub(super) fn telnet_question_is_topmost(&self) -> bool {
-        self.telnet_question_open()
-            && !(self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
-            && !self
+        self.telnet_question_open() && !self.layer_above_telnet_open()
+    }
+
+    /// Whether a layer the window draws above the clear-text question is open, in
+    /// the order the window draws them, from the question up (R6). Enter and Escape
+    /// belong to that layer: an automatic sync that opens its conflict question over
+    /// the clear-text question must not have its Enter spent on "connect anyway".
+    pub(super) fn layer_above_telnet_open(&self) -> bool {
+        self.backup.is_some()
+            || self.security_dialog_open()
+            || self.sync_dialog_open()
+            || self.update_confirm_open()
+            || self.custom_shell_open
+            || self.shell_menu_open
+            || self.files_menu.is_some()
+            || self.host_menu.is_some()
+            || self.home_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.tab_rename.is_some()
+            || self.tab_list_open
+            || self.broadcast_picker_open()
+            || self.session_menu.is_some()
+            || self.session_more.is_some()
+            || self.security_popover_open
+            || (self.mcp.status_popover_open && self.mcp_topbar_visible())
+            || self.palette.is_some()
+            || self.key_capture.is_some()
+            || (self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
+            || self
                 .closing
                 .is_some_and(|id| self.close_needs_confirmation(id))
-            && !self.security_dialog_open()
-            && self.backup.is_none()
+    }
+
+    /// Escape while the clear-text question waits: the topmost layer drawn above it
+    /// closes first, in the order the window draws them, top down; with none open
+    /// the question itself is cancelled (R6). The questions about closing, the paste
+    /// question and the palette are answered before this is reached.
+    pub(super) fn dismiss_telnet_question_layer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_capture.is_some() {
+            self.keys_capture_cancel(cx);
+        } else if self.mcp.status_popover_open && self.mcp_topbar_visible() {
+            self.close_mcp_status_popover(cx);
+        } else if self.security_popover_open {
+            self.security_popover_open = false;
+            cx.notify();
+        } else if self.session_more.is_some() {
+            self.close_session_more(window, cx);
+        } else if self.session_menu.is_some() {
+            self.close_session_menu(window, cx);
+        } else if self.broadcast_picker_open() {
+            self.close_broadcast_picker(window, cx);
+        } else if self.tab_list_open {
+            self.close_tab_list(window, cx);
+        } else if self.tab_rename.is_some() {
+            self.close_tab_rename(window, cx);
+        } else if self.tab_menu.is_some() {
+            self.close_tab_menu(window, cx);
+        } else if self.home_menu.is_some() {
+            self.close_home_menu(cx);
+        } else if self.host_menu.is_some() {
+            self.close_host_menu(window, cx);
+        } else if self.files_menu.is_some() {
+            self.close_files_menu(cx);
+        } else if self.shell_menu_open {
+            self.close_shell_menu(cx);
+        } else if self.custom_shell_open {
+            self.close_custom_shell(window, cx);
+        } else if self.update_confirm_open() {
+            self.cancel_update_confirm(cx);
+        } else if self.sync_dialog_open() {
+            self.resolve_sync_conflict(shellune_sync::Resolution::Cancel, cx);
+        } else if self.security_dialog_open() {
+            self.security_close_dialog(cx);
+        } else if self.backup.is_some() {
+            self.close_backup(cx);
+        } else {
+            self.cancel_telnet_plaintext(cx);
+        }
     }
 
     /// The host the clear-text question on screen is about, for the tests.
