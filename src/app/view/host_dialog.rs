@@ -2613,7 +2613,11 @@ impl ShelluneView {
                         group(Icon::Clock, ux.host_connection_title)
                             .debug_selector(|| "hosts.group.keepalive".to_owned())
                             .child(self.connection_section(&draft, metrics, cx)),
-                    ),
+                    )
+                    // What the session does once it is up: answer its sign-in, and
+                    // watch its output (R3).
+                    .child(self.login_script_section(super::automation::Scope::Host, cx))
+                    .child(self.triggers_section(super::automation::Scope::Host, cx)),
             );
         }
 
@@ -3832,6 +3836,12 @@ impl ShelluneView {
                 proxy_group = proxy_group.child(self.telnet_jump_section(&draft, cx));
             }
             body = body.child(proxy_group);
+        }
+        // A character session can answer its sign-in and watch its output (R3).
+        if draft.has_automation() {
+            body = body
+                .child(self.login_script_section(super::automation::Scope::Connection, cx))
+                .child(self.triggers_section(super::automation::Scope::Connection, cx));
         }
 
         body = body.child(

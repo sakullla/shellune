@@ -104,6 +104,8 @@ pub(crate) enum Item {
     Clipboard,
     DefaultShell,
     Highlight,
+    /// The global triggers (R3).
+    Triggers,
     Policy,
     KeysAndPassword,
     HostTrust,
@@ -143,7 +145,7 @@ const TERMINAL: [Item; 9] = [
     Item::Highlight,
     Item::DefaultShell,
 ];
-const CONNECTION: [Item; 1] = [Item::Policy];
+const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
 const SECURITY: [Item; 3] = [Item::KeysAndPassword, Item::HostTrust, Item::Lock];
 const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
 const KEYS: [Item; 1] = [Item::Shortcuts];
@@ -262,7 +264,7 @@ impl Item {
             | Self::Clipboard
             | Self::DefaultShell
             | Self::Highlight => Category::Terminal,
-            Self::Policy => Category::Connection,
+            Self::Policy | Self::Triggers => Category::Connection,
             Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
             Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
             Self::Shortcuts => Category::Keys,
@@ -290,6 +292,7 @@ impl Item {
                 | Self::KeysAndPassword
                 | Self::HostTrust
                 | Self::Lock
+                | Self::Triggers
         )
     }
 
@@ -310,6 +313,7 @@ impl Item {
             Self::Clipboard => "clipboard",
             Self::DefaultShell => "default-shell",
             Self::Highlight => "highlight",
+            Self::Triggers => "triggers",
             Self::Policy => "policy",
             Self::KeysAndPassword => "keys-and-passwords",
             Self::HostTrust => "host-trust",
@@ -349,6 +353,7 @@ impl Item {
             Self::Clipboard => ux.settings_clipboard,
             Self::DefaultShell => ux.settings_default_shell,
             Self::Highlight => ux.settings_highlight,
+            Self::Triggers => copy::automation_for(locale).triggers_title,
             Self::Policy => ux.settings_connection_policy,
             Self::KeysAndPassword => copy::security_for(locale).settings_item,
             Self::HostTrust => copy::security_for(locale).trust_settings_item,
@@ -388,6 +393,7 @@ impl Item {
             Self::Clipboard => ux.settings_clipboard_hint,
             Self::DefaultShell => ux.settings_default_shell_hint,
             Self::Highlight => ux.settings_highlight_hint,
+            Self::Triggers => copy::automation_for(locale).triggers_hint_global,
             Self::Policy => ux.settings_connection_hint,
             Self::KeysAndPassword => copy::security_for(locale).settings_hint,
             Self::HostTrust => copy::security_for(locale).trust_settings_hint,
@@ -1246,6 +1252,8 @@ impl ShelluneView {
         match item {
             Item::Shortcuts => self.settings_keys_page(cx),
             Item::Policy => self.settings_connection_page(cx),
+            // The global triggers: a list of their own (R3).
+            Item::Triggers => self.triggers_section(super::automation::Scope::Global, cx),
             Item::KeysAndPassword => self.security_page(cx),
             Item::HostTrust => self.trust_page(cx),
             Item::Lock => self.biometrics_page(cx),
@@ -1504,6 +1512,7 @@ impl ShelluneView {
             // These have a page of their own, and a page is never built as one row.
             Item::Shortcuts
             | Item::Policy
+            | Item::Triggers
             | Item::KeysAndPassword
             | Item::HostTrust
             | Item::Lock

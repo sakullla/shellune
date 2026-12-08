@@ -1261,6 +1261,16 @@ pub enum PaneRequest {
     /// The user gave this broadcasting pane input; the window sends the same input to
     /// the other panes of the group, each encoding it its own way (R1).
     Broadcast(BroadcastInput),
+    /// The login script reached a step that sends a vault password: the window reads
+    /// it now and hands it back with [`TerminalPane::deliver_login_secret`] (R3).
+    LoginSecret {
+        /// The step, counted from 0.
+        step: usize,
+        /// The shared vault credential the step names.
+        credential: shellune_core::CredentialId,
+    },
+    /// These triggers fired, for the counts the trigger lists show (R3).
+    TriggersFired(Vec<shellune_core::TriggerId>),
 }
 
 /// One piece of user input a broadcasting pane hands to the window (R1).
@@ -1347,6 +1357,25 @@ pub enum PaneNotice {
     Program(ProgramNotice),
     /// A command that ran for a while ended.
     Finished(FinishedCommand),
+    /// A notifying trigger matched a line (R3).
+    Trigger {
+        /// The trigger's name.
+        name: String,
+        /// The line, with any secret the login script sent masked.
+        line: String,
+    },
+}
+
+/// A pane's login script and triggers, and what it still has to write for them (R3).
+#[derive(Default)]
+struct AutomationState {
+    model: crate::app::automation::PaneAutomation,
+    /// Answers the session's input budget has not taken yet, in order; a password is
+    /// zeroed when its entry is dropped.
+    outbox: std::collections::VecDeque<(shellune_core::SecretString, bool)>,
+    retry: Option<gpui::Task<()>>,
+    /// The timer of the step waiting now; replacing it cancels the previous one.
+    timer: Option<gpui::Task<()>>,
 }
 
 /// What offering a saved command to a pane did (R6).
@@ -1421,6 +1450,8 @@ pub struct TerminalPane {
     origin: PaneOrigin,
     /// The file this terminal's output is being written to, while it is (R3).
     log: Option<SessionLog>,
+    /// The login script, the triggers and the log mask of this session (R3).
+    automation: AutomationState,
     /// Images converted for drawing, by the terminal's image id, so an image is
     /// converted once and not on every frame (R4).
     image_cache:
@@ -2098,6 +2129,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -2238,6 +2270,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -2378,6 +2411,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -2515,6 +2549,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -2687,6 +2722,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -2915,6 +2951,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -3444,6 +3481,7 @@ impl TerminalPane {
             attention: TerminalAttention::default(),
             system_notices: Vec::new(),
             log: None,
+            automation: AutomationState::default(),
             image_cache: std::cell::RefCell::default(),
             #[cfg(test)]
             painted_images: std::cell::Cell::new(0),
@@ -4123,6 +4161,7 @@ impl TerminalPane {
         // Capacity in the input queue often returns while output is still arriving;
         // every drain is therefore also a retry point for answers held whole.
         self.flush_protocol_writes(cx);
+        self.flush_automation(cx);
         let locale = self.locale;
         let Some(source) = self.source.as_mut() else {
             return false;
@@ -4199,6 +4238,7 @@ impl TerminalPane {
                         self.unseen_output = true;
                     }
                     self.apply_effects(effects, cx);
+                    self.watch_output(&bytes, cx);
                     self.output_search_pending = self.search_open;
                     live = self.state.accepts_input();
                 } else {
@@ -4281,6 +4321,7 @@ impl TerminalPane {
                     self.unseen_output = true;
                 }
                 self.apply_effects(effects, cx);
+                self.watch_output(&bytes, cx);
                 // Counted on the coalesced schedule, like the poll loop's output: a
                 // batch of many chunks must not rescan the scrollback once per chunk.
                 self.output_search_pending |= self.search_open;
@@ -4296,6 +4337,7 @@ impl TerminalPane {
                 // question ends with the session that asked it (R7).
                 self.set_pending_paste(None);
                 self.state = PaneState::Exited { report };
+                self.automation_session_ended();
                 false
             }
             SourceEvent::Lost(reason) => {
@@ -4306,6 +4348,7 @@ impl TerminalPane {
                 // with it for the same reason as at the exit above.
                 self.set_pending_paste(None);
                 self.state = PaneState::Lost(self.origin.lost_failure(reason));
+                self.automation_session_ended();
                 false
             }
             SourceEvent::X11(status) => {
@@ -4418,7 +4461,11 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         drop(self.log.take());
-        let log = SessionLog::start(path, format).map_err(|error| error.to_string())?;
+        // The secrets the login script sent are masked in every log of this session,
+        // including one started after they were sent (R3).
+        let mask = self.automation.model.mask().clone();
+        let log =
+            SessionLog::start_masked(path, format, mask).map_err(|error| error.to_string())?;
         self.log = Some(log);
         cx.notify();
         Ok(())
@@ -4446,6 +4493,414 @@ impl TerminalPane {
     #[must_use]
     pub fn default_log_name(&self, now_unix: u64) -> String {
         default_log_name(self.origin.label(), now_unix)
+    }
+
+    // -----------------------------------------------------------------------
+    // Login script and triggers (R3)
+    // -----------------------------------------------------------------------
+
+    /// Gives the pane its login script (not started yet) and its triggers, global
+    /// ones first. Output is watched from now on, so a prompt that arrives before the
+    /// script starts is still answered when it does.
+    pub fn install_automation(
+        &mut self,
+        steps: Vec<shellune_core::LoginStep>,
+        triggers: &[shellune_core::Trigger],
+        cx: &mut Context<Self>,
+    ) {
+        self.automation.model.mark_installed();
+        self.automation.model.arm_script(steps);
+        self.set_triggers(triggers, cx);
+    }
+
+    /// Whether the window already gave this pane its script and triggers.
+    #[must_use]
+    pub fn automation_installed(&self) -> bool {
+        self.automation.model.installed()
+    }
+
+    /// Replaces the triggers watched; the highlights among them are painted at once.
+    pub fn set_triggers(&mut self, triggers: &[shellune_core::Trigger], cx: &mut Context<Self>) {
+        let highlights = self.automation.model.set_triggers(triggers);
+        self.core.set_user_highlights(highlights);
+        cx.notify();
+    }
+
+    /// Whether an installed login script has not started yet.
+    #[must_use]
+    pub fn login_script_armed(&self) -> bool {
+        self.automation.model.script_armed()
+    }
+
+    /// The vault credentials the installed login script reads.
+    #[must_use]
+    pub fn login_script_credentials(&self) -> Vec<shellune_core::CredentialId> {
+        self.automation.model.script_credentials()
+    }
+
+    /// The script waits for the vault the window is unlocking.
+    pub fn wait_login_script_for_vault(&mut self, cx: &mut Context<Self>) {
+        self.automation.model.wait_for_vault();
+        cx.notify();
+    }
+
+    /// Starts the installed login script.
+    pub fn start_login_script(&mut self, cx: &mut Context<Self>) {
+        if !self.state.accepts_input() {
+            self.automation.model.session_ended();
+            cx.notify();
+            return;
+        }
+        let now = cx.background_executor().now();
+        let effects = self.automation.model.start_script(now);
+        self.run_automation(effects, cx);
+    }
+
+    /// The login script does not run: the session goes on without it.
+    pub fn skip_login_script(
+        &mut self,
+        why: crate::app::automation::ScriptSkip,
+        cx: &mut Context<Self>,
+    ) {
+        self.automation.model.skip_script(why);
+        self.automation.timer = None;
+        cx.notify();
+    }
+
+    /// Stops the login script: nothing more is sent for it.
+    pub fn cancel_login_script(&mut self, cx: &mut Context<Self>) {
+        self.automation.model.cancel_script();
+        self.automation.timer = None;
+        self.drop_script_writes();
+        cx.notify();
+    }
+
+    /// Hides the login script's line; a script still running is cancelled.
+    pub fn dismiss_login_script(&mut self, cx: &mut Context<Self>) {
+        let active = self
+            .automation
+            .model
+            .script_status()
+            .is_some_and(|status| status.is_active());
+        if active {
+            self.cancel_login_script(cx);
+        }
+        self.automation.model.dismiss_script();
+        cx.notify();
+    }
+
+    /// The window's answer to [`PaneRequest::LoginSecret`]: the password, read from the
+    /// vault now, or `None` when the vault could not give it.
+    pub fn deliver_login_secret(
+        &mut self,
+        step: usize,
+        secret: Option<shellune_core::SecretString>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        let effects = self.automation.model.secret_arrived(step, secret, now);
+        self.run_automation(effects, cx);
+    }
+
+    /// Where the login script is, shown or dismissed, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn login_script_status_for_test(&self) -> Option<crate::app::automation::ScriptStatus> {
+        self.automation.model.script_status_for_test()
+    }
+
+    /// The secrets this session's logs mask, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn masked_secrets_for_test(&self) -> usize {
+        self.automation.model.mask().len()
+    }
+
+    /// The ink of the cells showing `needle` on the first visible row that holds it
+    /// (ASCII text only), for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn foreground_of_for_test(&self, needle: &str) -> Option<Vec<shellune_terminal::Rgb>> {
+        let snapshot = self.core.snapshot();
+        snapshot.rows.iter().find_map(|row| {
+            // Where each cell's text starts in the row's text.
+            let mut text = String::new();
+            let mut starts = Vec::new();
+            for (index, cell) in row.cells.iter().enumerate() {
+                for _ in cell.text.as_str().bytes() {
+                    starts.push(index);
+                }
+                text.push_str(cell.text.as_str());
+            }
+            let at = text.find(needle)?;
+            let cells: std::collections::BTreeSet<usize> =
+                starts[at..at + needle.len()].iter().copied().collect();
+            Some(
+                cells
+                    .into_iter()
+                    .map(|index| row.cells[index].foreground)
+                    .collect(),
+            )
+        })
+    }
+
+    /// Reads one chunk of device output for the script and the triggers.
+    fn watch_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let alternate = self.alternate_screen();
+        let now = cx.background_executor().now();
+        let effects = self.automation.model.output(bytes, alternate, now);
+        if !effects.is_empty() {
+            self.run_automation(effects, cx);
+        }
+    }
+
+    /// The session ended: the script stops where it was and nothing more is written.
+    fn automation_session_ended(&mut self) {
+        self.automation.model.session_ended();
+        self.automation.timer = None;
+        self.automation.outbox.clear();
+        self.automation.retry = None;
+    }
+
+    /// Drops what the script still had to write, keeping a trigger's answers.
+    fn drop_script_writes(&mut self) {
+        // Only a script writes secrets; a cancelled script's typed text is dropped
+        // with them, since nothing of it may follow the cancel.
+        self.automation.outbox.clear();
+    }
+
+    /// Carries out what the automation asked for.
+    fn run_automation(
+        &mut self,
+        effects: Vec<crate::app::automation::Effect>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app::automation::Effect;
+        for effect in effects {
+            match effect {
+                Effect::Write { text, secret } => {
+                    self.automation.outbox.push_back((text, secret));
+                }
+                Effect::NeedSecret { step, credential } => {
+                    cx.emit(PaneRequest::LoginSecret { step, credential });
+                }
+                Effect::Timer { generation, after } => {
+                    let timer = cx.background_executor().timer(after);
+                    self.automation.timer = Some(cx.spawn(async move |this, cx| {
+                        timer.await;
+                        let _ = this.update(cx, |pane, cx| {
+                            pane.automation.model.timer_fired(generation);
+                            cx.notify();
+                        });
+                    }));
+                }
+                Effect::Notify { name, line } => {
+                    self.push_system_notice(PaneNotice::Trigger { name, line });
+                }
+                Effect::Fired(ids) => cx.emit(PaneRequest::TriggersFired(ids)),
+            }
+        }
+        self.flush_automation(cx);
+        cx.notify();
+    }
+
+    /// Writes the script's and the triggers' answers the session can take now, in
+    /// order; the rest waits for the next output or a short retry.
+    fn flush_automation(&mut self, cx: &mut Context<Self>) {
+        while let Some((text, secret)) = self.automation.outbox.pop_front() {
+            if !self.state.accepts_input() {
+                self.automation.outbox.clear();
+                return;
+            }
+            if !self.write_automation(&text, secret, cx) {
+                self.automation.outbox.push_front((text, secret));
+                self.schedule_automation_retry(cx);
+                return;
+            }
+        }
+    }
+
+    fn schedule_automation_retry(&mut self, cx: &mut Context<Self>) {
+        if self.automation.retry.is_some() {
+            return;
+        }
+        let timer = cx.background_executor().timer(OUTPUT_POLL_INTERVAL);
+        self.automation.retry = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.automation.retry = None;
+                pane.flush_automation(cx);
+            });
+        }));
+    }
+
+    /// Writes one answer of the script or a trigger, behind any protocol answer.
+    ///
+    /// It is the session's input, but not the user's: it is not shared with a
+    /// broadcast group and does not move the view. A password is never echoed
+    /// locally on a serial line and never taken for a typed command (R3).
+    fn write_automation(
+        &mut self,
+        text: &shellune_core::SecretString,
+        secret: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.flush_protocol_writes(cx);
+        if self.protocol_input_barrier() {
+            return false;
+        }
+        let bytes = text.expose().as_bytes();
+        let Some(serial) = self.serial.as_ref() else {
+            let accepted = self.write(bytes, cx);
+            if accepted && !secret {
+                self.core.note_command_input(bytes);
+            }
+            return accepted;
+        };
+        let format = serial.format();
+        let echo = serial.echo() && !secret;
+        let mut outgoing = format.apply(bytes);
+        if outgoing.is_empty() {
+            return true;
+        }
+        let accepted = self.write(&outgoing, cx);
+        if accepted && echo {
+            self.echo(&format.echo(&outgoing), cx);
+        }
+        outgoing.fill(0);
+        accepted
+    }
+
+    /// The line above the grid that says where the login script is, with its Cancel
+    /// or Dismiss button.
+    fn login_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        use crate::app::automation::{ScriptFailure, ScriptSkip, ScriptStatus};
+        let status = self.automation.model.script_status()?;
+        let strings = crate::app::copy::automation_for(self.locale);
+        let fill = crate::app::copy::fill;
+        let (text, tone, active) = match &status {
+            ScriptStatus::WaitingForVault { .. } => {
+                (strings.script_waiting_vault.to_owned(), Tone::Neutral, true)
+            }
+            ScriptStatus::Running {
+                step,
+                total,
+                expect,
+            } => (
+                fill(
+                    strings.script_running,
+                    &[
+                        ("step", &step.to_string()),
+                        ("total", &total.to_string()),
+                        ("expect", expect),
+                    ],
+                ),
+                Tone::Neutral,
+                true,
+            ),
+            ScriptStatus::Failed { step, reason, .. } => {
+                let reason = match reason {
+                    ScriptFailure::TimedOut { secs } => {
+                        fill(strings.script_timed_out, &[("secs", &secs.to_string())])
+                    }
+                    ScriptFailure::SessionEnded => strings.script_session_ended.to_owned(),
+                    ScriptFailure::SecretUnavailable => {
+                        strings.script_secret_unavailable.to_owned()
+                    }
+                    ScriptFailure::BadPattern => strings.script_bad_pattern.to_owned(),
+                };
+                (
+                    fill(
+                        strings.script_failed,
+                        &[("step", &step.to_string()), ("reason", &reason)],
+                    ),
+                    Tone::Danger,
+                    false,
+                )
+            }
+            ScriptStatus::Skipped(ScriptSkip::VaultLocked) => (
+                strings.script_skipped_vault.to_owned(),
+                Tone::Warning,
+                false,
+            ),
+            // A script that is done or was cancelled has nothing left to say.
+            ScriptStatus::Finished { .. } | ScriptStatus::Cancelled => return None,
+        };
+        let button = if active {
+            strings.script_cancel
+        } else {
+            strings.script_dismiss
+        };
+        let selector = if active {
+            "terminal.login.cancel"
+        } else {
+            "terminal.login.dismiss"
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .px(metrics.scale(spacing::BASE))
+                .py(metrics.scale(spacing::HALF))
+                .bg(theme::swatch(shell_palette::CHROME))
+                .border_b_1()
+                .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
+                .text_size(metrics.caption_size())
+                .debug_selector(|| "terminal.login".to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .flex_1()
+                        .min_w_0()
+                        .when(active, |row| {
+                            row.child(components::loading_indicator(metrics))
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(match tone {
+                                    Tone::Danger | Tone::Warning => tone.text(),
+                                    _ => theme::swatch(shell_palette::TEXT_SECONDARY),
+                                })
+                                .debug_selector(|| "terminal.login.text".to_owned())
+                                .child(SharedString::from(text)),
+                        ),
+                )
+                .child(
+                    components::compact_button(button, components::Variant::Ghost, metrics)
+                        .id(selector)
+                        .debug_selector(move || selector.to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if active {
+                                this.cancel_login_script(cx);
+                            } else {
+                                this.dismiss_login_script(cx);
+                            }
+                        })),
+                ),
+        )
+    }
+
+    /// The words of the login script's line, for the tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn login_strip_shown_for_test(&self) -> bool {
+        self.automation.model.script_status().is_some_and(|status| {
+            !matches!(
+                status,
+                crate::app::automation::ScriptStatus::Finished { .. }
+                    | crate::app::automation::ScriptStatus::Cancelled
+            )
+        })
     }
 
     /// Keeps one notification for the window, dropping the oldest past a small bound.
@@ -4638,6 +5093,7 @@ impl TerminalPane {
                     let failure = self.origin.lost_failure(error);
                     self.state = PaneState::Lost(failure);
                     self.discard_protocol_writes();
+                    self.automation_session_ended();
                     cx.notify();
                     return false;
                 }
@@ -12811,6 +13267,8 @@ impl Render for TerminalPane {
             // Why the session ended stands above the grid it ended on, not over it: the
             // grid moves down and keeps its last screen (ADR-6).
             .children(banner)
+            // Where the login script is, with its Cancel, stands above the grid too (R3).
+            .children(self.login_strip(tools, cx))
             .child(
                 // A margin inside the frame keeps the first column off the border; the
                 // grid itself is measured inside it, so no cell is lost to the margin.

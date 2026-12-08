@@ -18,6 +18,8 @@
 
 /// Built-in AI assistant state: provider library, local history, and explicit context (R5, R6).
 pub mod ai;
+/// Login scripts and triggers inside one terminal pane (R3).
+pub mod automation;
 /// The batch task panel: its model, its preview and its run (R19, R21).
 pub mod batch;
 #[cfg(feature = "ui-capture")]

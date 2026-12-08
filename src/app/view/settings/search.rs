@@ -246,6 +246,7 @@ impl ShelluneView {
             Item::Clipboard => control(self, "settings.clipboard.copy_on_select"),
             Item::DefaultShell => control(self, "settings.shell"),
             Item::Highlight => control(self, "settings.highlight"),
+            Item::Triggers => self.automation_ui.global_focus(),
             Item::Policy => control(self, "settings.keepalive"),
             Item::KeysAndPassword => control(self, "security.locked.unlock"),
             Item::Lock => control(self, "security.lock.biometric"),

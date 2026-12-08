@@ -36765,6 +36765,10 @@ fn proxy_stop_of(selector: &str) -> Option<&'static str> {
         "hosts.advanced" => Some("advanced"),
         "hosts.proxy.kind" | "connection.proxy.kind" => Some("kind"),
         "hosts.proxy.credential.list" | "connection.proxy.credential.list" => Some("credential"),
+        "hosts.automation.script.list" | "connection.automation.script.list" => {
+            Some("login-script")
+        }
+        "hosts.automation.list" | "connection.automation.list" => Some("triggers"),
         _ => None,
     }
 }
@@ -36824,6 +36828,10 @@ async fn ssh_host_dialog_tab_follows_the_drawn_order(cx: &mut TestAppContext) {
     // the proxy type choice one above the ProxyCommand (R5).
     selectors.push("hosts.advanced");
     selectors.push("hosts.proxy.kind");
+    // The login script and the trigger lists are a stop each, at the foot of the
+    // advanced section (R3).
+    selectors.push("hosts.automation.script.list");
+    selectors.push("hosts.automation.list");
 
     assert_tab_follows_drawn_order(&view, cx, "ssh", &selectors, |cx, selector| {
         let draft = cx
@@ -36884,6 +36892,11 @@ fn assert_connection_tab_follows_drawn_order(
     );
     if desktop {
         selectors.push("connection.proxy.kind");
+    }
+    // A text session's login script and trigger lists are a stop each (R3).
+    if cx.debug_bounds("connection.automation.list").is_some() {
+        selectors.push("connection.automation.script.list");
+        selectors.push("connection.automation.list");
     }
     assert_tab_follows_drawn_order(view, cx, protocol, &selectors, |cx, selector| {
         let field = *fields
@@ -79215,6 +79228,12 @@ async fn telnet_jump_hosts_are_chosen_with_the_keyboard_alone(cx: &mut TestAppCo
     assert_eq!(focused(cx), Some("list"), "Tab comes back to it");
     press_key(cx, "tab");
     assert_eq!(focused(cx), Some("add"), "then reaches the hosts to add");
+    // The login script and the trigger lists below the hops are a stop each (R3).
+    for list in ["login-script", "triggers"] {
+        press_key(cx, "tab");
+        let reached = cx.update(|window, app| view.read(app).focused_proxy_stop_for_test(window));
+        assert_eq!(reached, Some(list), "Tab reaches the {list} list");
+    }
     // Round to the first field, where Enter saves.
     press_key(cx, "tab");
     assert_eq!(focused(cx), None, "the ring wraps to the fields");
@@ -82775,4 +82794,723 @@ async fn the_tag_and_folder_filters_are_chosen_from_the_keyboard(cx: &mut TestAp
             == Some(crate::app::view::Tool::Snippets),
         "the manager stays open throughout"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Login scripts and triggers (R3)
+// ---------------------------------------------------------------------------
+
+/// Writes a vault holding one shared credential with `password`, and returns its id.
+fn seed_vault_password(
+    dir: &TempDir,
+    secrets: &Arc<shellune_storage::MemorySecrets>,
+    name: &str,
+    password: &str,
+) -> shellune_core::CredentialId {
+    let id = shellune_core::CredentialId::new();
+    let mut content = shellune_storage::VaultContent::new();
+    content
+        .insert_credential(shellune_storage::VaultCredentialRecord::new(
+            shellune_core::CredentialMeta::new(
+                id,
+                name.to_owned(),
+                Some("admin".to_owned()),
+                shellune_core::VaultRecordVersion::new(1, "seed"),
+            ),
+            shellune_core::SecretString::new(password),
+        ))
+        .expect("the credential is inserted");
+    shellune_storage::VaultStore::at(dir.path())
+        .save_records(
+            &content,
+            &[],
+            &[shellune_storage::UnsealSource::LocalMachine],
+            shellune_storage::KdfParams::new(8, 1, 1).expect("cheap parameters"),
+            secrets.as_ref(),
+        )
+        .expect("the vault is written");
+    id
+}
+
+/// A step that waits for `expect` and types `text`.
+fn text_step(expect: &str, text: &str, timeout: u16) -> shellune_core::LoginStep {
+    shellune_core::LoginStep::new(
+        expect,
+        shellune_core::SendText::Text { text: text.into() },
+        timeout,
+    )
+    .expect("a valid step")
+}
+
+/// A step that waits for `expect` and sends the vault password of `credential`.
+fn vault_step(expect: &str, credential: shellune_core::CredentialId) -> shellune_core::LoginStep {
+    shellune_core::LoginStep::new(
+        expect,
+        shellune_core::SendText::VaultSecret {
+            credential_id: credential,
+        },
+        10,
+    )
+    .expect("a valid step")
+}
+
+fn script_status(
+    cx: &mut VisualTestContext,
+    pane: &Entity<TerminalPane>,
+) -> Option<crate::app::automation::ScriptStatus> {
+    cx.update(|_window, app| pane.read(app).login_script_status_for_test())
+}
+
+/// The Telnet test server asks for a login and a password; the record's login script
+/// answers both - the password from the vault - and the device lets it in. Neither the
+/// screen nor the session log ever holds the password (R3).
+#[gpui::test]
+async fn a_login_script_answers_the_telnet_prompts_with_the_vault_password(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::automation::ScriptStatus;
+    use shellune_telnet::testserver::{self, TestServer};
+
+    let mut server = TestServer::start().expect("the Telnet test server starts");
+    let dir = TempDir::new("login-script-telnet");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_vault_password(&dir, &secrets, "switch admin", testserver::PASSWORD);
+    let mut record = shellune_core::TelnetConfig::new("switch", server.host()).expect("telnet");
+    record.set_port(u32::from(server.port())).expect("port");
+    record.set_plaintext_confirmed(true);
+    record
+        .set_login_script(vec![
+            text_step("login:", testserver::USER, 10),
+            vault_step("Password:", credential),
+        ])
+        .expect("a valid script");
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    assert!(
+        cx.update(|_window, app| view.read(app).vault_content_ready()),
+        "the vault is open"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    let session = telnet_session(cx, &view).expect("a Telnet session is registered");
+    let pane = telnet_pane_for(cx, &view, session);
+    let log_path = dir.path().join("login.log");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.start_log(&log_path, shellune_terminal::LogFormat::Raw, cx)
+                .expect("the log starts");
+        });
+    });
+    let screen = telnet_screen_until(cx, &pane, testserver::WELCOME);
+    assert_eq!(server.observed().logins, 1, "the device let the script in");
+    assert_eq!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Finished { total: 2 })
+    );
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    assert!(
+        String::from_utf8_lossy(&sent).contains(&format!("{}\r", testserver::PASSWORD)),
+        "the password was sent with its carriage return"
+    );
+    assert!(
+        !screen.contains(testserver::PASSWORD),
+        "the screen never shows the password: {screen:?}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).masked_secrets_for_test()),
+        1,
+        "the password is masked in this session's logs"
+    );
+    assert!(
+        !cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()),
+        "a finished script leaves no line above the grid"
+    );
+    // The session is the user's from here.
+    type_into_pane(cx, &pane, "after-login\r");
+    telnet_screen_until(cx, &pane, "you typed: after-login");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let _ = pane.stop_log(cx);
+        });
+    });
+    let logged = std::fs::read(&log_path).expect("the log was written");
+    let logged = String::from_utf8_lossy(&logged);
+    assert!(logged.contains("you typed: after-login"), "{logged:?}");
+    assert!(
+        !logged.contains(testserver::PASSWORD),
+        "the log never holds the password: {logged:?}"
+    );
+    server.stop();
+}
+
+/// A password a device echoes back is masked in the log; a step whose text never
+/// comes fails at its timeout, says which step and why above the grid, and nothing of
+/// the later steps is sent; a session that ends stops the script (R3).
+#[gpui::test]
+async fn a_login_script_masks_an_echoed_password_and_stops_at_a_step_that_never_matches(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::automation::{ScriptFailure, ScriptStatus};
+
+    let (pane, cx) = pane_with("", cx);
+    let tag = cx.update(|_window, app| pane.read(app).tag());
+    let credential = shellune_core::CredentialId::new();
+    let dir = TempDir::new("login-script-mask");
+    let log_path = dir.path().join("masked.log");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.start_log(&log_path, shellune_terminal::LogFormat::Plain, cx)
+                .expect("the log starts");
+            pane.install_automation(
+                vec![
+                    vault_step("Password:", credential),
+                    text_step("never-appears", "second", 3),
+                    text_step("$", "third", 3),
+                ],
+                &[],
+                cx,
+            );
+            pane.start_login_script(cx);
+        });
+    });
+    cx.run_until_parked();
+    let feed = |cx: &mut VisualTestContext, bytes: &[u8]| {
+        let bytes = bytes.to_vec();
+        cx.update(|_window, app| {
+            pane.update(app, |pane, cx| {
+                pane.adopt_events(tag, vec![SourceEvent::Data(bytes)], cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    feed(cx, b"Password: ");
+    assert!(
+        cx.update(|_window, app| pane.read(app).sent().is_empty()),
+        "nothing is sent before the vault hands the password over"
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.deliver_login_secret(0, Some(shellune_core::SecretString::new("pa55-echoed")), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        b"pa55-echoed\r".to_vec()
+    );
+    assert!(matches!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Running {
+            step: 2,
+            total: 3,
+            ..
+        })
+    ));
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.login").is_some());
+    assert!(cx.debug_bounds("terminal.login.cancel").is_some());
+    // The device echoes the password back.
+    feed(cx, b"pa55-echoed\r\nmotd\r\n");
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(3_100));
+    cx.run_until_parked();
+    assert_eq!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Failed {
+            step: 2,
+            total: 3,
+            reason: ScriptFailure::TimedOut { secs: 3 }
+        })
+    );
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.login.dismiss").is_some());
+    feed(cx, b"never-appears\r\n$ ");
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).sent().to_vec()),
+        b"pa55-echoed\r".to_vec(),
+        "no later step is sent after the failure"
+    );
+    click(cx, "terminal.login.dismiss");
+    // (GPUI keeps the bounds of a selector once drawn, so the model is asked.)
+    assert!(!cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()));
+
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let _ = pane.stop_log(cx);
+        });
+    });
+    let logged = std::fs::read_to_string(&log_path).expect("the log was written");
+    assert!(logged.contains("******"), "{logged:?}");
+    assert!(!logged.contains("pa55-echoed"), "{logged:?}");
+
+    // A session that ends stops a waiting step.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.install_automation(vec![text_step("never", "x", 30)], &[], cx);
+            pane.start_login_script(cx);
+            pane.adopt_events(tag, vec![SourceEvent::Lost("reset".to_owned())], cx);
+        });
+    });
+    cx.run_until_parked();
+    let status = script_status(cx, &pane);
+    assert!(
+        matches!(
+            status,
+            Some(ScriptStatus::Failed {
+                step: 1,
+                reason: ScriptFailure::SessionEnded,
+                ..
+            })
+        ),
+        "{status:?}"
+    );
+}
+
+/// A serial record whose login script sends a vault password, for the tests.
+fn scripted_serial_record(
+    name: &str,
+    device: &str,
+    credential: shellune_core::CredentialId,
+) -> shellune_core::ConnectionRecord {
+    let mut config = shellune_core::SerialConfig::new(name, device).expect("a valid serial record");
+    config.set_local_echo(true);
+    config
+        .set_login_script(vec![vault_step("Password:", credential)])
+        .expect("a valid script");
+    shellune_core::ConnectionRecord::Serial(config)
+}
+
+/// A locked vault is unlocked before a script that sends one of its passwords runs.
+/// Cancelling the unlock skips the script and leaves the session usable; unlocking
+/// runs it, and a serial line's local echo never shows or logs the password (R3).
+#[gpui::test]
+async fn a_locked_vault_unlocks_before_a_login_script_and_a_cancel_skips_only_the_script(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::automation::{ScriptSkip, ScriptStatus};
+
+    let dir = TempDir::new("login-script-vault");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let credential = seed_vault_password(&dir, &secrets, "console", "s3rial-secret");
+    let first = scripted_serial_record("first", "/dev/ttyFAKE1", credential);
+    let second = scripted_serial_record("second", "/dev/ttyFAKE2", credential);
+    seed_connections(&dir.store(), vec![first.clone(), second.clone()]);
+    let (view, cx) = remembered_window(cx, &dir, secrets);
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Err(shellune_storage::BiometricError::Cancelled), Ok(())]),
+    );
+    let verifier = authenticator.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(authenticator);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).security_locked_for_test()));
+
+    let mount = |cx: &mut VisualTestContext,
+                 record: &shellune_core::ConnectionRecord,
+                 link: SerialLink|
+     -> SessionId {
+        let record = record.clone();
+        let id = cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.attach_scripted_serial_for_test(
+                    &record,
+                    link,
+                    "/dev/ttyFAKE",
+                    "115200 8N1, none flow control",
+                    true,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        id
+    };
+
+    // The unlock is asked for, and cancelled: the script does not run.
+    let (link, device, _peer) = scripted_serial();
+    let id = mount(cx, &first, link);
+    assert_eq!(
+        verifier.verify_calls(),
+        1,
+        "the locked vault asked for an unlock"
+    );
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("its terminal");
+    assert_eq!(
+        script_status(cx, &pane),
+        Some(ScriptStatus::Skipped(ScriptSkip::VaultLocked))
+    );
+    assert!(cx.update(|_window, app| pane.read(app).login_strip_shown_for_test()));
+    device.push_from_device(b"Password: ");
+    pump_serial_until(&view, cx, id, |pane| {
+        pane.visible_text()
+            .iter()
+            .any(|line| line.contains("Password:"))
+    });
+    assert!(
+        device.written().is_empty(),
+        "nothing was sent for the script"
+    );
+    // The session itself is usable.
+    cx.update(|_window, app| pane.update(app, |pane, cx| pane.type_text("ls\r", cx)));
+    cx.run_until_parked();
+    assert!(wait_for(|| device.written().starts_with(b"ls")));
+
+    // A second session asks again; this time the unlock is granted and the script
+    // answers the prompt with the vault password.
+    let (link, device, _peer) = scripted_serial();
+    let id = mount(cx, &second, link);
+    assert_eq!(verifier.verify_calls(), 2);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("its terminal");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(script_status(cx, &pane), Some(ScriptStatus::Running { .. })) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the script never started: {:?}",
+            script_status(cx, &pane)
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let log_path = dir.path().join("serial-login.log");
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.start_log(&log_path, shellune_terminal::LogFormat::Plain, cx)
+                .expect("the log starts");
+        });
+    });
+    device.push_from_device(b"Password: ");
+    pump_serial_until(&view, cx, id, |pane| {
+        matches!(
+            pane.login_script_status_for_test(),
+            Some(ScriptStatus::Finished { .. })
+        )
+    });
+    assert!(
+        wait_for(|| device.written() == b"s3rial-secret\r"),
+        "the password reached the device: {:?}",
+        String::from_utf8_lossy(&device.written())
+    );
+    let screen = cx.update(|_window, app| pane.read(app).visible_text().join("\n"));
+    assert!(
+        !screen.contains("s3rial-secret"),
+        "the local echo does not show the password: {screen:?}"
+    );
+    // A device that echoes it anyway is masked in the log.
+    device.push_from_device(b"s3rial-secret\r\nready\r\n");
+    pump_serial_until(&view, cx, id, |pane| {
+        pane.visible_text()
+            .iter()
+            .any(|line| line.contains("ready"))
+    });
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            let _ = pane.stop_log(cx);
+        });
+    });
+    let logged = std::fs::read_to_string(&log_path).expect("the log was written");
+    assert!(!logged.contains("s3rial-secret"), "{logged:?}");
+    assert!(logged.contains("******"), "{logged:?}");
+    assert!(logged.contains("ready"), "{logged:?}");
+}
+
+/// Global and per-connection triggers watch a session: a highlight paints its match, a
+/// sending trigger answers once per interval however often the line repeats, never on
+/// the alternate screen, and the counts are kept for the lists (R3).
+#[gpui::test]
+async fn triggers_highlight_and_answer_without_looping_and_count_what_fired(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::{Trigger, TriggerAction, TriggerColor};
+
+    let dir = TempDir::new("triggers");
+    let paint = Trigger::new(
+        "errors",
+        "ERROR",
+        TriggerAction::Highlight {
+            color: TriggerColor::Red,
+        },
+    )
+    .expect("trigger");
+    let answer = Trigger::new(
+        "confirm",
+        r"Continue\? \(y/n\)",
+        TriggerAction::Send { text: "y".into() },
+    )
+    .expect("trigger");
+    let notify = Trigger::new("disk", "disk full", TriggerAction::Notify).expect("trigger");
+    let mut config =
+        shellune_core::SerialConfig::new("bench", "/dev/ttyFAKE0").expect("a serial record");
+    config
+        .set_triggers(vec![notify.clone()])
+        .expect("valid triggers");
+    let record = shellune_core::ConnectionRecord::Serial(config);
+    let mut book = HostBook::new();
+    book.set_triggers(vec![paint.clone(), answer.clone()])
+        .expect("valid triggers");
+    book.insert_connection(record.clone())
+        .expect("the record is added");
+    dir.store().save(&book).expect("the book is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    let (link, device, _peer) = scripted_serial();
+    let id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_scripted_serial_for_test(
+                &record,
+                link,
+                "/dev/ttyFAKE0",
+                "115200 8N1, none flow control",
+                false,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+
+    device.push_from_device(b"ERROR: fan stopped\r\nall ok\r\n");
+    pump_serial_until(&view, cx, id, |pane| {
+        pane.visible_text()
+            .iter()
+            .any(|line| line.contains("all ok"))
+    });
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("its terminal");
+    let red = shellune_terminal::trigger_colour(TriggerColor::Red);
+    let painted = cx
+        .update(|_window, app| pane.read(app).foreground_of_for_test("ERROR"))
+        .expect("the line is on screen");
+    assert!(painted.iter().all(|ink| *ink == red), "{painted:?}");
+    let plain = cx
+        .update(|_window, app| pane.read(app).foreground_of_for_test("fan"))
+        .expect("the line is on screen");
+    assert!(plain.iter().all(|ink| *ink != red), "{plain:?}");
+
+    // The same question many times at once is answered once.
+    device.push_from_device(&b"Continue? (y/n)\r\n".repeat(20));
+    pump_serial_until(&view, cx, id, |_| device.written() == b"y\r");
+    assert!(wait_for(|| device.written() == b"y\r"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    pump_serial(&view, cx, id);
+    assert_eq!(device.written(), b"y\r".to_vec(), "one answer, not a loop");
+    // After the interval it may answer again, once.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1_100));
+    device.push_from_device(&b"Continue? (y/n)\r\n".repeat(5));
+    assert!(wait_for(|| {
+        pump_serial(&view, cx, id);
+        device.written() == b"y\ry\r"
+    }));
+    // A full-screen program never gets an answer.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1_100));
+    device.push_from_device(b"\x1b[?1049hContinue? (y/n)\r\n");
+    pump_serial_until(&view, cx, id, |pane| pane.is_alternate_screen());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    pump_serial(&view, cx, id);
+    assert_eq!(
+        device.written(),
+        b"y\ry\r".to_vec(),
+        "no answer on the alternate screen"
+    );
+    device.push_from_device(b"\x1b[?1049l");
+    pump_serial_until(&view, cx, id, |pane| !pane.is_alternate_screen());
+
+    // The record's own notifying trigger fires too.
+    device.push_from_device(b"warning: disk full\r\n");
+    pump_serial_until(&view, cx, id, |pane| {
+        pane.visible_text()
+            .iter()
+            .any(|line| line.contains("disk full"))
+    });
+    let (answered, noticed, highlighted) = cx.update(|_window, app| {
+        let view = view.read(app);
+        (
+            view.trigger_count(answer.id()),
+            view.trigger_count(notify.id()),
+            view.trigger_count(paint.id()),
+        )
+    });
+    assert_eq!(answered, 2);
+    assert_eq!(noticed, 1);
+    assert_eq!(highlighted, 1);
+
+    // Turning the sending trigger off in the global list stops it at once.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let mut triggers = view.book().triggers().to_vec();
+            triggers[1].set_enabled(false);
+            let mut next = view.book().clone();
+            next.set_triggers(triggers).expect("valid triggers");
+            view.adopt_hosts_for_test(next, cx);
+        });
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1_100));
+    device.push_from_device(b"Continue? (y/n) final\r\n");
+    pump_serial_until(&view, cx, id, |pane| {
+        pane.visible_text()
+            .iter()
+            .any(|line| line.contains("final"))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    pump_serial(&view, cx, id);
+    assert_eq!(
+        device.written(),
+        b"y\ry\r".to_vec(),
+        "a switched-off trigger is silent"
+    );
+}
+
+/// The global trigger list of Settings adds, refuses a broken pattern next to it,
+/// switches off and removes triggers, and every change is written at once (R3).
+#[gpui::test]
+async fn global_triggers_are_managed_in_settings_and_written_at_once(cx: &mut TestAppContext) {
+    let dir = TempDir::new("global-triggers");
+    let (view, cx) = settings_view(cx, &dir);
+    click(cx, "settings.category.connection");
+    click(cx, "settings.item.triggers");
+    assert!(cx.debug_bounds("settings.triggers.empty").is_some());
+    click(cx, "settings.triggers.add");
+    type_into(cx, "settings.triggers.form.field.name", "errors");
+    type_into(cx, "settings.triggers.form.field.pattern", "ERROR(");
+    click(cx, "settings.triggers.form.save");
+    assert!(
+        cx.debug_bounds("settings.triggers.form.error").is_some(),
+        "a pattern that does not compile is refused where it was typed"
+    );
+    assert!(cx.update(|_window, app| view.read(app).book().triggers().is_empty()));
+    clear_field(cx, "settings.triggers.form.field.pattern", 1);
+    click(cx, "settings.triggers.form.color.yellow");
+    click(cx, "settings.triggers.form.save");
+    let saved = dir.store().load().expect("the file loads");
+    assert_eq!(saved.triggers().len(), 1);
+    assert_eq!(saved.triggers()[0].pattern(), "ERROR");
+    assert_eq!(
+        saved.triggers()[0].action(),
+        &shellune_core::TriggerAction::Highlight {
+            color: shellune_core::TriggerColor::Yellow
+        }
+    );
+    assert!(
+        cx.debug_bounds("settings.triggers.trigger.count.0")
+            .is_some()
+    );
+
+    // A sending trigger needs its text.
+    click(cx, "settings.triggers.add");
+    type_into(cx, "settings.triggers.form.field.name", "confirm");
+    type_into(cx, "settings.triggers.form.field.pattern", r"\(y/n\)");
+    click(cx, "settings.triggers.form.action.send");
+    click(cx, "settings.triggers.form.save");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).book().triggers().len()),
+        1,
+        "a sending trigger without its text is refused"
+    );
+    type_into(cx, "settings.triggers.form.field.text", "y");
+    click(cx, "settings.triggers.form.save");
+    assert_eq!(
+        dir.store().load().expect("the file loads").triggers().len(),
+        2
+    );
+
+    // Switched off, then removed: each written at once.
+    click(cx, "settings.triggers.trigger.toggle.1");
+    assert!(!dir.store().load().expect("the file loads").triggers()[1].enabled());
+    click(cx, "settings.triggers.trigger.remove.0");
+    let left = dir.store().load().expect("the file loads");
+    assert_eq!(left.triggers().len(), 1);
+    assert_eq!(left.triggers()[0].name(), "confirm");
+}
+
+/// The host dialog's advanced section holds the login script and the host's own
+/// triggers; they are saved with the host and shown again when it is edited (R3).
+#[gpui::test]
+async fn the_host_dialog_saves_a_login_script_and_triggers_with_the_host(cx: &mut TestAppContext) {
+    let dir = TempDir::new("host-automation");
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.simulate_resize(size(px(1400.0), px(4000.0)));
+    cx.run_until_parked();
+    click(cx, "hosts.new");
+    type_into(cx, "hosts.field.address", "10.0.0.9");
+    type_into(cx, "hosts.field.user", "ops");
+    click(cx, "hosts.advanced");
+    assert!(cx.debug_bounds("hosts.automation.script.empty").is_some());
+    click(cx, "hosts.automation.script.add");
+    type_into(cx, "hosts.automation.step.field.expect", "login:");
+    type_into(cx, "hosts.automation.step.field.text", "ops");
+    click(cx, "hosts.automation.form.save");
+    assert!(cx.debug_bounds("hosts.automation.step.0").is_some());
+    click(cx, "hosts.automation.script.add");
+    type_into(cx, "hosts.automation.step.field.expect", "$");
+    type_into(cx, "hosts.automation.step.field.text", "sudo -i");
+    clear_field(cx, "hosts.automation.step.field.timeout", 2);
+    type_into(cx, "hosts.automation.step.field.timeout", "0");
+    click(cx, "hosts.automation.form.save");
+    assert!(
+        cx.debug_bounds("hosts.automation.form.error").is_some(),
+        "a timeout of zero is refused"
+    );
+    assert!(
+        cx.debug_bounds("hosts.automation.step.1").is_none(),
+        "the refused step is not listed"
+    );
+    clear_field(cx, "hosts.automation.step.field.timeout", 1);
+    type_into(cx, "hosts.automation.step.field.timeout", "20");
+    click(cx, "hosts.automation.form.save");
+    // The second step goes first.
+    click(cx, "hosts.automation.step.up.1");
+    click(cx, "hosts.automation.add");
+    type_into(cx, "hosts.automation.form.field.name", "panic");
+    type_into(cx, "hosts.automation.form.field.pattern", "Kernel panic");
+    click(cx, "hosts.automation.form.action.notify");
+    click(cx, "hosts.automation.form.save");
+    click(cx, "hosts.save");
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("the host was saved");
+    let steps: Vec<(&str, u16)> = host
+        .login_script()
+        .iter()
+        .map(|step| (step.expect(), step.timeout_secs()))
+        .collect();
+    assert_eq!(steps, vec![("$", 20), ("login:", 10)]);
+    assert_eq!(host.triggers().len(), 1);
+    assert_eq!(host.triggers()[0].name(), "panic");
+    let on_disk = dir.store().load().expect("the file loads");
+    assert_eq!(on_disk.hosts()[0].login_script().len(), 2);
+
+    // Edited again, the lists show what was saved, and a removal is saved.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_edit_host_for_test(&host, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.automation.step.1").is_some());
+    assert!(cx.debug_bounds("hosts.automation.trigger.0").is_some());
+    click(cx, "hosts.automation.trigger.remove.0");
+    click(cx, "hosts.save");
+    let host = cx
+        .update(|_window, app| view.read(app).book().hosts().first().cloned())
+        .expect("the host is still saved");
+    assert!(host.triggers().is_empty());
+    assert_eq!(host.login_script().len(), 2, "the script is kept");
 }

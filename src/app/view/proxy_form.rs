@@ -700,7 +700,7 @@ impl ShelluneView {
         } else if self.proxy_credential_focus.is_focused(window) {
             Some("credential")
         } else {
-            None
+            self.focused_automation_stop_for_test(window)
         }
     }
 

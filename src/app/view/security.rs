@@ -461,6 +461,9 @@ pub(crate) enum SecurityPending {
     Desktop(shellune_core::SessionId),
     /// Start one Telnet session whose proxy or jump hosts read the vault (R6).
     Telnet(shellune_core::SessionId),
+    /// Run the login script of one live session, which sends a vault password (R3).
+    /// A cancel skips the script; the session itself stays as it is.
+    LoginScript(shellune_core::SessionId),
     /// Write the private-key export with pre-validated parameters after verification (R1, R4).
     ExportKey {
         key: KeyId,
@@ -517,7 +520,9 @@ impl PartialEq for SecurityPending {
                     take_panel: tb,
                 },
             ) => sa == sb && ha == hb && ta == tb,
-            (Self::Desktop(a), Self::Desktop(b)) | (Self::Telnet(a), Self::Telnet(b)) => a == b,
+            (Self::Desktop(a), Self::Desktop(b))
+            | (Self::Telnet(a), Self::Telnet(b))
+            | (Self::LoginScript(a), Self::LoginScript(b)) => a == b,
             (
                 Self::ExportKey {
                     key: ka,
@@ -6472,6 +6477,10 @@ impl ShelluneView {
                 SecurityPending::Desktop(session) | SecurityPending::Telnet(session) => {
                     self.security_fail_desktop(session, reason.to_owned());
                 }
+                // The session is live and stays usable; only its script does not run.
+                SecurityPending::LoginScript(session) => {
+                    self.skip_login_script_for(session, cx);
+                }
                 SecurityPending::HostSecrets => {
                     self.host_form_save_failed(reason);
                 }
@@ -7509,6 +7518,7 @@ impl ShelluneView {
                     | SecurityPending::ResumeChain { .. }
                     | SecurityPending::Desktop(_)
                     | SecurityPending::Telnet(_)
+                    | SecurityPending::LoginScript(_)
                     | SecurityPending::ExportKey { .. }
                     | SecurityPending::OpenAction(_)
                     | SecurityPending::HostSecrets
@@ -7595,6 +7605,10 @@ impl ShelluneView {
                     self.security_touch(cx);
                     self.start_telnet_session(session, cx);
                     self.security.operation_granted = false;
+                }
+                SecurityPending::LoginScript(session) => {
+                    self.security_touch(cx);
+                    self.resume_login_script(session, cx);
                 }
                 SecurityPending::ExportKey {
                     key,
@@ -7738,7 +7752,9 @@ impl ShelluneView {
     pub(crate) fn security_drop_pending_session(&mut self, session: shellune_core::SessionId) {
         self.security.session_verify_failures.remove(&session);
         self.security.lock.pending.retain(|step| match step {
-            SecurityPending::Desktop(id) | SecurityPending::Telnet(id) => *id != session,
+            SecurityPending::Desktop(id)
+            | SecurityPending::Telnet(id)
+            | SecurityPending::LoginScript(id) => *id != session,
             SecurityPending::ResumeChain {
                 session: Some(id), ..
             } => *id != session,
@@ -9126,6 +9142,11 @@ impl ShelluneView {
 // ---------------------------------------------------------------------------
 
 impl ShelluneView {
+    /// Whether `step` waits in the verification queue (R3).
+    pub(crate) fn security_pending_contains(&self, step: &SecurityPending) -> bool {
+        self.security.lock.pending.contains(step)
+    }
+
     /// Whether the vault's records can be read now: not locked, and not still
     /// being opened at start-up. A machine without a vault file is ready - it
     /// simply holds nothing.

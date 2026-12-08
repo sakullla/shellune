@@ -1022,6 +1022,10 @@ pub struct HostDraft {
     /// numbers an override starts from can be refreshed once the preferences are known.
     connection: HostConnectionDraft,
     connection_record: Option<HostConnection>,
+    /// The login script, step by step, as the form's step editor left it (R3).
+    login_script: Vec<shellune_core::LoginStep>,
+    /// This host's own triggers, as the form's trigger editor left them (R3).
+    triggers: Vec<shellune_core::Trigger>,
 }
 
 impl HostDraft {
@@ -1055,6 +1059,8 @@ impl HostDraft {
             auto_reconnect: None,
             connection: HostConnectionDraft::of(None, ConnectionDefaults::default()),
             connection_record: None,
+            login_script: Vec::new(),
+            triggers: Vec::new(),
         }
     }
 
@@ -1101,7 +1107,35 @@ impl HostDraft {
             auto_reconnect: host.auto_reconnect(),
             connection: HostConnectionDraft::of(host.connection(), ConnectionDefaults::default()),
             connection_record: host.connection(),
+            login_script: host.login_script().to_vec(),
+            triggers: host.triggers().to_vec(),
         }
+    }
+
+    /// The login script the form holds (R3).
+    #[must_use]
+    pub fn login_script(&self) -> &[shellune_core::LoginStep] {
+        &self.login_script
+    }
+
+    /// Replaces the login script; returns whether it changed.
+    pub fn set_login_script(&mut self, steps: Vec<shellune_core::LoginStep>) -> bool {
+        let changed = self.login_script != steps;
+        self.login_script = steps;
+        changed
+    }
+
+    /// The host's own triggers the form holds (R3).
+    #[must_use]
+    pub fn triggers(&self) -> &[shellune_core::Trigger] {
+        &self.triggers
+    }
+
+    /// Replaces the host's own triggers; returns whether they changed.
+    pub fn set_triggers(&mut self, triggers: Vec<shellune_core::Trigger>) -> bool {
+        let changed = self.triggers != triggers;
+        self.triggers = triggers;
+        changed
     }
 
     /// The protocol this host's transfers start with.
@@ -1297,6 +1331,8 @@ impl HostDraft {
             || self.forward_agent
             || self.security_profile.is_some()
             || self.auto_reconnect.is_some()
+            || !self.login_script.is_empty()
+            || !self.triggers.is_empty()
             || self.connection.choice() != ConnectionChoice::Inherit
     }
 
@@ -1537,6 +1573,7 @@ impl HostDraft {
                 self.apply_sign_in(&mut host);
                 self.apply_route(&mut host)?;
                 self.apply_connection(&mut host)?;
+                self.apply_automation(&mut host)?;
                 Ok(HostEdit::replace(host))
             }
             None => {
@@ -1552,9 +1589,18 @@ impl HostDraft {
                 self.apply_sign_in(&mut host);
                 self.apply_route(&mut host)?;
                 self.apply_connection(&mut host)?;
+                self.apply_automation(&mut host)?;
                 Ok(HostEdit::create(host))
             }
         }
+    }
+
+    /// Writes the login script and the host's own triggers (R3).
+    fn apply_automation(&self, host: &mut HostConfig) -> Result<(), String> {
+        host.set_login_script(self.login_script.clone())
+            .map_err(|problem| problem.to_string())?;
+        host.set_triggers(self.triggers.clone())
+            .map_err(|problem| problem.to_string())
     }
 
     /// Applies the group field as the canonical path it names.
@@ -4313,9 +4359,13 @@ pub struct ProtocolDraft {
     /// The SSH jump hosts a Telnet connection travels through, in order (R6).
     jumps: Vec<HostId>,
     /// The Telnet record the form was opened on: what the form does not show - its
-    /// login script, triggers, reconnect override and the answered clear-text
-    /// question - is kept exactly as it was saved.
+    /// reconnect override and the answered clear-text question - is kept exactly as
+    /// it was saved.
     telnet_base: Option<TelnetConfig>,
+    /// The login script of a Telnet or serial connection (R3).
+    login_script: Vec<shellune_core::LoginStep>,
+    /// The own triggers of a Telnet or serial connection (R3).
+    triggers: Vec<shellune_core::Trigger>,
 }
 
 impl ProtocolDraft {
@@ -4355,7 +4405,42 @@ impl ProtocolDraft {
             proxy: ProxyDraft::default(),
             jumps: Vec::new(),
             telnet_base: None,
+            login_script: Vec::new(),
+            triggers: Vec::new(),
         }
+    }
+
+    /// Whether this kind of connection runs a login script and triggers (R3): the
+    /// character sessions do, a remote desktop does not.
+    #[must_use]
+    pub fn has_automation(&self) -> bool {
+        matches!(self.protocol, ProtocolKind::Telnet | ProtocolKind::Serial)
+    }
+
+    /// The login script the form holds (R3).
+    #[must_use]
+    pub fn login_script(&self) -> &[shellune_core::LoginStep] {
+        &self.login_script
+    }
+
+    /// Replaces the login script; returns whether it changed.
+    pub fn set_login_script(&mut self, steps: Vec<shellune_core::LoginStep>) -> bool {
+        let changed = self.login_script != steps;
+        self.login_script = steps;
+        changed
+    }
+
+    /// The connection's own triggers the form holds (R3).
+    #[must_use]
+    pub fn triggers(&self) -> &[shellune_core::Trigger] {
+        &self.triggers
+    }
+
+    /// Replaces the connection's own triggers; returns whether they changed.
+    pub fn set_triggers(&mut self, triggers: Vec<shellune_core::Trigger>) -> bool {
+        let changed = self.triggers != triggers;
+        self.triggers = triggers;
+        changed
     }
 
     /// A form filled with a saved connection.
@@ -4425,6 +4510,8 @@ impl ProtocolDraft {
                 draft.stop_bits = config.stop_bits();
                 draft.flow = config.flow();
                 draft.local_echo = config.local_echo();
+                draft.login_script = config.login_script().to_vec();
+                draft.triggers = config.triggers().to_vec();
                 draft
             }
             ConnectionRecord::Telnet(config) => {
@@ -4442,6 +4529,8 @@ impl ProtocolDraft {
                 draft.proxy = ProxyDraft::of(config.proxy());
                 draft.jumps = config.jumps().to_vec();
                 draft.telnet_base = Some(config.clone());
+                draft.login_script = config.login_script().to_vec();
+                draft.triggers = config.triggers().to_vec();
                 draft
             }
             ConnectionRecord::Ssh(host) => {
@@ -4934,6 +5023,12 @@ impl ProtocolDraft {
                 config.set_stop_bits(self.stop_bits).map_err(problem_of)?;
                 config.set_flow(self.flow);
                 config.set_local_echo(self.local_echo);
+                config
+                    .set_login_script(self.login_script.clone())
+                    .map_err(|problem| automation_problem(&problem))?;
+                config
+                    .set_triggers(self.triggers.clone())
+                    .map_err(|problem| automation_problem(&problem))?;
                 (ConnectionRecord::Serial(config), group)
             }
             ProtocolKind::Ssh => {
@@ -4975,6 +5070,12 @@ impl ProtocolDraft {
                     .map_err(|reason| ConnectionProblem::new(ConnectionFormField::Group, reason))?;
                 config.set_jumps(self.jumps.iter().copied());
                 config.set_proxy(proxy()?);
+                config
+                    .set_login_script(self.login_script.clone())
+                    .map_err(|problem| automation_problem(&problem))?;
+                config
+                    .set_triggers(self.triggers.clone())
+                    .map_err(|problem| automation_problem(&problem))?;
                 (ConnectionRecord::Telnet(config), group)
             }
         };
@@ -5014,6 +5115,12 @@ impl ProtocolDraft {
             replaces: self.editing,
         })
     }
+}
+
+/// A login script or trigger list the record refused, shown on the name line: the
+/// step and trigger editors refuse every single bad entry before it gets here.
+fn automation_problem(problem: &shellune_core::AutomationProblem) -> ConnectionProblem {
+    ConnectionProblem::new(ConnectionFormField::Name, problem.to_string())
 }
 
 /// The name a blank field falls back to, which is what the connection reaches.

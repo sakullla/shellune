@@ -7435,6 +7435,183 @@ pub fn update_for(locale: Locale) -> &'static UpdateStrings {
 }
 
 // ---------------------------------------------------------------------------
+// Login scripts and triggers (R3)
+// ---------------------------------------------------------------------------
+
+/// Declares [`AutomationStrings`] and its two tables from one list, so a phrase cannot
+/// be added in one language and forgotten in the other.
+macro_rules! automation_strings {
+    ($($(#[doc = $doc:literal])* $field:ident: $en:literal, $zh:literal;)*) => {
+        /// Strings of login scripts and triggers (R3).
+        pub struct AutomationStrings {
+            $($(#[doc = $doc])* pub $field: &'static str,)*
+        }
+
+        impl AutomationStrings {
+            /// Every string of the table, in declaration order, for the completeness
+            /// test.
+            #[must_use]
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn all(&self) -> Vec<&'static str> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        /// The automation strings in English.
+        pub static ENGLISH_AUTOMATION: AutomationStrings =
+            AutomationStrings { $($field: $en,)* };
+        /// The automation strings in Chinese.
+        pub static CHINESE_AUTOMATION: AutomationStrings =
+            AutomationStrings { $($field: $zh,)* };
+    };
+}
+
+automation_strings! {
+    /// The pane line while the script waits for the vault
+    script_waiting_vault: "Login script: waiting for the vault to be unlocked.",
+        "登录脚本：等待解锁保险库。";
+    /// The pane line while a step waits
+    script_running: "Login script: step {step} of {total}, waiting for \"{expect}\".",
+        "登录脚本：第 {step}/{total} 步，等待“{expect}”。";
+    /// The pane line when a step failed
+    script_failed: "Login script stopped at step {step}: {reason}. Nothing more was sent.",
+        "登录脚本在第 {step} 步停止：{reason}。后续步骤未发送。";
+    /// A step timed out
+    script_timed_out: "its text did not appear within {secs} s", "等待的文本在 {secs} 秒内未出现";
+    /// The session ended under a step
+    script_session_ended: "the session ended", "会话已结束";
+    /// The vault could not give the password a step sends
+    script_secret_unavailable: "the vault password is not available (hidden)",
+        "无法读取保险库中的密码（已隐藏）";
+    /// A step's pattern does not compile
+    script_bad_pattern: "its pattern is not a valid regular expression", "其匹配模式不是有效的正则表达式";
+    /// The pane line when the script was skipped because the vault stayed locked
+    script_skipped_vault: "Login script skipped: the vault stayed locked. The session is usable.",
+        "已跳过登录脚本：保险库未解锁。会话仍可正常使用。";
+    /// Button: cancel the running script
+    script_cancel: "Cancel script", "取消脚本";
+    /// Button: hide the script's line
+    script_dismiss: "Dismiss", "关闭";
+    /// Host form: title of the login script group
+    script_title: "Login script", "登录脚本";
+    /// Host form: what a login script is
+    script_hint: "Once the session is ready, each step waits for its text and then sends its answer. A password is read from the vault when it is sent and never written to logs.",
+        "会话就绪后，每一步等待指定文本出现再发送应答。密码在发送时从保险库读取，不会写入日志。";
+    /// Host form: no step yet
+    script_empty: "No step yet.", "还没有步骤。";
+    /// Host form: one step in the list
+    script_row: "{step}. Wait for \"{expect}\", send {send} ({secs} s)",
+        "{step}. 等待“{expect}”，发送 {send}（{secs} 秒）";
+    /// Host form: a step sends typed text
+    script_row_text: "\"{text}\"", "“{text}”";
+    /// Host form: a step sends a vault password
+    script_row_vault: "the vault password \"{name}\"", "保险库密码“{name}”";
+    /// Host form: the vault password of a step is no longer there
+    script_row_vault_missing: "a vault password that no longer exists", "已不存在的保险库密码";
+    /// Button: add a step
+    script_add: "Add step", "添加步骤";
+    /// Button: edit
+    edit: "Edit", "编辑";
+    /// Button: remove
+    remove: "Remove", "删除";
+    /// Button: move up
+    move_up: "Move up", "上移";
+    /// Button: move down
+    move_down: "Move down", "下移";
+    /// Step form: the text to wait for
+    step_expect: "Wait for", "等待文本";
+    /// Step form: the text is a regular expression
+    step_regex: "Regular expression", "正则表达式";
+    /// Step form: send typed text
+    step_send_text: "Text", "文本";
+    /// Step form: send a vault password
+    step_send_vault: "Vault password", "保险库密码";
+    /// Step form: label of the answer kind
+    step_send: "Send", "发送";
+    /// Step form: the text to send
+    step_text: "Text to send (Enter is added)", "要发送的文本（自动追加回车）";
+    /// Step form: the timeout
+    step_timeout: "Timeout (seconds)", "超时（秒）";
+    /// Step form: no vault credential chosen
+    step_no_credential: "Choose the vault password to send.", "请选择要发送的保险库密码。";
+    /// Step form: the vault is locked, so no password can be chosen
+    step_vault_locked: "Unlock the vault to choose one of its passwords.", "解锁保险库后才能选择其中的密码。";
+    /// Step form: the vault holds no shared password
+    step_vault_empty: "The vault holds no shared password yet.", "保险库中还没有共享密码。";
+    /// Form: save
+    save: "Save", "保存";
+    /// Form: cancel
+    cancel: "Cancel", "取消";
+    /// Form: a number field holds no number
+    not_a_number: "Enter a whole number.", "请输入整数。";
+    /// Form: a pattern does not compile
+    bad_pattern: "Not a valid regular expression: {reason}", "不是有效的正则表达式：{reason}";
+    /// Form: a sending trigger sends nothing
+    send_empty: "Enter the text to send.", "请填写要发送的文本。";
+    /// Triggers: title of the group
+    triggers_title: "Triggers", "触发器";
+    /// Triggers: what a host's triggers are
+    triggers_hint_host: "Triggers of this connection watch its finished output lines, after the global ones in Settings.",
+        "此连接的触发器检查其输出中已完成的行，在设置中的全局触发器之后执行。";
+    /// Triggers: what the global triggers are
+    triggers_hint_global: "Global triggers watch the finished output lines of every terminal. A sending trigger never fires in a full-screen program and waits at least its interval between two answers.",
+        "全局触发器检查所有终端输出中已完成的行。发送类触发器不会在全屏程序中触发，两次发送之间至少间隔设定的时间。";
+    /// Triggers: none yet
+    triggers_empty: "No trigger yet.", "还没有触发器。";
+    /// Triggers: add one
+    triggers_add: "Add trigger", "添加触发器";
+    /// Triggers: how often one fired
+    triggers_count: "Fired {count} times", "已触发 {count} 次";
+    /// Triggers: the switch of one
+    triggers_enabled: "On", "启用";
+    /// Triggers: a stopped one
+    triggers_disabled: "Off", "停用";
+    /// Triggers: highlight action
+    action_highlight: "Highlight", "高亮";
+    /// Triggers: notify action
+    action_notify: "Notify", "通知";
+    /// Triggers: send action
+    action_send: "Send text", "发送文本";
+    /// Trigger form: name
+    trigger_name: "Name", "名称";
+    /// Trigger form: pattern
+    trigger_pattern: "Pattern (regular expression)", "匹配模式（正则表达式）";
+    /// Trigger form: action
+    trigger_action: "Action", "动作";
+    /// Trigger form: colour
+    trigger_color: "Colour", "颜色";
+    /// Trigger form: text to send
+    trigger_text: "Text to send (Enter is added)", "要发送的文本（自动追加回车）";
+    /// Trigger form: interval
+    trigger_interval: "Shortest interval (ms, at least 250)", "最小间隔（毫秒，不少于 250）";
+    /// Settings: the global triggers could not be saved
+    triggers_save_failed: "The triggers could not be saved: {reason}", "无法保存触发器：{reason}";
+    /// A trigger's notification title
+    notify_title: "Trigger \"{name}\" in {session}", "{session} 中的触发器“{name}”";
+    /// Colour names
+    color_red: "Red", "红";
+    /// Colour names
+    color_yellow: "Yellow", "黄";
+    /// Colour names
+    color_green: "Green", "绿";
+    /// Colour names
+    color_blue: "Blue", "蓝";
+    /// Colour names
+    color_magenta: "Magenta", "品红";
+    /// Colour names
+    color_cyan: "Cyan", "青";
+}
+
+/// The automation strings of one language.
+#[must_use]
+pub fn automation_for(locale: Locale) -> &'static AutomationStrings {
+    match locale {
+        Locale::English => &ENGLISH_AUTOMATION,
+        Locale::Chinese => &CHINESE_AUTOMATION,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The window's start (R3)
 // ---------------------------------------------------------------------------
 
@@ -9722,6 +9899,31 @@ mod ux_tests {
             assert_ne!(en, zh, "{en} is not translated");
             for name in ["{name}", "{reason}", "{target}", "{program}", "{line}"] {
                 assert_eq!(en.contains(name), zh.contains(name), "{en} / {zh}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_automation_tables_are_complete_and_translated() {
+        let english = ENGLISH_AUTOMATION.all();
+        let chinese = CHINESE_AUTOMATION.all();
+        assert_eq!(english.len(), chinese.len());
+        for (en, zh) in english.iter().zip(chinese.iter()) {
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            assert_ne!(en, zh, "{en} is not translated");
+            for slot in [
+                "{step}",
+                "{total}",
+                "{expect}",
+                "{reason}",
+                "{secs}",
+                "{send}",
+                "{text}",
+                "{name}",
+                "{count}",
+                "{session}",
+            ] {
+                assert_eq!(en.contains(slot), zh.contains(slot), "{en} / {zh}: {slot}");
             }
         }
     }

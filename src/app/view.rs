@@ -101,6 +101,7 @@ use shellune_storage::KeymapPreferences;
 use self::security::{HostFormEdit, HostFormSave, SecurityPending};
 
 mod ai;
+pub(crate) mod automation;
 mod backup;
 pub(crate) mod banner;
 pub(crate) mod batch;
@@ -947,6 +948,10 @@ pub struct ShelluneView {
     /// The button of the profile list, or of the form, the arrow keys point at (R6).
     shell_profiles_cursor: Option<usize>,
     shell_profile_actions_cursor: Option<usize>,
+    /// How often each trigger fired in this window, for the trigger lists (R3).
+    trigger_counts: std::collections::HashMap<shellune_core::TriggerId, u64>,
+    /// The step and trigger forms of the dialogs and of Settings (R3).
+    automation_ui: automation::AutomationUi,
     /// The typed fields of the form for a connection whose protocol is not SSH,
     /// present only while that form is open (R2, R18).
     protocol_fields: Option<ProtocolFields>,
@@ -4052,6 +4057,8 @@ impl ShelluneView {
             shell_profile_actions_focus: cx.focus_handle().tab_stop(true),
             shell_profiles_cursor: None,
             shell_profile_actions_cursor: None,
+            trigger_counts: std::collections::HashMap::new(),
+            automation_ui: automation::AutomationUi::new(cx),
             proxy_credential_cursor: None,
             protocol_fields: None,
             desktop_secrets: std::collections::HashMap::new(),
@@ -6844,13 +6851,20 @@ impl ShelluneView {
         });
         let pane_focus = pane.read(cx).focus_handle().clone();
         let paste_waiting = Some(pane.read(cx).paste_waiting_flag());
+        // Every terminal watches the global triggers and runs its record's login script
+        // (R3). An SSH terminal was given them before its first output.
+        let fresh = !pane.read(cx).automation_installed();
+        self.install_pane_automation(tag.session, &pane, None, cx);
         self.panes.push(OpenPane {
             tag,
             focus: pane_focus,
             paste_waiting,
-            content: PaneContent::Terminal(pane),
+            content: PaneContent::Terminal(pane.clone()),
             _subscriptions: vec![obs_sub, req_sub],
         });
+        if fresh {
+            self.start_pane_login_script(tag.session, &pane, cx);
+        }
         if focus {
             // A terminal that just opened is what the user asked for: show it, from
             // the hosts home or the settings alike.
@@ -7879,6 +7893,14 @@ impl ShelluneView {
             }
             terminal::PaneRequest::Broadcast(input) => {
                 self.broadcast_from(id, &input, cx);
+                return;
+            }
+            terminal::PaneRequest::LoginSecret { step, credential } => {
+                self.answer_login_secret(pane, step, credential, cx);
+                return;
+            }
+            terminal::PaneRequest::TriggersFired(ids) => {
+                self.count_triggers(&ids, cx);
                 return;
             }
             terminal::PaneRequest::Platform(platform) => {
@@ -11248,6 +11270,7 @@ impl ShelluneView {
         // The other protocol's fields belong to a form that is no longer drawn; a
         // switch back to this one builds its fields afresh (R7).
         self.protocol_fields = None;
+        self.automation_ui.close_dialog_forms();
         self.host_advanced = self
             .hosts
             .draft()
@@ -11467,6 +11490,8 @@ impl ShelluneView {
                 visible.push(TabStop::Field(conn.misses.clone()));
                 visible.push(TabStop::Field(conn.timeout.clone()));
             }
+            // The login script and trigger lists close the advanced section (R3).
+            visible.extend(self.automation_ui.dialog_stops());
         }
         visible
     }
@@ -11516,6 +11541,10 @@ impl ShelluneView {
                 }
             }
         }
+        // A character session's login script and trigger lists come last (R3).
+        if draft.has_automation() {
+            visible.extend(self.automation_ui.dialog_stops());
+        }
         visible
     }
 
@@ -11540,6 +11569,7 @@ impl ShelluneView {
         self.jump_picker = None;
         self.host_fields = None;
         self.host_connection_fields = None;
+        self.automation_ui.close_dialog_forms();
         self.host_draft_dirty = false;
         self.host_confirm_discard = false;
         self.last_invalid_host_field = None;
@@ -11610,6 +11640,7 @@ impl ShelluneView {
         self.invalid_host_fields.clear();
         self.last_invalid_protocol_field = None;
         self.invalid_protocol_fields.clear();
+        self.automation_ui.close_dialog_forms();
         let Some(draft) = self.hosts.protocol_draft().cloned() else {
             self.protocol_fields = None;
             return;
@@ -12079,6 +12110,7 @@ impl ShelluneView {
         }
         self.hosts.close_connection_editor();
         self.protocol_fields = None;
+        self.automation_ui.close_dialog_forms();
         self.host_draft_dirty = false;
         self.host_confirm_discard = false;
         self.last_invalid_protocol_field = None;
@@ -12462,7 +12494,10 @@ impl ShelluneView {
         self.book = next;
         self.key_presence.forget();
         self.note_data_changed(cx);
+        // A changed global list or record changes what open terminals watch (R3).
+        self.refresh_pane_triggers(cx);
         if close {
+            self.automation_ui.close_dialog_forms();
             self.hosts.close_editor();
             self.host_fields = None;
             self.host_connection_fields = None;
@@ -15049,6 +15084,14 @@ impl ShelluneView {
             pane.apply_presentation(mode);
             pane
         });
+        // The login script and the triggers read the output from its first byte, so a
+        // prompt in the batch below is answered once the script starts (R3).
+        self.install_pane_automation(
+            id,
+            &pane,
+            Some((host.login_script().to_vec(), host.triggers().to_vec())),
+            cx,
+        );
         // The batch the window drained before the pane existed belongs to this process,
         // and reaches the grid only because the tag matches.
         pane.update(cx, |pane, cx| pane.adopt_events(tag, pending, cx));
@@ -15083,7 +15126,10 @@ impl ShelluneView {
             let line = format!("{command}\r");
             pane.update(cx, |pane, cx| pane.type_text(&line, cx));
         }
-        self.attach_pane(tag, pane, show, cx);
+        self.attach_pane(tag, pane.clone(), show, cx);
+        // The login script runs once the session is there, after the startup command
+        // (R3); a script that sends a vault password waits for the vault first.
+        self.start_pane_login_script(id, &pane, cx);
         // The terminal the user was waiting for is shown at once. A connection that
         // finished in the background only adds its tab, so it does not cover the
         // form or session the user is looking at.
@@ -16455,15 +16501,20 @@ impl ShelluneView {
     ) {
         let settings = self.workspace.notify_settings();
         let (kind, fallback) = match &request {
-            terminal::PaneNotice::Program(_) => (NotifyKind::Program, AttentionKind::Bell),
+            terminal::PaneNotice::Program(_) => (Some(NotifyKind::Program), AttentionKind::Bell),
             terminal::PaneNotice::Finished(finished) => {
                 if !settings.is_long(finished.duration) {
                     return;
                 }
-                (NotifyKind::LongCommand, AttentionKind::CommandFinished)
+                (
+                    Some(NotifyKind::LongCommand),
+                    AttentionKind::CommandFinished,
+                )
             }
+            // A notifying trigger is the user's own switch for this pattern (R3).
+            terminal::PaneNotice::Trigger { .. } => (None, AttentionKind::Bell),
         };
-        if !settings.allows(kind) {
+        if kind.is_some_and(|kind| !settings.allows(kind)) {
             return;
         }
         // In front means the window has the keyboard and this is the terminal the
@@ -16664,6 +16715,13 @@ impl ShelluneView {
                     ),
                 )
             }
+            terminal::PaneNotice::Trigger { name, line } => (
+                copy::fill(
+                    copy::automation_for(self.workspace.locale()).notify_title,
+                    &[("name", name), ("session", &session)],
+                ),
+                line.clone(),
+            ),
         };
         if held_back > 0 {
             body.push_str(&copy::fill(
