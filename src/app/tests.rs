@@ -76033,7 +76033,7 @@ async fn t7_multi_window_geometry_persistence_and_zero_leak_into_portable_backup
     let saved = shellune_storage::WorkspaceStore::at(dir.path())
         .load()
         .expect("v2 multi-window snapshot saved");
-    assert_eq!(saved.version(), shellune_core::WORKSPACE_FORMAT_VERSION);
+    assert_eq!(saved.version(), shellune_core::WORKSPACE_V2_FORMAT_VERSION);
     assert_eq!(saved.windows().len(), 2);
     assert_eq!(saved.windows()[0].bounds(), Some(b1));
     assert_eq!(saved.windows()[1].bounds(), Some(b2));
@@ -76544,7 +76544,7 @@ async fn t7_a2_multi_window_quit_freeze_uncheckpointed_sibling_and_blank_window0
         .expect("w0 bounds");
     let tab_w1 = WorkspaceTab::new(
         "Window 1 Shell",
-        PaneNode::leaf(PaneTarget::Local { shell: None }, TerminalMode::Classic),
+        PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
     )
     .expect("tab w1");
     let populated_w1 = WindowWorkspace::new(vec![tab_w1], PanelConfig::default())
@@ -77290,12 +77290,12 @@ async fn t7_a3_splash_window_tabs_preserved_when_sibling_checkpoints(cx: &mut Te
     let w1_bounds = SavedWindowBounds::new(980, 70, 900, 620, false).expect("w1");
     let tab0 = WorkspaceTab::new(
         "Splash Window 0 Tab",
-        PaneNode::leaf(PaneTarget::Local { shell: None }, TerminalMode::Classic),
+        PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
     )
     .expect("tab0");
     let tab1 = WorkspaceTab::new(
         "Restored Window 1 Tab",
-        PaneNode::leaf(PaneTarget::Local { shell: None }, TerminalMode::Classic),
+        PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
     )
     .expect("tab1");
     let ws0 = WindowWorkspace::new(vec![tab0], PanelConfig::default())
@@ -79399,6 +79399,214 @@ async fn a_local_session_restarts_as_the_shell_entry_it_was_started_with(cx: &mu
         unknown.map(|shell| (shell.name().to_owned(), shell.args().is_empty())),
         Some(("zsh".to_owned(), true)),
         "a program with no entry starts bare"
+    );
+}
+
+/// Two WSL distributions split in one tab are saved with their profile names and
+/// restore as themselves, arguments and all - not both as the one the tab is named
+/// after - while a plain shell keeps the layout in the format an earlier build reads
+/// (R6).
+#[gpui::test]
+async fn two_wsl_distributions_in_one_tab_restore_as_themselves(cx: &mut TestAppContext) {
+    use shellune_core::LocalShellKind;
+
+    let dir = TempDir::new("two-distributions");
+    let ubuntu = LocalShell::new("Ubuntu (WSL)", "wsl.exe")
+        .with_args(["-d", "Ubuntu"])
+        .with_kind(LocalShellKind::Wsl {
+            distro: "Ubuntu".to_owned(),
+        });
+    let debian = LocalShell::new("Debian (WSL)", "wsl.exe")
+        .with_args(["-d", "Debian"])
+        .with_kind(LocalShellKind::Wsl {
+            distro: "Debian".to_owned(),
+        });
+    let powershell = LocalShell::new("PowerShell", "powershell.exe");
+    let shells = vec![powershell.clone(), ubuntu.clone(), debian.clone()];
+    fn window<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &TempDir,
+        shells: &[LocalShell],
+    ) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
+        let mut workspace = Workspace::new();
+        workspace.set_shells(shells.to_vec());
+        let store = HostStore::at(dir.path());
+        let trust = TrustStore::at(dir.path());
+        cx.add_window_view(move |_window, cx| {
+            ShelluneView::with_store_and_trust(cx, workspace, store, trust)
+        })
+    }
+
+    // A plain shell alone: the layout keeps the v2 format. It is a data directory of
+    // its own, so this window's tab is not part of the layout below.
+    {
+        let plain = TempDir::new("one-plain-shell");
+        let (view, vcx) = window(cx, &plain, &shells);
+        vcx.update(|_window, app| {
+            view.update(app, |view, _cx| {
+                view.workspace_mut_for_test()
+                    .register_local_session(&powershell);
+                view.checkpoint_layout_for_test();
+            });
+        });
+        let saved = shellune_storage::WorkspaceStore::at(plain.path())
+            .load()
+            .expect("the layout is saved");
+        assert_eq!(
+            saved.version(),
+            shellune_core::WORKSPACE_V2_FORMAT_VERSION,
+            "a plain shell needs nothing newer"
+        );
+        match saved.tabs()[0].root() {
+            shellune_core::PaneNode::Leaf { pane } => assert_eq!(
+                pane.target(),
+                &shellune_core::PaneTarget::local(Some("powershell.exe".to_owned())),
+                "and no profile name is written for it"
+            ),
+            shellune_core::PaneNode::Split { .. } => panic!("one pane"),
+        }
+    }
+
+    // Ubuntu, then Debian split beside it in the same tab.
+    let (first, vcx) = window(cx, &dir, &shells);
+    vcx.update(|_window, app| {
+        first.update(app, |view, _cx| {
+            let workspace = view.workspace_mut_for_test();
+            workspace.register_local_session(&ubuntu);
+            assert!(workspace.arm_split(SplitAxis::LeftRight));
+            workspace.register_local_session(&debian);
+            assert_eq!(workspace.layout().tabs().len(), 1, "one tab holds both");
+            view.checkpoint_layout_for_test();
+        });
+    });
+    let saved = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .expect("the layout is saved");
+    assert_eq!(
+        saved.version(),
+        shellune_core::WORKSPACE_FORMAT_VERSION,
+        "profile names need the newest format"
+    );
+    assert_eq!(saved.tabs().len(), 1);
+    let title = saved.tabs()[0].title().to_owned();
+    assert!(
+        [ubuntu.name(), debian.name()].contains(&title.as_str()),
+        "the tab is named after one of them: {title}"
+    );
+
+    // A new window restores the tab with two waiting panes, each its own entry.
+    let (second, vcx) = window(cx, &dir, &shells);
+    let panes = vcx.update(|_window, app| {
+        second
+            .read(app)
+            .workspace()
+            .layout()
+            .leaves()
+            .into_iter()
+            .filter(|leaf| leaf.is_pending())
+            .map(|leaf| (leaf.id(), leaf.target().clone()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(panes.len(), 2, "both panes are restored, waiting");
+    let started = vcx.update(|_window, app| {
+        panes
+            .iter()
+            .map(|(pane, _)| {
+                second
+                    .read(app)
+                    .shell_of_waiting_pane_for_test(*pane)
+                    .map(|shell| (shell.name().to_owned(), shell.args().to_vec()))
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        started,
+        vec![
+            Some((
+                "Ubuntu (WSL)".to_owned(),
+                vec!["-d".to_owned(), "Ubuntu".to_owned()]
+            )),
+            Some((
+                "Debian (WSL)".to_owned(),
+                vec!["-d".to_owned(), "Debian".to_owned()]
+            )),
+        ],
+        "each pane starts its own distribution: {panes:?}"
+    );
+    // Without the profile name, the tab's name would have picked the same entry for
+    // both panes: the one the tab is named after.
+    let by_title = vcx.update(|_window, app| {
+        second
+            .read(app)
+            .shell_for_target_for_test(Some("wsl.exe".to_owned()), Some(&title))
+            .map(|shell| shell.name().to_owned())
+    });
+    assert_eq!(by_title.as_deref(), Some(title.as_str()));
+    // A profile that is gone is not found by its name, so the pane falls back to its
+    // program, as before.
+    let mut without_debian = Workspace::new();
+    without_debian.set_shells(vec![powershell.clone(), ubuntu.clone()]);
+    assert!(
+        without_debian
+            .shell_profile("Debian (WSL)", Some("wsl.exe"))
+            .is_none()
+    );
+}
+
+/// A vault dialog opened above a waiting clear-text question gets the keys: what is
+/// typed lands in its field instead of being spent on the question underneath, and
+/// Escape closes the vault dialog first, then cancels the question (R6).
+#[gpui::test]
+async fn a_vault_dialog_above_the_telnet_question_receives_the_keys(cx: &mut TestAppContext) {
+    let dir = TempDir::new("telnet-question-under-vault");
+    let record = shellune_core::TelnetConfig::new("switch", "10.0.0.7").expect("telnet");
+    let id = record.id();
+    seed_connections(
+        &dir.store(),
+        vec![shellune_core::ConnectionRecord::Telnet(record)],
+    );
+    let (view, cx) = security_view(cx, &dir);
+    let question = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).telnet_question_for_test())
+    };
+
+    click(cx, "security.action.generate");
+    assert!(cx.debug_bounds("security.dialog.name").is_some());
+    // A connection asks its clear-text question while the vault dialog is up.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.connect_saved_connection(id, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(question(cx), Some(id), "the question waits");
+
+    type_into(cx, "security.dialog.name", "deploy");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_dialog_name_for_test(app)),
+        Some("deploy".to_owned()),
+        "the vault dialog's field received what was typed"
+    );
+    assert_eq!(question(cx), Some(id), "the question is still waiting");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().sessions().count()),
+        0,
+        "nothing was dialled"
+    );
+
+    // Escape closes the topmost dialog only; the question then has the keys.
+    press_key(cx, "escape");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).security_dialog_name_for_test(app)),
+        None,
+        "the vault dialog closed"
+    );
+    assert_eq!(question(cx), Some(id), "the question is still there");
+    press_key(cx, "x");
+    assert_eq!(question(cx), Some(id), "typing is spent on the question");
+    press_key(cx, "escape");
+    assert_eq!(question(cx), None, "Escape cancelled the question");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().sessions().count()),
+        0
     );
 }
 

@@ -3136,7 +3136,7 @@ impl ShelluneView {
                             let (kind_label, _, _) = kind_badge_parts(kind, strings);
                             let target = first_target(tab.root())
                                 .map(|target| match target {
-                                    PaneTarget::Local { shell } => shell
+                                    PaneTarget::Local { shell, .. } => shell
                                         .as_deref()
                                         .map(program_label)
                                         .unwrap_or_else(|| strings.session_kind_local.to_owned()),
@@ -3368,7 +3368,7 @@ impl ShelluneView {
                     let (kind_label, remote, kind_word) = kind_badge_parts(kind, strings);
                     let target = first_target(tab.root())
                         .map(|target| match target {
-                            PaneTarget::Local { shell } => shell
+                            PaneTarget::Local { shell, .. } => shell
                                 .as_deref()
                                 .map(program_label)
                                 .unwrap_or_else(|| strings.session_kind_local.to_owned()),

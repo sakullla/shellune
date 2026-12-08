@@ -17,8 +17,21 @@ use crate::ids::{HostId, PaneId, TabId};
 /// The v1 format written by earlier builds (single-window layout without bounds).
 pub const WORKSPACE_V1_FORMAT_VERSION: u32 = 1;
 
-/// The format this build writes for a workspace snapshot (multi-window with bounds).
-pub const WORKSPACE_FORMAT_VERSION: u32 = 2;
+/// The multi-window format with bounds (v2).
+///
+/// It is still what this build writes for a snapshot that holds nothing newer, so
+/// such a file stays byte-for-byte what an earlier build wrote and keeps opening
+/// there.
+pub const WORKSPACE_V2_FORMAT_VERSION: u32 = 2;
+
+/// The newest workspace format: the one this build reads up to (R6).
+///
+/// It is written only when a snapshot holds what an earlier build cannot read - a
+/// local pane that names its shell profile, or a Telnet pane - because an earlier
+/// build refuses a pane it does not know and would then show none of the layout. A
+/// newer version is refused by an earlier build as a newer file, which it leaves
+/// unchanged, instead of being misread as a damaged one.
+pub const WORKSPACE_FORMAT_VERSION: u32 = 3;
 
 /// The longest name a user can give one tab, in characters.
 ///
@@ -169,6 +182,11 @@ pub enum PaneTarget {
         /// Shell executable, or `None` for the platform default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell: Option<String>,
+        /// The name of the shell profile the pane was started from, when the program
+        /// alone does not say which one: two WSL distributions both run `wsl.exe`
+        /// (R6). A snapshot that holds one is written in the newest format.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     /// A saved host that has not been dialed.
     Remote {
@@ -207,10 +225,17 @@ impl PaneTarget {
     /// A local shell. A blank path means the platform default.
     #[must_use]
     pub fn local(shell: Option<String>) -> Self {
-        let shell = shell
-            .map(|shell| shell.trim().to_owned())
-            .filter(|shell| !shell.is_empty());
-        Self::Local { shell }
+        Self::local_profile(shell, None)
+    }
+
+    /// A local shell started from the named profile (R6). A blank path means the
+    /// platform default, and a blank name means no profile.
+    #[must_use]
+    pub fn local_profile(shell: Option<String>, profile: Option<String>) -> Self {
+        Self::Local {
+            shell: non_blank(shell),
+            profile: non_blank(profile),
+        }
     }
 
     /// A remote host. The id is stored; no connection is opened.
@@ -219,11 +244,36 @@ impl PaneTarget {
         Self::Remote { host }
     }
 
+    /// The shell profile name when this pane is local and names one (R6).
+    #[must_use]
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::Local { profile, .. } => profile.as_deref(),
+            Self::Remote { .. }
+            | Self::Rdp { .. }
+            | Self::Vnc { .. }
+            | Self::Serial { .. }
+            | Self::Telnet { .. } => None,
+        }
+    }
+
+    /// Whether an earlier build than the newest format cannot read this target: a
+    /// profile name or a Telnet pane (R6).
+    fn needs_newest_format(&self) -> bool {
+        match self {
+            Self::Local { profile, .. } => profile.is_some(),
+            Self::Telnet { .. } => true,
+            Self::Remote { .. } | Self::Rdp { .. } | Self::Vnc { .. } | Self::Serial { .. } => {
+                false
+            }
+        }
+    }
+
     /// The shell path when this pane is local.
     #[must_use]
     pub fn shell(&self) -> Option<&str> {
         match self {
-            Self::Local { shell } => shell.as_deref(),
+            Self::Local { shell, .. } => shell.as_deref(),
             Self::Remote { .. }
             | Self::Rdp { .. }
             | Self::Vnc { .. }
@@ -380,6 +430,21 @@ impl PaneNode {
             Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
         }
     }
+
+    fn needs_newest_format(&self) -> bool {
+        match self {
+            Self::Leaf { pane } => pane.target.needs_newest_format(),
+            Self::Split { first, second, .. } => {
+                first.needs_newest_format() || second.needs_newest_format()
+            }
+        }
+    }
+}
+
+/// A trimmed text, or `None` when it is blank.
+fn non_blank(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
 }
 
 /// Which context panel is selected.
@@ -866,7 +931,7 @@ impl Serialize for WorkspaceSnapshot {
             windows: &'a [WindowWorkspace],
         }
         WorkspaceV2Ref {
-            version: WORKSPACE_FORMAT_VERSION,
+            version: required_version(&self.windows),
             windows: &self.windows,
         }
         .serialize(serializer)
@@ -891,11 +956,11 @@ impl TryFrom<WorkspaceWire> for WorkspaceSnapshot {
                 })
             }
             WorkspaceWire::V1(v1) => {
-                if v1.version == WORKSPACE_FORMAT_VERSION {
-                    return Err(
-                        "version 2 workspace snapshots must store windows under the \"windows\" field"
-                            .to_owned(),
-                    );
+                if v1.version >= WORKSPACE_V2_FORMAT_VERSION {
+                    return Err(format!(
+                        "version {} workspace snapshots must store windows under the \"windows\" field",
+                        v1.version
+                    ));
                 }
                 Ok(Self {
                     version: v1.version,
@@ -914,9 +979,24 @@ impl TryFrom<WorkspaceWire> for WorkspaceSnapshot {
 impl Default for WorkspaceSnapshot {
     fn default() -> Self {
         Self {
-            version: WORKSPACE_FORMAT_VERSION,
+            version: WORKSPACE_V2_FORMAT_VERSION,
             windows: Vec::new(),
         }
+    }
+}
+
+/// The format version a snapshot of `windows` is written in (R6).
+///
+/// The newest one only when a pane needs it, so a layout an earlier build can read
+/// is still written the way that build wrote it.
+fn required_version(windows: &[WindowWorkspace]) -> u32 {
+    let newest = windows
+        .iter()
+        .any(|window| window.tabs.iter().any(|tab| tab.root.needs_newest_format()));
+    if newest {
+        WORKSPACE_FORMAT_VERSION
+    } else {
+        WORKSPACE_V2_FORMAT_VERSION
     }
 }
 
@@ -940,7 +1020,7 @@ impl WorkspaceSnapshot {
     /// share an id, a title is blank, or any window bounds are invalid.
     pub fn from_windows(windows: Vec<WindowWorkspace>) -> Result<Self, WorkspaceBuildError> {
         let snapshot = Self {
-            version: WORKSPACE_FORMAT_VERSION,
+            version: required_version(&windows),
             windows,
         };
         snapshot.validate_shape()?;
@@ -948,6 +1028,9 @@ impl WorkspaceSnapshot {
     }
 
     /// Format version this snapshot was built with or loaded from.
+    ///
+    /// A built snapshot has the version it is written in: the newest format when a
+    /// pane needs it, else v2 (R6).
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
@@ -1030,7 +1113,7 @@ impl WorkspaceSnapshot {
     /// Returns the reason the document cannot be read: an unsupported version, an
     /// empty title, invalid bounds, or a repeated tab or pane id across windows.
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != WORKSPACE_V1_FORMAT_VERSION && self.version != WORKSPACE_FORMAT_VERSION {
+        if !(WORKSPACE_V1_FORMAT_VERSION..=WORKSPACE_FORMAT_VERSION).contains(&self.version) {
             return Err(format!(
                 "format version {} is not supported by this build (supports {WORKSPACE_V1_FORMAT_VERSION}..={WORKSPACE_FORMAT_VERSION}). The snapshot was not restored and nothing was connected.",
                 self.version
@@ -1122,11 +1205,9 @@ fn restore_node(
     match node {
         PaneNode::Leaf { pane } => {
             let connection = match &pane.target {
-                PaneTarget::Local { shell } => PendingConnection::Local {
-                    shell: shell
-                        .as_ref()
-                        .map(|shell| shell.trim().to_owned())
-                        .filter(|shell| !shell.is_empty()),
+                PaneTarget::Local { shell, profile } => PendingConnection::Local {
+                    shell: non_blank(shell.clone()),
+                    profile: non_blank(profile.clone()),
                 },
                 PaneTarget::Remote { host } => {
                     note_missing_connection(pane.id, *host, tab, host_exists, issues);
@@ -1472,6 +1553,8 @@ pub enum PendingConnection {
     Local {
         /// Shell executable, or `None` for the platform default.
         shell: Option<String>,
+        /// The shell profile the pane was started from, when it named one (R6).
+        profile: Option<String>,
     },
     /// A remote host that has not been dialed.
     Remote {
@@ -1644,7 +1727,7 @@ mod tests {
         assert!(panes.iter().all(|pane| !pane.connection().is_started()));
         assert!(panes.iter().any(|pane| matches!(
             pane.connection(),
-            PendingConnection::Local { shell: Some(shell) } if shell == "pwsh"
+            PendingConnection::Local { shell: Some(shell), profile: None } if shell == "pwsh"
         )));
         assert!(restored.issues().iter().any(|issue| matches!(
             issue,
@@ -1830,7 +1913,7 @@ mod tests {
         w2.set_active_tab(Some(tab2_id));
 
         let snapshot = WorkspaceSnapshot::from_windows(vec![w1.clone(), w2.clone()]).expect("v2");
-        assert_eq!(snapshot.version(), WORKSPACE_FORMAT_VERSION);
+        assert_eq!(snapshot.version(), WORKSPACE_V2_FORMAT_VERSION);
         assert!(snapshot.validate().is_ok());
         assert_eq!(snapshot.windows().len(), 2);
 
@@ -1865,5 +1948,204 @@ mod tests {
                 height: 480,
             })
         ));
+    }
+
+    /// The version gate of a build that reads up to `supported`, as the store of
+    /// every build applies it before decoding anything: a newer file is refused as a
+    /// newer file, and nothing is decoded or written.
+    fn readable_by(json: &str, supported: u32) -> bool {
+        let value: serde_json::Value = serde_json::from_str(json).expect("json");
+        let version = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .expect("a version");
+        version <= u64::from(supported)
+    }
+
+    /// The local pane target of the builds that wrote v2: no profile, and nothing it
+    /// does not know.
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum V2LocalTarget {
+        Local {
+            #[serde(default)]
+            #[allow(dead_code)]
+            shell: Option<String>,
+        },
+    }
+
+    fn two_distributions() -> (WorkspaceTab, PaneId, PaneId) {
+        let ubuntu = PaneNode::leaf(
+            PaneTarget::local_profile(Some("wsl.exe".to_owned()), Some("Ubuntu (WSL)".to_owned())),
+            TerminalMode::Classic,
+        );
+        let debian = PaneNode::leaf(
+            PaneTarget::local_profile(Some("wsl.exe".to_owned()), Some("Debian (WSL)".to_owned())),
+            TerminalMode::Classic,
+        );
+        let ids = |node: &PaneNode| match node {
+            PaneNode::Leaf { pane } => pane.id(),
+            PaneNode::Split { .. } => unreachable!("a leaf"),
+        };
+        let (first, second) = (ids(&ubuntu), ids(&debian));
+        let root = PaneNode::split(SplitAxis::LeftRight, 5000, ubuntu, debian).expect("ratio");
+        (
+            WorkspaceTab::new("Ubuntu (WSL)", root).expect("title"),
+            first,
+            second,
+        )
+    }
+
+    /// A local pane that names its shell profile is written in the newest format, and
+    /// restores with the profile it named, each pane its own (R6).
+    #[test]
+    fn a_profile_name_is_written_in_the_newest_format_and_restored_per_pane() {
+        let (tab, first, second) = two_distributions();
+        let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
+        assert_eq!(snapshot.version(), WORKSPACE_FORMAT_VERSION);
+        let json = serde_json::to_string(&snapshot).expect("json");
+        assert!(
+            json.contains(&format!("\"version\":{WORKSPACE_FORMAT_VERSION}")),
+            "{json}"
+        );
+        assert!(json.contains("\"profile\":\"Debian (WSL)\""), "{json}");
+
+        let loaded: WorkspaceSnapshot = serde_json::from_str(&json).expect("this build reads it");
+        assert!(loaded.validate().is_ok());
+        assert_eq!(loaded, snapshot);
+        let restored = loaded.restore(|_| true);
+        let profile_of = |id: PaneId| {
+            restored
+                .panes()
+                .into_iter()
+                .find(|pane| pane.id() == id)
+                .map(|pane| pane.connection().clone())
+        };
+        assert_eq!(
+            profile_of(first),
+            Some(PendingConnection::Local {
+                shell: Some("wsl.exe".to_owned()),
+                profile: Some("Ubuntu (WSL)".to_owned()),
+            })
+        );
+        assert_eq!(
+            profile_of(second),
+            Some(PendingConnection::Local {
+                shell: Some("wsl.exe".to_owned()),
+                profile: Some("Debian (WSL)".to_owned()),
+            }),
+            "the second pane keeps its own profile, not the tab's"
+        );
+        // A blank profile is no profile.
+        assert_eq!(
+            PaneTarget::local_profile(Some("pwsh".to_owned()), Some("  ".to_owned())),
+            PaneTarget::local(Some("pwsh".to_owned()))
+        );
+    }
+
+    /// A Telnet pane needs the newest format as well: a build that wrote v2 does not
+    /// know the pane and would refuse the whole layout as damaged (R6).
+    #[test]
+    fn a_telnet_pane_is_written_in_the_newest_format() {
+        let tab = WorkspaceTab::new(
+            "switch",
+            PaneNode::leaf(PaneTarget::telnet(HostId::new()), TerminalMode::Classic),
+        )
+        .expect("title");
+        let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
+        assert_eq!(snapshot.version(), WORKSPACE_FORMAT_VERSION);
+        let json = serde_json::to_string(&snapshot).expect("json");
+        assert!(
+            json.contains(&format!("\"version\":{WORKSPACE_FORMAT_VERSION}")),
+            "{json}"
+        );
+        assert!(!readable_by(&json, WORKSPACE_V2_FORMAT_VERSION));
+    }
+
+    /// A layout without a profile name or a Telnet pane is still written as v2, byte
+    /// for byte what a build that wrote v2 wrote; that build reads it, and refuses the
+    /// newest format as newer instead of reading it (R6).
+    #[test]
+    fn a_layout_without_newer_panes_stays_v2_and_an_earlier_build_refuses_the_newest() {
+        let remote = HostId::new();
+        let tab_id = TabId::new();
+        let pane_local = PaneId::new();
+        let pane_remote = PaneId::new();
+        let v2_file = serde_json::json!({
+            "version": WORKSPACE_V2_FORMAT_VERSION,
+            "windows": [{
+                "tabs": [{
+                    "id": tab_id.to_string(),
+                    "title": "pwsh",
+                    "root": {
+                        "node": "split",
+                        "axis": "left_right",
+                        "ratio": 5000,
+                        "first": {"node": "leaf", "pane": {
+                            "id": pane_local.to_string(),
+                            "mode": "classic",
+                            "target": {"kind": "local", "shell": "pwsh"},
+                        }},
+                        "second": {"node": "leaf", "pane": {
+                            "id": pane_remote.to_string(),
+                            "mode": "integrated",
+                            "target": {"kind": "remote", "host": remote.to_string()},
+                        }},
+                    },
+                }],
+                "panel": {"visible": false, "section": "none"},
+            }],
+        });
+        let written_by_v2 = serde_json::to_string(&v2_file).expect("json");
+        let loaded: WorkspaceSnapshot =
+            serde_json::from_str(&written_by_v2).expect("the old file still loads");
+        assert_eq!(loaded.version(), WORKSPACE_V2_FORMAT_VERSION);
+        assert!(loaded.validate().is_ok());
+        let rewritten = serde_json::to_value(&loaded).expect("json");
+        assert_eq!(
+            rewritten, v2_file,
+            "the same layout is written back unchanged, version included"
+        );
+        assert!(
+            !serde_json::to_string(&loaded)
+                .expect("json")
+                .contains("profile"),
+            "no field an earlier build does not know"
+        );
+        let rebuilt = WorkspaceSnapshot::from_windows(loaded.windows().to_vec()).expect("rebuilt");
+        assert_eq!(rebuilt.version(), WORKSPACE_V2_FORMAT_VERSION);
+        assert!(readable_by(
+            &serde_json::to_string(&rebuilt).expect("json"),
+            WORKSPACE_V2_FORMAT_VERSION
+        ));
+        // A profile-less local pane is still read by the v2-era target.
+        let target =
+            serde_json::to_string(&PaneTarget::local(Some("pwsh".to_owned()))).expect("json");
+        assert!(serde_json::from_str::<V2LocalTarget>(&target).is_ok());
+
+        // The newest format: an earlier build's version gate refuses it before
+        // anything is decoded, and its decoder would not accept the profile either.
+        let (tab, _, _) = two_distributions();
+        let newest = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
+        let json = serde_json::to_string(&newest).expect("json");
+        assert!(!readable_by(&json, WORKSPACE_V2_FORMAT_VERSION));
+        assert!(readable_by(&json, WORKSPACE_FORMAT_VERSION));
+        let profiled = serde_json::to_string(&PaneTarget::local_profile(
+            Some("wsl.exe".to_owned()),
+            Some("Debian (WSL)".to_owned()),
+        ))
+        .expect("json");
+        assert!(serde_json::from_str::<V2LocalTarget>(&profiled).is_err());
+
+        // A version beyond the newest is refused by this build in turn.
+        let mut beyond = serde_json::to_value(&newest).expect("json");
+        beyond["version"] = serde_json::json!(WORKSPACE_FORMAT_VERSION + 1);
+        let decoded: WorkspaceSnapshot = serde_json::from_value(beyond).expect("decodes");
+        assert!(
+            decoded
+                .validate()
+                .is_err_and(|error| error.contains("not supported")),
+            "a newer layout is refused"
+        );
     }
 }

@@ -399,6 +399,28 @@ impl SharedSshTransport {
         self.inner.active_extra_shells.load(Ordering::SeqCst)
     }
 
+    /// Asks the server for a `direct-tcpip` channel to `host:port`, to be read and
+    /// written as a byte stream (R6).
+    ///
+    /// Nothing listens on this computer for it. The stream ends when the far end
+    /// closes the channel or this connection ends; dropping it closes the channel. It
+    /// does not keep the connection open. See [`crate::direct`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForwardFailure::CarrierLost`](crate::ForwardFailure::CarrierLost) when
+    /// the connection is already closed.
+    pub fn open_direct_tcpip(
+        &self,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Result<crate::DirectTcpOpening, crate::ForwardFailure> {
+        if !self.is_alive() {
+            return Err(crate::ForwardFailure::CarrierLost);
+        }
+        crate::DirectTcpOpening::request(&self.inner.commands, host, port)
+    }
+
     /// Opens a sibling PTY shell channel over this existing SSH transport (R10).
     ///
     /// Returns immediately with a [`ShellSession`] that delivers
@@ -1117,6 +1139,21 @@ pub(crate) enum Command {
         origin_port: u32,
         /// Where the opened channel is sent.
         reply: oneshot::Sender<Result<Channel<client::Msg>, russh::Error>>,
+    },
+    /// Open one `direct-tcpip` channel that the caller reads and writes as a byte
+    /// stream (R6).
+    ///
+    /// Nothing listens on this computer for it: the channel is pumped on this
+    /// connection's runtime into an in-memory pipe, and the caller holds the other
+    /// end. See [`crate::direct`].
+    OpenStream {
+        /// Target host, as the server is asked to reach it.
+        host: String,
+        /// Target port.
+        port: u16,
+        /// Where the stream, or the reason there is none, is sent.
+        reply:
+            oneshot::Sender<Result<crate::transport::IoStream, crate::forwarding::ForwardFailure>>,
     },
 }
 
@@ -2035,7 +2072,7 @@ async fn connect_and_shell(
                                 });
                             }
                         }
-                        Command::Forward(_) | Command::DirectTcp { .. } => {}
+                        Command::Forward(_) | Command::DirectTcp { .. } | Command::OpenStream { .. } => {}
                     }
                 }
                 message = read_half.wait() => match message {
@@ -2135,7 +2172,8 @@ async fn connect_and_shell(
                     | Command::Write(_)
                     | Command::Resize(_)
                     | Command::Forward(_)
-                    | Command::DirectTcp { .. } => {}
+                    | Command::DirectTcp { .. }
+                    | Command::OpenStream { .. } => {}
                 }
             }
         }

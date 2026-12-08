@@ -26,6 +26,8 @@
 //!   a server that offers no SFTP subsystem;
 //! * [forwarding] binds local and dynamic listeners and asks the server for remote
 //!   ones, on the connection that is already authenticated;
+//! * [direct] opens one `direct-tcpip` channel of that connection as a byte stream,
+//!   for a protocol that rides on it, without a listener on this computer;
 //! * [x11] bridges the X11 channels a server opens for a session to the local display,
 //!   with a cookie of its own so the real one never leaves this machine;
 //! * [error] keeps every failure free of credentials.
@@ -34,6 +36,7 @@ pub mod agent;
 pub mod auth;
 pub mod batch;
 mod chain;
+pub mod direct;
 pub mod error;
 pub mod forwarding;
 pub mod hostkey;
@@ -52,11 +55,17 @@ mod transport;
 pub mod x11;
 
 #[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
 mod stability_tests;
 
 /// A disposable OpenSSH server, for the tests that need a real one.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testserver;
+
+/// An in-process SSH jump host, for the tests that need only a hop to go through.
+#[cfg(any(test, feature = "test-support"))]
+pub mod jumpserver;
 
 /// A session whose events come from a test rather than from a server.
 #[cfg(feature = "test-support")]
@@ -66,6 +75,7 @@ pub use agent::AgentForwardStatus;
 pub use chain::{
     ChainEvent, ChainRequest, ChainSession, ConnectionProxy, HopAuth, connection_proxy,
 };
+pub use direct::DirectTcpOpening;
 pub use error::{ChainFailure, ConnectError, HopLocation, ProxyStage};
 pub use forwarding::{ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec};
 pub use hostkey::{

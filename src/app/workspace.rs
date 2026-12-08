@@ -1375,6 +1375,18 @@ impl Workspace {
         .or_else(|| self.shells.iter().find(|shell| shell.program() == program))
     }
 
+    /// The entry a restored local pane names by its profile (R6): the one with that
+    /// name and program, else the one with that name - a profile whose program was
+    /// changed since is still that profile.
+    pub fn shell_profile(&self, profile: &str, program: Option<&str>) -> Option<&LocalShell> {
+        self.shells
+            .iter()
+            .find(|shell| {
+                shell.name() == profile && program.is_none_or(|program| shell.program() == program)
+            })
+            .or_else(|| self.shells.iter().find(|shell| shell.name() == profile))
+    }
+
     /// The whole entry a local session was started with (R6): what a split, a
     /// duplicate or a reconnect of it starts again, whatever the tab is called now.
     pub fn local_entry(&self, id: SessionId) -> Option<&LocalShell> {
@@ -1454,7 +1466,7 @@ impl Workspace {
                 shell: Some(shell.program().to_owned()),
             },
             shell.name(),
-            PaneTarget::local(Some(shell.program().to_owned())),
+            local_pane_target(shell),
         );
         self.local_entries.insert(session.id(), shell.clone());
         session
@@ -1711,6 +1723,22 @@ impl Workspace {
         }
         true
     }
+}
+
+/// What a pane started from `shell` saves in the layout (R6).
+///
+/// The program always; the profile name only when the program alone does not say
+/// which entry it was - arguments, a working directory, an environment or a
+/// discovered or configured kind - so two WSL distributions in one tab restore as
+/// themselves. A plain program saves no name, and a layout of only those keeps the
+/// format an earlier build reads.
+fn local_pane_target(shell: &LocalShell) -> PaneTarget {
+    let described_by_program = shell.args().is_empty()
+        && shell.cwd().is_none()
+        && shell.env().is_empty()
+        && *shell.kind() == shellune_core::LocalShellKind::Builtin;
+    let profile = (!described_by_program).then(|| shell.name().to_owned());
+    PaneTarget::local_profile(Some(shell.program().to_owned()), profile)
 }
 
 #[cfg(test)]

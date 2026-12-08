@@ -19571,7 +19571,10 @@ impl ShelluneView {
     /// Whether a question about something that cannot be undone is on screen: deleting
     /// a host, or closing a session or the app while work is still running (R5).
     pub(crate) fn question_open(&self) -> bool {
-        self.telnet_question_open()
+        // The clear-text question holds the keys only while it is the topmost dialog:
+        // a vault or backup dialog drawn above a queued question gets them, or a
+        // password typed there would be spent on the question underneath (R6).
+        self.telnet_question_is_topmost()
             || (self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
             || self
                 .closing

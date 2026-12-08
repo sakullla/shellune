@@ -7,7 +7,7 @@
 //!
 //! * [`TelnetLink`] - one live session as a terminal pane drives it, together with
 //!   the SSH jump chain that carries it when the record names jump hosts. Closing the
-//!   link closes both, so a forwarded channel never outlives its terminal;
+//!   link closes both, so the channel to the device never outlives its terminal;
 //! * [`TelnetAttempt`] - the way to one session, from the first jump hop (or the
 //!   first byte of a direct dial) to the moment the stream is open. It is polled by
 //!   the window and states one outcome: a live link, or the reason there is none;
@@ -19,18 +19,17 @@
 //! the attempt with a sentence that says what to do, instead of a question the
 //! Telnet form has no place for. Every such hop can be fixed once through its own SSH
 //! connection.
+//!
+//! Through jump hosts, the Telnet bytes travel in a `direct-tcpip` channel the last
+//! one opens to the device, handed to the session as its stream. Nothing listens on
+//! this computer for it, so no other program here can borrow the user's signed-in
+//! chain to reach the device (R6).
 
-use shellune_core::{ForwardId, ForwardKind, HostConfig, HostId, TelnetConfig};
-use shellune_ssh::{
-    ChainEvent, ChainSession, ForwardCommand, ForwardEvent, ForwardLink, ForwardSpec,
-};
+use shellune_core::{HostConfig, HostId, TelnetConfig};
+use shellune_ssh::{ChainEvent, ChainSession, DirectTcpOpening};
 use shellune_telnet::{ConnectRequest, PtySize, TelnetEvent, TelnetSession};
 
 use crate::app::copy::{self, Locale};
-
-/// Where the jump chain lets the Telnet connection in on this computer: the forward
-/// listens on the loopback address only, on a port the system picks.
-const LOOPBACK: &str = "127.0.0.1";
 
 /// Whether a Telnet session to `config` is carried through SSH (R6).
 ///
@@ -54,18 +53,11 @@ pub fn endpoint_label(config: &TelnetConfig) -> String {
 
 /// The SSH jump chain one Telnet connection travels through.
 ///
-/// It keeps the forwarded port open for as long as the session runs: dropping it
-/// closes the chain, which closes the channel the Telnet bytes travel in and the
-/// loopback listener with it. Closing is what ends the listener: the forwarding
-/// layer cannot stop a rule without cutting the connection already bridged through
-/// it, and it tells the window nothing about who else connects, so while the session
-/// runs another program on this computer could connect to the port as well. Opening
-/// a `direct-tcpip` stream instead needs an API the SSH crate does not offer yet.
+/// The Telnet bytes travel in a `direct-tcpip` channel of the chain's last hop, and
+/// the channel lives no longer than the chain: closing the carrier closes the chain,
+/// which ends the channel and the session's stream with it.
 pub struct TelnetCarrier {
     chain: ChainSession,
-    forwards: Option<ForwardLink>,
-    /// The loopback port the forward listens on, once it does.
-    port: Option<u16>,
 }
 
 impl TelnetCarrier {
@@ -77,35 +69,36 @@ impl TelnetCarrier {
                 failure = Some(reason.to_string());
             }
         }
-        if let Some(link) = self.forwards.as_mut() {
-            for event in link.drain() {
-                if matches!(event, ForwardEvent::CarrierLost) {
-                    failure.get_or_insert_with(|| {
-                        shellune_ssh::ForwardFailure::CarrierLost.to_string()
-                    });
-                }
-            }
-        }
         failure
     }
 
+    /// Whether the chain's forwarding side was never asked for anything: the attempt
+    /// does not take it, so no forward - and no listener on this computer - can have
+    /// been started for the session. Takes that side, for the tests.
+    #[cfg(test)]
+    fn forwarding_untouched(&mut self) -> bool {
+        self.chain.take_forward_link().is_some()
+    }
+
     fn close(&mut self) {
-        self.forwards = None;
         self.chain.close();
     }
 }
 
 impl TelnetLink {
-    /// The loopback port the jump chain's forward listens on, for the tests.
-    #[cfg(test)]
-    pub(crate) fn forward_port(&self) -> Option<u16> {
-        self.carrier.as_ref().and_then(|carrier| carrier.port)
-    }
-
     /// Whether the link was closed, with whatever carried it, for the tests.
     #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed && self.session.is_closed()
+    }
+
+    /// Whether the jump chain under the link, when there is one, never started a
+    /// forward, for the tests. See [`TelnetCarrier::forwarding_untouched`].
+    #[cfg(test)]
+    pub(crate) fn forwarding_untouched(&mut self) -> bool {
+        self.carrier
+            .as_mut()
+            .is_none_or(TelnetCarrier::forwarding_untouched)
     }
 }
 
@@ -178,9 +171,8 @@ impl TelnetLink {
         if let Some(reason) = self.carrier.as_mut().and_then(TelnetCarrier::take_failure) {
             events.push(LinkEvent::Lost(reason));
         }
-        // A session that ended takes its chain with it at once: the loopback listener
-        // of the forward must not stay open behind a terminal that only shows how it
-        // ended (R6).
+        // A session that ended takes its chain with it at once: a signed-in chain must
+        // not stay open behind a terminal that only shows how it ended (R6).
         if events
             .iter()
             .any(|event| matches!(event, LinkEvent::Exited | LinkEvent::Lost(_)))
@@ -231,8 +223,8 @@ pub enum AttemptOutcome {
 enum Stage {
     /// The jump chain is being dialled.
     Chain(TelnetCarrier),
-    /// The last jump host is opening the forward to the device.
-    Forward(TelnetCarrier, ForwardId),
+    /// The last jump host is opening the channel to the device.
+    Channel(TelnetCarrier, DirectTcpOpening),
     /// The Telnet stream is being opened.
     Telnet(TelnetSession, Option<TelnetCarrier>),
     /// Nothing is left: the attempt ended.
@@ -278,11 +270,7 @@ impl TelnetAttempt {
         locale: Locale,
     ) -> Self {
         Self {
-            stage: Stage::Chain(TelnetCarrier {
-                chain,
-                forwards: None,
-                port: None,
-            }),
+            stage: Stage::Chain(TelnetCarrier { chain }),
             host: config.address().to_owned(),
             port: config.port().get(),
             target: endpoint_label(config),
@@ -358,81 +346,48 @@ impl TelnetAttempt {
                         self.stage = Stage::Chain(carrier);
                         return AttemptOutcome::Pending;
                     }
-                    // The last jump host is in: it opens a forward on this computer's
-                    // loopback address to the device, and Telnet goes through it.
-                    let Some(mut link) = carrier.chain.take_forward_link() else {
-                        self.stage = Stage::Chain(carrier);
-                        let reason = strings
-                            .jump_forward_failed
-                            .replace("{reason}", "the connection has no forwarding side");
-                        return self.fail(reason);
-                    };
-                    let id = ForwardId::new();
-                    let started = link.send(ForwardCommand::Start(ForwardSpec {
-                        id,
-                        generation: 1,
-                        kind: ForwardKind::Local,
-                        listen_host: LOOPBACK.to_owned(),
-                        listen_port: 0,
-                        target_host: Some(self.host.clone()),
-                        target_port: Some(self.port),
-                    }));
-                    carrier.forwards = Some(link);
-                    self.stage = Stage::Forward(carrier, id);
-                    if !started {
-                        let reason = strings.jump_forward_failed.replace(
-                            "{reason}",
-                            &shellune_ssh::ForwardFailure::CarrierLost.to_string(),
-                        );
-                        return self.fail(reason);
+                    // The last jump host is in: it opens a `direct-tcpip` channel to
+                    // the device, and Telnet runs over that channel. Nothing listens on
+                    // this computer for it (R6).
+                    match carrier
+                        .chain
+                        .open_direct_tcpip(self.host.clone(), self.port)
+                    {
+                        Ok(opening) => self.stage = Stage::Channel(carrier, opening),
+                        Err(failure) => {
+                            self.stage = Stage::Chain(carrier);
+                            let reason = strings
+                                .jump_forward_failed
+                                .replace("{reason}", &failure.to_string());
+                            return self.fail(reason);
+                        }
                     }
                 }
-                Stage::Forward(mut carrier, id) => {
+                Stage::Channel(mut carrier, mut opening) => {
                     for event in carrier.chain.drain() {
                         if let ChainEvent::Failed(failure) = event {
-                            self.stage = Stage::Forward(carrier, id);
+                            self.stage = Stage::Channel(carrier, opening);
                             return self.fail(failure.to_string());
                         }
                     }
-                    let events = carrier
-                        .forwards
-                        .as_mut()
-                        .map(ForwardLink::drain)
-                        .unwrap_or_default();
-                    let mut port = None;
-                    for event in events {
-                        match event {
-                            ForwardEvent::Listening {
-                                id: rule,
-                                port: bound,
-                                ..
-                            } if rule == id => port = Some(bound),
-                            ForwardEvent::Failed {
-                                id: rule, failure, ..
-                            } if rule == id => {
-                                self.stage = Stage::Forward(carrier, id);
-                                let reason = strings
-                                    .jump_forward_failed
-                                    .replace("{reason}", &failure.to_string());
-                                return self.fail(reason);
-                            }
-                            ForwardEvent::CarrierLost => {
-                                self.stage = Stage::Forward(carrier, id);
-                                let reason = strings.jump_forward_failed.replace(
-                                    "{reason}",
-                                    &shellune_ssh::ForwardFailure::CarrierLost.to_string(),
-                                );
-                                return self.fail(reason);
-                            }
-                            _ => {}
+                    let stream = match opening.try_take() {
+                        None => {
+                            self.stage = Stage::Channel(carrier, opening);
+                            return AttemptOutcome::Pending;
                         }
-                    }
-                    let Some(port) = port else {
-                        self.stage = Stage::Forward(carrier, id);
-                        return AttemptOutcome::Pending;
+                        Some(Err(failure)) => {
+                            self.stage = Stage::Chain(carrier);
+                            let reason = strings
+                                .jump_forward_failed
+                                .replace("{reason}", &failure.to_string());
+                            return self.fail(reason);
+                        }
+                        Some(Ok(stream)) => stream,
                     };
-                    carrier.port = Some(port);
-                    let request = ConnectRequest::new(LOOPBACK, port, self.size);
+                    // The device's own name and port only label the session: the
+                    // bytes go over the channel.
+                    let request = ConnectRequest::new(self.host.clone(), self.port, self.size)
+                        .over_stream(stream);
                     self.stage = Stage::Telnet(TelnetSession::connect(request), Some(carrier));
                 }
                 Stage::Telnet(mut session, carrier) => {
@@ -475,19 +430,17 @@ impl TelnetAttempt {
         }
     }
 
-    /// The loopback port of the jump chain's forward, once it listens, for the tests.
+    /// Whether the attempt is opening the device's channel or its Telnet stream, for
+    /// the tests.
     #[cfg(test)]
-    pub(crate) fn forward_port(&self) -> Option<u16> {
-        match &self.stage {
-            Stage::Telnet(_, Some(carrier)) => carrier.port,
-            _ => None,
-        }
+    pub(crate) fn past_the_chain(&self) -> bool {
+        matches!(self.stage, Stage::Channel(..) | Stage::Telnet(_, Some(_)))
     }
 
     /// Stops the attempt and whatever it opened. Idempotent.
     pub fn cancel(&mut self) {
         match std::mem::replace(&mut self.stage, Stage::Done) {
-            Stage::Chain(mut carrier) | Stage::Forward(mut carrier, _) => carrier.close(),
+            Stage::Chain(mut carrier) | Stage::Channel(mut carrier, _) => carrier.close(),
             Stage::Telnet(mut session, carrier) => {
                 session.close();
                 if let Some(mut carrier) = carrier {
@@ -629,33 +582,27 @@ mod tests {
         assert!(jump_chain(&config, &saved).is_none());
     }
 
-    /// Whether something listens on `port` of the loopback address.
-    fn listening(port: u16) -> bool {
-        std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            std::time::Duration::from_millis(500),
-        )
-        .is_ok()
-    }
-
-    /// Waits until nothing listens on `port` any more; returns whether that happened.
-    fn closes_within(port: u16, limit: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + limit;
-        while std::time::Instant::now() < deadline {
-            if !listening(port) {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        !listening(port)
-    }
-
-    /// Polls an attempt until it has a session or fails.
+    /// Polls an attempt until it has a session or fails. The output that arrived with
+    /// the session is kept for [`output_until`].
     fn poll_until_done(attempt: &mut TelnetAttempt) -> Result<TelnetLink, String> {
+        poll_with_output(attempt).map(|(link, _)| link)
+    }
+
+    /// Polls an attempt until it has a session or fails, with the output that arrived
+    /// together with the session.
+    fn poll_with_output(attempt: &mut TelnetAttempt) -> Result<(TelnetLink, Vec<u8>), String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             match attempt.poll() {
-                AttemptOutcome::Connected(link, _) => return Ok(*link),
+                AttemptOutcome::Connected(link, first) => {
+                    let mut shown = Vec::new();
+                    for event in first {
+                        if let LinkEvent::Data(bytes) = event {
+                            shown.extend_from_slice(&bytes);
+                        }
+                    }
+                    return Ok((*link, shown));
+                }
                 AttemptOutcome::Failed(reason) => return Err(reason),
                 AttemptOutcome::Pending => {}
             }
@@ -664,6 +611,47 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// Drains a link until it shows `text` - counting what it already showed - and
+    /// returns what it showed.
+    fn output_until(link: &mut TelnetLink, already: Vec<u8>, text: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut shown = already;
+        loop {
+            for event in link.drain() {
+                match event {
+                    LinkEvent::Data(bytes) => shown.extend_from_slice(&bytes),
+                    LinkEvent::Exited => panic!("the session ended before {text:?}"),
+                    LinkEvent::Lost(reason) => panic!("the session was lost: {reason}"),
+                }
+            }
+            let screen = String::from_utf8_lossy(&shown).into_owned();
+            if screen.contains(text) {
+                return screen;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session never showed {text:?}; it showed {screen:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Drains a link until the session ends, and returns how.
+    fn end_of(link: &mut TelnetLink) -> Option<LinkEvent> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if let Some(end) = link
+                .drain()
+                .into_iter()
+                .find(|event| matches!(event, LinkEvent::Exited | LinkEvent::Lost(_)))
+            {
+                return Some(end);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
     }
 
     /// A session the far end ends is closed by the link itself, with whatever
@@ -694,34 +682,28 @@ mod tests {
         server.stop();
     }
 
-    /// The loopback listener a Telnet connection through a jump host is carried by
-    /// lives no longer than the connection: a cancelled attempt, a closed session
-    /// and a session the device ended all close it (R6).
+    /// A Telnet session through a jump host runs over a `direct-tcpip` channel of
+    /// that host: nothing listens on this computer for it, so no forward is ever
+    /// started. Typing, NAWS, the device hanging up, the jump host's connection being
+    /// cut, a cancel and a second connection all behave as they do directly (R6).
     ///
-    /// The jump host is the disposable OpenSSH server, and the "device" behind it is
-    /// that server's own port as it sees it, so the test does not depend on the
-    /// Linux side reaching a server on this machine.
+    /// The jump host is the in-process SSH server and the device the in-process
+    /// Telnet server, so the test runs on every machine.
     #[test]
-    fn the_forward_of_a_jumped_telnet_session_closes_with_the_session() {
-        use shellune_ssh::testserver::Harness;
-        if !Harness::is_available() {
-            eprintln!(
-                "SKIPPED the jumped Telnet forward: this host cannot start a disposable \
-                 OpenSSH server, so no jump chain is verified here and none is claimed."
-            );
-            return;
-        }
-        let Ok(mut server) = Harness::start("telnet-forward", Harness::free_port()) else {
-            eprintln!("SKIPPED the jumped Telnet forward: the server could not be started.");
-            return;
-        };
+    fn a_jumped_telnet_session_runs_over_a_channel_without_a_local_listener() {
+        use shellune_ssh::jumpserver::JumpServer;
+        use shellune_telnet::testserver::TestServer;
+
+        let mut jump_server = JumpServer::start().expect("the jump host starts");
+        let mut device = TestServer::start_without_login().expect("the Telnet test server");
         let jump =
-            HostConfig::new("jump", "127.0.0.1", server.port(), server.user()).expect("host");
-        let mut config = TelnetConfig::new("device", "127.0.0.1").expect("telnet");
-        config.set_port(u32::from(server.port())).expect("port");
+            HostConfig::new("jump", jump_server.host(), jump_server.port(), "ops").expect("host");
+        let mut config = TelnetConfig::new("device", device.host()).expect("telnet");
+        config.set_port(u32::from(device.port())).expect("port");
         config.set_jumps([jump.id()]);
+        assert!(encrypted_route(&config), "the route is carried by SSH");
         let saved = vec![jump.clone()];
-        let attempt = |server: &Harness| {
+        let attempt = |server: &JumpServer| {
             let (hosts, target) = jump_chain(&config, &saved).expect("a chain");
             let dialled = hosts
                 .iter()
@@ -731,10 +713,8 @@ mod tests {
             let mut draft = crate::app::remote::ChainDraft::prepare(&hosts, &dialled);
             draft.push_auth(shellune_ssh::HopAuth::new(
                 jump.id(),
-                shellune_core::AuthMethod::password(server.password()),
-                shellune_ssh::KnownHostKey::Trusted {
-                    fingerprint: server.host_key_fingerprint(),
-                },
+                shellune_core::AuthMethod::password("any"),
+                server.known(),
             ));
             let request = draft
                 .into_request(shellune_ssh::PtySize::new(100, 30))
@@ -747,61 +727,135 @@ mod tests {
                 Locale::English,
             )
         };
+        let device_target = format!("{}:{}", device.host(), device.port());
 
-        // A cancel while the Telnet stream is opening closes the listener.
-        let mut cancelled = attempt(&server);
+        // The session: the channel reaches the device, typing and output go both
+        // ways, and a resize reaches it as NAWS.
+        let mut first = attempt(&jump_server);
+        let (mut link, shown) = poll_with_output(&mut first).expect("a session");
+        assert!(
+            link.forwarding_untouched(),
+            "no forward rule - no ForwardKind::Local listener - was started"
+        );
+        assert_eq!(
+            jump_server.direct_tcpip_requests(),
+            vec![device_target.clone()],
+            "the jump host was asked for one channel, to the device"
+        );
+        output_until(&mut link, shown, PROMPT_TEXT);
+        link.try_write(b"hello-jump\r").expect("typed");
+        output_until(&mut link, Vec::new(), "you typed: hello-jump");
+        link.resize(PtySize::new(132, 43)).expect("resized");
+        assert!(
+            device.wait_until(std::time::Duration::from_secs(10), |observed| {
+                observed.window_size() == Some((132, 43))
+            }),
+            "the device was told the new size, saw {:?}",
+            device.observed().window_sizes
+        );
+
+        // The device hangs up: the link ends and closes its chain at once.
+        link.try_write(b"exit\r").expect("typed");
+        assert!(end_of(&mut link).is_some(), "the device ended the session");
+        assert!(link.is_closed(), "the end closed the link and its chain");
+        assert!(link.drain().is_empty(), "nothing is reported after the end");
+
+        // A second connection - a reconnect - goes the same way.
+        let mut second = attempt(&jump_server);
+        let (mut link, shown) = poll_with_output(&mut second).expect("a second session");
+        assert!(link.forwarding_untouched());
+        output_until(&mut link, shown, PROMPT_TEXT);
+        assert_eq!(device.observed().connections, 2);
+
+        // The jump host's connection is cut under the live session: the session ends,
+        // as it would on a direct connection whose network failed.
+        jump_server.drop_connections();
+        match end_of(&mut link) {
+            Some(LinkEvent::Lost(_) | LinkEvent::Exited) => {}
+            _ => panic!("a cut jump connection ends the session"),
+        }
+        assert!(link.is_closed());
+
+        // A cancel while the device's channel or stream is being opened closes the
+        // chain; the window closing a live link does as well.
+        let mut cancelled = attempt(&jump_server);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let port = loop {
-            if let AttemptOutcome::Failed(reason) = cancelled.poll() {
-                panic!("the attempt failed: {reason}");
-            }
-            if let Some(port) = cancelled.forward_port() {
-                break port;
+        while !cancelled.past_the_chain() {
+            match cancelled.poll() {
+                AttemptOutcome::Failed(reason) => panic!("the attempt failed: {reason}"),
+                AttemptOutcome::Connected(..) => break,
+                AttemptOutcome::Pending => {}
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the forward never listened"
+                "the chain never connected"
             );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        cancelled.cancel();
-        assert!(
-            closes_within(port, std::time::Duration::from_secs(15)),
-            "a cancelled attempt leaves nothing listening on {port}"
-        );
-
-        // A session the window closes takes its listener with it.
-        let mut attempt_one = attempt(&server);
-        let mut link = poll_until_done(&mut attempt_one).expect("a session");
-        let port = link.forward_port().expect("the forward's port");
-        link.close();
-        assert!(
-            closes_within(port, std::time::Duration::from_secs(15)),
-            "a closed session leaves nothing listening on {port}"
-        );
-
-        // A session the far end ends closes it too, without the window closing it:
-        // the server drops a peer that does not speak SSH once it sends a line.
-        let mut attempt_two = attempt(&server);
-        let mut link = poll_until_done(&mut attempt_two).expect("a session");
-        let port = link.forward_port().expect("the forward's port");
-        let _ = link.try_write(b"not ssh\r\n");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut ended = false;
-        while !ended && std::time::Instant::now() < deadline {
-            ended = link
-                .drain()
-                .iter()
-                .any(|event| matches!(event, LinkEvent::Exited | LinkEvent::Lost(_)));
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(ended, "the far end ended the session");
+        cancelled.cancel();
+        assert!(matches!(cancelled.poll(), AttemptOutcome::Failed(_)));
+        let mut third = attempt(&jump_server);
+        let (mut link, shown) = poll_with_output(&mut third).expect("a third session");
+        output_until(&mut link, shown, PROMPT_TEXT);
+        link.close();
+        assert!(link.is_closed());
         assert!(
-            closes_within(port, std::time::Duration::from_secs(15)),
-            "an ended session leaves nothing listening on {port}"
+            link.try_write(b"x").is_err(),
+            "a closed link takes no input"
         );
-        assert!(link.drain().is_empty(), "nothing is reported after the end");
-        server.stop();
+
+        device.stop();
+        jump_server.stop();
+    }
+
+    /// The prompt the Telnet test server's shell prints, without its space.
+    const PROMPT_TEXT: &str = "$";
+
+    /// The device refusing the channel is named as the last jump host's failure,
+    /// and nothing is dialled on this computer instead (R6).
+    #[test]
+    fn a_device_the_jump_host_cannot_reach_fails_the_attempt_with_the_reason() {
+        use shellune_ssh::jumpserver::JumpServer;
+
+        let mut jump_server = JumpServer::start().expect("the jump host starts");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let jump =
+            HostConfig::new("jump", jump_server.host(), jump_server.port(), "ops").expect("host");
+        let mut config = TelnetConfig::new("device", "127.0.0.1").expect("telnet");
+        config.set_port(u32::from(port)).expect("port");
+        config.set_jumps([jump.id()]);
+        let saved = vec![jump.clone()];
+        let (hosts, target) = jump_chain(&config, &saved).expect("a chain");
+        let dialled = hosts
+            .iter()
+            .find(|host| host.id() == target)
+            .cloned()
+            .expect("the last hop");
+        let mut draft = crate::app::remote::ChainDraft::prepare(&hosts, &dialled);
+        draft.push_auth(shellune_ssh::HopAuth::new(
+            jump.id(),
+            shellune_core::AuthMethod::password("any"),
+            jump_server.known(),
+        ));
+        let request = draft
+            .into_request(shellune_ssh::PtySize::new(100, 30))
+            .expect("a request");
+        let mut attempt = TelnetAttempt::through_chain(
+            &config,
+            ChainSession::connect(request.without_shell()),
+            &hosts,
+            PtySize::new(100, 30),
+            Locale::English,
+        );
+        let reason = poll_until_done(&mut attempt).expect_err("nothing listens there");
+        assert!(
+            reason.starts_with("The last jump host could not open a channel to the device"),
+            "{reason}"
+        );
+        assert!(reason.contains(&port.to_string()), "{reason}");
+        jump_server.stop();
     }
 
     /// A Telnet record with a proxy and jump hosts leaves through its own proxy:

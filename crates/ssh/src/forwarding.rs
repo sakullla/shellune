@@ -507,6 +507,50 @@ impl ForwardLoop {
                 self.opens.push(task);
                 None
             }
+            // A stream for the caller: the same channel, pumped here, so its pump is
+            // one of the tasks a shutdown of this connection aborts and the stream
+            // ends with the connection (R6).
+            Command::OpenStream { host, port, reply } => {
+                let handle = Arc::clone(handle);
+                self.opens.retain(|task| !task.is_finished());
+                let task = tokio::spawn(async move {
+                    let opened = tokio::time::timeout(
+                        OPEN_TIMEOUT,
+                        handle.channel_open_direct_tcpip(
+                            host.clone(),
+                            u32::from(port),
+                            "127.0.0.1",
+                            0,
+                        ),
+                    )
+                    .await
+                    .unwrap_or(Err(russh::Error::ConnectionTimeout));
+                    // The pump needs the channel only, not the connection: holding the
+                    // handle would be one more owner of a connection that is closing.
+                    drop(handle);
+                    let channel = match opened {
+                        Ok(channel) => channel,
+                        Err(error) => {
+                            let _ = reply.send(Err(classify_open(&host, port, &error)));
+                            return;
+                        }
+                    };
+                    let (client, server) = tokio::io::duplex(crate::transport::CHANNEL_PIPE_BUFFER);
+                    if reply
+                        .send(Ok(crate::transport::IoStream::new(client)))
+                        .is_err()
+                    {
+                        // Nobody waits for the stream any more: the channel is closed
+                        // at once instead of being left open on the server.
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        return;
+                    }
+                    crate::transport::pump_channel(channel, server, std::future::pending()).await;
+                });
+                self.opens.push(task);
+                None
+            }
             other => Some(other),
         }
     }

@@ -524,6 +524,31 @@ impl ChainSession {
             .unwrap_or_default()
     }
 
+    /// Asks the target for a `direct-tcpip` channel to `host:port`, to be read and
+    /// written as a byte stream (R6).
+    ///
+    /// The request waits for the chain: the target opens the channel once it is
+    /// connected, with the trust and authentication the chain decided. Nothing
+    /// listens on this computer for it. The stream ends when the far end closes the
+    /// channel or the chain ends; dropping it closes the channel. It does not keep the
+    /// chain open: [`Self::close`] ends the stream with the chain. See
+    /// [`crate::direct`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForwardFailure::CarrierLost`](crate::ForwardFailure::CarrierLost) when
+    /// the chain is already closed.
+    pub fn open_direct_tcpip(
+        &self,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Result<crate::DirectTcpOpening, crate::ForwardFailure> {
+        if self.closed {
+            return Err(crate::ForwardFailure::CarrierLost);
+        }
+        crate::DirectTcpOpening::request(&self.commands, host, port)
+    }
+
     /// Takes the forwarding side of the target connection, once.
     pub fn take_forward_link(&mut self) -> Option<ForwardLink> {
         self.forwards.take()
@@ -2352,7 +2377,7 @@ async fn drive_shell_inner(
                                 });
                             }
                         }
-                        Command::Forward(_) | Command::DirectTcp { .. } => {}
+                        Command::Forward(_) | Command::DirectTcp { .. } | Command::OpenStream { .. } => {}
                     }
                 }
                 message = read_half.wait() => match message {
@@ -2484,7 +2509,8 @@ async fn drive_shell_inner(
                     | Command::Write(_)
                     | Command::Resize(_)
                     | Command::Forward(_)
-                    | Command::DirectTcp { .. } => {}
+                    | Command::DirectTcp { .. }
+                    | Command::OpenStream { .. } => {}
                 }
             }
         }

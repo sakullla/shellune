@@ -601,16 +601,27 @@ impl ShelluneView {
             .workspace
             .session(id)
             .map(|session| session.title().to_owned());
-        self.shell_for_target(program, title.as_deref())
+        self.shell_for_target(program, None, title.as_deref())
     }
 
     /// The shell entry a waiting local pane starts with (R6).
     ///
-    /// A restored layout keeps only the program, so the entry is found by the name
-    /// its tab was saved under together with that program - which tells two WSL
-    /// distributions apart - and else by the program alone. A program this machine
-    /// lists no entry for starts bare, named after itself.
-    fn shell_for_target(&self, program: Option<String>, name: Option<&str>) -> Option<LocalShell> {
+    /// A restored layout keeps the program and, when the program alone does not say
+    /// which entry it was, the profile name: the entry is found by that name first -
+    /// which tells two WSL distributions in one tab apart - then by the name the tab
+    /// was saved under together with the program, and else by the program alone. A
+    /// program this machine lists no entry for starts bare, named after itself.
+    fn shell_for_target(
+        &self,
+        program: Option<String>,
+        profile: Option<&str>,
+        name: Option<&str>,
+    ) -> Option<LocalShell> {
+        if let Some(entry) =
+            profile.and_then(|profile| self.workspace.shell_profile(profile, program.as_deref()))
+        {
+            return Some(entry.clone());
+        }
         if let Some(program) = program.filter(|program| !program.trim().is_empty()) {
             if let Some(entry) = self.workspace.shell_entry(name, &program) {
                 return Some(entry.clone());
@@ -639,7 +650,30 @@ impl ShelluneView {
         program: Option<String>,
         name: Option<&str>,
     ) -> Option<LocalShell> {
-        self.shell_for_target(program, name)
+        self.shell_for_target(program, None, name)
+    }
+
+    /// The shell entry the waiting local pane `pane` starts with, for the tests: the
+    /// same lookup a click on the pane does.
+    #[cfg(test)]
+    pub fn shell_of_waiting_pane_for_test(&self, pane: PaneId) -> Option<LocalShell> {
+        let leaf = self
+            .workspace
+            .layout()
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.id() == pane)?
+            .clone();
+        self.shell_for_local_leaf(pane, leaf.target())
+    }
+
+    /// The shell entry a waiting pane with a local `target` starts with (R6).
+    fn shell_for_local_leaf(&self, pane: PaneId, target: &PaneTarget) -> Option<LocalShell> {
+        let PaneTarget::Local { shell, profile } = target else {
+            return None;
+        };
+        let title = self.pane_tab_title(pane);
+        self.shell_for_target(shell.clone(), profile.as_deref(), title.as_deref())
     }
 
     /// The automatic title of the tab that holds `pane`: the name of the shell or
@@ -921,8 +955,8 @@ impl ShelluneView {
             return false;
         }
         match leaf.target() {
-            PaneTarget::Local { shell } => self
-                .shell_for_target(shell.clone(), Some(tab.title()))
+            PaneTarget::Local { shell, profile } => self
+                .shell_for_target(shell.clone(), profile.as_deref(), Some(tab.title()))
                 .is_some(),
             PaneTarget::Remote { host } => self.book.host(*host).is_some(),
             PaneTarget::Rdp { host }
@@ -954,8 +988,9 @@ impl ShelluneView {
         }
         self.session_terminal = true;
         match target {
-            PaneTarget::Local { shell } => {
-                if let Some(shell) = self.shell_for_target(shell, Some(&title)) {
+            PaneTarget::Local { shell, profile } => {
+                if let Some(shell) = self.shell_for_target(shell, profile.as_deref(), Some(&title))
+                {
                     self.start_shell(shell, cx);
                 }
             }
@@ -2123,10 +2158,9 @@ impl ShelluneView {
             );
         }
         let (name, detail) = match leaf.target() {
-            PaneTarget::Local { shell } => {
-                let title = self.pane_tab_title(leaf.id());
+            target @ PaneTarget::Local { shell, .. } => {
                 let name = self
-                    .shell_for_target(shell.clone(), title.as_deref())
+                    .shell_for_local_leaf(leaf.id(), target)
                     .map(|found| found.name().to_owned())
                     .or_else(|| shell.as_deref().map(super::program_label))
                     .unwrap_or_else(|| strings.session_kind_local.to_owned());
@@ -2677,9 +2711,8 @@ impl ShelluneView {
             return;
         }
         match leaf.target().clone() {
-            PaneTarget::Local { shell } => {
-                let title = self.pane_tab_title(pane);
-                let Some(shell) = self.shell_for_target(shell, title.as_deref()) else {
+            target @ PaneTarget::Local { .. } => {
+                let Some(shell) = self.shell_for_local_leaf(pane, &target) else {
                     return;
                 };
                 self.workspace.arm_adopt(pane);

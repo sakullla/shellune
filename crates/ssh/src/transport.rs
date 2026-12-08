@@ -276,45 +276,62 @@ pub(crate) fn bridge_channel(
     channel: russh::Channel<russh::client::Msg>,
     cancel: Cancel,
 ) -> (IoStream, tokio::task::JoinHandle<()>) {
-    let (client, server) = tokio::io::duplex(256 * 1024);
+    let (client, server) = tokio::io::duplex(CHANNEL_PIPE_BUFFER);
     let task = tokio::spawn(async move {
-        let (mut read_half, write_half) = channel.split();
-        let (mut inbound, mut outbound) = tokio::io::split(server);
-        let write_half = write_half;
-        tokio::select! {
-            _ = async {
-                let mut buf = vec![0u8; 32 * 1024];
-                loop {
-                    match inbound.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            if write_half.data_bytes(buf[..count].to_vec()).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            } => {}
-            _ = async {
-                loop {
-                    match read_half.wait().await {
-                        Some(ChannelMsg::Data { data })
-                        | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            if outbound.write_all(&data).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                        Some(_) => {}
-                    }
-                }
-            } => {}
-            _ = cancel.cancelled() => {}
-        }
-        let _ = write_half.eof().await;
-        let _ = write_half.close().await;
+        let cancel = cancel;
+        pump_channel(channel, server, cancel.cancelled()).await;
     });
     (IoStream::new(client), task)
+}
+
+/// How many bytes the in-memory pipe between a channel and its stream holds.
+pub(crate) const CHANNEL_PIPE_BUFFER: usize = 256 * 1024;
+
+/// Copies a channel to one end of an in-memory pipe and back until either side
+/// ends or `stop` resolves (R6, R10).
+///
+/// The channel is told EOF and closed on the way out, and `server` is dropped, so
+/// whoever holds the other end of the pipe reads what was already copied and then
+/// the end of the stream.
+pub(crate) async fn pump_channel(
+    channel: russh::Channel<russh::client::Msg>,
+    server: tokio::io::DuplexStream,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    let (mut read_half, write_half) = channel.split();
+    let (mut inbound, mut outbound) = tokio::io::split(server);
+    tokio::select! {
+        _ = async {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match inbound.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if write_half.data_bytes(buf[..count].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } => {}
+        _ = async {
+            loop {
+                match read_half.wait().await {
+                    Some(ChannelMsg::Data { data })
+                    | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if outbound.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    Some(_) => {}
+                }
+            }
+        } => {}
+        _ = stop => {}
+    }
+    let _ = write_half.eof().await;
+    let _ = write_half.close().await;
 }
 
 /// Turns an operating-system connect error into the same names a direct dial uses.

@@ -2638,9 +2638,13 @@ impl SerialConfig {
 /// script names a vault credential instead, and [`Self::plaintext_confirmed`] only
 /// records that the user acknowledged the clear-text warning once.
 ///
-/// The jump list names saved SSH hosts. With jumps, the Telnet stream is a forwarded
-/// channel of the last one, and the proxy that applies is the first jump's own; this
-/// record's [`Self::proxy`] is used only for a direct connection.
+/// The jump list names saved SSH hosts, in the order they are visited. With jumps, the
+/// Telnet stream is a `direct-tcpip` channel the last of them opens to the endpoint;
+/// nothing listens on the local machine for it. This record's [`Self::proxy`] then
+/// carries the first dial of the chain - proxy, then the first jump host, then the
+/// endpoint - in place of the jump hosts' own proxies; without one, each jump host is
+/// reached the way an SSH connection to it would be, its own proxy included. Without
+/// jumps, the proxy carries the direct connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TelnetConfigWire")]
 pub struct TelnetConfig {
@@ -2658,7 +2662,8 @@ pub struct TelnetConfig {
     /// Saved SSH hosts visited before the Telnet endpoint, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     jumps: Vec<HostId>,
-    /// The proxy a direct connection is dialled through (R5).
+    /// The proxy the first dial goes through: the endpoint itself, or the first jump
+    /// host when there are jumps (R5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy: Option<ProxyConfig>,
     /// Text to wait for and answers to send once the session is live (R3).
@@ -2809,7 +2814,8 @@ impl TelnetConfig {
         &self.jumps
     }
 
-    /// The proxy a direct connection is dialled through, when one is set.
+    /// The proxy the first dial goes through, when one is set: the endpoint itself
+    /// without jumps, the first jump host with them.
     #[must_use]
     pub fn proxy(&self) -> Option<&ProxyConfig> {
         self.proxy.as_ref()

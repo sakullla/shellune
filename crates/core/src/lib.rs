@@ -130,6 +130,6 @@ pub use workspace::{
     MAX_TAB_NAME_CHARS, PaneNode, PaneTarget, PanelConfig, PanelSection, PendingConnection,
     PendingPane, RestoredNode, RestoredTab, RestoredWindow, RestoredWorkspace, SavedWindowBounds,
     SplitAxis, SplitRatio, TabAccent, TerminalMode, WORKSPACE_FORMAT_VERSION,
-    WORKSPACE_V1_FORMAT_VERSION, WindowWorkspace, WorkspaceBuildError, WorkspaceIssue,
-    WorkspaceSnapshot, WorkspaceTab, tab_name_in_limits,
+    WORKSPACE_V1_FORMAT_VERSION, WORKSPACE_V2_FORMAT_VERSION, WindowWorkspace, WorkspaceBuildError,
+    WorkspaceIssue, WorkspaceSnapshot, WorkspaceTab, tab_name_in_limits,
 };

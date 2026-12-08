@@ -1508,7 +1508,10 @@ fn node_from_restored(
             });
             let mark = |host: HostId| missing.then_some(LeafMark::MissingHost { host });
             let (target, mark) = match pane.connection() {
-                PendingConnection::Local { shell } => (PaneTarget::local(shell.clone()), None),
+                PendingConnection::Local { shell, profile } => (
+                    PaneTarget::local_profile(shell.clone(), profile.clone()),
+                    None,
+                ),
                 PendingConnection::Remote { host } => (PaneTarget::remote(*host), mark(*host)),
                 // A desktop or serial pane is restored the same way an SSH one is: as
                 // a waiting target. Starting any of them belongs to the session layer.
