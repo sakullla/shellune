@@ -30,8 +30,8 @@ use shellune_core::{
     TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
 };
 use shellune_storage::{
-    DEFAULT_CONFIG_TEXT, HostBook, HostEdit, ImportCandidate, ImportClient, ImportOutcome,
-    ImportPlan, ImportPreview, ImportReview, ImportedHost, ReviewRow, host_matches,
+    DEFAULT_CONFIG_TEXT, Duplicate, HostBook, HostEdit, ImportCandidate, ImportClient,
+    ImportOutcome, ImportPlan, ImportPreview, ImportReview, ImportedHost, ReviewRow, host_matches,
 };
 
 use crate::app::copy::{Strings, UxStrings};
@@ -2912,7 +2912,7 @@ impl HostsPanel {
 /// another client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportSource {
-    /// An OpenSSH configuration file, imported as a whole.
+    /// An OpenSSH configuration file, chosen host by host.
     SshConfig,
     /// Another client's sessions, chosen row by row.
     Client(ImportClient),
@@ -2975,15 +2975,18 @@ impl ImportSource {
 /// applied are always the ones that were shown for that source; the file itself is
 /// never opened for writing, which is why nothing here has a save path of its own.
 ///
-/// An SSH configuration is read into an [`ImportPreview`] and imported as a whole. The
-/// sessions of another client are read into an [`ImportReview`], whose rows are chosen
-/// one by one; a row that repeats a saved connection or an earlier row starts unchosen.
+/// An SSH configuration is read into an [`ImportPreview`] with one [`SshImportRow`] per
+/// host. The sessions of another client are read into an [`ImportReview`]. Either way
+/// the rows are chosen one by one, and a row that repeats a saved connection (by name,
+/// or by address, port and user) or an earlier row starts unchosen (R4).
 #[derive(Debug)]
 pub struct ImportPanel {
     open: bool,
     source: ImportSource,
     path: String,
     preview: Option<ImportPreview>,
+    /// What was decided about each host of `preview`, in the same order.
+    ssh_rows: Vec<SshImportRow>,
     review: Option<ImportReview>,
     error: Option<String>,
     /// The phrase the preview is narrowed by (R18).
@@ -3000,6 +3003,7 @@ impl Default for ImportPanel {
             source: ImportSource::SshConfig,
             path: DEFAULT_CONFIG_TEXT.to_owned(),
             preview: None,
+            ssh_rows: Vec::new(),
             review: None,
             error: None,
             search: String::new(),
@@ -3041,6 +3045,7 @@ impl ImportPanel {
 
     fn drop_result(&mut self) {
         self.preview = None;
+        self.ssh_rows.clear();
         self.review = None;
         self.error = None;
     }
@@ -3085,11 +3090,66 @@ impl ImportPanel {
         self.preview.as_ref()
     }
 
-    /// Adopts a preview as the result to show.
-    pub fn set_preview(&mut self, preview: ImportPreview) {
+    /// Adopts a preview as the result to show, laid over the saved connections: every
+    /// importable host starts chosen except the ones that repeat a saved connection or
+    /// an earlier host of the file.
+    pub fn set_preview(&mut self, preview: ImportPreview, book: &HostBook) {
+        self.ssh_rows = ssh_import_rows(&preview, book);
         self.preview = Some(preview);
         self.review = None;
         self.error = None;
+    }
+
+    /// What was decided about each host of the SSH configuration, in file order.
+    #[must_use]
+    pub fn ssh_rows(&self) -> &[SshImportRow] {
+        &self.ssh_rows
+    }
+
+    /// How many rows are chosen, for the source on screen: the number the import
+    /// button shows.
+    #[must_use]
+    pub fn selected_count(&self) -> usize {
+        match &self.review {
+            Some(review) => review.selected_count(),
+            None => self.ssh_rows.iter().filter(|row| row.selected).count(),
+        }
+    }
+
+    /// Whether every row that can be chosen is chosen.
+    #[must_use]
+    pub fn every_row_chosen(&self) -> bool {
+        match (&self.review, &self.preview) {
+            (Some(review), _) => review
+                .rows()
+                .iter()
+                .filter(|row| row.is_selectable())
+                .all(ReviewRow::is_selected),
+            (None, Some(preview)) => preview
+                .hosts()
+                .iter()
+                .zip(&self.ssh_rows)
+                .filter(|(host, _)| host.is_importable())
+                .all(|(_, row)| row.selected),
+            (None, None) => false,
+        }
+    }
+
+    /// What importing the chosen hosts of the SSH configuration would add to `book`.
+    ///
+    /// A host left out gets no record and no rule; the jump hosts a chosen host needs
+    /// are still created (see [`ImportPreview::plan_chosen`]).
+    #[must_use]
+    pub fn ssh_plan(&self, book: &HostBook) -> Option<ImportPlan> {
+        let preview = self.preview.as_ref()?;
+        let chosen: BTreeSet<String> = preview
+            .hosts()
+            .iter()
+            .zip(&self.ssh_rows)
+            .filter(|(_, row)| row.selected)
+            .map(|(host, _)| host.alias().to_lowercase())
+            .collect();
+        Some(preview.plan_chosen(book, |alias| chosen.contains(&alias.to_lowercase())))
     }
 
     /// What the last read of another client's sessions showed, with the rows chosen.
@@ -3105,22 +3165,41 @@ impl ImportPanel {
         self.error = None;
     }
 
-    /// Chooses or leaves out one row of the review. Returns whether it is now chosen.
+    /// Chooses or leaves out one row - a session of the review, or a host of the SSH
+    /// configuration. A row that cannot be imported stays out. Returns whether it is
+    /// now chosen.
     pub fn toggle_row(&mut self, row: usize) -> bool {
-        let Some(review) = self.review.as_mut() else {
+        if let Some(review) = self.review.as_mut() {
+            let chosen = review.rows().get(row).is_some_and(ReviewRow::is_selected);
+            return review.set_selected(row, !chosen);
+        }
+        let Some(preview) = &self.preview else {
             return false;
         };
-        let chosen = review.rows().get(row).is_some_and(ReviewRow::is_selected);
-        review.set_selected(row, !chosen)
+        let importable = preview
+            .hosts()
+            .get(row)
+            .is_some_and(ImportedHost::is_importable);
+        let Some(state) = self.ssh_rows.get_mut(row) else {
+            return false;
+        };
+        state.selected = !state.selected && importable;
+        state.selected
     }
 
-    /// Chooses every importable row of the review, or leaves every row out.
+    /// Chooses every importable row, duplicates included, or leaves every row out.
     pub fn select_all_rows(&mut self, chosen: bool) {
         if let Some(review) = self.review.as_mut() {
             if chosen {
                 review.select_all();
             } else {
                 review.select_none();
+            }
+            return;
+        }
+        if let Some(preview) = &self.preview {
+            for (host, row) in preview.hosts().iter().zip(self.ssh_rows.iter_mut()) {
+                row.selected = chosen && host.is_importable();
             }
         }
     }
@@ -3177,6 +3256,7 @@ impl ImportPanel {
     pub fn set_error(&mut self, reason: impl Into<String>) {
         self.error = Some(reason.into());
         self.preview = None;
+        self.ssh_rows.clear();
         self.review = None;
     }
 
@@ -3193,6 +3273,89 @@ impl ImportPanel {
     pub fn keeps_preview(&self) -> bool {
         self.preview.is_some() || self.review.is_some()
     }
+}
+
+/// What the import panel decided about one host of an SSH configuration (R4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshImportRow {
+    duplicate: Option<Duplicate>,
+    selected: bool,
+}
+
+impl SshImportRow {
+    /// What the host repeats, when it repeats something.
+    #[must_use]
+    pub fn duplicate(&self) -> Option<&Duplicate> {
+        self.duplicate.as_ref()
+    }
+
+    /// Whether the host will be imported.
+    #[must_use]
+    pub fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+/// What an SSH host reaches, for duplicate detection: the address (without case), the
+/// port and the user. A host missing the address or the user has none.
+fn ssh_endpoint(host: &ImportedHost) -> Option<(String, u16, &str)> {
+    Some((host.address()?.to_lowercase(), host.port(), host.user()?))
+}
+
+/// Lays the hosts of an SSH configuration over the saved connections, as a client
+/// review does (R4): an importable host whose name a saved connection has, whose
+/// address, port and user a saved SSH host reaches, or that repeats an earlier
+/// importable host of the file by either, is marked and starts unchosen. Every other
+/// importable host starts chosen; a host that cannot be imported is never chosen.
+#[must_use]
+pub fn ssh_import_rows(preview: &ImportPreview, book: &HostBook) -> Vec<SshImportRow> {
+    let records = book.records();
+    let hosts = preview.hosts();
+    let mut rows: Vec<SshImportRow> = Vec::with_capacity(hosts.len());
+    for (index, host) in hosts.iter().enumerate() {
+        if !host.is_importable() {
+            rows.push(SshImportRow {
+                duplicate: None,
+                selected: false,
+            });
+            continue;
+        }
+        let name = host.alias().to_lowercase();
+        let endpoint = ssh_endpoint(host);
+        let duplicate = if let Some(record) = records
+            .iter()
+            .find(|record| record.name().to_lowercase() == name)
+        {
+            Some(Duplicate::Name {
+                existing: record.name().to_owned(),
+            })
+        } else if let Some(saved) = book.hosts().iter().find(|saved| {
+            endpoint.as_ref().is_some_and(|(address, port, user)| {
+                saved.address().to_lowercase() == *address
+                    && saved.port().get() == *port
+                    && saved.user() == *user
+            })
+        }) {
+            Some(Duplicate::Endpoint {
+                existing: saved.name().to_owned(),
+            })
+        } else {
+            hosts[..index]
+                .iter()
+                .position(|earlier| {
+                    earlier.is_importable()
+                        && (earlier.alias().to_lowercase() == name
+                            || (endpoint.is_some() && ssh_endpoint(earlier) == endpoint))
+                })
+                .map(|row| Duplicate::EarlierRow { row })
+        };
+        let selected = duplicate.is_none();
+        rows.push(SshImportRow {
+            duplicate,
+            selected,
+        });
+    }
+    rows
 }
 
 /// Whether one session of another client survives the phrase typed into the import
@@ -6848,8 +7011,9 @@ mod tests {
             "Host web\n    HostName web.example.org\n    User deploy\n",
         )
         .expect("the file parses");
-        panel.set_preview(preview);
+        panel.set_preview(preview, &HostBook::new());
         assert!(panel.preview().is_some());
+        assert_eq!(panel.selected_count(), 1, "a new host starts chosen");
         assert!(panel.error().is_none());
 
         // Editing the path is the start of another question, so the answer to the old
@@ -6870,6 +7034,86 @@ mod tests {
             "C:/Users/example/other-config",
             "the path is kept for the next time the panel opens"
         );
+    }
+
+    #[test]
+    fn an_ssh_configuration_is_laid_over_the_saved_hosts_row_by_row() {
+        let mut book = HostBook::new();
+        book.insert(HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid"))
+            .expect("added");
+        let preview = ImportPreview::from_text(
+            "config",
+            "\
+Host WEB
+    HostName other.example.org
+    User x
+
+Host prod
+    HostName 10.0.0.5
+    User deploy
+
+Host bare
+    HostName bare.example.org
+
+Host a
+    HostName a.example.org
+    User ops
+
+Host a2
+    HostName A.example.org
+    User ops
+
+Host a3
+    HostName a.example.org
+    User ops
+    Port 2200
+",
+        )
+        .expect("the file parses");
+        let rows = ssh_import_rows(&preview, &book);
+        let duplicates: Vec<Option<&Duplicate>> =
+            rows.iter().map(SshImportRow::duplicate).collect();
+        assert_eq!(
+            duplicates,
+            [
+                Some(&Duplicate::Name {
+                    existing: "web".to_owned()
+                }),
+                Some(&Duplicate::Endpoint {
+                    existing: "web".to_owned()
+                }),
+                None,
+                None,
+                Some(&Duplicate::EarlierRow { row: 3 }),
+                None,
+            ]
+        );
+        let chosen: Vec<bool> = rows.iter().map(SshImportRow::is_selected).collect();
+        assert_eq!(chosen, [false, false, false, true, false, true]);
+
+        let mut panel = ImportPanel::new();
+        panel.open("config");
+        panel.set_preview(preview, &book);
+        assert_eq!(panel.selected_count(), 2);
+        assert!(
+            !panel.toggle_row(2),
+            "a host that cannot be imported stays out"
+        );
+        assert!(panel.toggle_row(0), "a duplicate can still be chosen");
+        assert!(!panel.toggle_row(3));
+        let plan = panel.ssh_plan(&book).expect("a preview is on screen");
+        let names: Vec<&str> = plan.edits().iter().map(|edit| edit.host().name()).collect();
+        assert_eq!(names, ["a3"], "WEB is saved by name and skipped on apply");
+        assert_eq!(plan.skipped().len(), 1);
+        panel.select_all_rows(true);
+        assert!(panel.every_row_chosen());
+        assert_eq!(panel.selected_count(), 5);
+        panel.select_all_rows(false);
+        assert_eq!(panel.selected_count(), 0);
+        assert!(panel.ssh_plan(&book).expect("planned").is_empty());
+
+        panel.set_error("gone");
+        assert!(panel.ssh_rows().is_empty());
     }
 
     fn csv_review(text: &str, book: &HostBook) -> ImportReview {

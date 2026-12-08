@@ -6814,9 +6814,6 @@ import_strings! {
     placeholder_csv: "A CSV file with the columns below", "包含下列各列的 CSV 文件";
     /// Search placeholder for another client's sessions
     search_placeholder: "Search the sessions this source holds", "在该来源的会话中搜索";
-    /// The SSH configuration is imported as a whole, not row by row
-    ssh_whole: "An SSH configuration is imported as a whole: every host that can be imported is saved, and a host whose name is already saved is skipped. Rows cannot be chosen one by one here.",
-        "SSH 配置整体导入：所有可导入的主机都会保存，已有同名主机的会跳过，这里不能逐项勾选。";
     /// The CSV columns the reader takes
     csv_columns: "Columns: {columns}. Only host is required (and user for SSH).",
         "列：{columns}。只有 host 必填（SSH 还需要 user）。";

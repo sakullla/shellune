@@ -12766,15 +12766,16 @@ impl ShelluneView {
             return;
         }
         match ImportPreview::from_file(&path) {
-            Ok(preview) => self.import.set_preview(preview),
+            Ok(preview) => self.import.set_preview(preview, &self.book),
             Err(error) => self.import.set_error(error.to_string()),
         }
         cx.notify();
     }
 
-    /// Saves the hosts the preview offers, and says what it did not save.
+    /// Saves the hosts chosen in the preview, and says what it did not save.
     ///
-    /// The hosts and the forwarding rules they bring are written as one change (R4):
+    /// Only the chosen hosts, their rules and the jump hosts their chains need are
+    /// planned. The hosts and the forwarding rules they bring are written as one change (R4):
     /// when a write fails, every file already written is put back, and the preview
     /// stays so the same hosts can be applied again.
     fn apply_import(&mut self, cx: &mut Context<Self>) {
@@ -12792,19 +12793,23 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        let plan = preview.plan(&self.book);
+        let Some(plan) = self.import.ssh_plan(&self.book) else {
+            return;
+        };
+        if plan.is_empty() && plan.forwards().is_empty() && plan.skipped().is_empty() {
+            return;
+        }
         let imported = plan.len();
-        // A host whose name was already saved is not imported at all, so it must not
-        // be counted as one that was imported and needs a look.
+        // Only a host the plan creates was imported and can need a look: one left out,
+        // or one whose name was already saved, is not counted.
         let review = preview
             .hosts()
             .iter()
             .filter(|host| host.outcome() == ImportOutcome::NeedsReview && host.is_importable())
             .filter(|host| {
-                !plan
-                    .skipped()
+                plan.edits()
                     .iter()
-                    .any(|skipped| skipped.alias() == host.alias())
+                    .any(|edit| edit.host().name().eq_ignore_ascii_case(host.alias()))
             })
             .count();
         let skipped = plan.skipped().len();
@@ -18165,16 +18170,6 @@ impl ShelluneView {
                 ),
         );
 
-        // An SSH configuration has no row choice (R4): the note says the whole file
-        // is imported, and that a host already saved by name is skipped.
-        card = card.child(
-            div()
-                .debug_selector(|| "hosts.import.ssh_whole".to_owned())
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .child(copy::import_for(self.workspace.locale()).ssh_whole),
-        );
         card = card.child(self.import_limits(preview));
 
         // A file can describe thousands of hosts, so the rows are narrowed by a phrase
@@ -18183,11 +18178,18 @@ impl ShelluneView {
         let rows = self.import.matching();
         let mut search_row = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "hosts.import.search".to_owned());
         if let Some(field) = &self.import_search {
-            search_row = search_row.child(div().flex_1().min_w_0().child(field.clone()));
+            search_row = search_row.child(
+                div()
+                    .flex_1()
+                    .min_w(metrics.scale(import::SEARCH_MIN_WIDTH))
+                    .debug_selector(|| "hosts.import.search.field".to_owned())
+                    .child(field.clone()),
+            );
         }
         search_row = search_row.child(
             div()
@@ -18203,17 +18205,19 @@ impl ShelluneView {
                     ],
                 ))),
         );
-        card = card.child(search_row);
+        card = card.child(self.import_choice_buttons(search_row, cx));
+        // The rows are one keyboard stop, as a client's are: the arrows point at a
+        // row, which is ringed, and Enter or Space chooses it or leaves it out (R4).
         let total = rows.len();
         let mut drawn = 0usize;
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER));
-        for (index, host) in rows.into_iter().take(crate::app::hosts::IMPORT_ROW_LIMIT) {
-            list = list.child(self.import_row(index, host));
+        let (mut list, pointed, keyed) = self.import_row_list(total, window, cx);
+        for (position, (index, host)) in rows
+            .into_iter()
+            .take(crate::app::hosts::IMPORT_ROW_LIMIT)
+            .enumerate()
+        {
+            let ringed = keyed && position == pointed;
+            list = list.child(self.import_row(index, position, host, ringed, cx));
             drawn += 1;
         }
         if drawn > 0 {
@@ -18265,19 +18269,12 @@ impl ShelluneView {
             .preview()
             .filter(|_| self.import.error().is_none() || self.import.keeps_preview());
         if let Some(preview) = preview {
-            // The count on the button is what the plan writes, not what the file
-            // offers: a host whose name is already saved is skipped on apply, so
-            // counting it promised an import that would not happen.
-            let plan = preview.plan(&self.book);
-            let offered = plan.len();
-            if offered > 0 || !plan.forwards().is_empty() {
-                let label = if offered > 0 {
-                    SharedString::from(format!("{} · {offered}", strings.import_apply))
-                } else {
-                    // Every host is saved but the file still has forwarding rules for
-                    // them; applying writes the rules the saved hosts are missing.
-                    SharedString::from(strings.import_apply)
-                };
+            // The count on the button is the hosts chosen (R4). A host that repeats a
+            // saved one starts unchosen; choosing it anyway writes the rules the saved
+            // host is missing, and the result says the host itself was skipped.
+            let chosen = self.import.selected_count();
+            if chosen > 0 {
+                let label = SharedString::from(format!("{} · {chosen}", strings.import_apply));
                 actions = actions.child(cancel).child(self.ring_import_action(
                     self.text_button(
                         SharedString::from("hosts.import.apply"),
@@ -18290,10 +18287,28 @@ impl ShelluneView {
                     window,
                 ));
             } else {
-                let reason = if preview.importable_count() > 0 {
+                // Every importable host repeats a saved one: the file has nothing new.
+                // Otherwise some host could be chosen and is not.
+                let all_saved = preview
+                    .hosts()
+                    .iter()
+                    .zip(self.import.ssh_rows())
+                    .filter(|(host, _)| host.is_importable())
+                    .all(|(_, row)| {
+                        matches!(
+                            row.duplicate(),
+                            Some(
+                                shellune_storage::Duplicate::Name { .. }
+                                    | shellune_storage::Duplicate::Endpoint { .. }
+                            )
+                        )
+                    });
+                let reason = if preview.importable_count() == 0 {
+                    strings.import_nothing
+                } else if all_saved {
                     strings.import_all_saved
                 } else {
-                    strings.import_nothing
+                    copy::import_for(self.workspace.locale()).nothing_chosen
                 };
                 actions = actions.child(
                     div()
@@ -18422,10 +18437,30 @@ impl ShelluneView {
             .any(|saved| saved.name().to_lowercase() == alias)
     }
 
-    /// One host the file describes, with the outcome and every reason behind it.
-    fn import_row(&self, index: usize, host: &ImportedHost) -> Div {
+    /// One host the file describes: its checkbox, the outcome and every reason behind
+    /// it (R4).
+    ///
+    /// `index` is the host's place in the file and `position` its place among the rows
+    /// drawn; `ringed` marks the row the arrows point at while the rows hold the keys.
+    fn import_row(
+        &self,
+        index: usize,
+        position: usize,
+        host: &ImportedHost,
+        ringed: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
+        let state = self.import.ssh_rows().get(index);
+        let check = self.import_row_check(
+            index,
+            position,
+            state.is_some_and(crate::app::hosts::SshImportRow::is_selected),
+            host.is_importable(),
+            cx,
+        );
+        let duplicate = state.and_then(crate::app::hosts::SshImportRow::duplicate);
         let (tone, label) = match host.outcome() {
             ImportOutcome::Ready => (Tone::Positive, strings.import_outcome_ready),
             ImportOutcome::NeedsReview => (Tone::Warning, strings.import_outcome_review),
@@ -18464,18 +18499,25 @@ impl ShelluneView {
                 ))
         });
 
+        let duplicate_chip = duplicate.map(|_| {
+            let words = copy::import_for(self.workspace.locale());
+            div()
+                .debug_selector(move || format!("hosts.import.duplicate.{index}"))
+                .child(components::chip(
+                    words.duplicate_chip,
+                    Tone::Warning,
+                    metrics,
+                ))
+        });
+
         // A row is a line of a list, not a card: a file of a dozen hosts drawn as a
         // dozen framed boxes was a wall of borders around two lines of text each.
         let mut row = div()
             .flex()
             .flex_col()
+            .flex_1()
+            .min_w_0()
             .gap(metrics.scale(IMPORT_LINE_GAP))
-            .w_full()
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(move || format!("hosts.import.row.{index}"))
             .child(
                 div()
                     .flex()
@@ -18500,11 +18542,15 @@ impl ShelluneView {
                             .flex_none()
                             .items_center()
                             .gap(metrics.scale(spacing::TIGHT))
+                            .children(duplicate_chip)
                             .children(credential)
                             .child(components::chip(chip, tone, metrics)),
                     ),
             );
 
+        if let Some(duplicate) = duplicate {
+            row = row.child(caption_line(self.import_duplicate_text(duplicate), metrics));
+        }
         for note in host.notes() {
             row = row.child(caption_line(note.reason().to_owned(), metrics));
         }
@@ -18555,7 +18601,20 @@ impl ShelluneView {
                     .child(SharedString::from(line)),
             );
         }
-        row
+        let line = div()
+            .relative()
+            .flex()
+            .items_start()
+            .gap(metrics.scale(spacing::TIGHT))
+            .w_full()
+            .px(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(move || format!("hosts.import.row.{index}"));
+        self.ring_import_row(line, ringed, cx)
+            .child(check)
+            .child(row)
     }
 
     /// The question shown before a host is deleted, as a dialog over the page (R5).

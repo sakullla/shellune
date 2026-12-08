@@ -857,6 +857,29 @@ impl ImportPreview {
     /// rules can write the missing rules on the next apply.
     #[must_use]
     pub fn plan(&self, book: &HostBook) -> ImportPlan {
+        self.plan_chosen(book, |_| true)
+    }
+
+    /// What this preview would add to the given book when only some hosts are chosen.
+    ///
+    /// `chosen` answers, for an alias of the file, whether the user chose that host.
+    /// A host left out gets no record and no forwarding rule, with one exception: a
+    /// chosen host's jump chain still needs the hosts it names, so a host of the file
+    /// that a chosen host jumps through (directly or through another jump) is still
+    /// created, without its own forwarding rules. A literal jump host - one that has
+    /// no Host block of its own - is created as [`ImportPreview::plan`] creates it,
+    /// for the chosen hosts that name it.
+    ///
+    /// Choosing every alias gives exactly [`ImportPreview::plan`].
+    #[must_use]
+    pub fn plan_chosen(&self, book: &HostBook, chosen: impl Fn(&str) -> bool) -> ImportPlan {
+        let picked: HashSet<String> = self
+            .hosts
+            .iter()
+            .filter(|host| host.is_importable() && chosen(host.alias()))
+            .map(|host| host.alias().to_lowercase())
+            .collect();
+        let included = self.jump_closure(&picked);
         let mut taken: HashSet<String> = book
             .hosts()
             .iter()
@@ -873,7 +896,16 @@ impl ImportPreview {
             }
             let alias = host.alias();
             let name = alias.to_lowercase();
+            if !included.contains(&name) {
+                continue;
+            }
+            // A host created only because a chosen host jumps through it brings no
+            // rules of its own, and a saved one of its name is simply used.
+            let wanted = picked.contains(&name);
             if taken.contains(&name) {
+                if !wanted {
+                    continue;
+                }
                 skipped.push(SkippedHost {
                     alias: alias.to_owned(),
                     reason: format!("a saved host is already named {alias}"),
@@ -928,6 +960,9 @@ impl ImportPreview {
             created.insert(name.clone(), record.id());
             taken.insert(name);
             edits.push(HostEdit::create(record));
+            if !wanted {
+                continue;
+            }
             for forward in host.forwards() {
                 forwards.push(PlannedForward {
                     alias: alias.to_owned(),
@@ -938,7 +973,7 @@ impl ImportPreview {
 
         // Literal jump targets that are not Host blocks of their own.
         for host in &self.hosts {
-            if !host.is_importable() {
+            if !host.is_importable() || !included.contains(&host.alias().to_lowercase()) {
                 continue;
             }
             for jump in host.jumps() {
@@ -1027,6 +1062,36 @@ impl ImportPreview {
             skipped,
             forwards,
         }
+    }
+
+    /// The aliases (lowercased) a plan of the `picked` hosts creates: the picked ones,
+    /// and every importable host of the file their jump chains reach.
+    fn jump_closure(&self, picked: &HashSet<String>) -> HashSet<String> {
+        let mut included = picked.clone();
+        let mut pending: Vec<String> = picked.iter().cloned().collect();
+        while let Some(alias) = pending.pop() {
+            let Some(host) = self
+                .hosts
+                .iter()
+                .find(|host| host.alias().eq_ignore_ascii_case(&alias))
+            else {
+                continue;
+            };
+            for jump in host.jumps() {
+                let Some(hop) = jump.alias() else {
+                    continue;
+                };
+                let hop = hop.to_lowercase();
+                let importable = self
+                    .hosts
+                    .iter()
+                    .any(|host| host.is_importable() && host.alias().eq_ignore_ascii_case(&hop));
+                if importable && included.insert(hop.clone()) {
+                    pending.push(hop);
+                }
+            }
+        }
+        included
     }
 }
 
@@ -4134,6 +4199,210 @@ Host legacy
         assert_eq!(
             records["legacy"].security_profile(),
             Some(SshSecurityProfile::LegacyCompat)
+        );
+    }
+
+    /// A file with a chain through two aliases, a literal jump, a forwarding host and
+    /// a plain host, for the tests of a plan of some hosts only.
+    const CHOSEN: &str = "\
+Host outer
+    HostName outer.example.org
+    User gate
+    LocalForward 7070 localhost:70
+
+Host inner
+    HostName inner.example.org
+    User hop
+    ProxyJump outer
+    LocalForward 6060 localhost:60
+
+Host app
+    HostName app.internal
+    User deploy
+    ProxyJump inner
+
+Host edge
+    HostName edge.internal
+    User deploy
+    ProxyJump ops@literal.example.org:2200
+
+Host files
+    HostName files.example.org
+    User deploy
+    LocalForward 8080 localhost:80
+
+Host plain
+    HostName plain.example.org
+    User deploy
+";
+
+    fn planned_names(plan: &ImportPlan) -> Vec<String> {
+        let mut names: Vec<String> = plan
+            .edits()
+            .iter()
+            .map(|edit| edit.host().name().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn planned_rule_owners(plan: &ImportPlan) -> Vec<String> {
+        let mut owners: Vec<String> = plan
+            .forwards()
+            .iter()
+            .map(|forward| forward.alias().to_owned())
+            .collect();
+        owners.sort();
+        owners
+    }
+
+    #[test]
+    fn a_host_left_out_gets_no_record_and_no_forwarding_rule() {
+        let preview = parse_preview(CHOSEN);
+        let plan = preview.plan_chosen(&HostBook::new(), |alias| alias == "plain");
+        assert_eq!(planned_names(&plan), ["plain"]);
+        assert!(
+            plan.forwards().is_empty(),
+            "no rule of a host left out: {:?}",
+            plan.forwards()
+        );
+        assert!(plan.skipped().is_empty(), "{:?}", plan.skipped());
+
+        let plan = preview.plan_chosen(&HostBook::new(), |alias| alias == "files");
+        assert_eq!(planned_names(&plan), ["files"]);
+        assert_eq!(planned_rule_owners(&plan), ["files"]);
+
+        let none = preview.plan_chosen(&HostBook::new(), |_| false);
+        assert!(none.is_empty());
+        assert!(none.forwards().is_empty());
+        assert!(none.skipped().is_empty());
+    }
+
+    #[test]
+    fn a_chosen_host_still_brings_the_jump_hosts_its_chain_names() {
+        let preview = parse_preview(CHOSEN);
+        let plan = preview.plan_chosen(&HostBook::new(), |alias| alias == "app");
+        assert_eq!(
+            planned_names(&plan),
+            ["app", "inner", "outer"],
+            "the chain app -> inner -> outer is created whole"
+        );
+        assert!(
+            plan.forwards().is_empty(),
+            "a jump host created for the chain brings no rule of its own: {:?}",
+            plan.forwards()
+        );
+        let id = |name: &str| {
+            plan.edits()
+                .iter()
+                .find(|edit| edit.host().name() == name)
+                .map(|edit| edit.host().id())
+                .unwrap_or_else(|| panic!("{name} is planned"))
+        };
+        let record = |name: &str| {
+            plan.edits()
+                .iter()
+                .find(|edit| edit.host().name() == name)
+                .map(HostEdit::host)
+                .unwrap_or_else(|| panic!("{name} is planned"))
+        };
+        assert_eq!(record("app").jumps(), [id("inner")]);
+        assert_eq!(record("inner").jumps(), [id("outer")]);
+
+        // A literal jump host is created for the chosen host that names it.
+        let plan = preview.plan_chosen(&HostBook::new(), |alias| alias == "edge");
+        assert_eq!(
+            planned_names(&plan),
+            ["edge", "ops@literal.example.org:2200"]
+        );
+        let literal = plan
+            .edits()
+            .iter()
+            .find(|edit| edit.host().name() != "edge")
+            .expect("the literal hop is planned")
+            .host();
+        assert_eq!(literal.address(), "literal.example.org");
+        assert_eq!(literal.port().get(), 2200);
+        assert_eq!(literal.user(), "ops");
+
+        // ...and only for it: leaving edge out leaves its literal hop out too.
+        let plan = preview.plan_chosen(&HostBook::new(), |alias| alias != "edge");
+        assert!(
+            planned_names(&plan)
+                .iter()
+                .all(|name| !name.contains("literal")),
+            "{:?}",
+            planned_names(&plan)
+        );
+
+        // A jump host already saved by name is used, not skipped or created again.
+        let mut book = HostBook::new();
+        book.insert(HostConfig::new("outer", "outer.example.org", 22, "gate").expect("valid"))
+            .expect("added");
+        let plan = preview.plan_chosen(&book, |alias| alias == "inner");
+        assert_eq!(planned_names(&plan), ["inner"]);
+        assert!(plan.skipped().is_empty(), "{:?}", plan.skipped());
+        assert_eq!(planned_rule_owners(&plan), ["inner"]);
+    }
+
+    /// A plan with every record id replaced by the record's name, so two plans built
+    /// separately (whose records get fresh ids) can be compared.
+    fn plan_shape(plan: &ImportPlan) -> (Vec<String>, Vec<(String, String)>, Vec<PlannedForward>) {
+        let name_of = |id: HostId| {
+            plan.edits()
+                .iter()
+                .map(HostEdit::host)
+                .find(|host| host.id() == id)
+                .map_or_else(|| format!("saved:{id:?}"), |host| host.name().to_owned())
+        };
+        let edits = plan
+            .edits()
+            .iter()
+            .map(|edit| {
+                let mut host = edit.host().clone();
+                let hops: Vec<String> = host.jumps().iter().map(|id| name_of(*id)).collect();
+                host.set_jumps(std::iter::empty());
+                let text = format!("{host:?}");
+                let id = format!("{:?}", host.id());
+                format!("{} via {hops:?}", text.replace(&id, "<id>"))
+            })
+            .collect();
+        let skipped = plan
+            .skipped()
+            .iter()
+            .map(|skipped| (skipped.alias().to_owned(), skipped.reason().to_owned()))
+            .collect();
+        (edits, skipped, plan.forwards().to_vec())
+    }
+
+    #[test]
+    fn choosing_every_host_plans_exactly_what_plan_does() {
+        let preview = parse_preview(CHOSEN);
+        let book = HostBook::new();
+        assert_eq!(
+            plan_shape(&preview.plan_chosen(&book, |_| true)),
+            plan_shape(&preview.plan(&book))
+        );
+        let mut saved = HostBook::new();
+        saved
+            .insert(HostConfig::new("files", "files.example.org", 22, "deploy").expect("valid"))
+            .expect("added");
+        let all = preview.plan_chosen(&saved, |_| true);
+        assert_eq!(plan_shape(&all), plan_shape(&preview.plan(&saved)));
+        assert!(
+            all.skipped()
+                .iter()
+                .any(|skipped| skipped.alias() == "files"),
+            "a chosen host whose name is saved is still reported as skipped"
+        );
+        assert!(
+            planned_rule_owners(&all).contains(&"files".to_owned()),
+            "and its rules are still planned"
+        );
+        let sample = parse_preview(SAMPLE);
+        assert_eq!(
+            plan_shape(&sample.plan_chosen(&book, |_| true)),
+            plan_shape(&sample.plan(&book))
         );
     }
 }

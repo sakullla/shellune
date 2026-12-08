@@ -9644,6 +9644,157 @@ async fn the_import_dialog_is_worked_from_the_keyboard_alone(cx: &mut TestAppCon
     assert!(!cx.update(|_window, app| view.read(app).import_state().is_open()));
 }
 
+/// The chosen flags of the SSH configuration on screen, in file order.
+fn ssh_choices(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Vec<bool> {
+    cx.update(|_window, app| {
+        view.read(app)
+            .import_state()
+            .ssh_rows()
+            .iter()
+            .map(crate::app::hosts::SshImportRow::is_selected)
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn an_ssh_configuration_is_chosen_row_by_row_and_a_saved_endpoint_starts_unchosen(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("import-ssh-choose");
+    let source = TempDir::new("import-ssh-choose-src");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let config = source.path().join("config");
+    std::fs::write(
+        &config,
+        "\
+Host prod
+    HostName 10.0.0.5
+    User deploy
+
+Host a
+    HostName a.example.org
+    User ops
+    LocalForward 8080 localhost:80
+
+Host b
+    HostName b.example.org
+    User ops
+
+Host again
+    HostName B.example.org
+    User ops
+
+Host c
+    HostName c.example.org
+    User ops
+",
+    )
+    .expect("the configuration is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_import_for_test(&config.display().to_string(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(import_stop(&view, cx), Some("source"));
+
+    // Tab reaches the path; Enter there reads the file.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("path"));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.import.row.0").is_some());
+
+    // The host that reaches a saved host's address, port and user, and the one that
+    // repeats an earlier host of the file, are marked and start unchosen (R4).
+    assert_eq!(ssh_choices(&view, cx), [false, true, true, false, true]);
+    assert!(cx.debug_bounds("hosts.import.duplicate.0").is_some());
+    assert!(cx.debug_bounds("hosts.import.duplicate.1").is_none());
+    assert!(cx.debug_bounds("hosts.import.duplicate.3").is_some());
+    assert!(
+        cx.debug_bounds("hosts.import.check.0").is_some(),
+        "every row has its checkbox"
+    );
+    cx.update(|_window, app| {
+        let rows = view.read(app).import_state().ssh_rows().to_vec();
+        assert_eq!(
+            rows[0].duplicate(),
+            Some(&shellune_storage::Duplicate::Endpoint {
+                existing: "web".to_owned()
+            })
+        );
+        assert_eq!(
+            rows[3].duplicate(),
+            Some(&shellune_storage::Duplicate::EarlierRow { row: 2 })
+        );
+    });
+    assert!(
+        cx.debug_bounds("hosts.import.apply").is_some(),
+        "the footer offers the chosen rows"
+    );
+
+    // Then the search, then the rows: Space leaves the row the arrows point at out.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("search"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("rows"));
+    cx.simulate_keystrokes("down space");
+    assert_eq!(ssh_choices(&view, cx), [false, false, true, false, true]);
+    // Ctrl+A (Cmd+A) chooses every row, duplicates included, and then none.
+    cx.simulate_keystrokes("secondary-a");
+    assert_eq!(ssh_choices(&view, cx), [true; 5]);
+    cx.simulate_keystrokes("secondary-a");
+    assert_eq!(ssh_choices(&view, cx), [false; 5]);
+    assert!(
+        cx.debug_bounds("hosts.import.nothing").is_some(),
+        "with nothing chosen the footer says why there is nothing to import"
+    );
+    cx.simulate_keystrokes("home down down space end space");
+    assert_eq!(ssh_choices(&view, cx), [false, false, true, false, true]);
+    let chosen = cx.update(|_window, app| view.read(app).import_state().selected_count());
+    assert_eq!(chosen, 2, "the button counts the chosen rows");
+
+    // The footer is the last stop, and Enter presses "Import".
+    cx.simulate_keystrokes("tab");
+    assert_eq!(import_stop(&view, cx), Some("actions"));
+    let before = cx.update(|_window, app| view.read(app).book().records().len());
+    cx.simulate_keystrokes("enter");
+    cx.update(|_window, app| {
+        let view = view.read(app);
+        assert!(!view.import_state().is_open(), "the dialog closes");
+        let names: std::collections::BTreeSet<String> = view
+            .book()
+            .records()
+            .iter()
+            .map(|record| record.name().to_owned())
+            .collect();
+        assert_eq!(
+            view.book().records().len(),
+            before + chosen,
+            "the import adds exactly the chosen rows: {names:?}"
+        );
+        assert_eq!(
+            names,
+            ["b", "c", "web"].map(str::to_owned).into_iter().collect(),
+        );
+    });
+    assert_eq!(
+        dir.store().load().expect("reads").records().len(),
+        before + chosen,
+        "and it is on disk"
+    );
+    let rules = ForwardStore::at(dir.path())
+        .load()
+        .expect("the forwarding file reads")
+        .rules()
+        .len();
+    assert_eq!(rules, 0, "a host left out brings no forwarding rule");
+}
+
 #[gpui::test]
 async fn imported_connections_without_a_credential_keep_the_mark_in_the_host_list(
     cx: &mut TestAppContext,
@@ -29061,7 +29212,9 @@ async fn the_import_preview_is_narrowed_by_its_own_search(cx: &mut TestAppContex
         );
     });
 
-    type_into(cx, "hosts.import.search", "web-07");
+    // The search field is the row's first child; the row also holds the count and the
+    // buttons that choose every host or none.
+    type_into(cx, "hosts.import.search.field", "web-07");
     cx.update(|_window, app| {
         let imported = view.read(app).import_state();
         let rows = imported.matching();
