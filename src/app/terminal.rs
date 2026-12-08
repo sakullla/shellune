@@ -29,7 +29,9 @@ use gpui::{
 };
 use std::ops::Range;
 
-use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode};
+use shellune_core::{
+    EventTag, LocalShell, SessionFailure, TerminalMode, program_title_in_limits,
+};
 use shellune_ssh::{
     AgentForwardStatus, ChainEvent, ChainSession, RemoteEvent, RemoteSession, SharedSshTransport,
     ShellSession, X11Status,
@@ -1710,6 +1712,13 @@ pub struct TerminalPane {
     /// for this session - decides whether a directory follows. A pane whose shell
     /// has said nothing keeps `None`, which is why nothing is ever assumed.
     directory: Option<String>,
+    /// The title the program running here last gave its window (OSC 0/2), already
+    /// cleaned by [`program_title_in_limits`]; `None` when it set none or took it
+    /// back. It is the program's own text and never trusted: the window shows it on
+    /// the tab beside the session's own name and keeps it out of everything else.
+    program_title: Option<String>,
+    /// Whether [`Self::program_title`] changed since the window last looked.
+    title_changed: bool,
     /// What the shell could not be given when it started (R14, R15).
     ///
     /// Read once from the session and kept, because the notice belongs to this pane
@@ -2184,6 +2193,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes,
             serial: None,
         };
@@ -2327,6 +2338,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -2470,6 +2483,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -2610,6 +2625,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -2785,6 +2802,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         };
@@ -3016,6 +3035,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: Some(SerialPane::with_format(
                 device, settings, local_echo, newline,
@@ -3558,6 +3579,8 @@ impl TerminalPane {
             x11: None,
             agent_forward: None,
             directory: None,
+            program_title: None,
+            title_changed: false,
             environment_notes: Vec::new(),
             serial: None,
         }
@@ -4509,6 +4532,27 @@ impl TerminalPane {
             // the same shell (R15).
             self.directory = Some(directory);
         }
+        if let Some(update) = effects.title {
+            // Cleaned once here, so a title that only differs in hidden characters
+            // or spacing changes nothing and the tab is not redrawn for it.
+            let title = update.as_set().and_then(program_title_in_limits);
+            if title != self.program_title {
+                self.program_title = title;
+                self.title_changed = true;
+            }
+        }
+    }
+
+    /// The title the program running here gave its window, cleaned, if it gave one.
+    pub fn program_title(&self) -> Option<&str> {
+        self.program_title.as_deref()
+    }
+
+    /// Takes a change of [`Self::program_title`] since the last call: `Some(title)`
+    /// when it changed (`Some(None)` when the program took it back), `None` when it
+    /// did not.
+    pub fn take_title_change(&mut self) -> Option<Option<String>> {
+        std::mem::take(&mut self.title_changed).then(|| self.program_title.clone())
     }
 
     /// Takes the background notices this terminal produced since the last call.
