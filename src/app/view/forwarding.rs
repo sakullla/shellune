@@ -611,6 +611,13 @@ impl ShelluneView {
     }
 
     pub(super) fn delete_forward(&mut self, id: ForwardId, cx: &mut Context<Self>) {
+        // A delete that cannot be written is refused before anything changes: the
+        // running tunnel is not stopped for a rule that would stay in the file (R7).
+        if let Some(reason) = self.data_write_refusal() {
+            self.report_forward_action_error(reason, cx);
+            cx.notify();
+            return;
+        }
         if let Some(session) = self
             .forwards
             .rows()

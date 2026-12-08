@@ -3656,6 +3656,14 @@ impl TerminalPane {
         self.tag
     }
 
+    /// Moves the pane to another process of its session: a serial line reopened in
+    /// place after its session ended is the next generation of that session, and what
+    /// the pane reports from then on belongs to it.
+    pub fn retag(&mut self, tag: EventTag) {
+        debug_assert_eq!(tag.session, self.tag.session, "a pane keeps its session");
+        self.tag = tag;
+    }
+
     /// What the shell behind this pane is doing.
     #[must_use]
     pub fn state(&self) -> &PaneState {

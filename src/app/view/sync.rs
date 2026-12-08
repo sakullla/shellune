@@ -1902,6 +1902,9 @@ impl ShelluneView {
                 }
                 self.sync.draft_allow_insecure_http = draft.allow_insecure_http;
                 self.sync.config = Some(draft);
+                // New settings are the user's own answer to a pause (R7): it is
+                // lifted, and one sync below finds out whether it still holds.
+                let was_paused = self.sync.paused.take().is_some();
                 self.sync.state = self.sync.service.state();
                 // A secret is not kept on screen once it is in the store.
                 let placeholder = strings.secret_saved;
@@ -1933,6 +1936,8 @@ impl ShelluneView {
                     if !pull {
                         self.run_sync_job(SyncJob::Auto, cx);
                     }
+                } else if was_paused && !pull {
+                    self.run_sync_job(SyncJob::Check, cx);
                 }
                 if pull {
                     self.run_sync_job(SyncJob::Pull, cx);
@@ -1954,6 +1959,11 @@ impl ShelluneView {
             match self.sync.service.save_config(&config) {
                 Ok(()) => {
                     self.sync.config = Some(config);
+                    // Turning automatic sync back on is the user asking to sync
+                    // again: a pause is lifted and the sync below tries (R7).
+                    if on && self.sync.automatic() {
+                        self.sync.paused = None;
+                    }
                     self.publish_hub_sync_state(cx);
                     if self.sync.automatic() {
                         if crate::app::hub::AppHub::is_sync_leader(

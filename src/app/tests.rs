@@ -9644,6 +9644,79 @@ async fn the_import_dialog_is_worked_from_the_keyboard_alone(cx: &mut TestAppCon
     assert!(!cx.update(|_window, app| view.read(app).import_state().is_open()));
 }
 
+#[gpui::test]
+async fn a_jump_host_a_chosen_ssh_host_needs_stays_ticked_and_counted(cx: &mut TestAppContext) {
+    let dir = TempDir::new("import-ssh-jump");
+    let source = TempDir::new("import-ssh-jump-src");
+    let config = source.path().join("config");
+    std::fs::write(
+        &config,
+        "\
+Host bastion
+    HostName bastion.example.org
+    User ops
+
+Host app
+    HostName app.internal
+    User deploy
+    ProxyJump bastion
+",
+    )
+    .expect("the configuration is written");
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_import_for_test(&config.display().to_string(), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "hosts.import.preview");
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).import_state().selected_count())
+    };
+    assert_eq!(ssh_choices(&view, cx), [true, true]);
+    assert!(cx.debug_bounds("hosts.import.jump.0").is_none());
+
+    // Leaving the jump host out while app needs it keeps it in, ticked and locked.
+    click(cx, "hosts.import.check.0");
+    let jump = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).import_state().ssh_rows()[0].is_jump())
+    };
+    assert!(jump(cx), "the row is imported as app's jump host");
+    assert!(
+        cx.debug_bounds("hosts.import.jump.0").is_some(),
+        "the row says why it stays"
+    );
+    assert_eq!(count(cx), 2, "the button counts it");
+    click(cx, "hosts.import.check.0");
+    assert!(jump(cx), "its box cannot be cleared");
+    assert_eq!(count(cx), 2);
+
+    // Leaving app out releases it.
+    click(cx, "hosts.import.check.1");
+    assert!(!jump(cx));
+    assert_eq!(count(cx), 0);
+    assert!(cx.debug_bounds("hosts.import.nothing").is_some());
+
+    // Choosing app again imports both.
+    click(cx, "hosts.import.check.1");
+    assert_eq!(count(cx), 2);
+    click(cx, "hosts.import.apply");
+    let names: std::collections::BTreeSet<String> = cx.update(|_window, app| {
+        view.read(app)
+            .book()
+            .hosts()
+            .iter()
+            .map(|host| host.name().to_owned())
+            .collect()
+    });
+    assert_eq!(
+        names,
+        ["app", "bastion"].map(str::to_owned).into_iter().collect(),
+        "the jump host is imported with the host that needs it"
+    );
+}
+
 /// The chosen flags of the SSH configuration on screen, in file order.
 fn ssh_choices(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Vec<bool> {
     cx.update(|_window, app| {
@@ -13650,9 +13723,20 @@ fn open_both_sources(
     pump_files(cx, view);
     // R9: Windows >= 760px now default to single-column docked SFTP beside the terminal.
     // Dual-column fixture tests switch to focused full-width mode so both columns are visible.
-    if cx.debug_bounds("files.layout.single").is_some()
-        && cx.debug_bounds("files.mode.focus").is_some()
-    {
+    // The switch is pressed only where the bar really shows it. In a window that docks
+    // at its narrowest the terminal's bar is narrower than the view switch, whose
+    // focus button then runs past the bar's control group and is cut off there: a
+    // click at its centre lands on the session's menu beside it, whose card would then
+    // take the test's next clicks (R3, R9). Such a test stays docked.
+    let focus_reachable = match (
+        cx.debug_bounds("files.mode.focus"),
+        cx.debug_bounds("terminal.bar.controls"),
+    ) {
+        (Some(focus), Some(group)) => focus.center().x <= group.right(),
+        (focus, None) => focus.is_some(),
+        (None, Some(_)) => false,
+    };
+    if cx.debug_bounds("files.layout.single").is_some() && focus_reachable {
         click(cx, "files.mode.focus");
     }
     (remote, local)
@@ -18616,6 +18700,49 @@ async fn a_serial_line_reconnected_in_place_shows_the_same_title_again(cx: &mut 
         pane_title(cx),
         None,
         "the pane forgets the title with the session"
+    );
+    let state = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| {
+            view.read(app)
+                .workspace()
+                .session(id)
+                .map(|session| session.state().clone())
+        })
+    };
+    assert!(
+        matches!(
+            state(cx),
+            Some(shellune_core::SessionState::Disconnected(_))
+        ),
+        "a released line ends the session: {:?}",
+        state(cx)
+    );
+
+    // The ended line is opened again where it was: the session is live again, and
+    // the title the program sends on it reaches the tab.
+    let (link, _device, _peer) = scripted_serial();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.queue_scripted_serial_for_test(DEVICE, link);
+            view.switch_serial_device_for_test(id, DEVICE.to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| pane.read(app).state().accepts_input()));
+    assert_eq!(
+        state(cx),
+        Some(shellune_core::SessionState::Connected),
+        "a line reopened in place is connected again"
+    );
+    feed_session(cx, &view, id, b"\x1b]0;minicom\x07");
+    assert_eq!(
+        label(cx),
+        "minicom",
+        "the reopened line's program title is shown"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).pane_of(id).is_some()),
+        "the pane is still the session's"
     );
 }
 
@@ -83391,6 +83518,76 @@ async fn a_newer_group_file_refuses_every_save_and_only_a_real_read_lifts_it(
 }
 
 #[gpui::test]
+async fn deleting_a_running_tunnel_while_a_file_is_unreadable_is_refused_and_keeps_it_running(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("guard-forward-delete");
+    let web = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    seed(&dir.store(), vec![web.clone()]);
+    let port = layout_port();
+    let rule = ForwardRule::local(
+        web.id(),
+        Endpoint::loopback(port).expect("listen"),
+        Endpoint::new("db.internal", 5432).expect("target"),
+    );
+    let id = rule.id();
+    let mut rules = ForwardBook::new();
+    rules.insert(rule.clone()).expect("rule");
+    ForwardStore::at(dir.path()).save(&rules).expect("rules");
+    // A newer Shellune wrote the group tree.
+    std::fs::write(
+        dir.path().join(shellune_storage::GROUP_FILE_NAME),
+        r#"{"version":99,"groups":[],"something_new":true}"#,
+    )
+    .expect("the newer file is written");
+    let before = guarded_files(&dir);
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    assert!(refusal(&view, cx).is_some(), "saves are refused");
+    let mut observed = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let observed =
+                view.install_listening_forward_for_test(SessionId::new(), rule, "127.0.0.1", port);
+            cx.notify();
+            observed
+        })
+    });
+    cx.run_until_parked();
+    right_click(cx, "hosts.row.0");
+    click(cx, "host.menu.forwards");
+    assert!(cx.debug_bounds("forwards.listening.0").is_some());
+
+    click(cx, "forwards.delete.0");
+    click(cx, "forwards.confirm.yes");
+    let error = cx.update(|_window, app| view.read(app).forward_action_error_for_test());
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("groups")),
+        "the delete says why it was refused: {error:?}"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
+        "the tunnel is still listening"
+    );
+    assert!(
+        observed.commands().is_empty(),
+        "no stop reached the connection: {:?}",
+        observed.commands()
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).forward_row_summary_for_test(0))
+            .is_some(),
+        "the rule stays listed"
+    );
+    assert_eq!(
+        guarded_files(&dir),
+        before,
+        "no data file was written while one could not be read"
+    );
+}
+
+#[gpui::test]
 async fn a_newer_host_file_refuses_a_new_host_and_stays_as_it_was(cx: &mut TestAppContext) {
     let dir = TempDir::new("guard-hosts");
     let newer = r#"{"version":99,"hosts":[],"something_new":true}"#;
@@ -83504,6 +83701,102 @@ async fn a_newer_cloud_file_pauses_sync_until_a_retry_the_user_asks_for(cx: &mut
         cloud_document(&server).shared().hosts().is_favorite(alpha),
         "the change made while paused reached the cloud"
     );
+}
+
+/// A window over a cloud a newer Shellune wrote, paused at it (R7), with the cloud's
+/// readable bytes from before.
+fn paused_sync_window<'a>(
+    cx: &'a mut TestAppContext,
+    server: &shellune_sync::testing::WebDavServer,
+    dir: &TempDir,
+    secrets: &Arc<shellune_storage::MemorySecrets>,
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext, Vec<u8>) {
+    seed(
+        &dir.store(),
+        vec![stored_host("alpha", "10.0.0.1", 22, "root", None)],
+    );
+    configure_sync(dir, secrets, server, true);
+    let (view, cx) = sync_window(cx, dir, secrets, Destination::Settings);
+    let readable = server.file(&cloud_path()).expect("the first sync uploaded");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&readable).expect("the cloud file is JSON");
+    value["shared"]["hosts"]["version"] = serde_json::json!(3);
+    server.put_file(
+        &cloud_path(),
+        &serde_json::to_vec_pretty(&value).expect("encodes"),
+    );
+    after_poll(cx);
+    assert!(cx.update(|_window, app| view.read(app).sync_paused_for_test()));
+    click(cx, "settings.category.sync");
+    (view, cx, readable)
+}
+
+#[gpui::test]
+async fn turning_automatic_sync_back_on_lifts_a_pause_and_syncs_once(cx: &mut TestAppContext) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let dir = TempDir::new("sync-paused-auto");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx, readable) = paused_sync_window(cx, &server, &dir, &secrets);
+    let paused = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).sync_paused_for_test())
+    };
+
+    // Turning it off changes nothing about the pause and sends nothing.
+    let requests = server.requests().len();
+    click(cx, "settings.sync.auto");
+    assert!(paused(cx));
+    assert_eq!(server.requests().len(), requests);
+
+    // Turning it on while the cloud is still newer tries once, and pauses again.
+    click(cx, "settings.sync.auto");
+    assert!(
+        server.requests().len() > requests,
+        "turning it on asked the server"
+    );
+    assert!(paused(cx), "the newer file is still there");
+
+    // Once the cloud is readable again, turning it back on resumes sync.
+    server.put_file(&cloud_path(), &readable);
+    click(cx, "settings.sync.auto");
+    let requests = server.requests().len();
+    click(cx, "settings.sync.auto");
+    assert!(server.requests().len() > requests, "one sync ran");
+    assert!(!paused(cx), "a sync that got through lifts the pause");
+    assert_eq!(sync_progress(&view, cx).2, None);
+    assert_ne!(sync_marker(&view, cx), Some("paused"));
+}
+
+#[gpui::test]
+async fn saving_another_sync_server_lifts_a_pause_and_syncs_with_it(cx: &mut TestAppContext) {
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let dir = TempDir::new("sync-paused-server");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx, _readable) = paused_sync_window(cx, &server, &dir, &secrets);
+    let paused = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).sync_paused_for_test())
+    };
+
+    let other = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    clear_field(cx, "settings.sync.url", server.url().chars().count());
+    type_into(cx, "settings.sync.url", &other.url());
+    let paused_requests = server.requests().len();
+    click(cx, "settings.sync.save");
+    assert!(
+        !other.requests().is_empty(),
+        "the new server was synced with at once"
+    );
+    assert_eq!(
+        server.requests().len(),
+        paused_requests,
+        "the old one is left alone"
+    );
+    assert!(!paused(cx), "the pause belonged to the old server");
+    assert_eq!(
+        cloud_host_names(&other),
+        vec!["alpha"],
+        "this computer's hosts reached the new server"
+    );
+    assert_ne!(sync_marker(&view, cx), Some("paused"));
 }
 
 #[gpui::test]

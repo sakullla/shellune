@@ -1596,11 +1596,16 @@ impl HostDraft {
     }
 
     /// Writes the login script and the host's own triggers (R3).
+    ///
+    /// A refusal is worded in the window's language, like the automation editors say it.
     fn apply_automation(&self, host: &mut HostConfig) -> Result<(), String> {
+        let locale = crate::app::copy::Locale::current();
+        let say = |problem: shellune_core::AutomationProblem| {
+            crate::app::copy::automation_problem_text(&problem, locale)
+        };
         host.set_login_script(self.login_script.clone())
-            .map_err(|problem| problem.to_string())?;
-        host.set_triggers(self.triggers.clone())
-            .map_err(|problem| problem.to_string())
+            .map_err(say)?;
+        host.set_triggers(self.triggers.clone()).map_err(say)
     }
 
     /// Applies the group field as the canonical path it names.
@@ -3112,7 +3117,9 @@ impl ImportPanel {
     pub fn selected_count(&self) -> usize {
         match &self.review {
             Some(review) => review.selected_count(),
-            None => self.ssh_rows.iter().filter(|row| row.selected).count(),
+            // A host imported only because a chosen one jumps through it is a record
+            // the import writes, so the button counts it too.
+            None => self.ssh_rows.iter().filter(|row| row.is_chosen()).count(),
         }
     }
 
@@ -3130,7 +3137,7 @@ impl ImportPanel {
                 .iter()
                 .zip(&self.ssh_rows)
                 .filter(|(host, _)| host.is_importable())
-                .all(|(_, row)| row.selected),
+                .all(|(_, row)| row.is_chosen()),
             (None, None) => false,
         }
     }
@@ -3180,11 +3187,18 @@ impl ImportPanel {
             .hosts()
             .get(row)
             .is_some_and(ImportedHost::is_importable);
-        let Some(state) = self.ssh_rows.get_mut(row) else {
+        let Some(state) = self.ssh_rows.get(row) else {
             return false;
         };
-        state.selected = !state.selected && importable;
-        state.selected
+        // A jump host a chosen host needs stays in while that host does: leaving it
+        // out would only break the chain the chosen host dials through.
+        if state.jump {
+            return true;
+        }
+        let selected = !state.selected && importable;
+        self.ssh_rows[row].selected = selected;
+        mark_jump_rows(preview.hosts(), &mut self.ssh_rows);
+        selected
     }
 
     /// Chooses every importable row, duplicates included, or leaves every row out.
@@ -3201,6 +3215,7 @@ impl ImportPanel {
             for (host, row) in preview.hosts().iter().zip(self.ssh_rows.iter_mut()) {
                 row.selected = chosen && host.is_importable();
             }
+            mark_jump_rows(preview.hosts(), &mut self.ssh_rows);
         }
     }
 
@@ -3280,6 +3295,9 @@ impl ImportPanel {
 pub struct SshImportRow {
     duplicate: Option<Duplicate>,
     selected: bool,
+    /// Left out by itself, but a chosen host jumps through it (directly or through
+    /// another jump), so the import creates it anyway and the row stays chosen.
+    jump: bool,
 }
 
 impl SshImportRow {
@@ -3289,10 +3307,73 @@ impl SshImportRow {
         self.duplicate.as_ref()
     }
 
-    /// Whether the host will be imported.
+    /// Whether the host was chosen itself (a jump host it is imported as is not).
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_selected(&self) -> bool {
         self.selected
+    }
+
+    /// Whether the host is imported only as the jump host of a chosen one: its box is
+    /// ticked and cannot be cleared while that host is chosen.
+    #[must_use]
+    pub fn is_jump(&self) -> bool {
+        self.jump
+    }
+
+    /// Whether the import creates this host: chosen, or needed as a jump.
+    #[must_use]
+    pub fn is_chosen(&self) -> bool {
+        self.selected || self.jump
+    }
+}
+
+/// Marks the rows the chosen rows reach through `ProxyJump` and that are not chosen
+/// themselves (R4).
+///
+/// It follows the jump chain the way [`ImportPreview::plan_chosen`] does, so the rows
+/// marked are exactly the hosts the import creates without being chosen: a hop is a
+/// host of the file that can be imported, reached from a chosen host directly or
+/// through another hop. A hop a saved host already has the name of is not created -
+/// the saved one is dialled through - and only the first row of a name is.
+fn mark_jump_rows(hosts: &[ImportedHost], rows: &mut [SshImportRow]) {
+    let picked: BTreeSet<String> = hosts
+        .iter()
+        .zip(rows.iter())
+        .filter(|(host, row)| row.selected && host.is_importable())
+        .map(|(host, _)| host.alias().to_lowercase())
+        .collect();
+    let mut included = picked.clone();
+    let mut pending: Vec<String> = picked.iter().cloned().collect();
+    while let Some(alias) = pending.pop() {
+        let Some(host) = hosts
+            .iter()
+            .find(|host| host.alias().eq_ignore_ascii_case(&alias))
+        else {
+            continue;
+        };
+        for jump in host.jumps() {
+            let Some(hop) = jump.alias() else {
+                continue;
+            };
+            let hop = hop.to_lowercase();
+            let importable = hosts
+                .iter()
+                .any(|host| host.is_importable() && host.alias().eq_ignore_ascii_case(&hop));
+            if importable && included.insert(hop.clone()) {
+                pending.push(hop);
+            }
+        }
+    }
+    let mut marked: BTreeSet<String> = BTreeSet::new();
+    for (host, row) in hosts.iter().zip(rows.iter_mut()) {
+        let name = host.alias().to_lowercase();
+        row.jump = host.is_importable()
+            && !row.selected
+            && !picked.contains(&name)
+            && included.contains(&name)
+            && !matches!(row.duplicate, Some(Duplicate::Name { .. }))
+            && marked.insert(name);
     }
 }
 
@@ -3303,13 +3384,16 @@ fn ssh_endpoint(host: &ImportedHost) -> Option<(String, u16, &str)> {
 }
 
 /// Lays the hosts of an SSH configuration over the saved connections, as a client
-/// review does (R4): an importable host whose name a saved connection has, whose
+/// review does (R4): an importable host whose name a saved SSH host has, whose
 /// address, port and user a saved SSH host reaches, or that repeats an earlier
 /// importable host of the file by either, is marked and starts unchosen. Every other
-/// importable host starts chosen; a host that cannot be imported is never chosen.
+/// importable host starts chosen; a host that cannot be imported is never chosen. A
+/// host a chosen host jumps through is marked as its jump (see [`SshImportRow::is_jump`]).
 #[must_use]
 pub fn ssh_import_rows(preview: &ImportPreview, book: &HostBook) -> Vec<SshImportRow> {
-    let records = book.records();
+    // The names the import plan skips by: saved SSH hosts, the only records an SSH
+    // configuration's host can be taken for (see [`ImportPreview::plan_chosen`]).
+    let saved = book.hosts();
     let hosts = preview.hosts();
     let mut rows: Vec<SshImportRow> = Vec::with_capacity(hosts.len());
     for (index, host) in hosts.iter().enumerate() {
@@ -3317,19 +3401,20 @@ pub fn ssh_import_rows(preview: &ImportPreview, book: &HostBook) -> Vec<SshImpor
             rows.push(SshImportRow {
                 duplicate: None,
                 selected: false,
+                jump: false,
             });
             continue;
         }
         let name = host.alias().to_lowercase();
         let endpoint = ssh_endpoint(host);
-        let duplicate = if let Some(record) = records
+        let duplicate = if let Some(record) = saved
             .iter()
             .find(|record| record.name().to_lowercase() == name)
         {
             Some(Duplicate::Name {
                 existing: record.name().to_owned(),
             })
-        } else if let Some(saved) = book.hosts().iter().find(|saved| {
+        } else if let Some(saved) = saved.iter().find(|saved| {
             endpoint.as_ref().is_some_and(|(address, port, user)| {
                 saved.address().to_lowercase() == *address
                     && saved.port().get() == *port
@@ -3353,8 +3438,10 @@ pub fn ssh_import_rows(preview: &ImportPreview, book: &HostBook) -> Vec<SshImpor
         rows.push(SshImportRow {
             duplicate,
             selected,
+            jump: false,
         });
     }
+    mark_jump_rows(hosts, &mut rows);
     rows
 }
 
@@ -6958,6 +7045,38 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_login_script_is_said_in_the_window_language() {
+        use crate::app::copy::Locale;
+        let step = shellune_core::LoginStep::new(
+            "login:",
+            shellune_core::SendText::Text {
+                text: "root".to_owned(),
+            },
+            5,
+        )
+        .expect("a valid step");
+        let mut draft = HostDraft::create();
+        draft.set_text(HostField::Address, "10.0.0.5");
+        draft.set_text(HostField::User, "deploy");
+        draft.set_login_script(vec![step; shellune_core::MAX_LOGIN_STEPS + 1]);
+        let problem = shellune_core::AutomationProblem::TooManySteps {
+            max: shellune_core::MAX_LOGIN_STEPS,
+        };
+        for locale in [Locale::Chinese, Locale::English] {
+            locale.set_current();
+            let refusal = draft
+                .build(None)
+                .expect_err("a script over the limit is refused");
+            assert_eq!(
+                refusal,
+                crate::app::copy::automation_problem_text(&problem, locale),
+                "the form says it like the automation editor does"
+            );
+        }
+        Locale::English.set_current();
+    }
+
+    #[test]
     fn opening_a_form_clears_a_previous_message_and_question() {
         let saved = host("web", "10.0.0.5", 22, "deploy", None);
         let mut panel = HostsPanel::new();
@@ -7114,6 +7233,105 @@ Host a3
 
         panel.set_error("gone");
         assert!(panel.ssh_rows().is_empty());
+    }
+
+    #[test]
+    fn a_jump_host_a_chosen_host_needs_is_ticked_locked_and_counted() {
+        let book = HostBook::new();
+        let preview = ImportPreview::from_text(
+            "config",
+            "\
+Host bastion
+    HostName bastion.example.org
+    User ops
+
+Host inner
+    HostName inner.example.org
+    User ops
+    ProxyJump bastion
+
+Host app
+    HostName app.internal
+    User deploy
+    ProxyJump inner
+
+Host loose
+    HostName loose.example.org
+    User ops
+",
+        )
+        .expect("the file parses");
+        let mut panel = ImportPanel::new();
+        panel.open("config");
+        panel.set_preview(preview, &book);
+        panel.select_all_rows(false);
+        assert_eq!(panel.selected_count(), 0);
+        assert!(
+            panel.ssh_rows().iter().all(|row| !row.is_jump()),
+            "nothing is needed while nothing is chosen"
+        );
+
+        // Choosing app needs inner, and inner needs bastion.
+        assert!(panel.toggle_row(2));
+        let jumps: Vec<bool> = panel.ssh_rows().iter().map(SshImportRow::is_jump).collect();
+        assert_eq!(jumps, [true, true, false, false]);
+        let chosen: Vec<bool> = panel
+            .ssh_rows()
+            .iter()
+            .map(SshImportRow::is_chosen)
+            .collect();
+        assert_eq!(chosen, [true, true, true, false], "the hops are ticked");
+        assert_eq!(
+            panel.selected_count(),
+            3,
+            "the button counts the hops the import creates"
+        );
+        let plan = panel.ssh_plan(&book).expect("planned");
+        assert_eq!(plan.edits().len(), 3, "the plan creates the same three");
+
+        // A hop cannot be cleared while the host that needs it is chosen.
+        assert!(panel.toggle_row(0), "the hop stays in");
+        assert!(panel.ssh_rows()[0].is_jump());
+        assert_eq!(panel.selected_count(), 3);
+
+        // Another chosen host adds itself, beside the hops.
+        assert!(panel.toggle_row(3));
+        assert_eq!(panel.selected_count(), 4);
+
+        // Leaving app out releases both hops.
+        assert!(!panel.toggle_row(2));
+        let jumps: Vec<bool> = panel.ssh_rows().iter().map(SshImportRow::is_jump).collect();
+        assert_eq!(jumps, [false, false, false, false]);
+        assert_eq!(panel.selected_count(), 1);
+    }
+
+    #[test]
+    fn a_saved_connection_of_another_protocol_is_not_an_ssh_name_duplicate() {
+        let mut book = HostBook::new();
+        book.insert_connection(ConnectionRecord::Telnet(
+            TelnetConfig::new("switch", "192.168.1.2").expect("valid"),
+        ))
+        .expect("added");
+        let preview = ImportPreview::from_text(
+            "config",
+            "\
+Host switch
+    HostName 192.168.1.2
+    User admin
+",
+        )
+        .expect("the file parses");
+        let rows = ssh_import_rows(&preview, &book);
+        assert_eq!(
+            rows[0].duplicate(),
+            None,
+            "the import plan only skips a saved SSH host of the name"
+        );
+        assert!(rows[0].is_selected());
+        let mut panel = ImportPanel::new();
+        panel.set_preview(preview, &book);
+        let plan = panel.ssh_plan(&book).expect("planned");
+        assert_eq!(plan.edits().len(), 1, "and the plan does create it");
     }
 
     fn csv_review(text: &str, book: &HostBook) -> ImportReview {

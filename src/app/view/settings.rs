@@ -65,6 +65,49 @@ const NUMBER_FIELD_WIDTH: f32 = 84.0;
 /// The widest a refusal under a number of the connection page is drawn.
 const NUMBER_PROBLEM_WIDTH: f32 = 220.0;
 
+/// How far past the visible part of the settings a section is still laid out, so a
+/// short scroll never shows an empty gap before it is drawn.
+const SECTION_OVERSCAN: f32 = 320.0;
+
+/// The corner of the cursor in the terminal preview.
+const PREVIEW_CURSOR_RADIUS: f32 = 1.0;
+
+/// The width of a beam and the height of an underline cursor in the terminal preview.
+const PREVIEW_CURSOR_STROKE: f32 = 2.0;
+
+/// The room between the selected text of the terminal preview and the cursor after it.
+const PREVIEW_CURSOR_GAP: f32 = 2.0;
+
+/// The room either side of the selected text in the terminal preview.
+const PREVIEW_SELECTION_PADDING: f32 = 3.0;
+
+/// The corner of the selected text in the terminal preview.
+const PREVIEW_SELECTION_RADIUS: f32 = 2.0;
+
+/// The height of the sample strip of a terminal colour scheme.
+const SCHEME_SWATCH_HEIGHT: f32 = 26.0;
+
+/// The text size of the prompt mark in a scheme's sample and of its dark or light tag.
+const SCHEME_TAG_TEXT: f32 = 10.0;
+
+/// One colour dot in a scheme's sample.
+const SCHEME_DOT_SIZE: f32 = 6.0;
+
+/// The room between the colour dots in a scheme's sample.
+const SCHEME_DOT_GAP: f32 = 3.0;
+
+/// The narrowest a scheme tile is drawn in the compact row.
+const SCHEME_TILE_COMPACT_MIN_WIDTH: f32 = 132.0;
+
+/// The narrowest a scheme tile is drawn in the full row.
+const SCHEME_TILE_MIN_WIDTH: f32 = 142.0;
+
+/// The width of a scheme tile in the full row.
+const SCHEME_TILE_WIDTH: f32 = 152.0;
+
+/// The narrowest a column of the terminal font picker is drawn.
+const FONT_COLUMN_MIN_WIDTH: f32 = 220.0;
+
 /// One first-level group of the settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
@@ -733,7 +776,7 @@ impl ShelluneView {
         let offset_y = self.settings_scroll.offset().y;
         let vis_top = bounds.origin.y + offset_y;
         let vis_bottom = vis_top + bounds.size.height;
-        let overscan = px(320.0);
+        let overscan = px(SECTION_OVERSCAN);
         let offscreen = vis_bottom < area.origin.y - overscan
             || vis_top > area.origin.y + area.size.height + overscan;
         offscreen.then_some(bounds.size.height)
@@ -1724,13 +1767,13 @@ impl ShelluneView {
                 .flex_none()
                 .w(px((preview_font_px * 0.6).round().max(6.0)))
                 .h(px(preview_font_px.round()))
-                .rounded(px(1.0))
+                .rounded(px(PREVIEW_CURSOR_RADIUS))
                 .bg(cursor_color),
             shellune_terminal::CursorShape::Beam => div()
                 .flex_none()
-                .w(px(2.0))
+                .w(px(PREVIEW_CURSOR_STROKE))
                 .h(px(preview_font_px.round()))
-                .rounded(px(1.0))
+                .rounded(px(PREVIEW_CURSOR_RADIUS))
                 .bg(cursor_color),
             shellune_terminal::CursorShape::Underline => div()
                 .flex()
@@ -1738,12 +1781,12 @@ impl ShelluneView {
                 .items_end()
                 .w(px((preview_font_px * 0.65).round().max(7.0)))
                 .h(px(preview_font_px.round()))
-                .child(div().w_full().h(px(2.0)).bg(cursor_color)),
+                .child(div().w_full().h(px(PREVIEW_CURSOR_STROKE)).bg(cursor_color)),
             shellune_terminal::CursorShape::HollowBlock => div()
                 .flex_none()
                 .w(px((preview_font_px * 0.6).round().max(6.0)))
                 .h(px(preview_font_px.round()))
-                .rounded(px(1.0))
+                .rounded(px(PREVIEW_CURSOR_RADIUS))
                 .border_1()
                 .border_color(cursor_color),
             shellune_terminal::CursorShape::Hidden => div().flex_none().size_0(),
@@ -1787,7 +1830,7 @@ impl ShelluneView {
                             .child(
                                 div()
                                     .px(metrics.scale(spacing::TIGHT))
-                                    .py(px(1.0))
+                                    .py(px(components::HAIRLINE_WIDTH))
                                     .rounded(px(radius::SMALL))
                                     .bg(theme::swatch(palette::ACCENT_TINT))
                                     .text_size(metrics.caption_size())
@@ -1851,13 +1894,13 @@ impl ShelluneView {
                             .child(div().text_color(fg).child("ssh "))
                             .child(
                                 div()
-                                    .px(px(3.0))
-                                    .rounded(px(2.0))
+                                    .px(px(PREVIEW_SELECTION_PADDING))
+                                    .rounded(px(PREVIEW_SELECTION_RADIUS))
                                     .bg(selection_bg)
                                     .text_color(fg)
                                     .child("prod-eu-1"),
                             )
-                            .child(div().pl(px(2.0)).child(cursor_el)),
+                            .child(div().pl(px(PREVIEW_CURSOR_GAP)).child(cursor_el)),
                     )
                     // One run, so a face with ligatures joins these when they are on.
                     .child(
@@ -2115,7 +2158,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .w_full()
-                    .h(metrics.scale(26.0))
+                    .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
@@ -2129,7 +2172,7 @@ impl ShelluneView {
                             .bg(gpui::rgb(dark_pal.background))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(SCHEME_TAG_TEXT))
                                     .font_family(terminal::monospace_family())
                                     .text_color(gpui::rgb(dark_pal.ansi[2]))
                                     .child(">_"),
@@ -2144,7 +2187,7 @@ impl ShelluneView {
                             .bg(gpui::rgb(light_pal.background))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(SCHEME_TAG_TEXT))
                                     .font_family(terminal::monospace_family())
                                     .text_color(gpui::rgb(light_pal.ansi[4]))
                                     .child(">_"),
@@ -2158,17 +2201,21 @@ impl ShelluneView {
                     pal.ansi[4],
                     pal.ansi[5],
                 ];
-                let mut dot_row = div().flex().items_center().gap(px(3.0));
+                let mut dot_row = div().flex().items_center().gap(px(SCHEME_DOT_GAP));
                 for color in dots {
-                    dot_row =
-                        dot_row.child(div().size(px(6.0)).rounded_full().bg(gpui::rgb(color)));
+                    dot_row = dot_row.child(
+                        div()
+                            .size(px(SCHEME_DOT_SIZE))
+                            .rounded_full()
+                            .bg(gpui::rgb(color)),
+                    );
                 }
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .w_full()
-                    .h(metrics.scale(26.0))
+                    .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
                     .px(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::SMALL))
                     .border_1()
@@ -2176,7 +2223,7 @@ impl ShelluneView {
                     .bg(gpui::rgb(pal.background))
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(SCHEME_TAG_TEXT))
                             .font_family(terminal::monospace_family())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(gpui::rgb(pal.foreground))
@@ -2196,9 +2243,15 @@ impl ShelluneView {
                 })
                 .flex()
                 .flex_col()
-                .min_w(metrics.scale(if compact_base { 132.0 } else { 142.0 }))
+                .min_w(metrics.scale(if compact_base {
+                    SCHEME_TILE_COMPACT_MIN_WIDTH
+                } else {
+                    SCHEME_TILE_MIN_WIDTH
+                }))
                 .when(compact_base, |tile| tile.flex_1())
-                .when(!compact_base, |tile| tile.w(metrics.scale(152.0)))
+                .when(!compact_base, |tile| {
+                    tile.w(metrics.scale(SCHEME_TILE_WIDTH))
+                })
                 .gap(metrics.scale(spacing::HAIRLINE))
                 .p(metrics.scale(spacing::TIGHT))
                 .rounded(px(radius::SMALL))
@@ -2249,7 +2302,7 @@ impl ShelluneView {
                             row.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.0))
+                                    .text_size(px(SCHEME_TAG_TEXT))
                                     .text_color(theme::swatch(if active {
                                         palette::ACCENT_ON_TINT
                                     } else {
@@ -2396,7 +2449,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(metrics.scale(220.0))
+            .min_w(metrics.scale(FONT_COLUMN_MIN_WIDTH))
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(
                 div()
@@ -2455,7 +2508,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(metrics.scale(220.0))
+            .min_w(metrics.scale(FONT_COLUMN_MIN_WIDTH))
             .gap(metrics.scale(spacing::HAIRLINE))
             .child(
                 div()

@@ -6848,6 +6848,12 @@ import_strings! {
     select_none: "Select none", "全不选";
     /// Chip: the row repeats a saved connection or an earlier row
     duplicate_chip: "Duplicate", "重复";
+    /// Chip: an SSH host left out by itself that a chosen host jumps through, so it is
+    /// imported too and its box stays ticked
+    jump_chip: "Imported as a jump host", "作为跳板导入";
+    /// Why a jump host's box cannot be cleared
+    jump_tip: "A chosen host connects through this one (ProxyJump), so it is imported with it. Leave that host out to leave this one out.",
+        "已勾选的主机经由此主机连接（ProxyJump），因此会一并导入。取消勾选那台主机即可不导入此主机。";
     /// The path field is empty
     path_required: "Name the file or folder to read.", "请填写要读取的文件或文件夹。";
     /// A row repeats a saved connection's name

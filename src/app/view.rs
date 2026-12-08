@@ -7653,7 +7653,7 @@ impl ShelluneView {
                 if let Some(failure) = pane.read(cx).state().failure() {
                     view.workspace.session_failed(session, failure);
                 } else {
-                    view.workspace.session_connected(session);
+                    view.reopen_serial_session(session, &pane, cx);
                     // The line is open again: its login script runs again (R3).
                     view.rerun_pane_login_script(session, &pane, cx);
                 }
@@ -7661,6 +7661,43 @@ impl ShelluneView {
             });
         })
         .detach();
+    }
+
+    /// Records that a serial line reopened in place is live again.
+    ///
+    /// A line that ended - released, unplugged or refused - left its session
+    /// disconnected, a state that only a reconnect leaves. The reopened line is the
+    /// next process of that session, as a reconnect in a new pane is: the session
+    /// starts again and the pane is moved to the new generation, so what it reports -
+    /// a program's title among it - is taken in again (R21). A line that was still
+    /// live (a baud switch) stays the process it was.
+    fn reopen_serial_session(
+        &mut self,
+        session: SessionId,
+        pane: &Entity<TerminalPane>,
+        cx: &mut Context<Self>,
+    ) {
+        let ended = self
+            .workspace
+            .session(session)
+            .is_some_and(|record| record.state().can_reconnect());
+        if ended
+            && self.workspace.session_reconnecting(session)
+            && let Some(tag) = self
+                .workspace
+                .session(session)
+                .map(shellune_core::Session::tag)
+        {
+            pane.update(cx, |pane, _cx| pane.retag(tag));
+            for open in self
+                .panes
+                .iter_mut()
+                .filter(|open| open.tag.session == session)
+            {
+                open.tag = tag;
+            }
+        }
+        self.workspace.session_connected(session);
     }
 
     /// Exposes the transfer views mutably for tests.
@@ -18518,11 +18555,14 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let state = self.import.ssh_rows().get(index);
+        // A host a chosen one jumps through is ticked and locked: it is imported for as
+        // long as that host is (R4).
+        let jump = state.is_some_and(crate::app::hosts::SshImportRow::is_jump);
         let check = self.import_row_check(
             index,
             position,
-            state.is_some_and(crate::app::hosts::SshImportRow::is_selected),
-            host.is_importable(),
+            state.is_some_and(crate::app::hosts::SshImportRow::is_chosen),
+            host.is_importable() && !jump,
             cx,
         );
         let duplicate = state.and_then(crate::app::hosts::SshImportRow::duplicate);
@@ -18574,6 +18614,15 @@ impl ShelluneView {
                     metrics,
                 ))
         });
+        let jump_chip = jump.then(|| {
+            let words = copy::import_for(self.workspace.locale());
+            let selector = format!("hosts.import.jump.{index}");
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .tooltip(components::tooltip(words.jump_tip))
+                .child(components::chip(words.jump_chip, Tone::Neutral, metrics))
+        });
 
         // A row is a line of a list, not a card: a file of a dozen hosts drawn as a
         // dozen framed boxes was a wall of borders around two lines of text each.
@@ -18607,6 +18656,7 @@ impl ShelluneView {
                             .flex_none()
                             .items_center()
                             .gap(metrics.scale(spacing::TIGHT))
+                            .children(jump_chip)
                             .children(duplicate_chip)
                             .children(credential)
                             .child(components::chip(chip, tone, metrics)),
