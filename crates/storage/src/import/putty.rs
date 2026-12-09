@@ -181,7 +181,8 @@ fn credential(set: bool) -> Value {
 }
 
 /// The type of a value read from the registry, as far as this import tells them
-/// apart.
+/// apart. Only Windows has a registry; tests use it on every platform.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegKind {
     /// `REG_SZ` or `REG_EXPAND_SZ`: UTF-16LE text, usually ending in a NUL.
@@ -194,6 +195,7 @@ pub(crate) enum RegKind {
 
 /// Turns one value as the registry stores it into a [`Value`], matching what the
 /// `.reg` parser makes of the same value. A credential is never decoded.
+#[cfg(any(windows, test))]
 pub(crate) fn registry_value(name: &str, kind: RegKind, bytes: &[u8]) -> Value {
     if is_credential_name(name) {
         return credential(bytes.iter().any(|byte| *byte != 0));
