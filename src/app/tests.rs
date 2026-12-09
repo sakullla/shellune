@@ -2721,7 +2721,8 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 2
             + 2
             + 6
-            + 10,
+            + 10
+            + 1,
         "three pages and the settings comma, next and previous, zoom, new shell, new window, \
          language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
          tabs overview; one jump per tab digit; split right and split down, zoom pane, broadcast \
@@ -2730,7 +2731,8 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
          and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
          new note, focus MCP approval, return from MCP approval); \
          and the ten terminal actions (search, copy, paste, jump to bottom, context menu, \
-         tools menu, focus blocks, and the font's larger, smaller and reset)"
+         tools menu, focus blocks, and the font's larger, smaller and reset); \
+         and the hosts page's own new host"
     );
 }
 
@@ -9310,16 +9312,29 @@ async fn a_client_import_leaves_duplicates_unchosen_and_imports_only_the_chosen_
     };
     assert_eq!(selected(cx), 4);
 
-    // Rows are chosen and left out one by one; the blocked row stays out.
-    click(cx, "hosts.import.check.3");
-    click(cx, "hosts.import.check.0");
-    click(cx, "hosts.import.check.6");
+    // The rows take the dialog's whole width whatever the length of the source's path:
+    // a short one (as under /tmp) once left them as narrow as their own text, so they
+    // wrapped taller and moved down.
     assert_eq!(
-        selected(cx),
-        4,
-        "lab out, the duplicate web in, nouser stays out"
+        bounds_of(cx, "hosts.import.rows").size.width,
+        bounds_of(cx, "hosts.import.panel").size.width,
+        "the rows fill the dialog"
     );
-    click(cx, "hosts.import.select_none");
+
+    // Rows are chosen and left out one by one; the blocked row stays out. Each box is
+    // scrolled into the dialog's body first, as a person scrolls to it: the body is
+    // shorter than the rows, and a click below its fold lands on the footer.
+    let check = |cx: &mut VisualTestContext, selector: &'static str| {
+        scroll_wholly_into_view(cx, "hosts.import.dialog.body", selector);
+        click(cx, selector);
+    };
+    check(cx, "hosts.import.check.3");
+    assert_eq!(selected(cx), 3, "lab out");
+    check(cx, "hosts.import.check.0");
+    assert_eq!(selected(cx), 4, "the duplicate web in");
+    check(cx, "hosts.import.check.6");
+    assert_eq!(selected(cx), 4, "nouser stays out");
+    check(cx, "hosts.import.select_none");
     assert_eq!(selected(cx), 0);
     // The footer has nothing to import and says so (drawn bounds are kept across
     // frames in tests, so the reason appearing is what is checked).
@@ -9327,11 +9342,12 @@ async fn a_client_import_leaves_duplicates_unchosen_and_imports_only_the_chosen_
         cx.debug_bounds("hosts.import.nothing").is_some(),
         "with nothing chosen the footer says why there is nothing to import"
     );
-    click(cx, "hosts.import.select_all");
+    check(cx, "hosts.import.select_all");
     assert_eq!(selected(cx), 6, "every importable row, duplicates included");
-    click(cx, "hosts.import.check.1");
-    click(cx, "hosts.import.check.3");
-    assert_eq!(selected(cx), 4);
+    check(cx, "hosts.import.check.1");
+    assert_eq!(selected(cx), 5, "the duplicate other out");
+    check(cx, "hosts.import.check.3");
+    assert_eq!(selected(cx), 4, "lab out again");
 
     let before = cx.update(|_window, app| view.read(app).book().records().len());
     click(cx, "hosts.import.apply");
@@ -27781,6 +27797,42 @@ fn scroll_fully_into_view(
     panic!("{target} never fit inside {container}");
 }
 
+/// Wheels a scrollable box down or up until `target` is wholly inside the part of it
+/// that is on screen, the way a person scrolls to a control before pressing it.
+///
+/// Unlike [`scroll_fully_into_view`] this also scrolls back up, so controls above and
+/// below the fold can be pressed in any order.
+fn scroll_wholly_into_view(
+    cx: &mut VisualTestContext,
+    container: &'static str,
+    target: &'static str,
+) {
+    for _ in 0..80 {
+        let outer = bounds_of(cx, container);
+        let bounds = bounds_of(cx, target);
+        let top = outer.origin.y - px(0.5);
+        let bottom = outer.origin.y + outer.size.height + px(0.5);
+        let above = bounds.origin.y < top;
+        let below = bounds.origin.y + bounds.size.height > bottom;
+        assert!(
+            !(above && below),
+            "{target} is taller than {container} and can never fit inside it"
+        );
+        if !above && !below {
+            return;
+        }
+        let at = outer.center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Lines(point(0.0, if above { 1.0 } else { -1.0 })),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    panic!("{target} never fit inside {container}");
+}
+
 /// Wheels a scrollable box until the centre of `target` is inside the part of it that is
 /// on screen, the way a person scrolls down to a control below the fold.
 ///
@@ -39720,6 +39772,85 @@ async fn the_keyboard_finds_moves_opens_makes_and_deletes(cx: &mut TestAppContex
         cx.update(|_window, app| view.read(app).book().hosts().len()),
         3,
         "nothing was deleted by the key"
+    );
+}
+
+/// macOS binds Cmd+N to a new window everywhere, and a binding runs before any key
+/// listener, so the hosts page's own Cmd+N (its "New host" tooltip says so) opened a
+/// window instead. Here the new window is put on the page's keys on every platform:
+/// the page still makes a host with them, only off the page do they open a window,
+/// and the window's other keys still work on the page.
+#[gpui::test]
+async fn the_hosts_page_keeps_its_new_host_key_where_a_new_window_shares_it(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("home-new-key");
+    seed(
+        &dir.store(),
+        vec![stored_host("alpha", "10.0.0.1", 22, "deploy", None)],
+    );
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    let mut keymap = Keymap::defaults(Platform::current());
+    keymap
+        .set("window.new", &command_key("n"))
+        .expect("the new window takes the page's keys");
+    cx.update(|_window, app| crate::app::apply_keymap(app, &keymap));
+    let windows = cx.windows().len();
+
+    // From the list and from the search the page makes a host; no window opens.
+    click(cx, "hosts.row.0");
+    cx.simulate_keystrokes(&command_key("n"));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.editor").is_some(),
+        "Ctrl/Cmd+N on the list opens the new host form"
+    );
+    assert_eq!(cx.windows().len(), windows, "and opens no window");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().draft().is_none()),
+        "the form closes"
+    );
+    click(cx, "hosts.row.0");
+    cx.simulate_keystrokes(&command_key("f"));
+    cx.simulate_keystrokes(&command_key("n"));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().draft().is_some()),
+        "Ctrl/Cmd+N in the search opens the new host form"
+    );
+    assert_eq!(cx.windows().len(), windows, "and opens no window");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Off the page the same keys open a new window.
+    click(cx, "nav.settings");
+    cx.simulate_keystrokes(&command_key("n"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        windows + 1,
+        "Ctrl/Cmd+N off the hosts page opens a window"
+    );
+
+    // A new window on keys of its own opens from the hosts page too.
+    keymap
+        .set("window.new", "ctrl-alt-shift-y")
+        .expect("a free combination");
+    cx.update(|_window, app| crate::app::apply_keymap(app, &keymap));
+    click(cx, "nav.hosts");
+    click(cx, "hosts.row.0");
+    cx.simulate_keystrokes("ctrl-alt-shift-y");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        windows + 2,
+        "the user's own new-window keys still open one from the hosts page"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().draft().is_none()),
+        "and make no host"
     );
 }
 
@@ -64469,14 +64600,15 @@ async fn ai_provider_vault_save_rebases_concurrent_sync_and_defers_close(cx: &mu
         .save(&cloud_book)
         .expect("save machine A providers");
     configure_sync(&machine_a, &secrets, &server, true);
+    // A's window stays open: it is the sync leader of A's directory, and the one that
+    // uploads A's later change.
     let (view_a, cx_a) = sync_window(cx, &machine_a, &secrets, Destination::Hosts);
-    drop(view_a);
     let _ = cx_a;
 
     // Machine B opens with sync configured; hold the sync finish while pulling A's provider.
     configure_sync(&machine_b, &secrets, &server, true);
     let (view, cx) = sync_window(cx, &machine_b, &secrets, Destination::Settings);
-    // Add a second cloud provider on A and push via a fresh sync on A so B's next poll pulls it.
+    // Add a second cloud provider on A and upload it now, so B's next poll pulls it.
     let mut cloud_book2 = cloud_book.clone();
     cloud_book2
         .create(
@@ -64491,13 +64623,34 @@ async fn ai_provider_vault_save_rebases_concurrent_sync_and_defers_close(cx: &mu
     shellune_storage::AiProviderStore::at(machine_a.path())
         .save(&cloud_book2)
         .expect("save updated machine A providers");
-    let (view_a2, _) = sync_window(cx, &machine_a, &secrets, Destination::Hosts);
-    drop(view_a2);
+    // A second window on A would not sync at all - only the leader does - and waiting
+    // for A's own poll races B's poll, which comes round at the same moment: which of
+    // the two reached the cloud first depended on the scheduler's order. A sync
+    // started on A's window uploads the change before B looks.
+    let (a_jobs, _, _) = cx.update(|_window, app| view_a.read(app).sync_progress_for_test());
+    cx.update(|_window, app| view_a.update(app, |view, cx| view.check_sync_for_test(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view_a.read(app).sync_progress_for_test()),
+        (a_jobs + 1, false, None),
+        "A uploads its second provider"
+    );
 
     // Hold sync finish on B while B pulls "Cloud Anthropic" from A.
     hold_sync_finish(&view, cx);
     after_poll(cx);
     assert!(sync_finish_held(&view, cx));
+    let pulled: Vec<String> = shellune_storage::AiProviderStore::at(machine_b.path())
+        .load()
+        .expect("B's providers read")
+        .providers()
+        .iter()
+        .map(|provider| provider.name().to_owned())
+        .collect();
+    assert!(
+        pulled.iter().any(|name| name == "Cloud Anthropic"),
+        "B's held poll pulled A's second provider: {pulled:?}"
+    );
 
     // Submit a new AI provider with an API key on B while the sync is running.
     click(cx, "settings.category.workspace");
@@ -75935,7 +76088,9 @@ async fn t4_pq_key_generation_defaults_to_mldsa44_ed25519_comment_sync_and_two_s
     click(cx, "security.key.0");
     click(cx, "security.detail.action.0");
     click(cx, "security.dialog.comment");
-    cx.simulate_keystrokes("ctrl-a");
+    // Select all is Cmd+A on macOS; Ctrl+A there selects nothing, and the new comment
+    // was typed after the old one ("deploy@prodops@staging").
+    cx.simulate_keystrokes(&command_key("a"));
     cx.simulate_input("ops@staging");
     click(cx, "security.dialog.submit");
     cx.run_until_parked();

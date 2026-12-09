@@ -2323,7 +2323,12 @@ impl ShelluneView {
             cx,
             |this, cx| this.close_import(cx),
         );
+        // A flex column, so the panel is stretched to the dialog's width. As a block the
+        // panel's full-width rows were laid out at their own text's width, so a short
+        // source path (as under /tmp) left them narrow, wrapped and taller.
         let body = div()
+            .flex()
+            .flex_col()
             .px(metrics.scale(spacing::LOOSE))
             .pb(metrics.scale(spacing::LOOSE))
             .child(self.import_panel(window, cx))

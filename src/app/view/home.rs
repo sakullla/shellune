@@ -779,6 +779,14 @@ impl ShelluneView {
         let page = div()
             .id("content.scroll")
             .debug_selector(|| "content".to_owned())
+            // The page's own keys are bound in its context, so they are resolved before
+            // a window-wide binding of the same keys (macOS's Cmd+N for a new window).
+            .key_context(crate::app::keymap::HOSTS_KEY_CONTEXT)
+            .on_action(
+                cx.listener(|this, _: &crate::app::keymap::HostsPageNew, window, cx| {
+                    this.hosts_page_new_key(window, cx);
+                }),
+            )
             .track_focus(self.destination_focus(self.workspace.destination()))
             .flex()
             .flex_1()

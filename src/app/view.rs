@@ -5111,6 +5111,49 @@ impl ShelluneView {
         true
     }
 
+    /// Whether the hosts page itself (not its search or a vault part) holds the keyboard.
+    fn hosts_page_focused(&self, window: &Window) -> bool {
+        self.destination_focus(self.workspace.destination())
+            .is_focused(window)
+            || self
+                .destination_focus(Destination::Hosts)
+                .is_focused(window)
+    }
+
+    /// Whether the hosts page answers its own keys now: it is on screen, nothing over
+    /// it holds the keyboard, and its search, its list or the vault's search or list
+    /// has the focus.
+    fn hosts_page_holds_keys(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.home_shown()
+            && !self.hosts_keys_blocked()
+            && (self.hosts_search.read(cx).focus_handle().is_focused(window)
+                || self.security_search_focus(cx).is_focused(window)
+                || self.security_list_focused(window)
+                || self.hosts_page_focused(window))
+    }
+
+    /// What Ctrl/Cmd+N makes on the hosts page: a credential in the vault, a host
+    /// everywhere else (ADR-3).
+    fn hosts_page_new(&mut self, cx: &mut Context<Self>) {
+        if self.hosts.section() == crate::app::hosts::HomeSection::Vault {
+            self.security_open_palette_action(security::SecurityAction::NewCredential, cx);
+        } else {
+            self.open_create_host(cx);
+        }
+    }
+
+    /// The page's own Ctrl/Cmd+N binding ([`crate::app::keymap::page_bindings`]).
+    ///
+    /// When the page does not take the key it is passed on, so whatever else is bound
+    /// to it - a new window, on macOS - still runs.
+    pub(super) fn hosts_page_new_key(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.hosts_page_holds_keys(window, cx) {
+            self.hosts_page_new(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
     /// Handles Up/Down/Enter navigation on the Hosts page when no modal or menu is open.
     fn hosts_key(
         &mut self,
@@ -5125,21 +5168,11 @@ impl ShelluneView {
         let secondary = modifiers.number_of_modifiers() == 1 && modifiers.secondary();
         let alt_only = modifiers.alt && modifiers.number_of_modifiers() == 1;
         let shift_only = modifiers.shift && modifiers.number_of_modifiers() == 1;
-        if !self.home_shown() || self.hosts_keys_blocked() {
+        if !self.hosts_page_holds_keys(window, cx) {
             return false;
         }
         let search_focused = self.hosts_search.read(cx).focus_handle().is_focused(window);
-        let vault_search_focused = self.security_search_focus(cx).is_focused(window);
-        let vault_list_focused = self.security_list_focused(window);
-        let page_focused = self
-            .destination_focus(self.workspace.destination())
-            .is_focused(window)
-            || self
-                .destination_focus(Destination::Hosts)
-                .is_focused(window);
-        if !search_focused && !vault_search_focused && !vault_list_focused && !page_focused {
-            return false;
-        }
+        let page_focused = self.hosts_page_focused(window);
         // Shift+Tab from the search or the list goes to the sidebar's groups, where F2
         // and Delete rename and delete one (ADR-3).
         if event.keystroke.key == "tab" && shift_only {
@@ -5213,10 +5246,7 @@ impl ShelluneView {
                         true
                     }
                     "n" => {
-                        self.security_open_palette_action(
-                            security::SecurityAction::NewCredential,
-                            cx,
-                        );
+                        self.hosts_page_new(cx);
                         true
                     }
                     _ => false,
@@ -5253,7 +5283,8 @@ impl ShelluneView {
         }
         // Ctrl/Cmd+F finds and Ctrl/Cmd+N makes a new host, from the page or the search
         // (ADR-3). The terminal's own search is bound in the terminal, so the two never
-        // meet.
+        // meet. Ctrl/Cmd+N is normally answered first by the page's own binding
+        // (`keymap::page_bindings`); this arm is for a window without it.
         if secondary {
             return match event.keystroke.key.as_str() {
                 "f" => {
@@ -5261,7 +5292,7 @@ impl ShelluneView {
                     true
                 }
                 "n" => {
-                    self.open_create_host(cx);
+                    self.hosts_page_new(cx);
                     true
                 }
                 "c" if page_focused => {

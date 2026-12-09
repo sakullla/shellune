@@ -48,7 +48,8 @@ gpui::actions!(
         McpApprovalFocus,
         McpApprovalFocusPrev,
         OpenTabsOverview,
-        ToggleBroadcast
+        ToggleBroadcast,
+        HostsPageNew
     ]
 );
 use crate::app::copy::Locale;
@@ -71,6 +72,30 @@ pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
 /// Written as a predicate rather than a plain identifier because a pane is inside the
 /// shell context too, so excluding it has to be said out loud.
 pub const APP_KEY_CONTEXT: &str = "Shellune && !Terminal";
+
+/// Key context of the hosts page, around its search, its list and its sidebar.
+pub const HOSTS_KEY_CONTEXT: &str = "HostsPage";
+
+/// The keys the hosts page answers itself, bound in [`HOSTS_KEY_CONTEXT`].
+///
+/// Ctrl+N on Windows and Linux, Cmd+N on macOS makes a new host while the page has the
+/// keyboard (ADR-3), as the page's "New host" tooltip says. macOS binds the same Cmd+N
+/// to a new window everywhere, and a binding runs before any key listener sees the
+/// key, so the page could never answer it there. Bound in the page's own, deeper
+/// context the page's binding is resolved first; when the page does not take the key
+/// (something over it holds the keyboard, or the sidebar has it) the action steps
+/// aside and the key goes on to whatever else is bound to it, a new window included.
+///
+/// These are not in [`ACTIONS`]: they cannot be rebound and change nothing else, and
+/// a [`Keymap`] of the user's own leaves them in place.
+#[must_use]
+pub fn page_bindings(platform: Platform) -> Vec<KeyBinding> {
+    vec![KeyBinding::new(
+        &format!("{}-n", platform.keystroke_modifier()),
+        HostsPageNew,
+        Some(HOSTS_KEY_CONTEXT),
+    )]
+}
 
 /// The input context an action's shortcut applies in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

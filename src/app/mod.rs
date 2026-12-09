@@ -172,10 +172,13 @@ pub mod actions {
 /// The catalogue in [`keymap`] is the only place a shortcut is written down; this
 /// function just asks it for the defaults, which is what a first start and a damaged
 /// preferences file both bind. A user's changes come from [`Keymap::bindings`] after
-/// [`Keymap::resolve`].
+/// [`Keymap::resolve`]. The keys a page answers itself ([`keymap::page_bindings`])
+/// come along.
 #[must_use]
 pub fn key_bindings(platform: Platform) -> Vec<KeyBinding> {
-    Keymap::defaults(platform).bindings()
+    let mut bindings = Keymap::defaults(platform).bindings();
+    bindings.extend(keymap::page_bindings(platform));
+    bindings
 }
 
 /// Replaces every binding of the application with the ones a map holds.
@@ -186,6 +189,8 @@ pub fn key_bindings(platform: Platform) -> Vec<KeyBinding> {
 pub fn apply_keymap(cx: &mut App, keymap: &Keymap) {
     cx.clear_key_bindings();
     cx.bind_keys(keymap.bindings());
+    // The pages' own keys are not the user's to rebind and stay through every change.
+    cx.bind_keys(keymap::page_bindings(keymap.platform()));
 }
 
 /// Number of tabs that have a jump shortcut.
