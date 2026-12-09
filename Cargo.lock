@@ -6534,7 +6534,7 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shellune"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "embed-resource",
  "futures-channel",
@@ -6566,7 +6566,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-ai"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6577,7 +6577,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6588,7 +6588,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-desktop"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "des",
  "flate2",
@@ -6607,7 +6607,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-inband"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -6621,7 +6621,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-mcp"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "futures-channel",
  "getrandom 0.4.3",
@@ -6638,7 +6638,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-serial"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -6646,7 +6646,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-ssh"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -6668,7 +6668,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-storage"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -6694,7 +6694,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-sync"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -6709,7 +6709,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-telnet"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "shellune-core",
  "shellune-ssh",
@@ -6719,7 +6719,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-terminal"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -6739,7 +6739,7 @@ dependencies = [
 
 [[package]]
 name = "shellune-update"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
