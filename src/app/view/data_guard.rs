@@ -64,6 +64,15 @@ impl ShelluneView {
         unreadable
     }
 
+    /// Whether the hosts file could not be read, so the window's book is an empty
+    /// stand-in rather than the saved records.
+    ///
+    /// Nothing may be inferred from that stand-in: in particular, a vault save must
+    /// not treat every remembered host password as one nobody asks for any more.
+    pub(super) fn hosts_load_blocked(&self) -> bool {
+        matches!(self.workspace.hosts().status(), SectionStatus::Failed(_))
+    }
+
     /// Why a save of hosts, groups, forwards or an import is refused now, or `None`
     /// when every one of the files was read.
     pub(super) fn data_write_refusal(&self) -> Option<String> {

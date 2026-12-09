@@ -2719,6 +2719,10 @@ impl TerminalCore {
             return;
         }
         self.parser.advance(&mut self.term, b"\x1b[H\x1b[2J\x1b[3J");
+        // These bytes bypass `feed_grid`, so its note of an ESC that ended the last
+        // read has to be cleared here: the parser has since consumed a whole
+        // sequence, and a `c` that comes next is text, not a full reset.
+        self.escape_pending = false;
         self.term.scroll_display(Scroll::Bottom);
         self.term.selection = None;
         self.blocks = self.blocks.cleared();
@@ -5507,6 +5511,30 @@ mod tests {
         let effects = terminal.feed(b"c\x1b]0;w\x07");
         assert_eq!(effects.title, Some(TitleUpdate::Set("w".into())));
         assert_eq!(terminal.title(), Some("w"));
+    }
+
+    #[test]
+    fn a_c_after_clearing_the_screen_is_text_even_when_the_last_read_ended_with_esc() {
+        let mut terminal = core();
+        // The grid parser took a read that ended with ESC, which leaves the note
+        // that a leading `c` of the next read would complete a full reset.
+        terminal.feed_grid(b"\x1b]0;kept\x07\x1b", false);
+        assert_eq!(terminal.title(), Some("kept"));
+        assert!(terminal.escape_pending);
+        // The clear feeds a whole sequence to the parser behind `feed_grid`'s back,
+        // so the ESC no longer waits for its final byte.
+        terminal.clear_screen_and_scrollback();
+        assert!(!terminal.escape_pending);
+        let effects = terminal.feed(b"cat");
+        assert_eq!(effects.title, None, "no reset is reported");
+        assert_eq!(terminal.title(), Some("kept"));
+        // A long plain read that starts with `c` is text as well.
+        terminal.feed_grid(b"\x1b", false);
+        terminal.clear_screen_and_scrollback();
+        let mut long = vec![b'c'];
+        long.extend(std::iter::repeat_n(b'a', 400));
+        assert_eq!(terminal.feed(&long).title, None);
+        assert_eq!(terminal.title(), Some("kept"));
     }
 
     #[test]

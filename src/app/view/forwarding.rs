@@ -634,10 +634,15 @@ impl ShelluneView {
                 _ => None,
             });
         if let Err(error) = self.write_forwards_file(&book) {
-            let reason = copy::fill(
-                copy::ux_for(self.workspace.locale()).fwd_delete_unsaved,
-                &[("reason", &error.to_string())],
-            );
+            // Only a tunnel that is listening or starting keeps running; a rule that
+            // was idle is just still saved.
+            let strings = copy::ux_for(self.workspace.locale());
+            let template = if running.is_some() {
+                strings.fwd_delete_unsaved
+            } else {
+                strings.fwd_delete_unsaved_idle
+            };
+            let reason = copy::fill(template, &[("reason", &error.to_string())]);
             self.report_forward_action_error(reason, cx);
             cx.notify();
             return;

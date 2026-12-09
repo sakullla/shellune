@@ -5772,12 +5772,25 @@ impl ShelluneView {
         let local_secret = self.security.local_unseal_secret.clone();
         let hosts = self.book.hosts().to_vec();
         let connections = self.book.connections().to_vec();
+        // A book that stands in for an unreadable hosts file says nothing about
+        // which passwords are still wanted (R7).
+        let prune_hosts = !self.hosts_load_blocked();
         self.security.busy = true;
         // The book as the job starts from it, so the finish can tell an edit
         // the user made meanwhile from the change the job itself made.
         self.security.job_book = Some(self.book.records());
         let work = cx.background_executor().spawn(async move {
-            security_apply(store, secrets, local_secret, hosts, connections, edit)
+            security_apply(
+                store,
+                secrets,
+                local_secret,
+                SecurityBook {
+                    hosts,
+                    connections,
+                    prune_hosts,
+                },
+                edit,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -6117,7 +6130,9 @@ impl ShelluneView {
         let local_secret = self.security.local_unseal_secret.clone();
         let records = records_for_vault_mirror(&content, &content, &self.book.records());
         content.set_references(&HostReference::snapshot_records(&records));
-        content.prune_host_secrets(&records);
+        if !self.hosts_load_blocked() {
+            content.prune_host_secrets(&records);
+        }
         self.security.busy = true;
         let work = cx.background_executor().spawn(async move {
             store
@@ -10812,6 +10827,15 @@ pub(super) fn vault_unseal_sources_with_local(
     sources
 }
 
+/// The connection book a vault job runs against.
+struct SecurityBook {
+    hosts: Vec<HostConfig>,
+    connections: Vec<ConnectionRecord>,
+    /// Whether passwords the book no longer asks for become tombstones. False
+    /// while the hosts file could not be read: the book is then a stand-in.
+    prune_hosts: bool,
+}
+
 /// Opens the vault of this machine, applies one edit and saves it - all off
 /// the UI thread. Nothing partial is ever written: the edit either returned a
 /// change, which is saved as a whole, or a refusal, which writes nothing.
@@ -10819,10 +10843,14 @@ fn security_apply(
     store: VaultStore,
     secrets: std::sync::Arc<dyn SecretStore>,
     local_secret: Option<SecretString>,
-    hosts: Vec<HostConfig>,
-    connections: Vec<ConnectionRecord>,
+    book: SecurityBook,
     edit: SecurityEdit,
 ) -> SecurityResult {
+    let SecurityBook {
+        hosts,
+        connections,
+        prune_hosts,
+    } = book;
     let open_source = match &local_secret {
         Some(secret) => UnsealSource::LocalSecret(secret.clone()),
         None => UnsealSource::LocalMachine,
@@ -10871,7 +10899,11 @@ fn security_apply(
             // The backstop of every app-side save (ADR-1): a password the book
             // no longer asks for - its host deleted, or no longer remembering -
             // becomes a tombstone, so the vault never keeps one nobody sees.
-            content.prune_host_secrets(&all);
+            // Not while the hosts file could not be read: the book is then an
+            // empty stand-in, and every remembered password would look unwanted.
+            if prune_hosts {
+                content.prune_host_secrets(&all);
+            }
             // The reference snapshot and the catalog checks run inside the
             // save: an edit that removed a live record without unbinding its
             // hosts is refused before any file is touched, while pre-existing

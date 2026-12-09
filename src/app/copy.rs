@@ -3125,6 +3125,8 @@ pub struct UxStrings {
     pub fwd_delete_saved: &'static str,
     /// Why a delete that could not be saved left the tunnel as it was
     pub fwd_delete_unsaved: &'static str,
+    /// Why a delete that could not be saved left a rule that was not running
+    pub fwd_delete_unsaved_idle: &'static str,
     /// Said of the side that holds the listening port of a local forward
     pub fwd_here: &'static str,
     /// Said of the side the connection reaches for a local forward
@@ -4193,6 +4195,7 @@ impl UxStrings {
             self.fwd_delete_running,
             self.fwd_delete_saved,
             self.fwd_delete_unsaved,
+            self.fwd_delete_unsaved_idle,
             self.fwd_here,
             self.fwd_there,
             self.fwd_failure_in_use,
@@ -4831,6 +4834,7 @@ included",
     fwd_delete_running: "It is listening now, so it is stopped once the rule is removed.",
     fwd_delete_saved: "It is not listening.",
     fwd_delete_unsaved: "The tunnel was not deleted and keeps running. {reason}",
+    fwd_delete_unsaved_idle: "The rule was not deleted. {reason}",
     fwd_here: "This computer",
     fwd_there: "Server",
     fwd_failure_in_use: "Port {port} on {host} is already in use by another program. The tunnel was not started; pick another port, or stop what holds this one.",
@@ -5464,6 +5468,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     fwd_delete_running: "它现在正在监听，规则移除后会随之停止。",
     fwd_delete_saved: "它当前没有监听。",
     fwd_delete_unsaved: "隧道未删除，仍在运行。{reason}",
+    fwd_delete_unsaved_idle: "规则未删除。{reason}",
     fwd_here: "本机",
     fwd_there: "服务器",
     fwd_failure_in_use: "端口 {port}（{host}）已被其它程序占用，这条隧道没有启动；请换一个端口，或先停止占用它的程序。",

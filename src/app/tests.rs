@@ -20829,6 +20829,92 @@ async fn deleting_or_unticking_a_host_the_vault_holds_deletes_its_old_entry(
     );
 }
 
+/// Seeds a vault holding one remembered host password and one AI API key, then
+/// starts a window and has it forget the API key - a vault save that has nothing
+/// to do with hosts. Returns the host and the vault as that save left it.
+fn forget_api_key_with_hosts_file(
+    cx: &mut TestAppContext,
+    name: &str,
+    hosts_file: &str,
+) -> (HostId, shellune_storage::VaultContent) {
+    let dir = TempDir::new(name);
+    let hosts = remembered_hosts(1);
+    let host = hosts[0].id();
+    seed(&dir.store(), hosts);
+    std::fs::write(dir.store().path(), hosts_file).expect("the hosts file is replaced");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let provider = shellune_core::AiProviderId::new();
+    let mut content = shellune_storage::VaultContent::new();
+    content.set_host_secret(host, shellune_core::SecretString::new("kept"), "seed");
+    content.set_ai_secret(
+        provider,
+        shellune_core::SecretString::new("sk-test"),
+        "seed",
+    );
+    shellune_storage::VaultStore::at(dir.path())
+        .save_records(
+            &content,
+            &[],
+            &[shellune_storage::UnsealSource::LocalMachine],
+            shellune_storage::KdfParams::new(8, 1, 1).expect("cheap parameters"),
+            secrets.as_ref(),
+        )
+        .expect("the vault is written");
+    let (view, cx) = remembered_window(cx, &dir, secrets.clone());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_secrets_forget(&[provider], cx));
+    });
+    cx.run_until_parked();
+    let saved = open_vault(&dir, &secrets);
+    assert_eq!(
+        saved.ai_secret_state(provider),
+        shellune_storage::AiSecretState::Tombstoned,
+        "{name}: the vault save ran"
+    );
+    (host, saved)
+}
+
+/// While the hosts file cannot be read, the window's book is an empty stand-in:
+/// a vault save then leaves every remembered host password as it was, instead of
+/// treating them all as passwords nobody asks for (R7).
+#[gpui::test]
+async fn a_vault_save_while_the_hosts_file_is_unreadable_keeps_every_host_password(
+    cx: &mut TestAppContext,
+) {
+    for (name, text) in [
+        (
+            "vault-keep-newer-hosts",
+            r#"{"version":99,"hosts":[],"recents":[],"something_new":true}"#,
+        ),
+        ("vault-keep-damaged-hosts", "{ not json"),
+    ] {
+        let (host, saved) = forget_api_key_with_hosts_file(cx, name, text);
+        assert_eq!(
+            saved.host_secret_state(host),
+            shellune_storage::HostSecretState::Live,
+            "{name}: the remembered password is kept"
+        );
+    }
+}
+
+/// The same save with a hosts file that reads still sweeps a password no saved
+/// host asks for - the guard above is only for a book that was not read.
+#[gpui::test]
+async fn a_vault_save_with_a_readable_hosts_file_still_sweeps_unwanted_passwords(
+    cx: &mut TestAppContext,
+) {
+    let (host, saved) = forget_api_key_with_hosts_file(
+        cx,
+        "vault-sweep-readable-hosts",
+        r#"{"version":1,"hosts":[],"recents":[]}"#,
+    );
+    assert_eq!(
+        saved.host_secret_state(host),
+        shellune_storage::HostSecretState::Tombstoned,
+        "a password no saved host asks for becomes a tombstone"
+    );
+}
+
 /// A form save whose vault cannot be saved keeps the old entry of a host an
 /// older build remembered: nothing is deleted before the vault holds the new
 /// password (R1, R3).
@@ -70085,15 +70171,17 @@ fn arrow_keys_move_the_selected_note_and_its_code_is_drawn_once_in_place(cx: &mu
         })
     });
     cx.run_until_parked();
-    let order: Vec<_> = cx.update(|_window, app| {
-        view.read(app)
-            .notes_book_for_test()
-            .notes()
-            .iter()
-            .map(shellune_core::Note::id)
-            .collect()
-    });
+    // The rows in the order the list draws them. Not the order the notes were
+    // saved in: the list puts the most recently updated first, by whole seconds,
+    // so three notes created across a second boundary (a busy machine) are drawn
+    // newest first, and only notes made within one second keep the saved order.
+    let order: Vec<_> = cx.update(|_window, app| view.read(app).notes_visible_ids_for_test());
     assert_eq!(order.len(), ids.len());
+    let mut sorted_order = order.clone();
+    sorted_order.sort();
+    let mut sorted_ids = ids.clone();
+    sorted_ids.sort();
+    assert_eq!(sorted_order, sorted_ids, "every created note is listed");
 
     click(cx, "notes.row.0");
     let shown =
@@ -83818,6 +83906,77 @@ async fn deleting_a_running_tunnel_whose_rules_cannot_be_written_keeps_it_runnin
         store.load().expect("the rules read").rule(id).is_none(),
         "the rule is gone from the file"
     );
+}
+
+/// A delete of a rule that is not running, whose rules cannot be written, says the
+/// rule was not deleted - and does not claim a tunnel keeps running (R7).
+#[gpui::test]
+async fn deleting_an_idle_rule_whose_rules_cannot_be_written_does_not_claim_it_runs(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("forward-delete-idle-write-fails");
+    let web = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    seed(&dir.store(), vec![web.clone()]);
+    let rule = ForwardRule::local(
+        web.id(),
+        Endpoint::loopback(layout_port()).expect("listen"),
+        Endpoint::new("db.internal", 5432).expect("target"),
+    );
+    let id = rule.id();
+    let mut rules = ForwardBook::new();
+    rules.insert(rule).expect("rule");
+    let store = ForwardStore::at(dir.path());
+    store.save(&rules).expect("rules");
+
+    let (view, cx) = hosts_view(cx, dir.store());
+    right_click(cx, "hosts.row.0");
+    click(cx, "host.menu.forwards");
+    assert!(
+        !cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
+        "the rule is not running"
+    );
+
+    std::fs::remove_file(store.path()).expect("the rules file is removed");
+    std::fs::create_dir(store.path()).expect("a directory takes its place");
+    std::fs::write(store.path().join("keep"), b"x").expect("the directory is not empty");
+
+    click(cx, "forwards.delete.0");
+    click(cx, "forwards.confirm.yes");
+    let error = cx
+        .update(|_window, app| view.read(app).forward_action_error_for_test())
+        .expect("the delete says why");
+    let strings = copy::ux_for(cx.update(|_window, app| view.read(app).workspace().locale()));
+    let idle = strings.fwd_delete_unsaved_idle.replace("{reason}", "");
+    let running = strings.fwd_delete_unsaved.replace("{reason}", "");
+    assert!(
+        error.contains(idle.trim()),
+        "the delete says the rule was not deleted: {error}"
+    );
+    assert!(
+        !error.contains(running.trim()),
+        "an idle rule is not said to keep running: {error}"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).forward_row_summary_for_test(0))
+            .is_some(),
+        "the rule stays listed"
+    );
+}
+
+/// Both languages say an unsaved delete of an idle rule without mentioning a
+/// tunnel that keeps running.
+#[test]
+fn the_idle_unsaved_delete_notice_is_neutral_in_both_languages() {
+    for (locale, running_words) in [(Locale::English, "running"), (Locale::Chinese, "运行")] {
+        let strings = copy::ux_for(locale);
+        assert!(strings.fwd_delete_unsaved_idle.contains("{reason}"));
+        assert!(
+            !strings.fwd_delete_unsaved_idle.contains(running_words),
+            "{locale:?}: {}",
+            strings.fwd_delete_unsaved_idle
+        );
+        assert!(strings.fwd_delete_unsaved.contains(running_words));
+    }
 }
 
 #[gpui::test]
