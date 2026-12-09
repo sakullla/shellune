@@ -1907,6 +1907,18 @@ impl ShelluneView {
         // scrolls away from its end (R1, R2, R8).
         let slack = metrics.scale(AI_FOLLOW_SLACK);
         let way_down = self.ai_panel.way_down(&conv_id, slack);
+        // A reply streaming into another conversation is not drawn here (R2).
+        let partial = self.ai_panel.partial_for(&conv_id);
+        let is_empty_chat = messages.is_empty() && partial.is_none();
+        // The dialog is centred, so a transcript that grew line by line moved the
+        // thread bar, its open menu and the composer under the pointer while a reply
+        // streamed. A conversation takes the transcript's full height at once and the
+        // text scrolls inside it; only the empty chat keeps the compact height.
+        let modal_chat_min = if is_empty_chat {
+            metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT).min(modal_chat_max)
+        } else {
+            modal_chat_max
+        };
 
         let mut lines = div()
             .id("ai.transcript.lines")
@@ -1920,7 +1932,7 @@ impl ShelluneView {
             .pr(metrics.scale(spacing::TIGHT))
             .when(in_side_panel, |d| d.flex_1().min_h_0().overflow_y_scroll())
             .when(!in_side_panel, |d| {
-                d.min_h(metrics.scale(AI_MODAL_CHAT_MIN_HEIGHT).min(modal_chat_max))
+                d.min_h(modal_chat_min)
                     .max_h(modal_chat_max)
                     .overflow_y_scroll()
             })
@@ -1982,9 +1994,6 @@ impl ShelluneView {
                 this.ai_note_scroll(event, window);
             }));
 
-        // A reply streaming into another conversation is not drawn here (R2).
-        let partial = self.ai_panel.partial_for(&conv_id);
-        let is_empty_chat = messages.is_empty() && partial.is_none();
         if is_empty_chat {
             lines = lines.child(
                 div()

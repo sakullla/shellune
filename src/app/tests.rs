@@ -73507,6 +73507,67 @@ fn t5_ai_clear_current_and_clear_all_cancel_active_stream_without_resurrecting_h
     );
 }
 
+/// A streaming reply must not move the dialog under the pointer. The dialog is
+/// centred, so a transcript that grew with each line pushed the thread bar and its
+/// open menu up and the composer down; a press aimed at "Clear chat" landed beside
+/// it once the next line had arrived, and nothing happened.
+#[gpui::test]
+fn ai_streaming_reply_keeps_the_dialog_and_its_open_menu_where_the_pointer_aimed(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-stream-keeps-dialog-still");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("a slow question", cx);
+        });
+    });
+    cx.run_until_parked();
+    enqueue_slow_ai_reply(&server, "One more line of a slow reply. ", 12);
+    click(cx, "ai.send");
+    wait_for_ai_stream_past(cx, &view, 0);
+    click(cx, "ai.more");
+
+    let still = |cx: &mut VisualTestContext| {
+        ["tool.ai", "ai.more", "ai.send"].map(|selector| bounds_of(cx, selector))
+    };
+    let before = still(cx);
+    // Where the person aims: the row as the first frame of the open menu drew it.
+    let row = bounds_of(cx, "ai.clear_chat").center();
+    let arrived = cx
+        .update(|_window, app| view.read(app).ai_stream_for_test())
+        .map_or(0, |(_, arrived)| arrived);
+    // Two more lines arrive while the pointer is on its way to the row.
+    wait_for_ai_stream_past(cx, &view, arrived);
+    let arrived = cx
+        .update(|_window, app| view.read(app).ai_stream_for_test())
+        .map_or(0, |(_, arrived)| arrived);
+    wait_for_ai_stream_past(cx, &view, arrived);
+    assert_eq!(
+        still(cx),
+        before,
+        "the dialog, its menu button and Stop stay put while the reply streams"
+    );
+    // The menu only finishes its short rise; the row is still under the pointer.
+    let settled = bounds_of(cx, "ai.clear_chat");
+    assert!(
+        settled.contains(&row),
+        "Clear chat moved away from where it was aimed: {row:?} outside {settled:?}"
+    );
+
+    // The press lands where the row was when the person aimed at it.
+    cx.simulate_click(row, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_pending_clear_for_test()));
+    assert!(cx.debug_bounds("ai.clear.confirm").is_some());
+    click(cx, "ai.clear.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).ai_is_streaming_for_test()));
+}
+
 #[gpui::test]
 fn t5_ai_escape_ignores_other_conversations_edit_rename_delete_and_clear_state(
     cx: &mut TestAppContext,
