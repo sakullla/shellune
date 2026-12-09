@@ -11,15 +11,15 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, Entity, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Stateful,
-    Window, canvas, div, px,
+    App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
+    Stateful, Window, canvas, div, px,
 };
 use shellune_core::{
     AuthMethodKind, GroupPath, HostId, ProtocolKind, RdpCertificatePolicy, SerialFlow,
     SerialParity, SerialStopBits, TransferProtocol, VncSecurity, X11Forwarding,
 };
 
-use super::proxy_form::ProxyForm;
+use super::proxy_form::{ProxyForm, StopKey};
 use super::shell::{ModalBehaviour, ModalContent};
 use super::{HostFields, ShelluneView};
 use crate::app::components::{self, Variant};
@@ -167,19 +167,35 @@ impl ShelluneView {
         }
     }
 
-    /// Closes the jump picker and gives the keyboard back to the dialog: the SSH form's
-    /// route field, or the Telnet form's add button, which is one of its stops.
+    /// Closes the jump picker and gives the keyboard back to the "Add jump host" button
+    /// that opened it, one of the form's stops on the SSH form and the Telnet form alike.
     pub(super) fn close_jump_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = self.jump_picker.take() {
-            if picker.target == JumpTarget::Telnet && self.protocol_fields.is_some() {
+            let open = match picker.target {
+                JumpTarget::Host => self.host_fields.is_some(),
+                JumpTarget::Telnet => self.protocol_fields.is_some(),
+            };
+            if open {
                 window.focus(&self.jump_add_focus);
-            } else if let Some(fields) = self.host_fields.as_ref() {
-                let handle = fields.proxy.read(cx).focus_handle().clone();
-                window.focus(&handle);
             } else {
                 window.focus(&self.root_focus);
             }
             cx.notify();
+        }
+    }
+
+    /// Whether the book holds no SSH host `target`'s chain could ever take: none at all,
+    /// or - on the SSH form - only the host being edited.
+    fn jump_book_is_empty(&self, target: JumpTarget) -> bool {
+        match target {
+            JumpTarget::Host => {
+                let editing = self.hosts.draft().and_then(HostDraft::editing);
+                self.book
+                    .hosts()
+                    .iter()
+                    .all(|host| Some(host.id()) == editing)
+            }
+            JumpTarget::Telnet => self.book.hosts().is_empty(),
         }
     }
 
@@ -369,10 +385,53 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// A key on the Telnet form's "Add jump host" button, one of the form's stops:
-    /// Enter or Space opens the picker, whose search then has the keyboard, and Tab
-    /// and Shift+Tab go on to the form's next or previous stop (R6).
-    fn jump_add_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// The keyboard stops of the form whose chain `target` is, in drawn order.
+    fn jump_form_stops(&self, target: JumpTarget) -> Vec<TabStop> {
+        match target {
+            JumpTarget::Host => self.host_dialog_tab_stops(),
+            JumpTarget::Telnet => self.protocol_dialog_tab_stops(),
+        }
+    }
+
+    /// How many hops the chain of `target`'s form holds.
+    fn jump_chain_len(&self, target: JumpTarget) -> usize {
+        match target {
+            JumpTarget::Host => self.hosts.draft().map_or(0, |draft| draft.jumps().len()),
+            JumpTarget::Telnet => self
+                .hosts
+                .protocol_draft()
+                .map_or(0, |draft| draft.jumps().len()),
+        }
+    }
+
+    /// Moves the keyboard from `handle`, one of the jump stops of `target`'s form, to
+    /// the form's next stop, or its previous one for Shift+Tab.
+    fn leave_jump_stop(
+        &mut self,
+        target: JumpTarget,
+        handle: &FocusHandle,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stops = self.jump_form_stops(target);
+        if let Some(index) = stops.iter().position(|stop| stop.is_control(handle)) {
+            TabStop::step(&stops, index, back, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A key on the "Add jump host" button of the SSH or Telnet form, one of the
+    /// form's stops: Enter or Space opens the picker, whose search then has the
+    /// keyboard, and Tab and Shift+Tab go on to the form's next or previous stop (R3,
+    /// R6).
+    fn jump_add_key(
+        &mut self,
+        target: JumpTarget,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let modifiers = &event.keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
@@ -380,43 +439,155 @@ impl ShelluneView {
         match event.keystroke.key.as_str() {
             "enter" | "space" if !modifiers.shift => {
                 cx.stop_propagation();
-                self.toggle_jump_picker(JumpTarget::Telnet, window, cx);
+                self.toggle_jump_picker(target, window, cx);
             }
             "tab" => {
                 cx.stop_propagation();
-                let stops = self.protocol_dialog_tab_stops();
-                if let Some(index) = stops
-                    .iter()
-                    .position(|stop| stop.is_control(&self.jump_add_focus))
-                {
-                    TabStop::step(&stops, index, modifiers.shift, window, cx);
-                }
-                cx.notify();
+                let handle = self.jump_add_focus.clone();
+                self.leave_jump_stop(target, &handle, modifiers.shift, window, cx);
             }
             _ => {}
         }
     }
 
-    /// Whether the Telnet form's "Add jump host" button holds the keyboard, for the
-    /// tests.
+    /// A key on the chosen hops of the SSH or Telnet form, one stop of the form (R3,
+    /// R6). It follows the form's other lists: the arrows, Home and End point at a hop
+    /// and Tab leaves. Delete or Backspace takes the pointed hop out, and Alt+Up or
+    /// Alt+Down moves it one place, the pointer going with it. When the last hop is
+    /// taken out, the keyboard goes on to "Add jump host".
+    fn jump_list_key(
+        &mut self,
+        target: JumpTarget,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.jump_chain_len(target);
+        if count == 0 {
+            return;
+        }
+        let at = self.jump_cursor.unwrap_or(0).min(count - 1);
+        let modifiers = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.shift
+            && matches!(key, "up" | "down")
+        {
+            cx.stop_propagation();
+            let up = key == "up";
+            let to = if up {
+                at.checked_sub(1)
+            } else {
+                Some(at + 1).filter(|to| *to < count)
+            };
+            if to.is_some() {
+                self.move_jump(target, at, up, cx);
+            }
+            self.jump_cursor = Some(to.unwrap_or(at));
+            cx.notify();
+            return;
+        }
+        if matches!(key, "delete" | "backspace") && !modifiers.modified() {
+            cx.stop_propagation();
+            self.remove_jump(target, at, cx);
+            self.jump_cursor = Some(at.min(count.saturating_sub(2)));
+            self.settle_jump_focus(target, window, cx);
+            return;
+        }
+        let Some(key) = StopKey::of(event) else {
+            return;
+        };
+        cx.stop_propagation();
+        match key {
+            StopKey::Tab { back } => {
+                self.jump_cursor = None;
+                let handle = self.jump_list_focus.clone();
+                self.leave_jump_stop(target, &handle, back, window, cx);
+            }
+            // A hop is not pressed: it is moved or taken out.
+            StopKey::Choose => {}
+            moving => {
+                self.jump_cursor = Some(moving.moved(at, count));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Hands the keyboard on to "Add jump host" when the chosen hops held it and the
+    /// last of them was just taken out, so it is not left on a list that is gone.
+    fn settle_jump_focus(
+        &mut self,
+        target: JumpTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.jump_chain_len(target) == 0 && self.jump_list_focus.is_focused(window) {
+            self.jump_cursor = None;
+            window.focus(&self.jump_add_focus);
+        }
+        cx.notify();
+    }
+
+    /// Whether the "Add jump host" button holds the keyboard, for the tests.
     #[cfg(test)]
     pub(crate) fn jump_add_focused_for_test(&self, window: &Window) -> bool {
         self.jump_add_focus.is_focused(window)
     }
 
+    /// The hop the chosen hops point at while they hold the keyboard, for the tests;
+    /// `None` while the list does not hold it.
+    #[cfg(test)]
+    pub(crate) fn jump_list_pointer_for_test(&self, window: &Window) -> Option<usize> {
+        self.jump_list_focus
+            .is_focused(window)
+            .then(|| self.jump_cursor.unwrap_or(0))
+    }
+
     /// The hops of `target`'s chain in the order they are travelled, numbered, with
     /// their reordering as small arrows - a first hop cannot go up, nor a last one
     /// down - and a button that takes the hop out.
+    ///
+    /// The hops are one keyboard stop of the form, ringed while it holds the keyboard:
+    /// the hop the arrows point at is edged in the accent, and the keys are told
+    /// under the list (see [`Self::jump_list_key`]). A press on a hop points at it.
     fn jump_rows(
         &self,
         target: JumpTarget,
         jumps: &[HostId],
-        mut column: Div,
+        column: Div,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if jumps.is_empty() {
+            return column;
+        }
         let metrics = self.metrics();
         let strings = self.strings();
         let count = jumps.len();
+        let keyed = self.jump_list_focus.is_focused(window);
+        let pointed = keyed.then(|| self.jump_cursor.unwrap_or(0).min(count - 1));
+        let list_selector = target.selector("list");
+        let mut list = div()
+            .id(SharedString::from(list_selector.clone()))
+            .debug_selector(move || list_selector)
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::NARROW))
+            .p(metrics.scale(spacing::HALF))
+            .rounded(px(radius::MEDIUM))
+            // The ring's edge is there when it is off as well, so holding the
+            // keyboard does not move the hops.
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .track_focus(&self.jump_list_focus)
+            .focus(super::files_focus_ring)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.jump_list_key(target, event, window, cx);
+            }));
         for (index, id) in jumps.iter().copied().enumerate() {
             let name = self
                 .book
@@ -424,7 +595,7 @@ impl ShelluneView {
                 .map(|host| host.name().to_owned())
                 .unwrap_or_else(|| id.to_string());
             let selector = target.selector(&index.to_string());
-            column = column.child(
+            list = list.child(
                 div()
                     .flex()
                     .items_center()
@@ -432,9 +603,20 @@ impl ShelluneView {
                     .pl(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::MEDIUM))
                     .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
+                    .border_color(theme::swatch(if pointed == Some(index) {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
                     .bg(theme::swatch(palette::CHROME))
                     .debug_selector(move || selector)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.jump_cursor = Some(index);
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -458,7 +640,10 @@ impl ShelluneView {
                             strings.host_jump_up,
                             false,
                             cx,
-                            move |view, cx| view.move_jump(target, index, true, cx),
+                            move |view, cx| {
+                                view.move_jump(target, index, true, cx);
+                                view.jump_cursor = Some(index - 1);
+                            },
                         ))
                     })
                     .when(index + 1 < count, |row| {
@@ -468,20 +653,53 @@ impl ShelluneView {
                             strings.host_jump_down,
                             false,
                             cx,
-                            move |view, cx| view.move_jump(target, index, false, cx),
+                            move |view, cx| {
+                                view.move_jump(target, index, false, cx);
+                                view.jump_cursor = Some(index + 1);
+                            },
                         ))
                     })
-                    .child(self.row_icon_button(
-                        SharedString::from(target.selector(&format!("remove.{index}"))),
-                        Icon::Close,
-                        strings.host_jump_remove,
-                        true,
-                        cx,
-                        move |view, cx| view.remove_jump(target, index, cx),
-                    )),
+                    .child(
+                        self.row_icon_button(
+                            SharedString::from(target.selector(&format!("remove.{index}"))),
+                            Icon::Close,
+                            strings.host_jump_remove,
+                            true,
+                            cx,
+                            move |view, cx| {
+                                view.remove_jump(target, index, cx);
+                                view.jump_cursor = Some(index.min(count.saturating_sub(2)));
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.settle_jump_focus(target, window, cx);
+                            },
+                        )),
+                    ),
             );
         }
-        column
+        let column = column.child(list);
+        if !keyed {
+            return column;
+        }
+        let alt = if cfg!(target_os = "macos") {
+            "\u{2325}"
+        } else {
+            "Alt+"
+        };
+        column.child(
+            div()
+                .debug_selector(move || target.selector("list.keys"))
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(SharedString::from(
+                    copy::ux_for(self.workspace.locale())
+                        .host_jump_list_keys
+                        .replace("{alt}", alt),
+                )),
+        )
     }
 
     /// The ordered jump list and the ProxyCommand. Neither is executed from here.
@@ -508,7 +726,7 @@ impl ShelluneView {
                     .child(strings.host_jump_empty),
             );
         }
-        column = self.jump_rows(JumpTarget::Host, draft.jumps(), column, cx);
+        column = self.jump_rows(JumpTarget::Host, draft.jumps(), column, window, cx);
         column = column.child(self.jump_adder(JumpTarget::Host, window, cx));
         // The proxy and the ProxyCommand are two ways out of this machine: while one
         // is set the other is off, and says why (R5).
@@ -598,13 +816,13 @@ impl ShelluneView {
     /// and the picker closes it.
     ///
     /// The SSH form and the Telnet form share it, `target` saying whose chain a pick
-    /// joins. On the Telnet form the button is also one of the form's keyboard stops,
-    /// where Enter or Space opens the picker (R6).
+    /// joins. On both the button is one of the form's keyboard stops, where Enter or
+    /// Space opens the picker and Escape in the picker comes back to it (R3, R6).
     fn jump_adder(&self, target: JumpTarget, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let open = self.jump_picker.is_some();
         let add = target.selector("add");
-        let keyed = target == JumpTarget::Telnet && self.jump_add_focus.is_focused(window);
+        let keyed = self.jump_add_focus.is_focused(window);
         let button = components::icon_label_button(
             Icon::Plus,
             self.strings().host_jump_add,
@@ -623,13 +841,10 @@ impl ShelluneView {
         })
         .id(SharedString::from(add.clone()))
         .debug_selector(move || add)
-        .when(target == JumpTarget::Telnet, |button| {
-            button
-                .track_focus(&self.jump_add_focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.jump_add_key(event, window, cx);
-                }))
-        })
+        .track_focus(&self.jump_add_focus)
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            this.jump_add_key(target, event, window, cx);
+        }))
         .on_click(cx.listener(move |this, _event, window, cx| {
             this.toggle_jump_picker(target, window, cx);
         }));
@@ -654,6 +869,31 @@ impl ShelluneView {
     /// Maximum height of the scrollable managed-key and shared-credential pickers, before zoom.
     const PICKER_LIST_MAX_HEIGHT: f32 = 180.0;
 
+    /// What the open jump picker says in place of candidates when it has none.
+    ///
+    /// A book with no SSH host the chain could take is told apart from a chain that
+    /// already holds all of them, and both from a search that matches nothing.
+    fn jump_picker_note(&self, cx: &App) -> Option<&'static str> {
+        let picker = self.jump_picker.as_ref()?;
+        if !self.jump_picker_candidates(cx).is_empty() {
+            return None;
+        }
+        let ux = copy::ux();
+        Some(if self.jump_book_is_empty(picker.target) {
+            ux.host_jump_none_saved
+        } else if !picker.search.read(cx).text().trim().is_empty() {
+            ux.host_jump_no_match
+        } else {
+            ux.host_jump_none_left
+        })
+    }
+
+    /// The note of the open jump picker when it offers nothing, for the tests.
+    #[cfg(test)]
+    pub(crate) fn jump_picker_note_for_test(&self, cx: &App) -> Option<&'static str> {
+        self.jump_picker_note(cx)
+    }
+
     /// The open jump picker: its search field over the candidates it narrows.
     fn jump_picker_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         let picker = self.jump_picker.as_ref()?;
@@ -663,7 +903,6 @@ impl ShelluneView {
         let marked = picker.highlight.min(candidates.len().saturating_sub(1));
         // The candidates are menu entries: one compact control high, like every menu.
         let row_height = metrics.compact_control_height();
-        let narrowed = !picker.search.read(cx).text().trim().is_empty();
         let target = picker.target;
         let options = target.selector("options");
         let mut list = div()
@@ -736,7 +975,7 @@ impl ShelluneView {
                     })),
             );
         }
-        let none = candidates.is_empty().then(|| {
+        let none = self.jump_picker_note(cx).map(|note| {
             div()
                 .debug_selector(move || target.selector("none"))
                 .px(metrics.scale(spacing::TIGHT + 2.0))
@@ -744,11 +983,7 @@ impl ShelluneView {
                 .whitespace_normal()
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(if narrowed {
-                    ux.host_jump_no_match
-                } else {
-                    ux.host_jump_none_left
-                })
+                .child(note)
         });
         // The first time the picker is laid out, the dialog body scrolls just enough to
         // show all of it, or its top when it is taller than the body: at 720×480 and 200%
@@ -3028,7 +3263,7 @@ impl ShelluneView {
                     .child(strings.proxy_with_jumps),
             );
         }
-        column = self.jump_rows(JumpTarget::Telnet, draft.jumps(), column, cx);
+        column = self.jump_rows(JumpTarget::Telnet, draft.jumps(), column, window, cx);
         column
             .child(self.jump_adder(JumpTarget::Telnet, window, cx))
             .child(components::form_hint(strings.jumps_note, metrics))

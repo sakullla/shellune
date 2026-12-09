@@ -689,12 +689,17 @@ impl ShelluneView {
     }
 
     /// Which keyboard stop of the host or connection form that takes no text holds
-    /// the keyboard - the advanced section's head `advanced`, the proxy type `kind`
-    /// or the vault password list `credential` - for the tests.
+    /// the keyboard - the advanced section's head `advanced`, "Add jump host"
+    /// `jump-add`, the chosen hops `jump-list`, the proxy type `kind` or the vault
+    /// password list `credential` - for the tests.
     #[cfg(test)]
     pub(crate) fn focused_proxy_stop_for_test(&self, window: &Window) -> Option<&'static str> {
         if self.host_advanced_focus.is_focused(window) {
             Some("advanced")
+        } else if self.jump_add_focus.is_focused(window) {
+            Some("jump-add")
+        } else if self.jump_list_focus.is_focused(window) {
+            Some("jump-list")
         } else if self.proxy_kind_focus.is_focused(window) {
             Some("kind")
         } else if self.proxy_credential_focus.is_focused(window) {

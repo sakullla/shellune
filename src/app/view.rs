@@ -946,9 +946,15 @@ pub struct ShelluneView {
     /// stop holds the keyboard; `None` points at the chosen one (R5).
     proxy_kind_cursor: Option<usize>,
     proxy_credential_cursor: Option<usize>,
-    /// The "Add jump host" button of the Telnet form, one of its keyboard stops: Enter
-    /// or Space opens the jump picker (R6).
+    /// The "Add jump host" button of the SSH and Telnet forms, one of their keyboard
+    /// stops: Enter or Space opens the jump picker (R3, R6).
     jump_add_focus: gpui::FocusHandle,
+    /// The chosen hops of the SSH and Telnet forms, one keyboard stop: the arrows point
+    /// at a hop, Alt+arrows move it and Delete takes it out (R3, R6).
+    jump_list_focus: gpui::FocusHandle,
+    /// The hop the arrow keys point at while the list holds the keyboard; `None`
+    /// points at the first.
+    jump_cursor: Option<usize>,
     /// The keyboard stop of the shell profile list of Settings: its Edit, Remove and
     /// Add buttons, walked with the arrows (R6).
     shell_profiles_focus: gpui::FocusHandle,
@@ -4077,6 +4083,8 @@ impl ShelluneView {
             proxy_credential_focus: cx.focus_handle().tab_stop(true),
             proxy_kind_cursor: None,
             jump_add_focus: cx.focus_handle().tab_stop(true),
+            jump_list_focus: cx.focus_handle().tab_stop(true),
+            jump_cursor: None,
             shell_profiles_focus: cx.focus_handle().tab_stop(true),
             shell_profile_actions_focus: cx.focus_handle().tab_stop(true),
             shell_profiles_cursor: None,
@@ -11388,6 +11396,7 @@ impl ShelluneView {
 
     fn open_host_fields(&mut self, cx: &mut Context<Self>) {
         self.jump_picker = None;
+        self.jump_cursor = None;
         self.host_draft_dirty = false;
         self.host_confirm_discard = false;
         self.group_picker_reveal.set(true);
@@ -11596,6 +11605,12 @@ impl ShelluneView {
         }
         visible.push(TabStop::Control(self.host_advanced_focus.clone()));
         if self.host_advanced {
+            // The route group opens the section: the chosen hops, one stop while
+            // there are any, then "Add jump host" (R3).
+            if !draft.jumps().is_empty() {
+                visible.push(TabStop::Control(self.jump_list_focus.clone()));
+            }
+            visible.push(TabStop::Control(self.jump_add_focus.clone()));
             let proxy_set = draft.proxy().is_set();
             let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
             if proxy_set || !command_set {
@@ -11662,11 +11677,13 @@ impl ShelluneView {
                     visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
                 }
             }
-            // The Telnet form's jump hosts are drawn under the proxy. Their "Add jump
-            // host" button is a stop, as the picker it opens is how hops are chosen;
-            // a chosen hop is moved or taken out with its row's buttons, as on the
-            // SSH form (R6).
+            // The Telnet form's jump hosts are drawn under the proxy, as on the SSH
+            // form: the chosen hops, one stop while there are any, then "Add jump
+            // host", whose picker is how hops are chosen (R6).
             if draft.protocol() == ProtocolKind::Telnet {
+                if !draft.jumps().is_empty() {
+                    visible.push(TabStop::Control(self.jump_list_focus.clone()));
+                }
                 visible.push(TabStop::Control(self.jump_add_focus.clone()));
             }
         }
@@ -11762,6 +11779,7 @@ impl ShelluneView {
     fn open_protocol_fields(&mut self, cx: &mut Context<Self>) {
         // A picker opened over the form this one replaces has nothing to add to.
         self.jump_picker = None;
+        self.jump_cursor = None;
         self.host_draft_dirty = false;
         self.host_confirm_discard = false;
         self.group_picker_reveal.set(true);

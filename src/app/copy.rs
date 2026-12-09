@@ -3877,6 +3877,11 @@ pub struct UxStrings {
     pub hosts_deleted_many: &'static str,
     /// Keyboard legend inside jump host picker
     pub host_jump_keys: &'static str,
+    /// Keyboard legend under the chosen jump hosts while they hold the keyboard;
+    /// `{alt}` is the platform's Alt or Option modifier
+    pub host_jump_list_keys: &'static str,
+    /// The jump host picker has no saved SSH host to offer at all
+    pub host_jump_none_saved: &'static str,
     /// Badge shown in split-pane header while a pane fills its tab
     pub pane_zoomed: &'static str,
     /// Tooltip / label to enter cross-session focus mode
@@ -4603,6 +4608,8 @@ impl UxStrings {
             self.hosts_delete_selected_body,
             self.hosts_deleted_many,
             self.host_jump_keys,
+            self.host_jump_list_keys,
+            self.host_jump_none_saved,
             self.pane_zoomed,
             self.focus_mode_enter,
             self.focus_mode_exit,
@@ -5242,6 +5249,8 @@ included",
     hosts_delete_selected_body: "These saved hosts will be removed from this computer. Active sessions stay open.",
     hosts_deleted_many: "Deleted {count} hosts",
     host_jump_keys: "↑↓ select · Enter add · Esc close",
+    host_jump_list_keys: "↑↓ select · {alt}↑↓ move · Delete remove",
+    host_jump_none_saved: "No saved SSH host to add.",
     pane_zoomed: "Zoomed",
     focus_mode_enter: "Focus mode",
     focus_mode_exit: "Exit focus mode",
@@ -5876,6 +5885,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     hosts_delete_selected_body: "这些已保存的主机将从本机移除；当前已打开的会话保持运行。",
     hosts_deleted_many: "已删除 {count} 台主机",
     host_jump_keys: "↑↓ 选择 · Enter 添加 · Esc 关闭",
+    host_jump_list_keys: "↑↓ 选择 · {alt}↑↓ 移动 · Delete 移除",
+    host_jump_none_saved: "没有可添加的已保存 SSH 主机。",
     pane_zoomed: "已放大",
     focus_mode_enter: "专注视图",
     focus_mode_exit: "退出专注视图",

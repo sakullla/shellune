@@ -21994,6 +21994,215 @@ async fn the_jump_picker_scrolls_itself_into_the_smallest_dialog(cx: &mut TestAp
     );
 }
 
+/// The hop the chosen jump hosts point at while they hold the keyboard.
+fn jump_list_pointer(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Option<usize> {
+    cx.update(|window, app| view.read(app).jump_list_pointer_for_test(window))
+}
+
+/// Whether "Add jump host" holds the keyboard.
+fn jump_add_focused(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, app| view.read(app).jump_add_focused_for_test(window))
+}
+
+/// The SSH form's "Add jump host" is a keyboard stop, as the Telnet form's is: Tab
+/// from the advanced head reaches it, Enter or Space opens the picker, and Escape
+/// closes the picker and gives the keyboard back to the button (R3).
+#[gpui::test]
+async fn the_ssh_forms_add_jump_host_button_is_reached_and_pressed_from_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _dir) = jump_dialog_view(
+        cx,
+        vec![
+            stored_host("bastion", "10.0.0.1", 22, "jump", None),
+            stored_host("web", "10.0.0.2", 22, "deploy", None),
+        ],
+    );
+    let bastion = saved_host_id(&view, cx, "bastion");
+    click(cx, "hosts.edit.1");
+    // The head keeps the keyboard when it is clicked open; Tab goes on to the button.
+    click(cx, "hosts.advanced");
+    assert!(!jump_add_focused(&view, cx));
+    press_key(cx, "tab");
+    assert!(jump_add_focused(&view, cx), "Tab reaches Add jump host");
+    assert_eq!(jump_picker_state(&view, cx), None);
+
+    press_key(cx, "enter");
+    assert_eq!(
+        jump_picker_state(&view, cx),
+        Some((String::new(), 0, 1)),
+        "Enter opened the picker"
+    );
+    press_key(cx, "escape");
+    assert_eq!(jump_picker_state(&view, cx), None);
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().draft().is_some()),
+        "Escape closed the picker, not the dialog"
+    );
+    assert!(
+        jump_add_focused(&view, cx),
+        "the keyboard is back on the button"
+    );
+
+    press_key(cx, "space");
+    assert!(
+        jump_picker_state(&view, cx).is_some(),
+        "Space opened the picker"
+    );
+    press_key(cx, "enter");
+    assert_eq!(draft_jumps(&view, cx), vec![bastion]);
+    press_key(cx, "escape");
+    assert!(jump_add_focused(&view, cx));
+
+    // Shift+Tab goes back over the new hop to the head, and Tab comes forward again.
+    press_key(cx, "shift-tab");
+    assert_eq!(
+        jump_list_pointer(&view, cx),
+        Some(0),
+        "Shift+Tab reaches the hops"
+    );
+    press_key(cx, "shift-tab");
+    assert_eq!(jump_list_pointer(&view, cx), None);
+    assert!(!jump_add_focused(&view, cx));
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    assert!(
+        jump_add_focused(&view, cx),
+        "Tab passes the hops to the button"
+    );
+    // Tab goes on to the proxy type below the button.
+    press_key(cx, "tab");
+    assert!(!jump_add_focused(&view, cx));
+    assert_eq!(
+        cx.update(|window, app| view.read(app).focused_proxy_stop_for_test(window)),
+        Some("kind"),
+        "the proxy type follows the button"
+    );
+}
+
+/// The SSH form's chosen hops are one keyboard stop: the arrows point at a hop, edged
+/// in the accent, Alt+Down moves it down with the pointer, Delete takes it out, and the
+/// chain is saved in the order left (R3).
+#[gpui::test]
+async fn ssh_jump_hops_are_moved_and_removed_from_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx, _dir) = jump_dialog_view(
+        cx,
+        vec![
+            stored_host("alpha", "10.0.0.1", 22, "jump", None),
+            stored_host("bravo", "10.0.0.2", 22, "jump", None),
+            stored_host("charlie", "10.0.0.3", 22, "jump", None),
+            stored_host("web", "10.0.0.9", 22, "deploy", None),
+        ],
+    );
+    let a = saved_host_id(&view, cx, "alpha");
+    let b = saved_host_id(&view, cx, "bravo");
+    let c = saved_host_id(&view, cx, "charlie");
+    click(cx, "hosts.edit.3");
+    click(cx, "hosts.advanced");
+    click(cx, "hosts.jump.add");
+    for _ in 0..3 {
+        press_key(cx, "enter");
+    }
+    press_key(cx, "escape");
+    assert_eq!(draft_jumps(&view, cx), vec![a, b, c]);
+    assert!(jump_add_focused(&view, cx));
+    assert!(
+        cx.debug_bounds("hosts.jump.list.keys").is_none(),
+        "the keys are told only while the hops hold the keyboard"
+    );
+
+    // Shift+Tab from the button reaches the hops, pointing at the first.
+    press_key(cx, "shift-tab");
+    assert_eq!(jump_list_pointer(&view, cx), Some(0));
+    assert!(cx.debug_bounds("hosts.jump.list.keys").is_some());
+    press_key(cx, "down");
+    assert_eq!(jump_list_pointer(&view, cx), Some(1));
+
+    // Alt+Down moves bravo below charlie and the pointer goes with it; a last hop
+    // goes no further.
+    press_key(cx, "alt-down");
+    assert_eq!(draft_jumps(&view, cx), vec![a, c, b]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(2));
+    press_key(cx, "alt-down");
+    assert_eq!(draft_jumps(&view, cx), vec![a, c, b]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(2));
+
+    // Up points at charlie and Delete takes it out; the pointer stays in the list.
+    press_key(cx, "up");
+    assert_eq!(jump_list_pointer(&view, cx), Some(1));
+    press_key(cx, "delete");
+    assert_eq!(draft_jumps(&view, cx), vec![a, b]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(1));
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().draft().is_some()),
+        "Delete took out a hop, not the dialog"
+    );
+
+    // Alt+Up moves bravo back to the top.
+    press_key(cx, "alt-up");
+    assert_eq!(draft_jumps(&view, cx), vec![b, a]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(0));
+
+    click(cx, "hosts.save");
+    cx.update(|_window, app| {
+        let host = view
+            .read(app)
+            .book()
+            .hosts()
+            .iter()
+            .find(|host| host.name() == "web")
+            .expect("web is saved")
+            .clone();
+        assert_eq!(host.jumps(), [b, a], "the chain is saved in the order left");
+    });
+}
+
+/// The SSH form's picker tells a book with no other SSH host apart from a chain that
+/// already holds every one (R3).
+#[gpui::test]
+async fn the_ssh_jump_picker_tells_an_empty_book_from_a_full_chain(cx: &mut TestAppContext) {
+    let ux = crate::app::copy::ux();
+    // The host being edited is the book's only SSH host: there is none to add.
+    let (view, cx, _dir) =
+        jump_dialog_view(cx, vec![stored_host("web", "10.0.0.2", 22, "deploy", None)]);
+    click(cx, "hosts.edit.0");
+    click(cx, "hosts.advanced");
+    click(cx, "hosts.jump.add");
+    assert_eq!(jump_picker_state(&view, cx).map(|state| state.2), Some(0));
+    assert!(cx.debug_bounds("hosts.jump.none").is_some());
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_none_saved));
+    // A search over nothing still says there is nothing saved.
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_none_saved));
+}
+
+/// With every other SSH host in the chain, the SSH form's picker says so (R3).
+#[gpui::test]
+async fn the_ssh_jump_picker_says_when_every_host_is_in_the_chain(cx: &mut TestAppContext) {
+    let ux = crate::app::copy::ux();
+    let (view, cx, _dir) = jump_dialog_view(
+        cx,
+        vec![
+            stored_host("bastion", "10.0.0.1", 22, "jump", None),
+            stored_host("web", "10.0.0.2", 22, "deploy", None),
+        ],
+    );
+    click(cx, "hosts.edit.1");
+    click(cx, "hosts.advanced");
+    click(cx, "hosts.jump.add");
+    press_key(cx, "enter");
+    assert_eq!(draft_jumps(&view, cx).len(), 1);
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_none_left));
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_no_match));
+}
+
 #[gpui::test]
 async fn two_connection_forms_keep_their_own_secrets(cx: &mut TestAppContext) {
     let (view, cx, _dir) = dialog_view(
@@ -38563,6 +38772,7 @@ fn assert_tab_follows_drawn_order(
 fn proxy_stop_of(selector: &str) -> Option<&'static str> {
     match selector {
         "hosts.advanced" => Some("advanced"),
+        "hosts.jump.add" | "connection.telnet.jump.add" => Some("jump-add"),
         "hosts.proxy.kind" | "connection.proxy.kind" => Some("kind"),
         "hosts.proxy.credential.list" | "connection.proxy.credential.list" => Some("credential"),
         "hosts.automation.script.list" | "connection.automation.script.list" => {
@@ -38624,9 +38834,11 @@ async fn ssh_host_dialog_tab_follows_the_drawn_order(cx: &mut TestAppContext) {
             .map(|field| connection_selector(*field)),
     );
 
-    // The advanced section's head is a stop of its own below the sign-in fields, and
-    // the proxy type choice one above the ProxyCommand (R5).
+    // The advanced section's head is a stop of its own below the sign-in fields,
+    // "Add jump host" one at the top of the route group (R3), and the proxy type
+    // choice one above the ProxyCommand (R5).
     selectors.push("hosts.advanced");
+    selectors.push("hosts.jump.add");
     selectors.push("hosts.proxy.kind");
     // The login script and the trigger lists are a stop each, at the foot of the
     // advanced section (R3).
@@ -83250,6 +83462,231 @@ async fn telnet_jump_hops_move_up_and_down_and_save_in_that_order(cx: &mut TestA
     }
 }
 
+/// A saved Telnet record whose chain is the book's three SSH hosts, in order, with the
+/// window's key bindings; returns the record and the hosts.
+fn telnet_chain_view(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ShelluneView>,
+    &mut VisualTestContext,
+    TempDir,
+    HostId,
+    Vec<HostId>,
+) {
+    let hosts: Vec<HostConfig> = (1..=3)
+        .map(|n| {
+            stored_host(
+                &format!("host-{n:02}"),
+                &format!("10.0.1.{n}"),
+                22,
+                "ops",
+                None,
+            )
+        })
+        .collect();
+    let ids: Vec<HostId> = hosts.iter().map(HostConfig::id).collect();
+    let mut record = shellune_core::TelnetConfig::new("switch", "10.0.0.7").expect("telnet");
+    record.set_jumps(ids.clone());
+    let id = record.id();
+    let dir = TempDir::new("telnet-jump-keys");
+    let mut book = HostBook::new();
+    for host in hosts {
+        book.apply(&HostEdit::create(host))
+            .expect("the host is inserted");
+    }
+    book.insert_connection(shellune_core::ConnectionRecord::Telnet(record))
+        .expect("the connection is inserted");
+    dir.store().save(&book).expect("the book saves");
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(size(px(1400.0), px(2400.0)));
+    cx.run_until_parked();
+    (view, cx, dir, id, ids)
+}
+
+/// Opens the saved Telnet record `id` and Tabs from its address to the chosen hops.
+fn tab_to_telnet_hops(view: &Entity<ShelluneView>, cx: &mut VisualTestContext, id: HostId) {
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.edit_connection_for_test(id, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "connection.field.address");
+    let mut tabs = 0;
+    while jump_list_pointer(view, cx).is_none() {
+        assert!(tabs < 16, "Tab reaches the chosen hops");
+        press_key(cx, "tab");
+        tabs += 1;
+    }
+}
+
+/// The Telnet form's chosen hops are one keyboard stop, as the SSH form's are: the
+/// arrows point at a hop, Alt+Down moves it down with the pointer, Delete or Backspace
+/// takes it out, and the chain is saved in the order left (R6).
+#[gpui::test]
+async fn telnet_jump_hops_are_moved_and_removed_from_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx, _dir, id, ids) = telnet_chain_view(cx);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    tab_to_telnet_hops(&view, cx, id);
+    assert_eq!(jump_list_pointer(&view, cx), Some(0));
+    assert!(
+        cx.debug_bounds("connection.telnet.jump.list.keys")
+            .is_some()
+    );
+
+    // The first hop goes down one place, the pointer with it.
+    press_key(cx, "alt-down");
+    assert_eq!(telnet_draft_jumps(&view, cx), vec![b, a, c]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(1));
+    // End points at the last hop, which goes no further down, and Alt+Up moves it.
+    press_key(cx, "end");
+    assert_eq!(jump_list_pointer(&view, cx), Some(2));
+    press_key(cx, "alt-down");
+    assert_eq!(telnet_draft_jumps(&view, cx), vec![b, a, c]);
+    press_key(cx, "alt-up");
+    assert_eq!(telnet_draft_jumps(&view, cx), vec![b, c, a]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(1));
+
+    // Down points at the last hop and Delete takes it out: the pointer stays on the
+    // new last one.
+    press_key(cx, "down");
+    press_key(cx, "delete");
+    assert_eq!(telnet_draft_jumps(&view, cx), vec![b, c]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(1));
+    assert!(
+        cx.update(|_window, app| view.read(app).hosts_state().protocol_draft().is_some()),
+        "Delete took out a hop, not the form"
+    );
+
+    // A move by keyboard is an edit, as a move by mouse is.
+    press_key(cx, "alt-up");
+    assert_eq!(telnet_draft_jumps(&view, cx), vec![c, b]);
+    click(cx, "connection.save");
+    let saved = saved_telnet(&view, cx).expect("the connection is saved");
+    assert_eq!(saved.id(), id);
+    assert_eq!(
+        saved.jumps(),
+        [c, b],
+        "the chain is saved in the order left"
+    );
+
+    // Backspace takes a hop out too; with the last one gone, the keyboard moves on to
+    // "Add jump host" rather than staying on a list that is not drawn.
+    tab_to_telnet_hops(&view, cx, id);
+    press_key(cx, "backspace");
+    assert_eq!(telnet_draft_jumps(&view, cx), vec![b]);
+    assert_eq!(jump_list_pointer(&view, cx), Some(0));
+    assert!(!jump_add_focused(&view, cx));
+    press_key(cx, "delete");
+    assert_eq!(telnet_draft_jumps(&view, cx), Vec::<HostId>::new());
+    assert_eq!(jump_list_pointer(&view, cx), None);
+    assert!(
+        jump_add_focused(&view, cx),
+        "the keyboard is on Add jump host"
+    );
+    // The emptied chain is a stop no more: Shift+Tab leaves the button for the proxy.
+    press_key(cx, "shift-tab");
+    assert_eq!(jump_list_pointer(&view, cx), None);
+    assert!(!jump_add_focused(&view, cx));
+}
+
+/// A Telnet form over a book with no SSH host says there is none to add, not that
+/// every one is already in the chain (R6).
+#[gpui::test]
+async fn the_telnet_jump_picker_tells_an_empty_book_from_a_full_chain(cx: &mut TestAppContext) {
+    let ux = crate::app::copy::ux();
+    let (view, cx, _dir) = telnet_jump_view(cx, 0, Vec::new());
+    click(cx, "hosts.new");
+    click(cx, "connection.protocol.telnet");
+    click(cx, "connection.telnet.jump.add");
+    assert_eq!(jump_picker_state(&view, cx), Some((String::new(), 0, 0)));
+    assert!(cx.debug_bounds("connection.telnet.jump.none").is_some());
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_none_saved));
+}
+
+/// With every SSH host in the chain, the Telnet form's picker says so, and a search
+/// says it matches nothing (R6).
+#[gpui::test]
+async fn the_telnet_jump_picker_says_when_every_host_is_in_the_chain(cx: &mut TestAppContext) {
+    let ux = crate::app::copy::ux();
+    let (view, cx, _dir, id, _ids) = telnet_chain_view(cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.edit_connection_for_test(id, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "connection.telnet.jump.add");
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_none_left));
+    cx.simulate_input("zzz");
+    cx.run_until_parked();
+    let note = cx.update(|_window, app| view.read(app).jump_picker_note_for_test(app));
+    assert_eq!(note, Some(ux.host_jump_no_match));
+}
+
+/// At 720×480 the Telnet form's picker, opened from a button scrolled into view, is
+/// scrolled into the dialog body as the SSH form's is (R6).
+#[gpui::test]
+async fn the_telnet_jump_picker_scrolls_itself_into_the_smallest_dialog(cx: &mut TestAppContext) {
+    let (view, cx, _dir) = telnet_jump_view(cx, 24, Vec::new());
+    focus_root(&view, cx);
+    click(cx, "hosts.new");
+    click(cx, "connection.protocol.telnet");
+    set_look(
+        &view,
+        cx,
+        narrow_window(),
+        Zoom::Comfortable,
+        Locale::Chinese,
+    );
+
+    let inside = |cx: &mut VisualTestContext, selector: &'static str| {
+        let body = bounds_of(cx, "hosts.editor.body");
+        let item = bounds_of(cx, selector);
+        item.origin.y >= body.origin.y - px(0.5)
+            && item.origin.y + item.size.height <= body.origin.y + body.size.height + px(0.5)
+    };
+    assert!(
+        !inside(cx, "connection.telnet.jump.add"),
+        "the button starts below the fold of the smallest dialog"
+    );
+    for _ in 0..200 {
+        if inside(cx, "connection.telnet.jump.add") {
+            break;
+        }
+        let center = bounds_of(cx, "hosts.editor.body").center();
+        cx.simulate_event(ScrollWheelEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: Default::default(),
+        });
+        cx.run_until_parked();
+    }
+    assert!(
+        inside(cx, "connection.telnet.jump.add"),
+        "the button can be scrolled to"
+    );
+    click(cx, "connection.telnet.jump.add");
+    cx.run_until_parked();
+    assert_eq!(jump_picker_state(&view, cx).map(|state| state.2), Some(24));
+
+    let body = bounds_of(cx, "hosts.editor.body");
+    let picker = bounds_of(cx, "connection.telnet.jump.picker");
+    assert!(
+        picker.origin.y >= body.origin.y - px(0.5),
+        "the picker's top {picker:?} is inside the dialog body {body:?}"
+    );
+    assert!(
+        picker.origin.y + picker.size.height <= body.origin.y + body.size.height + px(0.5)
+            || picker.origin.y - body.origin.y <= px(16.0),
+        "the picker {picker:?} is scrolled into the dialog body {body:?}, or starts at its top"
+    );
+    assert!(
+        inside(cx, "connection.telnet.jump.search"),
+        "the search that has the keyboard is on screen"
+    );
+}
+
 /// The shell profiles are managed with the keyboard alone: from the default shell's
 /// choice, Tab reaches the profile list, the arrows point at Add, Edit or Remove,
 /// Enter presses it, Tab walks the form to its buttons, Escape closes the form, and
@@ -84913,7 +85350,14 @@ async fn the_proxy_type_and_vault_password_are_chosen_with_the_keyboard_alone(
     keys(cx, "space");
     assert!(cx.debug_bounds("hosts.advanced.body").is_some());
 
-    // The proxy type choice is the first stop inside, and Shift+Tab goes back.
+    // "Add jump host" is the first stop inside, the proxy type choice the next, and
+    // Shift+Tab goes back (R3).
+    keys(cx, "tab");
+    assert_eq!(
+        focused(cx),
+        Some("jump-add"),
+        "the route group opens the section"
+    );
     keys(cx, "tab");
     assert_eq!(
         focused(cx),
@@ -84921,8 +85365,10 @@ async fn the_proxy_type_and_vault_password_are_chosen_with_the_keyboard_alone(
         "the type choice takes the keyboard"
     );
     keys(cx, "shift-tab");
+    assert_eq!(focused(cx), Some("jump-add"));
+    keys(cx, "shift-tab");
     assert_eq!(focused(cx), Some("advanced"));
-    keys(cx, "tab");
+    keys(cx, "tab tab");
     assert_eq!(focused(cx), Some("kind"));
     keys(cx, "right space");
     assert_eq!(
