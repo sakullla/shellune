@@ -493,6 +493,17 @@ pub enum ConnectionInputError {
     Refused(ConnectionValueError),
 }
 
+/// Whether a saved SSH host answers what is typed in a jump picker: its name or its
+/// address holds the phrase, ignoring case and the spaces around it, the way the
+/// quick-connect bar matches. An empty phrase matches every host.
+#[must_use]
+pub fn jump_matches(host: &HostConfig, phrase: &str) -> bool {
+    let phrase = phrase.trim().to_lowercase();
+    phrase.is_empty()
+        || host.name().to_lowercase().contains(&phrase)
+        || host.address().to_lowercase().contains(&phrase)
+}
+
 /// The sentence for a refused connection value, in a language.
 ///
 /// The domain crate words its refusals in English so they stay language-neutral; a page
@@ -1650,15 +1661,10 @@ impl HostDraft {
     /// way the quick-connect bar matches; an empty phrase offers every candidate.
     #[must_use]
     pub fn jump_candidates(&self, hosts: &[HostConfig], phrase: &str) -> Vec<HostId> {
-        let phrase = phrase.trim().to_lowercase();
         hosts
             .iter()
             .filter(|host| self.editing != Some(host.id()) && !self.jumps.contains(&host.id()))
-            .filter(|host| {
-                phrase.is_empty()
-                    || host.name().to_lowercase().contains(&phrase)
-                    || host.address().to_lowercase().contains(&phrase)
-            })
+            .filter(|host| jump_matches(host, phrase))
             .map(HostConfig::id)
             .collect()
     }
@@ -5299,6 +5305,24 @@ impl ProtocolDraft {
         true
     }
 
+    /// Moves the jump host at `index` one place up or down, the way the SSH host form
+    /// reorders its chain. Returns whether the chain changed: a first hop does not go
+    /// up, nor a last one down.
+    pub fn move_jump(&mut self, index: usize, up: bool) -> bool {
+        let next = if up {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1)
+        };
+        match next {
+            Some(next) if index < self.jumps.len() && next < self.jumps.len() => {
+                self.jumps.swap(index, next);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The saved SSH hosts that can still be added as jumps, in saved order.
     #[must_use]
     pub fn jump_candidates(&self, saved: &[HostConfig]) -> Vec<HostId> {
@@ -6066,6 +6090,7 @@ mod tests {
         let mut draft = ProtocolDraft::edit(&ConnectionRecord::Telnet(saved.clone()));
         draft.set_text(ConnectionFormField::Name, "core switch");
         assert!(draft.remove_jump(0));
+        assert!(!draft.move_jump(0, true), "an empty chain does not move");
         let ConnectionRecord::Telnet(edited) = draft.build().expect("valid").record().clone()
         else {
             panic!("a Telnet record");
@@ -7709,6 +7734,37 @@ Host switch
         assert_eq!(cleared.host().jumps(), &[bastion.id()]);
         assert_eq!(cleared.host().proxy_command(), None);
         assert!(!HostDraft::edit(cleared.host()).proxy_conflicts());
+    }
+
+    #[test]
+    fn a_telnet_chain_is_reordered_one_place_at_a_time() {
+        let first = HostConfig::new("first", "203.0.113.5", 22, "ops").expect("host");
+        let second = HostConfig::new("second", "203.0.113.6", 22, "ops").expect("host");
+        let third = HostConfig::new("third", "203.0.113.7", 22, "ops").expect("host");
+        let mut draft = ProtocolDraft::create(ProtocolKind::Telnet);
+        for host in [&first, &second, &third] {
+            assert!(draft.add_jump(host.id()));
+        }
+        assert!(!draft.move_jump(0, true), "the first hop cannot go up");
+        assert!(!draft.move_jump(2, false), "the last hop cannot go down");
+        assert!(
+            !draft.move_jump(7, true),
+            "a hop that is not there does not move"
+        );
+        assert_eq!(draft.jumps(), [first.id(), second.id(), third.id()]);
+        assert!(draft.move_jump(2, true));
+        assert_eq!(draft.jumps(), [first.id(), third.id(), second.id()]);
+        assert!(draft.move_jump(0, false));
+        assert_eq!(draft.jumps(), [third.id(), first.id(), second.id()]);
+        draft.set_text(ConnectionFormField::Address, "10.0.0.7");
+        let ConnectionRecord::Telnet(config) = draft.build().expect("valid").record().clone()
+        else {
+            panic!("a Telnet record");
+        };
+        assert_eq!(config.jumps(), [third.id(), first.id(), second.id()]);
+        assert!(jump_matches(&third, " THI "));
+        assert!(jump_matches(&third, "113.7"));
+        assert!(!jump_matches(&third, "first"));
     }
 
     #[test]

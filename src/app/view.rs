@@ -946,14 +946,9 @@ pub struct ShelluneView {
     /// stop holds the keyboard; `None` points at the chosen one (R5).
     proxy_kind_cursor: Option<usize>,
     proxy_credential_cursor: Option<usize>,
-    /// The keyboard stops of the Telnet form's jump hosts: the chosen hops, and the
-    /// saved SSH hosts that can be added (R6).
-    telnet_jump_list_focus: gpui::FocusHandle,
-    telnet_jump_add_focus: gpui::FocusHandle,
-    /// The hop or the host to add the arrow keys point at while its stop holds the
-    /// keyboard (R6).
-    telnet_jump_cursor: Option<usize>,
-    telnet_jump_add_cursor: Option<usize>,
+    /// The "Add jump host" button of the Telnet form, one of its keyboard stops: Enter
+    /// or Space opens the jump picker (R6).
+    jump_add_focus: gpui::FocusHandle,
     /// The keyboard stop of the shell profile list of Settings: its Edit, Remove and
     /// Add buttons, walked with the arrows (R6).
     shell_profiles_focus: gpui::FocusHandle,
@@ -2712,7 +2707,7 @@ impl ShelluneView {
                 draft.add_jump(id);
             }
         }
-        self.toggle_jump_picker(window, cx);
+        self.toggle_jump_picker(host_dialog::JumpTarget::Host, window, cx);
     }
 
     /// How many hops the new host's chain holds while its jump picker is open, for a
@@ -4081,10 +4076,7 @@ impl ShelluneView {
             proxy_kind_focus: cx.focus_handle().tab_stop(true),
             proxy_credential_focus: cx.focus_handle().tab_stop(true),
             proxy_kind_cursor: None,
-            telnet_jump_list_focus: cx.focus_handle().tab_stop(true),
-            telnet_jump_add_focus: cx.focus_handle().tab_stop(true),
-            telnet_jump_cursor: None,
-            telnet_jump_add_cursor: None,
+            jump_add_focus: cx.focus_handle().tab_stop(true),
             shell_profiles_focus: cx.focus_handle().tab_stop(true),
             shell_profile_actions_focus: cx.focus_handle().tab_stop(true),
             shell_profiles_cursor: None,
@@ -11670,15 +11662,12 @@ impl ShelluneView {
                     visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
                 }
             }
-            // The Telnet form's jump hosts are drawn under the proxy: the chosen hops,
-            // then the hosts that can be added, each a stop while it has a row (R6).
+            // The Telnet form's jump hosts are drawn under the proxy. Their "Add jump
+            // host" button is a stop, as the picker it opens is how hops are chosen;
+            // a chosen hop is moved or taken out with its row's buttons, as on the
+            // SSH form (R6).
             if draft.protocol() == ProtocolKind::Telnet {
-                if !draft.jumps().is_empty() {
-                    visible.push(TabStop::Control(self.telnet_jump_list_focus.clone()));
-                }
-                if !draft.jump_candidates(self.book.hosts()).is_empty() {
-                    visible.push(TabStop::Control(self.telnet_jump_add_focus.clone()));
-                }
+                visible.push(TabStop::Control(self.jump_add_focus.clone()));
             }
         }
         // A character session's login script and trigger lists come last (R3).
@@ -11771,6 +11760,8 @@ impl ShelluneView {
 
     /// Builds the fields of the open protocol form and keeps the draft in step.
     fn open_protocol_fields(&mut self, cx: &mut Context<Self>) {
+        // A picker opened over the form this one replaces has nothing to add to.
+        self.jump_picker = None;
         self.host_draft_dirty = false;
         self.host_confirm_discard = false;
         self.group_picker_reveal.set(true);
@@ -12250,6 +12241,7 @@ impl ShelluneView {
         }
         self.hosts.close_connection_editor();
         self.protocol_fields = None;
+        self.jump_picker = None;
         self.automation_ui.close_dialog_forms();
         self.host_draft_dirty = false;
         self.host_confirm_discard = false;
@@ -20232,7 +20224,9 @@ impl ShelluneView {
         }
         // The jump picker is a list over the host dialog: Escape closes the list
         // and leaves the dialog, and what was typed in it, where it was (R3).
-        if self.jump_picker.is_some() && self.host_fields.is_some() {
+        if self.jump_picker.is_some()
+            && (self.host_fields.is_some() || self.protocol_fields.is_some())
+        {
             self.close_jump_picker(window, cx);
             return true;
         }

@@ -7099,10 +7099,6 @@ telnet_strings! {
     /// What a jump list means for a Telnet host
     jumps_note: "With jump hosts, the device is reached from the last one; the connection up to it is SSH. Jump hosts need a saved identity and a sign-in that needs nothing typed.",
         "设置跳板后，由最后一个跳板主机连接设备；到该跳板为止的连接是 SSH。跳板主机需要已信任的身份和无需输入的登录方式。";
-    /// Heading of the hosts that can be added as jumps
-    jumps_add: "Add a jump host", "添加跳板主机";
-    /// No saved SSH host can be added
-    jumps_none_left: "No other saved SSH host to add.", "没有可添加的已保存 SSH 主机。";
     /// What the proxy does when there are jumps
     proxy_with_jumps: "With jump hosts, this proxy carries the connection to the first jump host; the device is reached from the last one.",
         "设置跳板后，经此代理连接第一个跳板主机，再由最后一个跳板主机连接设备。";

@@ -65,12 +65,42 @@ enum GroupChoice {
     New(String),
 }
 
+/// Which form's jump chain a jump list and its picker work on.
+///
+/// The SSH host form and the Telnet form both reach their target through an ordered
+/// chain of saved SSH hosts, and both edit it the same way: numbered hops that move up
+/// and down, and one button that opens the searchable picker (R3, R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JumpTarget {
+    /// The chain of the SSH host draft.
+    Host,
+    /// The chain of the Telnet connection draft.
+    Telnet,
+}
+
+impl JumpTarget {
+    /// The start every selector of this chain's rows and picker shares.
+    fn selector_root(self) -> &'static str {
+        match self {
+            Self::Host => "hosts.jump",
+            Self::Telnet => "connection.telnet.jump",
+        }
+    }
+
+    /// The selector of one part of this chain's list or picker, such as `add`.
+    fn selector(self, part: &str) -> String {
+        format!("{}.{part}", self.selector_root())
+    }
+}
+
 /// The jump host picker of the host dialog, while it is open (R3).
 ///
 /// It is a search field over the saved SSH hosts that can still be added, with one
 /// candidate marked for the keyboard. Each pick adds a hop and leaves the picker open
 /// with an empty search, so a chain of several hops is built without reopening it.
 pub(super) struct JumpPicker {
+    /// The form whose chain a pick is added to.
+    target: JumpTarget,
     search: Entity<TextField>,
     /// The search the candidates were last narrowed by: a new phrase moves the mark
     /// back to the first candidate, a caret move does not.
@@ -85,7 +115,12 @@ pub(super) struct JumpPicker {
 impl ShelluneView {
     /// Opens the jump picker with an empty search that has the keyboard, or closes it
     /// when it is already open.
-    pub(super) fn toggle_jump_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_jump_picker(
+        &mut self,
+        target: JumpTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.jump_picker.is_some() {
             self.close_jump_picker(window, cx);
             return;
@@ -112,6 +147,7 @@ impl ShelluneView {
         .detach();
         window.focus(search.read(cx).focus_handle());
         self.jump_picker = Some(JumpPicker {
+            target,
             search,
             phrase: String::new(),
             highlight: 0,
@@ -131,10 +167,13 @@ impl ShelluneView {
         }
     }
 
-    /// Closes the jump picker and gives the keyboard back to the dialog's route field.
+    /// Closes the jump picker and gives the keyboard back to the dialog: the SSH form's
+    /// route field, or the Telnet form's add button, which is one of its stops.
     pub(super) fn close_jump_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.jump_picker.take().is_some() {
-            if let Some(fields) = self.host_fields.as_ref() {
+        if let Some(picker) = self.jump_picker.take() {
+            if picker.target == JumpTarget::Telnet && self.protocol_fields.is_some() {
+                window.focus(&self.jump_add_focus);
+            } else if let Some(fields) = self.host_fields.as_ref() {
                 let handle = fields.proxy.read(cx).focus_handle().clone();
                 window.focus(&handle);
             } else {
@@ -145,18 +184,47 @@ impl ShelluneView {
     }
 
     /// The hosts the open picker offers for what is typed in it, in saved order.
+    ///
+    /// The book's hosts are its SSH hosts, so a desktop or serial record is never a
+    /// hop. The SSH form leaves out the host being edited as well; a Telnet record is
+    /// never an SSH host, so its chain cannot come back to itself.
     fn jump_picker_candidates(&self, cx: &App) -> Vec<HostId> {
-        let (Some(picker), Some(draft)) = (self.jump_picker.as_ref(), self.hosts.draft()) else {
+        let Some(picker) = self.jump_picker.as_ref() else {
             return Vec::new();
         };
-        draft.jump_candidates(self.book.hosts(), picker.search.read(cx).text())
+        let phrase = picker.search.read(cx).text();
+        match picker.target {
+            JumpTarget::Host => self
+                .hosts
+                .draft()
+                .map(|draft| draft.jump_candidates(self.book.hosts(), phrase))
+                .unwrap_or_default(),
+            JumpTarget::Telnet => self
+                .hosts
+                .protocol_draft()
+                .map(|draft| {
+                    draft
+                        .jump_candidates(self.book.hosts())
+                        .into_iter()
+                        .filter(|id| {
+                            self.book
+                                .host(*id)
+                                .is_some_and(|host| crate::app::hosts::jump_matches(host, phrase))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
     }
 
     /// Adds a picked host to the end of the chain and readies the picker for the next
     /// hop: the search is emptied, the mark is on the first candidate and the field
     /// keeps the keyboard.
     fn pick_jump(&mut self, id: HostId, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_host_jump(id, cx);
+        let Some(target) = self.jump_picker.as_ref().map(|picker| picker.target) else {
+            return;
+        };
+        self.add_jump(target, id, cx);
         if let Some(picker) = self.jump_picker.as_mut() {
             picker.phrase.clear();
             picker.highlight = 0;
@@ -238,31 +306,182 @@ impl ShelluneView {
         }
     }
 
-    fn add_host_jump(&mut self, id: HostId, cx: &mut Context<Self>) {
-        if let Some(draft) = self.hosts.draft_mut()
-            && draft.add_jump(id)
-        {
-            self.mark_host_draft_dirty();
-            self.clear_resolved_host_validation(cx);
+    /// Adds a saved SSH host to the end of the chain of `target`'s form.
+    fn add_jump(&mut self, target: JumpTarget, id: HostId, cx: &mut Context<Self>) {
+        match target {
+            JumpTarget::Host => {
+                if let Some(draft) = self.hosts.draft_mut()
+                    && draft.add_jump(id)
+                {
+                    self.mark_host_draft_dirty();
+                    self.clear_resolved_host_validation(cx);
+                }
+            }
+            JumpTarget::Telnet => {
+                if let Some(draft) = self.hosts.protocol_draft_mut()
+                    && draft.add_jump(id)
+                {
+                    self.mark_host_draft_dirty();
+                }
+            }
         }
         cx.notify();
     }
 
-    fn remove_host_jump(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(draft) = self.hosts.draft_mut() {
-            draft.remove_jump(index);
-            self.mark_host_draft_dirty();
-            self.clear_resolved_host_validation(cx);
+    /// Takes the hop at `index` out of the chain of `target`'s form.
+    fn remove_jump(&mut self, target: JumpTarget, index: usize, cx: &mut Context<Self>) {
+        match target {
+            JumpTarget::Host => {
+                if let Some(draft) = self.hosts.draft_mut() {
+                    draft.remove_jump(index);
+                    self.mark_host_draft_dirty();
+                    self.clear_resolved_host_validation(cx);
+                }
+            }
+            JumpTarget::Telnet => {
+                if let Some(draft) = self.hosts.protocol_draft_mut()
+                    && draft.remove_jump(index)
+                {
+                    self.mark_host_draft_dirty();
+                }
+            }
         }
         cx.notify();
     }
 
-    fn move_host_jump(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
-        if let Some(draft) = self.hosts.draft_mut() {
-            draft.move_jump(index, up);
-            self.mark_host_draft_dirty();
+    /// Moves the hop at `index` of `target`'s chain one place up or down.
+    fn move_jump(&mut self, target: JumpTarget, index: usize, up: bool, cx: &mut Context<Self>) {
+        match target {
+            JumpTarget::Host => {
+                if let Some(draft) = self.hosts.draft_mut() {
+                    draft.move_jump(index, up);
+                    self.mark_host_draft_dirty();
+                }
+            }
+            JumpTarget::Telnet => {
+                if let Some(draft) = self.hosts.protocol_draft_mut()
+                    && draft.move_jump(index, up)
+                {
+                    self.mark_host_draft_dirty();
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// A key on the Telnet form's "Add jump host" button, one of the form's stops:
+    /// Enter or Space opens the picker, whose search then has the keyboard, and Tab
+    /// and Shift+Tab go on to the form's next or previous stop (R6).
+    fn jump_add_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" | "space" if !modifiers.shift => {
+                cx.stop_propagation();
+                self.toggle_jump_picker(JumpTarget::Telnet, window, cx);
+            }
+            "tab" => {
+                cx.stop_propagation();
+                let stops = self.protocol_dialog_tab_stops();
+                if let Some(index) = stops
+                    .iter()
+                    .position(|stop| stop.is_control(&self.jump_add_focus))
+                {
+                    TabStop::step(&stops, index, modifiers.shift, window, cx);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the Telnet form's "Add jump host" button holds the keyboard, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn jump_add_focused_for_test(&self, window: &Window) -> bool {
+        self.jump_add_focus.is_focused(window)
+    }
+
+    /// The hops of `target`'s chain in the order they are travelled, numbered, with
+    /// their reordering as small arrows - a first hop cannot go up, nor a last one
+    /// down - and a button that takes the hop out.
+    fn jump_rows(
+        &self,
+        target: JumpTarget,
+        jumps: &[HostId],
+        mut column: Div,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let count = jumps.len();
+        for (index, id) in jumps.iter().copied().enumerate() {
+            let name = self
+                .book
+                .host(id)
+                .map(|host| host.name().to_owned())
+                .unwrap_or_else(|| id.to_string());
+            let selector = target.selector(&index.to_string());
+            column = column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .pl(metrics.scale(spacing::TIGHT))
+                    .rounded(px(radius::MEDIUM))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(theme::swatch(palette::CHROME))
+                    .debug_selector(move || selector)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(SharedString::from(format!("{}", index + 1))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(name)),
+                    )
+                    .when(index > 0, |row| {
+                        row.child(self.row_icon_button(
+                            SharedString::from(target.selector(&format!("up.{index}"))),
+                            Icon::ChevronUp,
+                            strings.host_jump_up,
+                            false,
+                            cx,
+                            move |view, cx| view.move_jump(target, index, true, cx),
+                        ))
+                    })
+                    .when(index + 1 < count, |row| {
+                        row.child(self.row_icon_button(
+                            SharedString::from(target.selector(&format!("down.{index}"))),
+                            Icon::ChevronDown,
+                            strings.host_jump_down,
+                            false,
+                            cx,
+                            move |view, cx| view.move_jump(target, index, false, cx),
+                        ))
+                    })
+                    .child(self.row_icon_button(
+                        SharedString::from(target.selector(&format!("remove.{index}"))),
+                        Icon::Close,
+                        strings.host_jump_remove,
+                        true,
+                        cx,
+                        move |view, cx| view.remove_jump(target, index, cx),
+                    )),
+            );
+        }
+        column
     }
 
     /// The ordered jump list and the ProxyCommand. Neither is executed from here.
@@ -289,76 +508,8 @@ impl ShelluneView {
                     .child(strings.host_jump_empty),
             );
         }
-        // The chain in the order it is travelled, numbered, with its reordering as
-        // small arrows: a first hop cannot go up, nor a last one down.
-        let count = draft.jumps().len();
-        for (index, id) in draft.jumps().iter().copied().enumerate() {
-            let name = self
-                .book
-                .host(id)
-                .map(|host| host.name().to_owned())
-                .unwrap_or_else(|| id.to_string());
-            column = column.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .pl(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CHROME))
-                    .debug_selector({
-                        let selector = format!("hosts.jump.{index}");
-                        move || selector
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(format!("{}", index + 1))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(name)),
-                    )
-                    .when(index > 0, |row| {
-                        row.child(self.row_icon_button(
-                            SharedString::from(format!("hosts.jump.up.{index}")),
-                            Icon::ChevronUp,
-                            strings.host_jump_up,
-                            false,
-                            cx,
-                            move |view, cx| view.move_host_jump(index, true, cx),
-                        ))
-                    })
-                    .when(index + 1 < count, |row| {
-                        row.child(self.row_icon_button(
-                            SharedString::from(format!("hosts.jump.down.{index}")),
-                            Icon::ChevronDown,
-                            strings.host_jump_down,
-                            false,
-                            cx,
-                            move |view, cx| view.move_host_jump(index, false, cx),
-                        ))
-                    })
-                    .child(self.row_icon_button(
-                        SharedString::from(format!("hosts.jump.remove.{index}")),
-                        Icon::Close,
-                        strings.host_jump_remove,
-                        true,
-                        cx,
-                        move |view, cx| view.remove_host_jump(index, cx),
-                    )),
-            );
-        }
-        column = column.child(self.jump_adder(cx));
+        column = self.jump_rows(JumpTarget::Host, draft.jumps(), column, cx);
+        column = column.child(self.jump_adder(JumpTarget::Host, window, cx));
         // The proxy and the ProxyCommand are two ways out of this machine: while one
         // is set the other is off, and says why (R5).
         let proxy_set = draft.proxy().is_set();
@@ -445,9 +596,15 @@ impl ShelluneView {
     /// the form. Its own list is capped at a few rows and scrolls, so a book of a hundred
     /// hosts makes it no taller than a book of six. A press anywhere outside the button
     /// and the picker closes it.
-    fn jump_adder(&self, cx: &mut Context<Self>) -> Div {
+    ///
+    /// The SSH form and the Telnet form share it, `target` saying whose chain a pick
+    /// joins. On the Telnet form the button is also one of the form's keyboard stops,
+    /// where Enter or Space opens the picker (R6).
+    fn jump_adder(&self, target: JumpTarget, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let open = self.jump_picker.is_some();
+        let add = target.selector("add");
+        let keyed = target == JumpTarget::Telnet && self.jump_add_focus.is_focused(window);
         let button = components::icon_label_button(
             Icon::Plus,
             self.strings().host_jump_add,
@@ -461,10 +618,20 @@ impl ShelluneView {
         .when(open, |button| {
             button.bg(theme::swatch(palette::SURFACE_SELECTED))
         })
-        .id("hosts.jump.add")
-        .debug_selector(|| "hosts.jump.add".to_owned())
-        .on_click(cx.listener(|this, _event, window, cx| {
-            this.toggle_jump_picker(window, cx);
+        .when(keyed, |button| {
+            button.border_color(theme::swatch(palette::ACCENT))
+        })
+        .id(SharedString::from(add.clone()))
+        .debug_selector(move || add)
+        .when(target == JumpTarget::Telnet, |button| {
+            button
+                .track_focus(&self.jump_add_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.jump_add_key(event, window, cx);
+                }))
+        })
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            this.toggle_jump_picker(target, window, cx);
         }));
         let mut adder = div()
             .flex()
@@ -497,9 +664,11 @@ impl ShelluneView {
         // The candidates are menu entries: one compact control high, like every menu.
         let row_height = metrics.compact_control_height();
         let narrowed = !picker.search.read(cx).text().trim().is_empty();
+        let target = picker.target;
+        let options = target.selector("options");
         let mut list = div()
-            .id("hosts.jump.options")
-            .debug_selector(|| "hosts.jump.options".to_owned())
+            .id(SharedString::from(options.clone()))
+            .debug_selector(move || options)
             .flex()
             .flex_col()
             .gap(px(components::HAIRLINE_WIDTH))
@@ -517,10 +686,11 @@ impl ShelluneView {
             };
             let selected = index == marked;
             let hover = theme::swatch(palette::SURFACE_HOVER);
+            let option = target.selector(&format!("option.{index}"));
             list = list.child(
                 div()
-                    .id(SharedString::from(format!("hosts.jump.option.{index}")))
-                    .debug_selector(move || format!("hosts.jump.option.{index}"))
+                    .id(SharedString::from(option.clone()))
+                    .debug_selector(move || option)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -568,7 +738,7 @@ impl ShelluneView {
         }
         let none = candidates.is_empty().then(|| {
             div()
-                .debug_selector(|| "hosts.jump.none".to_owned())
+                .debug_selector(move || target.selector("none"))
                 .px(metrics.scale(spacing::TIGHT + 2.0))
                 .py(metrics.scale(spacing::TIGHT))
                 .whitespace_normal()
@@ -610,38 +780,44 @@ impl ShelluneView {
         .absolute()
         .inset_0();
         Some(
-            components::menu_card("hosts.jump.picker", metrics)
-                .relative()
-                .w_full()
-                .min_w_0()
-                .child(reveal)
-                .gap(metrics.scale(spacing::HAIRLINE))
-                // The keys the picker answers are taken before the field sees them:
-                // the field would read Enter as a submit of its own.
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.jump_picker_key(event, window, cx);
-                }))
-                .child(
+            components::menu_card(
+                match target {
+                    JumpTarget::Host => "hosts.jump.picker",
+                    JumpTarget::Telnet => "connection.telnet.jump.picker",
+                },
+                metrics,
+            )
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(reveal)
+            .gap(metrics.scale(spacing::HAIRLINE))
+            // The keys the picker answers are taken before the field sees them:
+            // the field would read Enter as a submit of its own.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.jump_picker_key(event, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(move || target.selector("search"))
+                    .child(picker.search.clone()),
+            )
+            .children(none)
+            .when(!candidates.is_empty(), |card| {
+                card.child(list).child(
                     div()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(|| "hosts.jump.search".to_owned())
-                        .child(picker.search.clone()),
+                        .px(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HAIRLINE))
+                        .border_t_1()
+                        .border_color(theme::swatch(palette::BORDER))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(ux.host_jump_keys),
                 )
-                .children(none)
-                .when(!candidates.is_empty(), |card| {
-                    card.child(list).child(
-                        div()
-                            .px(metrics.scale(spacing::TIGHT))
-                            .py(metrics.scale(spacing::HAIRLINE))
-                            .border_t_1()
-                            .border_color(theme::swatch(palette::BORDER))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(ux.host_jump_keys),
-                    )
-                }),
+            }),
         )
     }
 
@@ -2814,10 +2990,15 @@ impl ShelluneView {
     }
 
     /// The SSH jump hosts of a Telnet connection, in the order they are visited, and
-    /// the saved SSH hosts that can be added (R6).
+    /// the button that opens the picker of the saved SSH hosts that can be added (R6).
+    ///
+    /// The list and the picker are the SSH host form's: numbered hops that move up and
+    /// down, and one button however many hosts are saved, so a long book does not
+    /// fill the form.
     fn telnet_jump_section(
         &self,
         draft: &crate::app::hosts::ProtocolDraft,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -2847,147 +3028,9 @@ impl ShelluneView {
                     .child(strings.proxy_with_jumps),
             );
         }
-        // The chosen hops are one keyboard stop, as a list is: the arrows point at a
-        // hop and Enter, Space or Delete takes it out (R6).
-        let hop_count = draft.jumps().len();
-        let pointed_hop = self
-            .telnet_jump_cursor
-            .map(|at| at.min(hop_count.saturating_sub(1)));
-        let mut hops = div()
-            .id("connection.telnet.jumps.list")
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::NARROW))
-            .rounded(px(radius::MEDIUM))
-            .debug_selector(|| "connection.telnet.jumps.list".to_owned());
-        if hop_count > 0 {
-            hops = hops
-                .track_focus(&self.telnet_jump_list_focus)
-                .focus(super::files_focus_ring)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.telnet_jump_list_key(event, window, cx);
-                }));
-        }
-        for (index, id) in draft.jumps().iter().copied().enumerate() {
-            let name = self
-                .book
-                .host(id)
-                .map(|host| host.name().to_owned())
-                .unwrap_or_else(|| id.to_string());
-            let pointed = pointed_hop == Some(index);
-            hops = hops.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .pl(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(if pointed {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .bg(theme::swatch(palette::CHROME))
-                    .debug_selector(move || format!("connection.telnet.jump.{index}"))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(format!("{}", index + 1))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(name)),
-                    )
-                    .child(self.row_icon_button(
-                        SharedString::from(format!("connection.telnet.jump.remove.{index}")),
-                        Icon::Close,
-                        self.strings().host_jump_remove,
-                        true,
-                        cx,
-                        move |view, cx| {
-                            if let Some(draft) = view.hosts.protocol_draft_mut()
-                                && draft.remove_jump(index)
-                            {
-                                view.mark_host_draft_dirty();
-                            }
-                            view.telnet_jump_cursor = None;
-                            cx.notify();
-                        },
-                    )),
-            );
-        }
-        column = column.child(hops);
-        let candidates = draft.jump_candidates(self.book.hosts());
-        // The hosts that can be added are one keyboard stop too: the arrows point at
-        // one and Enter or Space adds it (R6).
-        let pointed_candidate = self
-            .telnet_jump_add_cursor
-            .map(|at| at.min(candidates.len().saturating_sub(1)));
-        let mut adder = div()
-            .id("connection.telnet.jump.candidates")
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::MEDIUM))
-            .debug_selector(|| "connection.telnet.jump.candidates".to_owned());
-        if !candidates.is_empty() {
-            adder = adder
-                .track_focus(&self.telnet_jump_add_focus)
-                .focus(super::files_focus_ring)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.telnet_jump_add_key(event, window, cx);
-                }));
-        }
-        if candidates.is_empty() {
-            adder = adder.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(strings.jumps_none_left),
-            );
-        }
-        for (index, id) in candidates.into_iter().enumerate() {
-            let Some(host) = self.book.host(id) else {
-                continue;
-            };
-            let pointed = pointed_candidate == Some(index);
-            adder = adder.child(
-                components::compact_button(
-                    SharedString::from(format!("+ {}", host.name())),
-                    Variant::Secondary,
-                    metrics,
-                )
-                .when(pointed, |button| {
-                    button.border_color(theme::swatch(palette::ACCENT))
-                })
-                .id(SharedString::from(format!(
-                    "connection.telnet.jump.add.{index}"
-                )))
-                .debug_selector(move || format!("connection.telnet.jump.add.{index}"))
-                .tooltip(components::tooltip(SharedString::from(host.target())))
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    if let Some(draft) = view.hosts.protocol_draft_mut()
-                        && draft.add_jump(id)
-                    {
-                        view.mark_host_draft_dirty();
-                    }
-                    view.telnet_jump_add_cursor = None;
-                    cx.notify();
-                })),
-            );
-        }
+        column = self.jump_rows(JumpTarget::Telnet, draft.jumps(), column, cx);
         column
-            .child(components::form_label(strings.jumps_add, metrics))
-            .child(adder)
+            .child(self.jump_adder(JumpTarget::Telnet, window, cx))
             .child(components::form_hint(strings.jumps_note, metrics))
     }
 
@@ -3833,7 +3876,7 @@ impl ShelluneView {
         }
         if let Some(mut proxy_group) = proxy_group {
             if draft.protocol() == ProtocolKind::Telnet {
-                proxy_group = proxy_group.child(self.telnet_jump_section(&draft, cx));
+                proxy_group = proxy_group.child(self.telnet_jump_section(&draft, window, cx));
             }
             body = body.child(proxy_group);
         }

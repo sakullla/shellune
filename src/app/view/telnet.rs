@@ -4,14 +4,13 @@
 //! keeps saying a session is not encrypted.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FocusHandle, KeyDownEvent, SharedString, Window, div};
+use gpui::{Context, Div, SharedString, Window, div};
 use shellune_core::{
     ConnectionRecord, EventTag, HostId, PaneId, PaneTarget, Session, SessionFailure, SessionId,
     SessionKind, TelnetConfig,
 };
 use shellune_terminal::GridSize;
 
-use super::proxy_form::StopKey;
 use super::security::SecurityPending;
 use super::{ShelluneView, shell};
 use crate::app::components::{self, Variant};
@@ -20,7 +19,6 @@ use crate::app::icons::Icon;
 use crate::app::remote::{self, ChainDraft};
 use crate::app::telnet::{AttemptOutcome, LinkEvent, TelnetAttempt, encrypted_route, jump_chain};
 use crate::app::terminal::{SourceEvent, TerminalPane};
-use crate::app::text_field::TabStop;
 use crate::app::theme::{self, Tone, palette, spacing};
 
 /// How often a Telnet attempt on its way is looked at.
@@ -612,144 +610,6 @@ impl ShelluneView {
         });
         self.checkpoint_layout();
         cx.notify();
-    }
-
-    /// A key on the Telnet form's chosen jump hosts: the arrows point at a hop, Enter,
-    /// Space or Delete takes it out, Tab leaves (R6).
-    pub(super) fn telnet_jump_list_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let count = self
-            .hosts
-            .protocol_draft()
-            .map_or(0, |draft| draft.jumps().len());
-        let at = self
-            .telnet_jump_cursor
-            .unwrap_or(0)
-            .min(count.saturating_sub(1));
-        let remove = matches!(event.keystroke.key.as_str(), "delete" | "backspace")
-            && !event.keystroke.modifiers.modified();
-        let key = if remove {
-            Some(StopKey::Choose)
-        } else {
-            StopKey::of(event)
-        };
-        let Some(key) = key else {
-            return;
-        };
-        cx.stop_propagation();
-        match key {
-            StopKey::Tab { back } => {
-                let handle = self.telnet_jump_list_focus.clone();
-                self.leave_telnet_jump_stop(&handle, back, window, cx);
-            }
-            StopKey::Choose => {
-                if let Some(draft) = self.hosts.protocol_draft_mut()
-                    && draft.remove_jump(at)
-                {
-                    self.mark_host_draft_dirty();
-                }
-                let left = count.saturating_sub(1);
-                if left == 0 {
-                    // The list is gone: the keyboard moves on to the hosts to add.
-                    self.telnet_jump_cursor = None;
-                    window.focus(&self.telnet_jump_add_focus);
-                } else {
-                    self.telnet_jump_cursor = Some(at.min(left - 1));
-                }
-                cx.notify();
-            }
-            moving => {
-                self.telnet_jump_cursor = Some(moving.moved(at, count));
-                cx.notify();
-            }
-        }
-    }
-
-    /// A key on the saved SSH hosts the Telnet form can add as jumps: the arrows point
-    /// at one, Enter or Space adds it at the end of the chain, Tab leaves (R6).
-    pub(super) fn telnet_jump_add_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(key) = StopKey::of(event) else {
-            return;
-        };
-        cx.stop_propagation();
-        let candidates = self
-            .hosts
-            .protocol_draft()
-            .map(|draft| draft.jump_candidates(self.book.hosts()))
-            .unwrap_or_default();
-        let at = self
-            .telnet_jump_add_cursor
-            .unwrap_or(0)
-            .min(candidates.len().saturating_sub(1));
-        match key {
-            StopKey::Tab { back } => {
-                let handle = self.telnet_jump_add_focus.clone();
-                self.leave_telnet_jump_stop(&handle, back, window, cx);
-            }
-            StopKey::Choose => {
-                if let Some(id) = candidates.get(at).copied()
-                    && let Some(draft) = self.hosts.protocol_draft_mut()
-                    && draft.add_jump(id)
-                {
-                    self.mark_host_draft_dirty();
-                }
-                let left = candidates.len().saturating_sub(1);
-                if left == 0 {
-                    // Every host is in the chain: the keyboard goes to the chain.
-                    self.telnet_jump_add_cursor = None;
-                    window.focus(&self.telnet_jump_list_focus);
-                } else {
-                    self.telnet_jump_add_cursor = Some(at.min(left - 1));
-                }
-                cx.notify();
-            }
-            moving => {
-                self.telnet_jump_add_cursor = Some(moving.moved(at, candidates.len()));
-                cx.notify();
-            }
-        }
-    }
-
-    /// Moves the keyboard from a jump host stop to the form's next or previous stop.
-    fn leave_telnet_jump_stop(
-        &mut self,
-        handle: &FocusHandle,
-        back: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let stops = self.protocol_dialog_tab_stops();
-        if let Some(index) = stops.iter().position(|stop| stop.is_control(handle)) {
-            TabStop::step(&stops, index, back, window, cx);
-        }
-        self.telnet_jump_cursor = None;
-        self.telnet_jump_add_cursor = None;
-        cx.notify();
-    }
-
-    /// Which jump host stop of the Telnet form holds the keyboard - the chosen hops
-    /// `list` or the hosts to add `add` - for the tests.
-    #[cfg(test)]
-    pub(crate) fn focused_telnet_jump_stop_for_test(
-        &self,
-        window: &Window,
-    ) -> Option<&'static str> {
-        if self.telnet_jump_list_focus.is_focused(window) {
-            Some("list")
-        } else if self.telnet_jump_add_focus.is_focused(window) {
-            Some("add")
-        } else {
-            None
-        }
     }
 
     /// Whether a session is a Telnet session that crosses the network as plain text:
