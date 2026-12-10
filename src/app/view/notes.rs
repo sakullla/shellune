@@ -302,7 +302,7 @@ impl ShelluneView {
         self.session_side_panel == Some(super::SessionSidePanel::Notes)
             && self.notes_enabled
             && self.tool.is_none()
-            && self.shows_terminal(self.workspace.destination())
+            && self.side_panel_context()
             && !self.active.is_some_and(|id| self.files.is_open(id))
     }
 
@@ -2242,7 +2242,12 @@ impl ShelluneView {
                 this.notes_start_new(cx);
             })),
         );
-        root = root.child(toolbar).child(self.notes_filter_bar(cx));
+        let filters = if in_side_panel {
+            self.notes_side_filter_bar(cx)
+        } else {
+            self.notes_filter_bar(cx)
+        };
+        root = root.child(toolbar).child(filters);
 
         if visible.is_empty() {
             return root.child(self.notes_empty_state(cx));
@@ -2424,6 +2429,232 @@ impl ShelluneView {
                 this.ensure_selected_note();
                 cx.notify();
             }))
+    }
+
+    /// The scope segments of the side panel's filter row: the session's notes (with a
+    /// session), all of them and the global ones, in short words and narrow segments
+    /// so the row keeps room for its drop-down at the panel's least width.
+    fn notes_scope_segments(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let mut segments = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF))
+            .p(metrics.scale(spacing::HALF))
+            .rounded(px(radius::MEDIUM))
+            .bg(theme::swatch(palette::SEGMENT_TRACK))
+            .border_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7));
+        let mut add = |segments: Div, label, selector, filter| {
+            segments.child(
+                self.notes_segment(label, selector, filter, cx)
+                    .px(metrics.scale(spacing::NARROW)),
+            )
+        };
+        if self.active.is_some() {
+            segments = add(
+                segments,
+                strings.scope_session_short,
+                "notes.filter.session",
+                NotesFilter::Session,
+            );
+        }
+        segments = add(
+            segments,
+            strings.scope_all,
+            "notes.filter.all",
+            NotesFilter::All,
+        );
+        add(
+            segments,
+            strings.scope_global,
+            "notes.filter.global",
+            NotesFilter::Global,
+        )
+    }
+
+    /// The side panel's filters on one row that never wraps (ADR-3): the scope
+    /// segments, one drop-down of the groups and tags (and the unlinked notes when
+    /// there are any) with the way to clear what it chose, and the sort order as an
+    /// icon at the end.
+    fn notes_side_filter_bar(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let filter = self.notes_panel.scope_filter.clone();
+        let active_tag = self.notes_panel.tag_filter.clone();
+
+        let mut items = Vec::new();
+        let mut picks = Vec::new();
+        let has_dangling = self.notes.notes().iter().any(|n| self.note_is_dangling(n));
+        if has_dangling || filter == NotesFilter::Dangling {
+            items.push(
+                PickerItem::new("notes.filter.dangling", strings.scope_dangling)
+                    .icon(Icon::AlertTriangle)
+                    .chosen(filter == NotesFilter::Dangling),
+            );
+            picks.push(SideFilterPick::Dangling);
+        }
+        for (index, path) in self.all_group_paths().into_iter().enumerate() {
+            items.push(
+                PickerItem::new(format!("notes.filter.group.{index}"), path.to_canonical())
+                    .icon(Icon::Folder)
+                    .group(strings.scope_group)
+                    .chosen(filter == NotesFilter::Group(path.clone())),
+            );
+            picks.push(SideFilterPick::Group(path));
+        }
+        for (index, tag) in self.all_note_tags().into_iter().enumerate() {
+            let chosen = active_tag
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(&tag));
+            items.push(
+                PickerItem::new(format!("notes.tag.{index}"), format!("#{tag}"))
+                    .group(strings.filter_tag)
+                    .chosen(chosen),
+            );
+            picks.push(SideFilterPick::Tag(tag));
+        }
+
+        // What the drop-down narrows to now, in its own words.
+        let mut chosen: Vec<String> = Vec::new();
+        match &filter {
+            NotesFilter::Host(host_id) => chosen.push(self.book.connection(*host_id).map_or_else(
+                || strings.dangling_host.to_owned(),
+                |record| format!("{}: {}", strings.scope_host, record.name()),
+            )),
+            NotesFilter::Group(path) => chosen.push(path.to_canonical()),
+            NotesFilter::Dangling => chosen.push(strings.scope_dangling.to_owned()),
+            NotesFilter::All | NotesFilter::Session | NotesFilter::Global => {}
+        }
+        if let Some(tag) = active_tag.as_ref() {
+            chosen.push(format!("#{tag}"));
+        }
+        let narrowed = !chosen.is_empty();
+
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .flex_nowrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF))
+            .w_full()
+            .min_w_0()
+            .pb(metrics.scale(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+            .debug_selector(|| "notes.filters".to_owned())
+            .child(self.notes_scope_segments(cx));
+
+        let bar_has_menu = !items.is_empty() || narrowed;
+        if bar_has_menu {
+            let label = if narrowed {
+                chosen.join(" · ")
+            } else {
+                strings.filter_menu.to_owned()
+            };
+            let control = self.select_control(
+                PickerKind::NotesGroupFilter,
+                "notes.filter.combined.trigger",
+                label,
+                None,
+                !items.is_empty(),
+                items,
+                move |this, index, _window, cx| {
+                    match picks.get(index).cloned() {
+                        Some(SideFilterPick::Dangling) => {
+                            this.notes_panel.scope_filter = NotesFilter::Dangling;
+                        }
+                        Some(SideFilterPick::Group(path)) => {
+                            this.notes_panel.scope_filter = NotesFilter::Group(path);
+                        }
+                        Some(SideFilterPick::Tag(tag)) => {
+                            this.notes_panel.tag_filter = Some(tag);
+                        }
+                        None => return,
+                    }
+                    this.ensure_selected_note();
+                    cx.notify();
+                },
+                cx,
+            );
+            bar = bar.child(
+                div()
+                    .id("notes.filter.combined")
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .min_w_0()
+                    .gap(metrics.scale(spacing::HALF))
+                    .tooltip(components::tooltip(strings.filter_menu_hint))
+                    .child(control)
+                    .when(narrowed, |slot| {
+                        slot.child(self.notes_clear_filter_button(
+                            "notes.filter.combined.clear",
+                            |this, _cx| {
+                                this.notes_panel.tag_filter = None;
+                                if matches!(
+                                    this.notes_panel.scope_filter,
+                                    NotesFilter::Host(_)
+                                        | NotesFilter::Group(_)
+                                        | NotesFilter::Dangling
+                                ) {
+                                    this.notes_panel.scope_filter = this.notes_base_scope();
+                                }
+                            },
+                            cx,
+                        ))
+                    }),
+            );
+        }
+
+        let current_sort = self.notes_panel.sort;
+        let sort_label = match current_sort {
+            NotesSort::Updated => strings.sort_updated,
+            NotesSort::Title => strings.sort_title,
+        };
+        let sort_items = vec![
+            PickerItem::new("notes.sort.updated", strings.sort_updated)
+                .chosen(current_sort == NotesSort::Updated),
+            PickerItem::new("notes.sort.title", strings.sort_title)
+                .chosen(current_sort == NotesSort::Title),
+        ];
+        let sort_count = sort_items.len();
+        if !(bar_has_menu) {
+            bar = bar.child(div().flex_1().min_w_0());
+        }
+        bar.child(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .child(
+                    components::icon_only_button(Icon::Rows, metrics)
+                        .id("notes.filter.sort.trigger")
+                        .debug_selector(|| "notes.filter.sort.trigger".to_owned())
+                        .tooltip(components::tooltip(format!(
+                            "{}: {sort_label}",
+                            strings.sort_hint
+                        )))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_picker(PickerKind::NotesSort, sort_count, window, cx);
+                        })),
+                )
+                .children(self.picker_popover(
+                    PickerKind::NotesSort,
+                    sort_items,
+                    |this, index, _window, cx| {
+                        let next = match index {
+                            1 => NotesSort::Title,
+                            _ => NotesSort::Updated,
+                        };
+                        this.set_notes_sort(next, cx);
+                    },
+                    cx,
+                )),
+        )
     }
 
     /// The filters: the scope as one row of segments, then the group, tag, and sort
@@ -3057,157 +3288,138 @@ impl ShelluneView {
                     .debug_selector(|| "notes.detail.updated".to_owned())
                     .child(SharedString::from(updated)),
             );
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
-        let pinned = note.pinned();
-        let copy_md_copied = self.is_copied_feedback("notes.detail.copy_md");
-        let shared = copy::shared_for(locale);
-        actions = actions
-            .child(
-                components::icon_only_button(
-                    if pinned { Icon::StarFilled } else { Icon::Star },
-                    metrics,
-                )
-                .id("notes.detail.pin")
-                .debug_selector(|| "notes.detail.pin".to_owned())
-                .when(pinned, |btn| {
-                    btn.bg(theme::swatch(palette::ACCENT_TINT))
-                        .text_color(theme::swatch(palette::ACCENT))
-                })
-                .tooltip(components::tooltip(if pinned {
-                    strings.unpin
-                } else {
-                    strings.pin
-                }))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.toggle_note_pinned(id, cx);
-                })),
-            )
-            .child(
-                components::icon_only_button(
-                    if copy_md_copied {
-                        Icon::Check
-                    } else {
-                        Icon::Copy
-                    },
-                    metrics,
-                )
-                .id("notes.detail.copy_md")
-                .debug_selector(|| "notes.detail.copy_md".to_owned())
-                .tooltip(components::tooltip(if copy_md_copied {
-                    shared.copied_short
-                } else {
-                    strings.copy_markdown
-                }))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.copy_note_markdown(id, cx);
-                })),
-            );
-        if self.ai_enabled {
-            actions = actions.child(
-                components::compact_button(strings.attach_to_ai, Variant::Secondary, metrics)
-                    .id("notes.detail.attach_ai")
-                    .debug_selector(|| "notes.detail.attach_ai".to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.attach_note_to_ai(id, cx);
-                    })),
-            );
-        }
-        let more_items = vec![
-            PickerItem::new("notes.detail.duplicate", strings.duplicate)
-                .icon(Icon::Copy)
-                .enabled(self.notes.can_write()),
-            PickerItem::new("notes.detail.export", strings.export_markdown).icon(Icon::Download),
-        ];
-        let more_count = more_items.len();
-        actions = actions
-            .child(
-                components::compact_button(strings.edit, Variant::Secondary, metrics)
-                    .id("notes.detail.edit")
-                    .debug_selector(|| "notes.detail.edit".to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_edit_note(id, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .child(
-                        components::icon_only_button(Icon::More, metrics)
-                            .id("notes.detail.more")
-                            .debug_selector(|| "notes.detail.more".to_owned())
-                            .tooltip(components::tooltip(strings.more_actions))
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_picker(
-                                    PickerKind::NotesDetailMore(id),
-                                    more_count,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .children(self.picker_popover(
-                        PickerKind::NotesDetailMore(id),
-                        more_items,
-                        move |this, index, _window, cx| match index {
-                            0 => this.duplicate_note(id, cx),
-                            _ => this.export_note_markdown(id, cx),
-                        },
-                        cx,
-                    )),
-            )
-            .child(
-                components::danger_icon_button(Icon::Trash, metrics)
-                    .id("notes.detail.delete")
-                    .debug_selector(|| "notes.detail.delete".to_owned())
-                    .tooltip(components::tooltip(strings.delete_hint))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.notes_panel.pending_delete = Some(id);
-                        cx.notify();
-                    })),
-            );
-        // On the side panel's own page of the note, the way back to the list leads
-        // the title (ADR-3).
-        let title: gpui::AnyElement = if fit == NotesFit::SidePanel {
-            div()
+        if fit == NotesFit::SidePanel {
+            detail = detail.child(self.note_side_detail_head(note, title, heading, cx));
+        } else {
+            let mut actions = div()
                 .flex()
-                .items_start()
-                .gap(metrics.scale(spacing::HALF))
-                .w_full()
-                .min_w_0()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE));
+            let pinned = note.pinned();
+            let copy_md_copied = self.is_copied_feedback("notes.detail.copy_md");
+            let shared = copy::shared_for(locale);
+            actions = actions
                 .child(
-                    components::icon_only_button(Icon::ChevronLeft, metrics)
-                        .flex_none()
-                        .id("notes.detail.back")
-                        .debug_selector(|| "notes.detail.back".to_owned())
-                        .tooltip(components::tooltip(strings.back_to_list))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.notes_close_side_detail(cx);
+                    components::icon_only_button(
+                        if pinned { Icon::StarFilled } else { Icon::Star },
+                        metrics,
+                    )
+                    .id("notes.detail.pin")
+                    .debug_selector(|| "notes.detail.pin".to_owned())
+                    .when(pinned, |btn| {
+                        btn.bg(theme::swatch(palette::ACCENT_TINT))
+                            .text_color(theme::swatch(palette::ACCENT))
+                    })
+                    .tooltip(components::tooltip(if pinned {
+                        strings.unpin
+                    } else {
+                        strings.pin
+                    }))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_note_pinned(id, cx);
+                    })),
+                )
+                .child(
+                    components::icon_only_button(
+                        if copy_md_copied {
+                            Icon::Check
+                        } else {
+                            Icon::Copy
+                        },
+                        metrics,
+                    )
+                    .id("notes.detail.copy_md")
+                    .debug_selector(|| "notes.detail.copy_md".to_owned())
+                    .tooltip(components::tooltip(if copy_md_copied {
+                        shared.copied_short
+                    } else {
+                        strings.copy_markdown
+                    }))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.copy_note_markdown(id, cx);
+                    })),
+                );
+            if self.ai_enabled {
+                actions = actions.child(
+                    components::compact_button(strings.attach_to_ai, Variant::Secondary, metrics)
+                        .id("notes.detail.attach_ai")
+                        .debug_selector(|| "notes.detail.attach_ai".to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.attach_note_to_ai(id, cx);
+                        })),
+                );
+            }
+            let more_items = vec![
+                PickerItem::new("notes.detail.duplicate", strings.duplicate)
+                    .icon(Icon::Copy)
+                    .enabled(self.notes.can_write()),
+                PickerItem::new("notes.detail.export", strings.export_markdown)
+                    .icon(Icon::Download),
+            ];
+            let more_count = more_items.len();
+            actions = actions
+                .child(
+                    components::compact_button(strings.edit, Variant::Secondary, metrics)
+                        .id("notes.detail.edit")
+                        .debug_selector(|| "notes.detail.edit".to_owned())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.open_edit_note(id, cx);
                         })),
                 )
-                .child(div().flex_1().min_w_0().child(title))
-                .into_any_element()
-        } else {
-            title.into_any_element()
-        };
-        detail = detail.child(title).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .w_full()
-                .min_w_0()
-                .debug_selector(|| "notes.detail.header".to_owned())
-                .child(heading)
-                .child(actions),
-        );
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .child(
+                            components::icon_only_button(Icon::More, metrics)
+                                .id("notes.detail.more")
+                                .debug_selector(|| "notes.detail.more".to_owned())
+                                .tooltip(components::tooltip(strings.more_actions))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_picker(
+                                        PickerKind::NotesDetailMore(id),
+                                        more_count,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .children(self.picker_popover(
+                            PickerKind::NotesDetailMore(id),
+                            more_items,
+                            move |this, index, _window, cx| match index {
+                                0 => this.duplicate_note(id, cx),
+                                _ => this.export_note_markdown(id, cx),
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    components::danger_icon_button(Icon::Trash, metrics)
+                        .id("notes.detail.delete")
+                        .debug_selector(|| "notes.detail.delete".to_owned())
+                        .tooltip(components::tooltip(strings.delete_hint))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.notes_panel.pending_delete = Some(id);
+                            cx.notify();
+                        })),
+                );
+            detail = detail.child(title).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "notes.detail.header".to_owned())
+                    .child(heading)
+                    .child(actions),
+            );
+        }
 
         // Delete confirmation bar.
         if self.notes_panel.pending_delete == Some(id) {
@@ -3334,6 +3546,144 @@ impl ShelluneView {
         }
 
         detail
+    }
+
+    /// The head of a note on the side panel's own page (ADR-3): Back, the title, Edit,
+    /// Attach to AI and More on one row, and where the note belongs and when it
+    /// changed under them. Pin, Copy Markdown, Duplicate, Export and Delete wait in
+    /// More; Delete still asks before the note goes.
+    fn note_side_detail_head(
+        &self,
+        note: &Note,
+        title: Div,
+        heading: Div,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let id = note.id();
+        let pinned = note.pinned();
+        let menu = [
+            (
+                PickerItem::new(
+                    "notes.detail.pin",
+                    if pinned { strings.unpin } else { strings.pin },
+                )
+                .icon(if pinned { Icon::StarFilled } else { Icon::Star }),
+                SideDetailAction::Pin,
+            ),
+            (
+                PickerItem::new("notes.detail.copy_md", strings.copy_markdown).icon(Icon::Copy),
+                SideDetailAction::CopyMarkdown,
+            ),
+            (
+                PickerItem::new("notes.detail.duplicate", strings.duplicate)
+                    .icon(Icon::Copy)
+                    .enabled(self.notes.can_write()),
+                SideDetailAction::Duplicate,
+            ),
+            (
+                PickerItem::new("notes.detail.export", strings.export_markdown)
+                    .icon(Icon::Download),
+                SideDetailAction::Export,
+            ),
+            (
+                PickerItem::new("notes.detail.delete", strings.delete)
+                    .icon(Icon::Trash)
+                    .tooltip(strings.delete_hint),
+                SideDetailAction::Delete,
+            ),
+        ];
+        let (items, actions): (Vec<PickerItem>, Vec<SideDetailAction>) = menu.into_iter().unzip();
+        let count = items.len();
+
+        let mut buttons = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::HALF))
+            .child(
+                components::icon_only_button(Icon::Pencil, metrics)
+                    .id("notes.detail.edit")
+                    .debug_selector(|| "notes.detail.edit".to_owned())
+                    .tooltip(components::tooltip(strings.edit))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_edit_note(id, cx);
+                    })),
+            );
+        if self.ai_enabled {
+            buttons = buttons.child(
+                components::icon_only_button(Icon::Sparkle, metrics)
+                    .id("notes.detail.attach_ai")
+                    .debug_selector(|| "notes.detail.attach_ai".to_owned())
+                    .tooltip(components::tooltip(strings.attach_to_ai))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.attach_note_to_ai(id, cx);
+                    })),
+            );
+        }
+        buttons = buttons.child(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .child(
+                    components::icon_only_button(Icon::More, metrics)
+                        .id("notes.detail.more")
+                        .debug_selector(|| "notes.detail.more".to_owned())
+                        .tooltip(components::tooltip(strings.more_actions))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_picker(PickerKind::NotesDetailMore(id), count, window, cx);
+                        })),
+                )
+                .children(self.picker_popover(
+                    PickerKind::NotesDetailMore(id),
+                    items,
+                    move |this, index, _window, cx| match actions.get(index) {
+                        Some(SideDetailAction::Pin) => this.toggle_note_pinned(id, cx),
+                        Some(SideDetailAction::CopyMarkdown) => this.copy_note_markdown(id, cx),
+                        Some(SideDetailAction::Duplicate) => this.duplicate_note(id, cx),
+                        Some(SideDetailAction::Export) => this.export_note_markdown(id, cx),
+                        Some(SideDetailAction::Delete) => {
+                            this.notes_panel.pending_delete = Some(id);
+                            cx.notify();
+                        }
+                        None => {}
+                    },
+                    cx,
+                )),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "notes.detail.header".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(metrics.scale(spacing::HALF))
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "notes.detail.head_row".to_owned())
+                    .child(
+                        components::icon_only_button(Icon::ChevronLeft, metrics)
+                            .flex_none()
+                            .id("notes.detail.back")
+                            .debug_selector(|| "notes.detail.back".to_owned())
+                            .tooltip(components::tooltip(strings.back_to_list))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.notes_close_side_detail(cx);
+                            })),
+                    )
+                    .child(div().flex_1().min_w_0().child(title))
+                    .child(buttons),
+            )
+            .child(heading)
     }
 
     /// The scopes a note can be bound to, in the order the pickers list them: Global,
@@ -4463,6 +4813,12 @@ impl ShelluneView {
         self.open_new_note_tool(cx);
     }
 
+    /// Whether the notes side panel is drawn beside a terminal now, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_side_panel_drawn_for_test(&self) -> bool {
+        self.notes_side_panel_drawn()
+    }
+
     /// Whether the session's notes side panel is open, for a test.
     #[cfg(test)]
     pub(crate) fn notes_side_panel_open_for_test(&self) -> bool {
@@ -4872,6 +5228,24 @@ pub(crate) type NotesEditorFieldsForTest = (
 );
 
 /// How the list and the open note share the space they are drawn in.
+/// What a row of the side panel's group and tag drop-down narrows the notes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SideFilterPick {
+    Dangling,
+    Group(GroupPath),
+    Tag(String),
+}
+
+/// What a row of the More menu of a note on the side panel's own page does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideDetailAction {
+    Pin,
+    CopyMarkdown,
+    Duplicate,
+    Export,
+    Delete,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotesFit {
     /// Side by side in the notes dialog: each column fills the height it is given.

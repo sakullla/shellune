@@ -68887,7 +68887,7 @@ fn an_ai_reply_is_appended_to_a_searched_note_and_the_toast_opens_it(cx: &mut Te
     });
     cx.run_until_parked();
 
-    click(cx, "ai.msg.0.save_note");
+    click(cx, "ai.msg.0.more");
     let (searchable, rows) = cx
         .update(|_window, app| view.read(app).picker_drawn_for_test())
         .expect("the save menu is open");
@@ -69025,7 +69025,7 @@ fn an_ai_reply_saves_to_a_new_note_from_its_menu_and_the_toast_opens_it(cx: &mut
     );
     let before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
 
-    click(cx, "ai.msg.1.save_note");
+    click(cx, "ai.msg.1.more");
     click(cx, "ai.msg.1.save_new");
     let notes = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
     assert_eq!(notes, before + 1, "Save directly made the note at once");
@@ -69070,7 +69070,7 @@ fn the_save_menu_searches_even_two_notes_and_explains_when_there_are_none(cx: &m
     ai_with_replies(cx, &view, &[(User, "q"), (Assistant, "An answer.")]);
 
     // With no notes the append group says why it is empty and cannot be taken.
-    click(cx, "ai.msg.1.save_note");
+    click(cx, "ai.msg.1.more");
     let (searchable, rows) = cx
         .update(|_window, app| view.read(app).picker_drawn_for_test())
         .expect("the save menu is open");
@@ -69107,7 +69107,7 @@ fn the_save_menu_searches_even_two_notes_and_explains_when_there_are_none(cx: &m
         });
     });
     cx.run_until_parked();
-    click(cx, "ai.msg.1.save_note");
+    click(cx, "ai.msg.1.more");
     let (searchable, rows) = cx
         .update(|_window, app| view.read(app).picker_drawn_for_test())
         .expect("the save menu is open");
@@ -69156,7 +69156,7 @@ fn only_the_last_reply_shows_its_actions_until_hovered_or_focused(cx: &mut TestA
     assert!(cx.debug_bounds("ai.msg.1.edit").is_none());
 
     // A menu opened on an earlier reply keeps its row shown.
-    click(cx, "ai.msg.1.save_note");
+    click(cx, "ai.msg.1.more");
     assert!(pinned(cx, 1));
     press_key(cx, "escape");
     assert!(!pinned(cx, 1));
@@ -73979,7 +73979,7 @@ fn t5_ai_grouped_attach_dedup_chip_preview_and_note_review_flow(cx: &mut TestApp
 
     // Save as note opens the pre-filled Note Editor for review before saving.
     let notes_before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
-    click(cx, "ai.msg.0.save_note");
+    click(cx, "ai.msg.0.more");
     click(cx, "ai.msg.0.save_edit");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
@@ -90340,3 +90340,633 @@ async fn the_files_switch_is_whole_on_a_narrow_docked_bar_or_in_the_menu(cx: &mu
 
 /// The narrowest window that docks the file view beside the terminal.
 const DOCK_NARROWEST: f32 = 760.0;
+
+/// A reply long enough to scroll the side panel's transcript, with two code blocks.
+fn ai_long_two_code_reply() -> String {
+    let mut reply = String::from("# Recover the web tier\n\n");
+    for n in 0..14 {
+        reply.push_str(&format!(
+            "Step {n}: look at the service's own log before touching anything else, so the cause is known.\n\n"
+        ));
+    }
+    reply.push_str("```sh\nsystemctl status nginx --no-pager\n```\n\n");
+    for n in 0..6 {
+        reply.push_str(&format!("Then check part {n} of the configuration.\n\n"));
+    }
+    reply.push_str("```sh\nnginx -t && systemctl reload nginx\n```\n\nThat is all.\n");
+    reply
+}
+
+/// Opens the AI side panel beside a live remote terminal with providers configured
+/// and `messages` in the conversation of that session.
+fn ai_side_panel_with<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+    messages: &[(shellune_storage::AiMessageRole, String)],
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    seed_plain_ai_providers(dir, &["Local"], "http://127.0.0.1:9/v1");
+    let (view, cx) = sync_window(cx, dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let _session = live_remote(cx, &view);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let scope = view.ai_conversation_id_for_test();
+            for (role, text) in messages {
+                view.ai_push_history_for_test(&scope, *role, text, cx);
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    (view, cx)
+}
+
+/// Every code block of a long reply keeps its head on one line with Copy, Insert and
+/// Run in it; scrolled up, the way back to the newest text sits in a strip under the
+/// transcript, centred, and lies over no code button (R2, ADR-2).
+#[gpui::test]
+fn code_heads_are_one_line_and_the_jump_lies_over_no_code_button(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-code-jump");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "the web tier is down".to_owned()),
+            (Assistant, ai_long_two_code_reply()),
+        ],
+    );
+    let row = cx.update(|_window, app| view.read(app).metrics_for_test().compact_control_height());
+    let panel = bounds_of(cx, "ai.side_panel");
+    for index in 0..2 {
+        let head: &'static str =
+            Box::leak(format!("ai.msg.1.code.header.{index}").into_boxed_str());
+        let head = bounds_of(cx, head);
+        assert!(
+            head.size.height <= row + px(0.5),
+            "code head {index} is one line: {head:?}, a control is {row:?}"
+        );
+        assert_inside_horizontally(head, panel, "code head");
+        for button in ["copy", "insert", "run"] {
+            let selector: &'static str =
+                Box::leak(format!("ai.msg.1.code.{button}.{index}").into_boxed_str());
+            assert_inside_bounds(bounds_of(cx, selector), head, selector);
+        }
+    }
+    // The newest code block is on screen at the end of the reply and copies.
+    click(cx, "ai.msg.1.code.copy.1");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("nginx -t && systemctl reload nginx".to_owned())
+    );
+
+    // A little way up: the way back appears under the scrolled text, centred.
+    wheel_ai_transcript(cx, 4.0);
+    cx.run_until_parked();
+    let (_, _, follow, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(!follow, "the reader scrolled away from the end");
+    let jump = bounds_of(cx, "ai.transcript.jump");
+    let lines = bounds_of(cx, "ai.transcript.lines");
+    let transcript = bounds_of(cx, "ai.transcript");
+    assert!(
+        jump.top() >= lines.bottom() - px(0.5),
+        "the jump sits under the scrolled text, not over it: {jump:?} / {lines:?}"
+    );
+    assert_inside_bounds(jump, transcript, "ai.transcript.jump");
+    assert!(
+        (jump.center().x - transcript.center().x).abs() < px(1.0),
+        "the jump is centred: {jump:?} in {transcript:?}"
+    );
+    assert!(
+        jump.bottom() <= bounds_of(cx, "ai.input").top() + px(0.5),
+        "the jump stays above the composer"
+    );
+    let mut seen = 0;
+    for index in 0..2 {
+        for button in ["copy", "insert", "run"] {
+            let selector: &'static str =
+                Box::leak(format!("ai.msg.1.code.{button}.{index}").into_boxed_str());
+            let button = bounds_of(cx, selector);
+            if !button.intersects(&lines) {
+                continue;
+            }
+            seen += 1;
+            assert!(
+                !button.intersects(&jump),
+                "{selector} {button:?} is under the jump {jump:?}"
+            );
+        }
+    }
+    assert!(seen > 0, "a code button is on screen while the jump shows");
+    click(cx, "ai.transcript.jump");
+    let (_, _, follow, _) = cx.update(|_window, app| view.read(app).ai_transcript_for_test());
+    assert!(follow, "the jump goes back to the end");
+
+    // Scrolled to the first block, its buttons are reached too.
+    wheel_ai_transcript(cx, 1000.0);
+    for _ in 0..40 {
+        let lines = bounds_of(cx, "ai.transcript.lines");
+        let copy = bounds_of(cx, "ai.msg.1.code.copy.0");
+        if copy.top() >= lines.top() && copy.bottom() <= lines.bottom() {
+            break;
+        }
+        wheel_ai_transcript(cx, -2.0);
+    }
+    let lines = bounds_of(cx, "ai.transcript.lines");
+    let copy = bounds_of(cx, "ai.msg.1.code.copy.0");
+    assert_inside_bounds(copy, lines, "the first block's copy is on screen");
+    assert!(!copy.intersects(&bounds_of(cx, "ai.transcript.jump")));
+    click(cx, "ai.msg.1.code.copy.0");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("systemctl status nginx --no-pager".to_owned())
+    );
+}
+
+/// A reply is saved or appended from its More menu - there is no labelled save
+/// button under every reply - and the model is chosen inside the composer (R2, ADR-2).
+#[gpui::test]
+fn a_reply_saves_from_its_more_menu_and_the_model_sits_in_the_composer(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-more-menu");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "reload?".to_owned()),
+            (
+                Assistant,
+                "# Reload nginx\n\nRun `nginx -s reload`.".to_owned(),
+            ),
+        ],
+    );
+    // The model drop-down is in the composer's own row, under the transcript.
+    let input = bounds_of(cx, "ai.input");
+    let composer = bounds_of(cx, "ai.composer");
+    let toolbar = bounds_of(cx, "ai.toolbar");
+    let model = bounds_of(cx, "ai.provider.trigger");
+    assert_inside_bounds(model, toolbar, "ai.provider.trigger");
+    assert_inside_bounds(toolbar, composer, "ai.toolbar");
+    assert_inside_bounds(composer, input, "ai.composer");
+    assert!(bounds_of(cx, "ai.transcript").bottom() <= input.top() + px(0.5));
+    assert!(
+        bounds_of(cx, "ai.thread_bar").bottom() <= bounds_of(cx, "ai.transcript").top() + px(0.5),
+        "the conversation's head is above the transcript"
+    );
+    // The reply and the question read differently: the question on the right.
+    let asked = bounds_of(cx, "ai.msg.0");
+    let answered = bounds_of(cx, "ai.msg.1");
+    assert!(asked.left() > answered.left() + px(8.0));
+
+    assert!(
+        cx.debug_bounds("ai.msg.1.save_note").is_none(),
+        "no labelled save button under the reply"
+    );
+    let before = cx.update(|_window, app| view.read(app).notes_book_for_test().len());
+    click(cx, "ai.msg.1.more");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the reply's More menu is open");
+    assert_eq!(
+        rows,
+        vec![
+            "ai.msg.1.save_edit".to_owned(),
+            "ai.msg.1.save_new".to_owned(),
+            "ai.append.none".to_owned(),
+        ]
+    );
+    click(cx, "ai.msg.1.save_new");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().len()),
+        before + 1,
+        "Save directly made the note"
+    );
+    let saved = cx
+        .update(|_window, app| view.read(app).notes_book_for_test().notes().last().cloned())
+        .expect("a note was saved");
+    assert_eq!(saved.title(), "Reload nginx");
+
+    // Appending goes through the same menu.
+    click(cx, "ai.msg.1.more");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the reply's More menu is open");
+    assert!(
+        rows.iter().any(|row| row.starts_with("ai.append.target.")),
+        "{rows:?}"
+    );
+    let target: &'static str = Box::leak(
+        rows.iter()
+            .find(|row| row.starts_with("ai.append.target."))
+            .cloned()
+            .expect("a note to append to")
+            .into_boxed_str(),
+    );
+    click(cx, target);
+    let body = cx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .get(saved.id())
+            .map(|note| note.body().to_owned())
+    });
+    assert_eq!(
+        body.map(|body| body.matches("nginx -s reload").count()),
+        Some(2),
+        "the reply was appended to the note"
+    );
+}
+
+/// At the panel's least width, in English and Chinese and at 100% and 115% text,
+/// the conversation's head and the composer stay inside the panel on one line each
+/// (R2, ADR-2).
+#[gpui::test]
+fn the_ai_panel_head_and_composer_fit_its_least_width(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-side-least-width");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[
+            (User, "how?".to_owned()),
+            (Assistant, AI_CODE_REPLY.to_owned()),
+        ],
+    );
+    cx.simulate_resize(size(px(880.0), px(640.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_side_panel_width_for_test(crate::app::view::SIDE_PANEL_MIN_WIDTH, cx);
+        });
+    });
+    cx.run_until_parked();
+    for (zoom, locale) in [
+        (Zoom::Regular, Locale::English),
+        (Zoom::Regular, Locale::Chinese),
+        (Zoom::Comfortable, Locale::English),
+        (Zoom::Comfortable, Locale::Chinese),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_zoom(zoom);
+                view.set_capture_locale(locale, cx);
+            });
+        });
+        cx.run_until_parked();
+        let what = format!("{zoom:?} {locale:?}");
+        let panel = bounds_of(cx, "ai.side_panel");
+        let row =
+            cx.update(|_window, app| view.read(app).metrics_for_test().compact_control_height());
+        assert!(
+            panel.size.width
+                <= cx.update(|_window, app| view.read(app).side_panel_width_for_test()) + px(0.5),
+            "{what}: the panel is at its least width"
+        );
+        for selector in [
+            "ai.thread_bar",
+            "ai.thread.trigger",
+            "ai.thread.new",
+            "ai.more",
+            "ai.input",
+            "ai.composer",
+            "ai.toolbar",
+            "ai.attach.trigger",
+            "ai.provider.trigger",
+            "ai.send",
+            "ai.msg.1.code.header.0",
+            "ai.msg.1.code.run.0",
+        ] {
+            assert_inside_horizontally(
+                bounds_of(cx, selector),
+                panel,
+                &format!("{what}: {selector}"),
+            );
+        }
+        let head = bounds_of(cx, "ai.thread_bar");
+        assert!(
+            head.size.height < row * 2.0,
+            "{what}: the head is one line: {head:?}"
+        );
+        let toolbar = bounds_of(cx, "ai.toolbar");
+        assert!(
+            toolbar.size.height < row * 2.0,
+            "{what}: the composer's row is one line: {toolbar:?}"
+        );
+        let code_head = bounds_of(cx, "ai.msg.1.code.header.0");
+        assert!(
+            code_head.size.height <= row + px(0.5),
+            "{what}: the code head is one line: {code_head:?}"
+        );
+    }
+}
+
+/// The note page of the side panel heads with Back, Edit, Attach to AI and More;
+/// Pin, Copy Markdown and Delete are in More, and Delete still asks first and then
+/// goes back to the list (R3, ADR-3).
+#[gpui::test]
+fn the_side_panel_note_page_keeps_delete_pin_and_copy_in_its_more_menu(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+    let id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Rotate certificates",
+                    vec!["tls".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Run `certbot renew`.",
+                    cx,
+                )
+                .expect("note created");
+            view.toggle_notes_side_panel(cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.row.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
+        Some(id)
+    );
+
+    // One row: Back, the title, Edit, Attach to AI and More - no Delete of its own.
+    let head = bounds_of(cx, "notes.detail.head_row");
+    let panel = bounds_of(cx, "notes.side_panel");
+    for selector in [
+        "notes.detail.back",
+        "notes.detail.edit",
+        "notes.detail.attach_ai",
+        "notes.detail.more",
+    ] {
+        let bounds = bounds_of(cx, selector);
+        assert_inside_bounds(bounds, head, selector);
+        assert_inside_horizontally(bounds, panel, selector);
+    }
+    for gone in [
+        "notes.detail.delete",
+        "notes.detail.pin",
+        "notes.detail.copy_md",
+    ] {
+        assert!(
+            cx.debug_bounds(gone).is_none(),
+            "{gone} waits in the More menu"
+        );
+    }
+
+    click(cx, "notes.detail.more");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the More menu is open");
+    assert_eq!(
+        rows,
+        vec![
+            "notes.detail.pin".to_owned(),
+            "notes.detail.copy_md".to_owned(),
+            "notes.detail.duplicate".to_owned(),
+            "notes.detail.export".to_owned(),
+            "notes.detail.delete".to_owned(),
+        ]
+    );
+    click(cx, "notes.detail.pin");
+    assert!(
+        cx.update(|_window, app| view
+            .read(app)
+            .notes_book_for_test()
+            .get(id)
+            .is_some_and(shellune_core::Note::pinned)),
+        "Pin from More pins the note"
+    );
+    click(cx, "notes.detail.more");
+    click(cx, "notes.detail.copy_md");
+    assert!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| text.contains("certbot renew")),
+        "Copy Markdown from More copies the note"
+    );
+
+    // Delete asks first; confirmed, the note is gone and the list is back.
+    click(cx, "notes.detail.more");
+    click(cx, "notes.detail.delete");
+    assert!(cx.debug_bounds("notes.delete_confirm_bar").is_some());
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_book_for_test().get(id).is_some()),
+        "nothing is deleted before the answer"
+    );
+    click(cx, "notes.delete.confirm");
+    assert!(cx.update(|_window, app| view.read(app).notes_book_for_test().get(id).is_none()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
+        None,
+        "the panel is back on the list"
+    );
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+}
+
+/// With many tags and groups the side panel's filters are one row - the scope, one
+/// drop-down of groups and tags, and the sort - inside the panel at its least width
+/// in English and Chinese; a group and a tag are both chosen from that drop-down
+/// (R3, ADR-3).
+#[gpui::test]
+fn the_side_panel_note_filters_are_one_row_with_one_group_and_tag_menu(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-side-filters");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_grouped_ssh_hosts(&dir, 3, "team");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(880.0), px(640.0)));
+    cx.run_until_parked();
+    let _session = live_remote(cx, &view);
+    let (tagged, grouped) = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let tagged = view
+                .notes_create_for_test(
+                    "Disk triage",
+                    ["ops", "disk", "prod", "linux", "lvm"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    shellune_core::NoteScope::Global,
+                    "df -h",
+                    cx,
+                )
+                .expect("note created");
+            let grouped = view
+                .notes_create_for_test(
+                    "Team two runbook",
+                    vec!["nginx".to_owned()],
+                    shellune_core::NoteScope::Group {
+                        group_path: shellune_core::GroupPath::parse("team-2").expect("a path"),
+                    },
+                    "steps",
+                    cx,
+                )
+                .expect("note created");
+            view.set_side_panel_width_for_test(crate::app::view::SIDE_PANEL_MIN_WIDTH, cx);
+            view.toggle_notes_side_panel(cx);
+            (tagged, grouped)
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "notes.filter.all");
+
+    for (zoom, locale) in [
+        (Zoom::Regular, Locale::English),
+        (Zoom::Regular, Locale::Chinese),
+        (Zoom::Comfortable, Locale::English),
+        (Zoom::Comfortable, Locale::Chinese),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_zoom(zoom);
+                view.set_capture_locale(locale, cx);
+            });
+        });
+        cx.run_until_parked();
+        let what = format!("{zoom:?} {locale:?}");
+        let row =
+            cx.update(|_window, app| view.read(app).metrics_for_test().compact_control_height());
+        let panel = bounds_of(cx, "notes.side_panel");
+        let filters = bounds_of(cx, "notes.filters");
+        assert!(
+            filters.size.height < row * 2.0,
+            "{what}: the filters are one row: {filters:?}, a control is {row:?}"
+        );
+        assert_inside_horizontally(filters, panel, &format!("{what}: notes.filters"));
+        for selector in [
+            "notes.filter.session",
+            "notes.filter.all",
+            "notes.filter.global",
+            "notes.filter.combined.trigger",
+            "notes.filter.sort.trigger",
+        ] {
+            let bounds = bounds_of(cx, selector);
+            assert_inside_bounds(bounds, filters, &format!("{what}: {selector}"));
+        }
+    }
+    assert!(
+        cx.debug_bounds("notes.filter.tag.trigger").is_none()
+            && cx.debug_bounds("notes.filter.group.trigger").is_none(),
+        "the groups and tags share one drop-down"
+    );
+
+    // A group from the drop-down.
+    click(cx, "notes.filter.combined.trigger");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the drop-down is open");
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("notes.filter.group.")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.starts_with("notes.tag.")),
+        "{rows:?}"
+    );
+    click(cx, "notes.filter.group.2");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_scope_filter_for_test()),
+        crate::app::notes::NotesFilter::Group(
+            shellune_core::GroupPath::parse("team-2").expect("a path")
+        )
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test()),
+        vec![grouped]
+    );
+    // Clearing it goes back to the panel's own scope, the session's notes.
+    click(cx, "notes.filter.combined.clear");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_scope_filter_for_test()),
+        crate::app::notes::NotesFilter::Session
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).notes_visible_ids_for_test())
+            .contains(&grouped)
+    );
+    click(cx, "notes.filter.all");
+
+    // A tag from the same drop-down.
+    click(cx, "notes.filter.combined.trigger");
+    type_here(cx, "lvm");
+    let (_, rows) = cx
+        .update(|_window, app| view.read(app).picker_drawn_for_test())
+        .expect("the drop-down is open");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_tag_filter_for_test())
+            .as_deref(),
+        Some("lvm")
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test()),
+        vec![tagged]
+    );
+
+    // The sort is the icon at the end of the row.
+    click(cx, "notes.filter.sort.trigger");
+    click(cx, "notes.sort.title");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_sort_for_test()),
+        crate::app::notes::NotesSort::Title
+    );
+}
+
+/// While a connection is set up inline in its tab, no side panel can be drawn: the
+/// palette's New note and Open notes open the notes dialog there, and the panel is
+/// not reported as drawn (R1, ADR-1).
+#[gpui::test]
+fn notes_open_in_the_dialog_while_a_connection_is_set_up_in_its_tab(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let live = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, live);
+    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+
+    right_click(cx, "session.tab.0");
+    click(cx, "tab.menu.duplicate");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).connection_inline_for_test()),
+        "the duplicated tab sets its connection up inline"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()),
+        "the panel is not drawn beside a connection being set up"
+    );
+
+    let palette = |cx: &mut VisualTestContext, command: crate::app::palette::Command| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.run_palette_for_test(command, window, cx)
+            });
+        });
+        cx.run_until_parked();
+    };
+    palette(cx, crate::app::palette::Command::NewNote);
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_modal_open_for_test()),
+        "New note opens the visible notes dialog"
+    );
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert!(cx.debug_bounds("tool.notes").is_some());
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+
+    // Left unedited, the dialog closes, and Open notes opens it again on the list.
+    click(cx, "notes.close");
+    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    palette(cx, crate::app::palette::Command::OpenNotes);
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_modal_open_for_test()),
+        "Open notes opens the visible notes dialog"
+    );
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+}

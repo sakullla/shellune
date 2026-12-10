@@ -1348,9 +1348,13 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
         .unwrap_or_else(|| strings.code_plain.to_owned());
     // One compact row: the language on the left and three square buttons of one size
     // on the right, so Copy, Insert and Run read as a set and none outweighs another.
+    // The row never wraps: the language gives way, truncated, before a button does.
+    let header_prefix = prefix.clone();
     let mut header = div()
+        .debug_selector(move || format!("{header_prefix}.code.header.{index}"))
         .flex()
         .flex_none()
+        .flex_nowrap()
         .items_center()
         .w_full()
         .min_w_0()

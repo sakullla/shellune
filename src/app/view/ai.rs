@@ -510,7 +510,7 @@ impl ShelluneView {
         self.session_side_panel == Some(super::SessionSidePanel::Ai)
             && self.ai_enabled
             && self.tool.is_none()
-            && self.shows_terminal(self.workspace.destination())
+            && self.side_panel_context()
             && !self.active.is_some_and(|id| self.files.is_open(id))
     }
 
@@ -2003,6 +2003,9 @@ impl ShelluneView {
         {
             lines = lines.child(self.ai_streaming_bubble(stream));
         }
+        // The way back to the newest text has a strip of its own under the scrolled
+        // text, so it never lies over a reply or a code block's buttons (ADR-2).
+        let jump_strip = metrics.compact_control_height();
         root = root.child(
             div()
                 .debug_selector(|| "ai.transcript".to_owned())
@@ -2012,6 +2015,7 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .when(in_side_panel, |d| d.flex_1().min_h_0())
+                .when(way_down.is_some(), |d| d.pb(jump_strip))
                 .child(lines)
                 // Dragging the bar moves only the handle; the render-time sync above
                 // reads the new offset into following and the unread mark (R2).
@@ -2168,15 +2172,26 @@ impl ShelluneView {
         } else {
             palette::TEXT_SECONDARY
         };
+        let strip = metrics.compact_control_height();
+        // Centred in the strip the transcript keeps free under its text, just above
+        // the composer (ADR-2).
         div()
             .absolute()
-            .right(metrics.scale(spacing::TIGHT))
-            .bottom(metrics.scale(spacing::HAIRLINE))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(strip)
             .flex()
+            .items_center()
+            .justify_center()
             .child(
                 components::floating_bar(metrics)
+                    .flex_shrink()
+                    .min_w_0()
+                    .max_w_full()
+                    .h(strip - metrics.scale(spacing::HAIRLINE))
+                    .items_center()
                     .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
                     .rounded_full()
                     .border_color(theme::swatch(palette::BORDER_STRONG))
                     .id("ai.transcript.jump")
@@ -3619,13 +3634,14 @@ impl ShelluneView {
             always_show_actions,
             cx,
         ));
-        // The reply the keyboard is on carries the focus colour down its edge. Every
-        // reply keeps that edge, clear, so moving the keyboard never reflows a reply
-        // and the transcript does not jump.
+        // A reply is told from the user's words by a thin rule down its left edge,
+        // beside the whole width it takes; the reply the keyboard is on carries the
+        // focus colour there. Only the colour changes, so moving the keyboard never
+        // reflows a reply and the transcript does not jump (ADR-2).
         let edge = if keyboard_on {
             theme::swatch(palette::FOCUS_RING)
         } else {
-            theme::clear()
+            theme::faded(theme::swatch(palette::BORDER), 0.7)
         };
         let bubble = bubble
             .border_l_2()
@@ -3813,54 +3829,37 @@ impl ShelluneView {
                 (Vec::new(), Vec::new())
             };
             let body = content.clone();
-            let save = if saved {
-                components::icon_label_button_sized(
-                    Icon::Check,
-                    strings.saved_short,
-                    Variant::Ghost,
-                    ButtonSize::Compact,
-                    metrics,
-                )
+            // Saving to a note is not something every reply needs, so it waits in the
+            // reply's More menu instead of a labelled button under each one (ADR-2).
+            let more = if saved {
+                components::done_icon_button(metrics)
             } else {
-                components::icon_label_button_sized(
-                    Icon::File,
-                    strings.save_to_note,
-                    Variant::Ghost,
-                    ButtonSize::Compact,
-                    metrics,
-                )
-                .child(icons::icon(
-                    Icon::ChevronDown,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_MUTED),
-                ))
+                components::icon_only_button(Icon::More, metrics)
             }
-            .flex_shrink()
-            .min_w_0()
-            .id(("ai.msg.save_note", idx))
-            .debug_selector(move || format!("ai.msg.{idx}.save_note"))
+            .id(("ai.msg.more", idx))
+            .debug_selector(move || format!("ai.msg.{idx}.more"))
+            .tooltip(components::tooltip(if saved {
+                strings.saved_short
+            } else {
+                strings.reply_more
+            }))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
                 let count = this.ai_save_items(idx, &body).0.len();
                 this.toggle_picker(save_kind, count, window, cx);
             }));
-            row = row.child(components::divider_vertical(metrics)).child(
-                div()
-                    .relative()
-                    .flex()
-                    .min_w_0()
-                    .child(save)
-                    .children(self.picker_popover(
-                        save_kind,
-                        items,
-                        move |this, index, _window, cx| {
-                            if let Some(&action) = actions.get(index) {
-                                this.ai_save_reply(idx, action, cx);
-                            }
-                        },
-                        cx,
-                    )),
-            );
+            row = row.child(div().relative().flex().flex_none().child(more).children(
+                self.picker_popover(
+                    save_kind,
+                    items,
+                    move |this, index, _window, cx| {
+                        if let Some(&action) = actions.get(index) {
+                            this.ai_save_reply(idx, action, cx);
+                        }
+                    },
+                    cx,
+                ),
+            ));
         }
 
         let (menu_items, menu_actions) = if self.picker_is_open(menu_kind) {

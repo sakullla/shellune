@@ -8871,6 +8871,8 @@ notes_strings! {
     scope_all: "All", "全部";
     /// Scope label for current session relevance
     scope_session: "This session", "当前会话";
+    /// Side panel: the session scope segment, short for the panel's one filter row (ADR-3)
+    scope_session_short: "Session", "会话";
     /// Scope label: global
     scope_global: "Global", "全局";
     /// Scope label: host
@@ -8945,6 +8947,10 @@ notes_strings! {
     filter_tag: "Tag", "标签";
     /// Tooltip of the button that clears a group, host or tag filter
     filter_clear: "Clear filter", "清除筛选";
+    /// Side panel: the one drop-down of groups and tags while neither is chosen (ADR-3)
+    filter_menu: "Filter", "筛选";
+    /// Side panel: tooltip of the drop-down of groups and tags
+    filter_menu_hint: "Filter by group or tag", "按分组或标签筛选";
     /// Line under the empty notes list
     empty_body: "Write a runbook once and run its commands from any session.",
         "把排障步骤写成笔记，之后可在任意会话中直接运行其中的命令。";
@@ -9298,8 +9304,8 @@ ai_strings! {
     reply_menu_no_notes: "No notes yet", "还没有笔记";
     /// Reply menu: why a code block's Insert and Run cannot be taken, written in their rows
     reply_menu_no_terminal: "No live terminal", "没有已连接的终端";
-    /// The button under a reply that opens where to save it (R3, R5)
-    save_to_note: "Save to note", "保存到笔记";
+    /// Tooltip of the More button under a reply: saving it as or appending it to a note (ADR-2)
+    reply_more: "More: save to a note", "更多：保存到笔记";
     /// Save menu: a new note, opened in the editor for review before it is saved
     save_note_edit: "Save as new note…", "保存为新笔记…";
     /// Save menu: a new note, saved at once

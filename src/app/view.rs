@@ -22110,8 +22110,14 @@ impl ShelluneView {
     /// Whether AI and Notes open in the session's side panel here rather than in a
     /// dialog: a session's terminal page is on screen (ADR-1). Pages without a
     /// terminal (hosts, settings) keep the dialogs.
+    ///
+    /// A connection being set up in its tab takes the whole page and no side panel is
+    /// drawn beside it, so there the dialogs are used too (ADR-1).
     pub(super) fn side_panel_context(&self) -> bool {
-        self.active.is_some() && self.shows_terminal(self.workspace.destination())
+        self.active.is_some()
+            && self.shows_terminal(self.workspace.destination())
+            && self.workspace.layout().active_tab().is_some()
+            && !(self.connection_inline() && !self.connection_behind_screen())
     }
 
     /// Whether the side panel is open on `tab` and drawn beside the terminal.
@@ -22544,6 +22550,19 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn side_panel_width_for_test(&self) -> gpui::Pixels {
         self.side_panel_width()
+    }
+
+    /// The window's sizes at its text size now, for a test.
+    #[cfg(test)]
+    pub(crate) fn metrics_for_test(&self) -> Metrics {
+        self.metrics()
+    }
+
+    /// Sets the side panel's width in logical pixels, as a drag of its divider would.
+    #[cfg(test)]
+    pub(crate) fn set_side_panel_width_for_test(&mut self, logical: f32, cx: &mut Context<Self>) {
+        self.side_panel_width = Some(logical);
+        cx.notify();
     }
 
     #[cfg(test)]
