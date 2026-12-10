@@ -9059,10 +9059,8 @@ notes_strings! {
     toast_exported: "Exported Markdown to {file}", "已导出 Markdown 到 {file}";
     /// Toast: failed to export Markdown file
     export_failed: "Could not export note: {reason}", "导出笔记失败：{reason}";
-    /// Narrow side panel: collapse list for focused reading
-    side_hide_list: "Hide list", "收起列表";
-    /// Narrow side panel: expand collapsed list
-    side_show_list: "Show list ({count})", "展开列表（{count}）";
+    /// Side panel note page: tooltip of the button back to the list
+    back_to_list: "Back to notes", "返回笔记列表";
     /// Parameter-fill dialog heading for Insert
     template_title_insert: "Fill command parameters", "填写命令参数";
     /// Parameter-fill dialog heading for Run
@@ -9982,16 +9980,12 @@ shared_strings! {
     copied_short: "Copied", "已复制";
     /// Tooltip of a side panel's close button
     close_panel: "Close panel", "关闭面板";
+    /// The side panel's AI tab
+    side_tab_ai: "AI", "AI 助手";
+    /// The side panel's notes tab
+    side_tab_notes: "Notes", "笔记";
     /// Side panel drag divider tooltip
     side_panel_divider_hint: "Drag to resize · Double-click to reset", "拖拽调整宽度 · 双击重置";
-    /// Pop out side panel into standalone dialog
-    pop_out: "Pop out", "弹出窗口";
-    /// Tooltip for pop out button
-    pop_out_hint: "Open in a standalone dialog", "在独立弹窗中打开";
-    /// Dock standalone dialog back into session side panel
-    dock_panel: "Dock", "停靠侧栏";
-    /// Tooltip for dock button
-    dock_panel_hint: "Dock beside the active terminal", "停靠到当前终端侧栏";
     /// Tooltip hint on a safe Markdown link
     md_link_tooltip: "{url} · Right-click to copy", "{url} · 右键复制链接";
     /// Toast when a Markdown link is copied

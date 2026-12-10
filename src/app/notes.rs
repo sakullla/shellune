@@ -538,8 +538,10 @@ pub struct NotesPanelState {
     pub scope_filter: NotesFilter,
     /// Device-local sort order (pinned notes always come first).
     pub sort: NotesSort,
-    /// Whether the narrow side-panel list is collapsed for focused note reading (R6).
-    pub side_list_collapsed: bool,
+    /// The note open on its own page of the session side panel, which navigates
+    /// list -> note -> editor in one column; `None` shows the list (ADR-3). The
+    /// editor, when open, is drawn over either page and leaves back to it.
+    pub side_detail: Option<NoteId>,
     /// Currently selected note for reading.
     pub selected: Option<NoteId>,
     /// Open note editor, if creating or editing.

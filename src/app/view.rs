@@ -21969,7 +21969,7 @@ impl ShelluneView {
     }
 
     // -----------------------------------------------------------------------
-    // AI / Notes session side panel docking, resizing, segmented header & pop-out (R1)
+    // AI / Notes session side panel: docking, resizing, tabs and closing (ADR-1)
     // -----------------------------------------------------------------------
 
     /// Whether this window has room to dock the single-column AI/Notes side panel beside
@@ -22107,69 +22107,90 @@ impl ShelluneView {
         }
     }
 
-    /// Whether a standalone AI or Notes dialog can dock back beside an active terminal.
-    pub(super) fn can_dock_side_panel(&self, _cx: &gpui::App) -> bool {
-        self.active.is_some_and(|id| self.pane_for(id).is_some())
+    /// Whether AI and Notes open in the session's side panel here rather than in a
+    /// dialog: a session's terminal page is on screen (ADR-1). Pages without a
+    /// terminal (hosts, settings) keep the dialogs.
+    pub(super) fn side_panel_context(&self) -> bool {
+        self.active.is_some() && self.shows_terminal(self.workspace.destination())
     }
 
-    /// Pops the active session side panel out into its standalone modal dialog while
-    /// preserving the active conversation or note draft (R1).
-    pub(super) fn pop_out_side_panel(&mut self, active: SessionSidePanel, cx: &mut Context<Self>) {
-        self.session_side_panel = None;
-        match active {
-            SessionSidePanel::Ai if self.ai_enabled => {
-                self.drop_ai_pickers();
-                self.open_tool(shell::Tool::Ai, cx);
-                self.focus_ai_prompt_pending = true;
-            }
-            SessionSidePanel::Notes if self.notes_enabled => {
-                self.open_tool(shell::Tool::Notes, cx);
-                if self.notes_panel.editor.is_some() {
-                    self.focus_note_title_pending = true;
-                }
-            }
-            _ => {}
+    /// Whether the side panel is open on `tab` and drawn beside the terminal.
+    pub(super) fn side_panel_tab_drawn(&self, tab: SessionSidePanel) -> bool {
+        match tab {
+            SessionSidePanel::Ai => self.ai_side_panel_drawn(),
+            SessionSidePanel::Notes => self.notes_side_panel_drawn(),
         }
-        cx.notify();
     }
 
-    /// Docks a standalone AI or Notes modal dialog back into the session side panel
-    /// without dropping the active conversation or note draft (R1).
-    pub(super) fn dock_modal_to_side_panel(
-        &mut self,
-        target: SessionSidePanel,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session_id) = self.active.filter(|id| self.pane_for(*id).is_some()) else {
-            return;
-        };
-        let enabled = match target {
+    /// Shows the session side panel on `tab`, keeping both modules as they were: the
+    /// AI draft and chips, and the notes list, open note or editor (ADR-1, ADR-3).
+    /// The files view, which shares the session's side, and an AI or Notes dialog
+    /// make way for it.
+    pub(super) fn show_side_panel_tab(&mut self, tab: SessionSidePanel, cx: &mut Context<Self>) {
+        let enabled = match tab {
             SessionSidePanel::Ai => self.ai_enabled,
             SessionSidePanel::Notes => self.notes_enabled,
         };
         if !enabled {
             return;
         }
-        self.tool = None;
-        self.remember_tool_focus_pending = false;
-        if !self.shows_terminal(self.workspace.destination()) {
-            self.workspace.select(Destination::Sessions);
-        }
-        if self.files.is_open(session_id) {
+        if let Some(session_id) = self.active
+            && self.files.is_open(session_id)
+        {
             self.toggle_files(session_id, cx);
         }
-        self.session_side_panel = Some(target);
-        if target == SessionSidePanel::Ai {
+        if matches!(self.tool, Some(shell::Tool::Ai | shell::Tool::Notes)) {
+            self.tool = None;
+            self.remember_tool_focus_pending = false;
+        }
+        if self.session_side_panel != Some(tab) {
+            self.markdown_selection.clear();
             self.drop_ai_pickers();
-            self.focus_ai_prompt_pending = true;
-        } else if self.notes_panel.editor.is_some() {
-            self.focus_note_title_pending = true;
+        }
+        self.session_side_panel = Some(tab);
+        match tab {
+            SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
+            SessionSidePanel::Notes => self.ensure_notes_search_field(cx),
         }
         cx.notify();
     }
 
-    /// Unified segmented AI / Notes header shared by both session side panels, omitting
-    /// any disabled module and offering Pop out + Close controls (R1).
+    /// Opens the side panel on `tab`, or closes it when it already shows `tab`: what
+    /// the module's shortcut and buttons do beside a terminal (ADR-1).
+    pub(super) fn toggle_side_panel_tab(&mut self, tab: SessionSidePanel, cx: &mut Context<Self>) {
+        if self.session_side_panel == Some(tab) && self.side_panel_tab_drawn(tab) {
+            self.close_side_panel(cx);
+            return;
+        }
+        match tab {
+            SessionSidePanel::Ai => self.open_ai_panel(cx),
+            SessionSidePanel::Notes => self.open_notes_tool(cx),
+        }
+    }
+
+    /// Closes the session side panel and gives the keyboard back to the terminal.
+    /// Closed on the Notes tab, an edited draft asks first; closed on the AI tab, a
+    /// draft kept behind it stays for the next time the notes are shown (ADR-1).
+    pub(super) fn close_side_panel(&mut self, cx: &mut Context<Self>) {
+        match self.session_side_panel {
+            Some(SessionSidePanel::Notes) => self.notes_close_side_panel(cx),
+            Some(SessionSidePanel::Ai) => {
+                self.session_side_panel = None;
+                self.drop_ai_pickers();
+                self.ai_reset_transient_ui();
+            }
+            None => return,
+        }
+        if self.session_side_panel.is_none() {
+            self.markdown_selection.clear();
+            self.pane_focus_pending = self.active;
+        }
+        cx.notify();
+    }
+
+    /// The side panel's header: the AI | Notes tabs (a single title when only one
+    /// module is on), then Close. The tab shown does nothing when clicked; the other
+    /// switches to its module as it was left (ADR-1).
     pub(super) fn side_panel_header(
         &self,
         active: SessionSidePanel,
@@ -22200,7 +22221,8 @@ impl ShelluneView {
                         }
                     })
                     .flex()
-                    .flex_none()
+                    .flex_shrink()
+                    .min_w_0()
                     .items_center()
                     .justify_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
@@ -22221,7 +22243,8 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(div().whitespace_nowrap().child(ai_strings.panel_title));
+                    .tooltip(components::tooltip(ai_strings.panel_title))
+                    .child(div().min_w_0().truncate().child(shared.side_tab_ai));
                 if ai_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))
@@ -22240,7 +22263,7 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.open_ai_panel(cx);
+                            this.show_side_panel_tab(SessionSidePanel::Ai, cx);
                         }));
                 }
                 seg
@@ -22261,7 +22284,8 @@ impl ShelluneView {
                         }
                     })
                     .flex()
-                    .flex_none()
+                    .flex_shrink()
+                    .min_w_0()
                     .items_center()
                     .justify_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
@@ -22282,7 +22306,8 @@ impl ShelluneView {
                         )
                         .flex_none(),
                     )
-                    .child(div().whitespace_nowrap().child(notes_strings.title));
+                    .tooltip(components::tooltip(notes_strings.title))
+                    .child(div().min_w_0().truncate().child(shared.side_tab_notes));
                 if notes_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))
@@ -22301,7 +22326,7 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.toggle_notes_side_panel(cx);
+                            this.show_side_panel_tab(SessionSidePanel::Notes, cx);
                         }));
                 }
                 seg
@@ -22364,10 +22389,6 @@ impl ShelluneView {
                 .into_any_element()
         };
 
-        let pop_out_id = match active {
-            SessionSidePanel::Ai => "ai.side.pop_out",
-            SessionSidePanel::Notes => "notes.side.pop_out",
-        };
         let close_id = match active {
             SessionSidePanel::Ai => "ai.side.close",
             SessionSidePanel::Notes => "notes.side.close",
@@ -22382,34 +22403,16 @@ impl ShelluneView {
             .py(metrics.scale(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(|| "side_panel.header".to_owned())
             .child(leading)
-            .child(
-                components::icon_only_button(Icon::Maximize, metrics)
-                    .flex_none()
-                    .id(pop_out_id)
-                    .debug_selector(move || pop_out_id.to_owned())
-                    .tooltip(components::tooltip(shared.pop_out_hint))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.pop_out_side_panel(active, cx);
-                    })),
-            )
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .flex_none()
                     .id(close_id)
                     .debug_selector(move || close_id.to_owned())
                     .tooltip(components::tooltip(shared.close_panel))
-                    .on_click(cx.listener(move |this, _event, _window, cx| match active {
-                        SessionSidePanel::Ai => {
-                            this.session_side_panel = None;
-                            this.drop_ai_pickers();
-                            this.ai_panel.pending_clear = false;
-                            this.markdown_selection.clear();
-                            cx.notify();
-                        }
-                        SessionSidePanel::Notes => {
-                            this.notes_close_side_panel(cx);
-                        }
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_side_panel(cx);
                     })),
             )
     }
@@ -31727,9 +31730,8 @@ impl Render for ShelluneView {
                     this.markdown_selection.clear();
                     this.restore_focus_pending = true;
                     cx.notify();
-                } else if this.shows_terminal(this.workspace.destination()) && this.active.is_some()
-                {
-                    this.toggle_ai_side_panel(cx);
+                } else if this.side_panel_context() {
+                    this.toggle_side_panel_tab(SessionSidePanel::Ai, cx);
                 } else {
                     this.open_ai_panel(cx);
                 }
@@ -31756,9 +31758,8 @@ impl Render for ShelluneView {
                         this.restore_focus_pending = true;
                         cx.notify();
                     }
-                } else if this.shows_terminal(this.workspace.destination()) && this.active.is_some()
-                {
-                    this.toggle_notes_side_panel(cx);
+                } else if this.side_panel_context() {
+                    this.toggle_side_panel_tab(SessionSidePanel::Notes, cx);
                 } else {
                     this.open_notes_tool(cx);
                 }

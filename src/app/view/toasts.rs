@@ -195,19 +195,26 @@ impl ShelluneView {
         }
         // A draft with unsaved changes is not dropped behind the user's back: the
         // editor asks first and shows the note once the draft is discarded. A draft
-        // that is not on screen (behind the AI panel, the files, another page or
-        // dialog) is moved into the notes dialog so the question is seen.
-        let side_drawn = self.notes_side_panel_drawn();
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            let shown = self.tool == Some(super::shell::Tool::Notes) || side_drawn;
-            if !shown && editor.is_dirty(cx) {
-                self.open_tool(super::shell::Tool::Notes, cx);
+        // that is not on screen (behind the AI tab, the files, another page or
+        // dialog) is brought back - onto the side panel's Notes tab beside a
+        // terminal, into the notes dialog elsewhere - so the question is seen.
+        if self.notes_panel.editor.is_some() {
+            if self.notes_draft_dirty(cx) {
+                self.notes_ask_before(crate::app::notes::LeaveEditor::RevealNote(note), cx);
+            } else {
+                self.notes_leave_editor(crate::app::notes::LeaveEditor::RevealNote(note), cx);
             }
-            self.notes_leave_editor(crate::app::notes::LeaveEditor::RevealNote(note), cx);
             return;
         }
-        if side_drawn {
+        // Beside a terminal the note opens on the side panel's Notes tab, in its own
+        // page of the panel; elsewhere in the notes dialog (ADR-1, ADR-3).
+        if self.side_panel_context() {
             self.notes_panel.reset_transient();
+            self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
+            self.notes_panel.side_detail = Some(note);
+            self.notes_panel
+                .detail_scroll
+                .set_offset(gpui::Point::default());
         } else {
             self.open_notes_tool(cx);
         }

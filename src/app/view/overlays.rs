@@ -1379,6 +1379,17 @@ impl ShelluneView {
         }
     }
 
+    /// Runs one palette command as if it were chosen from the palette, for a test.
+    #[cfg(test)]
+    pub(crate) fn run_palette_for_test(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_palette(command, window, cx);
+    }
+
     /// Closes the palette and does what the entry says.
     fn run_palette(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_frecency.record(command);

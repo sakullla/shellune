@@ -70837,7 +70837,7 @@ fn a_dangling_note_is_rebound_to_one_of_twenty_hosts_through_the_search(cx: &mut
 }
 
 #[gpui::test]
-fn switching_an_edited_note_to_the_ai_asks_first_and_keep_stays_on_the_draft(
+fn switching_an_edited_note_to_the_ai_tab_keeps_the_draft_for_the_way_back(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
@@ -70870,22 +70870,37 @@ fn switching_an_edited_note_to_the_ai_asks_first_and_keep_stays_on_the_draft(
         cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
     };
 
-    // Note -> AI asks first; the notes stay on screen with the draft.
+    // Note -> AI is a tab switch: nothing asks, and the draft is kept behind it.
     click(cx, "notes.side.switch_ai");
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-        Some(crate::app::notes::LeaveEditor::OpenAi)
+        None
     );
-    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
-    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_some());
-    assert!(cx.debug_bounds("ai.side_panel").is_none());
+    assert!(cx.debug_bounds("ai.side_panel").is_some());
+    assert!(cx.debug_bounds("notes.discard_confirm_bar").is_none());
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
 
-    // A second way out does not replace the first question.
+    // AI -> Note comes back to the editor as it was, with no question.
+    click(cx, "ai.side.switch_notes");
+    assert!(cx.debug_bounds("notes.editor").is_some());
+    assert_eq!(draft(cx).as_deref(), Some("half a runbook"));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        None
+    );
+
+    // Showing another note still asks, and the first way out is the one that waits.
     cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-        Some(crate::app::notes::LeaveEditor::OpenAi),
+        Some(crate::app::notes::LeaveEditor::RevealNote(target))
+    );
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::RevealNote(target)),
         "the first way out is the one that waits"
     );
 
@@ -70897,12 +70912,10 @@ fn switching_an_edited_note_to_the_ai_asks_first_and_keep_stays_on_the_draft(
     );
     assert_eq!(draft(cx).as_deref(), Some("half a runbook"));
     assert!(cx.debug_bounds("notes.side_panel").is_some());
-
-    // Discard drops the draft and then opens the AI, as was asked.
-    click(cx, "notes.side.switch_ai");
-    click(cx, "notes.discard.confirm");
-    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
-    assert!(cx.debug_bounds("ai.side_panel").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
     assert!(cx.update(|_window, app| view.read(app).notes_book_for_test().len()) == 1);
 }
 
@@ -70953,35 +70966,33 @@ fn a_draft_left_behind_the_ai_panel_comes_back_when_the_notes_are_opened_from_it
     assert!(cx.debug_bounds("ai.side_panel").is_some());
     assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
 
-    // AI -> Note brings the draft back with the question instead of a fresh list.
+    // AI -> Note brings the draft back as it was left, without a question.
     click(cx, "ai.side.switch_notes");
     assert!(cx.debug_bounds("notes.side_panel").is_some());
     assert!(cx.debug_bounds("notes.editor").is_some());
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-        Some(crate::app::notes::LeaveEditor::OpenList(
-            crate::app::notes::NotesEntry::SidePanel
-        ))
+        None
     );
-    click(cx, "notes.discard.keep");
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
             .as_deref(),
         Some("half a runbook"),
         "the draft is where it was left"
     );
-    assert!(cx.debug_bounds("notes.editor").is_some());
 
-    // Hidden once more, a toast's Open note brings it into the dialog with one
-    // question, and Discard then shows the note.
+    // Hidden once more, a toast's Open note brings it back onto the side panel's
+    // Notes tab - not into a dialog over the terminal - with one question, and
+    // Discard then shows the note on its own page.
     click(cx, "session.files");
     cx.run_until_parked();
     cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
+        None
     );
+    assert!(cx.debug_bounds("notes.side_panel").is_some());
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
         Some(crate::app::notes::LeaveEditor::RevealNote(target))
@@ -70993,6 +71004,11 @@ fn a_draft_left_behind_the_ai_panel_comes_back_when_the_notes_are_opened_from_it
         cx.update(|_window, app| view.read(app).shown_note_for_test()),
         Some(target)
     );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
+        Some(target)
+    );
+    assert!(cx.debug_bounds("notes.detail").is_some());
 }
 
 #[gpui::test]
@@ -71465,6 +71481,7 @@ fn running_a_note_command_writes_nothing_before_it_is_confirmed(cx: &mut TestApp
         })
     });
     cx.run_until_parked();
+    click(cx, "notes.row.0");
     let before = snippet_sent(cx, &view, session);
     click(cx, "notes.code.run.0");
     let pane = cx
@@ -71702,11 +71719,14 @@ fn the_save_shortcut_saves_after_a_press_on_the_dialog_footer(cx: &mut TestAppCo
     );
 }
 
-/// Discarding a hidden draft that was brought into the notes dialog only to ask
-/// about a session switch, or before the side panel opens, closes the dialog: the
-/// session or the panel is where the person was going (R7).
+/// Beside a terminal a draft is edited on the side panel's Notes tab, never in a
+/// dialog over the terminal: a session switch asks there, and Discard shows the
+/// session with the panel; closing the panel over an edited draft asks first
+/// (R7, ADR-1).
 #[gpui::test]
-fn discarding_for_a_session_or_the_side_panel_closes_the_notes_dialog(cx: &mut TestAppContext) {
+fn discarding_for_a_session_or_closing_the_panel_keeps_the_notes_out_of_a_dialog(
+    cx: &mut TestAppContext,
+) {
     let (view, cx) = remote_view(cx);
     let first = live_remote(cx, &view);
     let second = live_remote_second(cx, &view, first);
@@ -71723,8 +71743,15 @@ fn discarding_for_a_session_or_the_side_panel_closes_the_notes_dialog(cx: &mut T
         type_here(cx, "unsaved");
     };
 
-    // A draft left out of sight behind another dialog.
+    // New note beside a terminal opens on the side panel.
     start_draft(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+
+    // A draft left out of sight behind another dialog.
     cx.update(|_window, app| view.update(app, |view, cx| view.open_snippets(false, cx)));
     cx.run_until_parked();
     press_key(cx, "escape");
@@ -71733,12 +71760,16 @@ fn discarding_for_a_session_or_the_side_panel_closes_the_notes_dialog(cx: &mut T
         None
     );
 
-    // The session switch brings it back to ask; Discard shows the session alone.
+    // The session switch asks on the panel; Discard shows the other session.
     cx.update(|window, app| view.update(app, |view, cx| view.activate_in(second, window, cx)));
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
+        None
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::ActivateSession(second))
     );
     click(cx, "notes.discard.confirm");
     assert_eq!(
@@ -71748,24 +71779,24 @@ fn discarding_for_a_session_or_the_side_panel_closes_the_notes_dialog(cx: &mut T
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
         None,
-        "the dialog does not stay over the session"
+        "no dialog comes up over the session"
     );
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
 
-    // The side panel asked for over an edited draft in the dialog.
+    // Closing the panel over an edited draft asks first; Discard closes it.
     start_draft(cx);
     cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
     cx.run_until_parked();
-    assert!(
-        cx.update(|_window, app| view.read(app).notes_leave_question_for_test())
-            .is_some()
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::CloseSidePanel)
     );
     click(cx, "notes.discard.confirm");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
-        None,
-        "the dialog does not stay over the side panel"
+        None
     );
-    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
     assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
 }
 
@@ -72618,61 +72649,118 @@ fn t4_ai_notes_side_panel_docks_at_760_resizes_resets_and_persists_width(cx: &mu
     assert!(cx.debug_bounds("ai.side_panel").is_some());
 }
 
+/// The side panel's AI | Notes tabs switch without losing either module: the AI
+/// draft and its chips, the note editor and its unsaved text. The module's own
+/// entry asked for again closes the panel and gives the keyboard back to the
+/// terminal; there is no pop-out or dock any more (R1, ADR-1).
 #[gpui::test]
-fn t4_ai_notes_side_panel_segmented_header_and_pop_out_dock_preserve_state(
+fn t4_side_panel_tabs_keep_the_ai_draft_and_the_note_editor_and_close_to_the_terminal(
     app_cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(app_cx);
-    let _session = live_remote(cx, &view);
+    let session = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(session).cloned())
+        .expect("the session has a terminal");
+    let terminal_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window))
+    };
 
     cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("side_panel.segmented").is_some());
     assert!(cx.debug_bounds("ai.side.switch_notes").is_some());
-    assert!(cx.debug_bounds("ai.side.pop_out").is_some());
+    assert!(cx.debug_bounds("ai.side.close").is_some());
+    assert!(cx.debug_bounds("ai.side.pop_out").is_none());
     assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
 
     type_here(cx, "check nginx 502");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
-            .as_deref(),
-        Some("check nginx 502")
-    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_selection_text_to_ai("upstream timed out".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai.chip.0").is_some());
 
-    // Pop out AI side panel -> Tool::Ai modal preserving prompt text and offering Dock.
-    click(cx, "ai.side.pop_out");
-    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
-    assert!(cx.debug_bounds("ai.modal.dock").is_some());
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
-            .as_deref(),
-        Some("check nginx 502")
-    );
-
-    // Dock back to side panel preserving prompt text.
-    click(cx, "ai.modal.dock");
-    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
-    assert!(!cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
-            .as_deref(),
-        Some("check nginx 502")
-    );
-
-    // Switch to Notes, start a draft, pop out and dock back without losing the draft.
+    // AI -> Notes, and a draft started there.
     click(cx, "ai.side.switch_notes");
     assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(cx.debug_bounds("notes.side.pop_out").is_none());
     click(cx, "notes.new");
     assert!(cx.update(|window, app| view.read(app).notes_title_focused_for_test(window, app)));
     type_here(cx, "Nginx triage");
-    click(cx, "notes.side.pop_out");
-    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
-    assert!(cx.debug_bounds("notes.modal.dock").is_some());
-    click(cx, "notes.modal.dock");
-    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
-    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
 
-    // Disabling Notes in a fresh window omits the segmented header completely.
+    // Notes -> AI: the draft and the chip are where they were; nothing asked.
+    click(cx, "notes.side.switch_ai");
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("check nginx 502")
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+    assert!(cx.debug_bounds("ai.chip.0").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        None
+    );
+
+    // AI -> Notes: the editor and its unsaved title are back.
+    click(cx, "ai.side.switch_notes");
+    assert!(cx.debug_bounds("notes.editor").is_some());
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_editor_values_for_test(app))
+            .map(|(title, _, _)| title)
+            .as_deref(),
+        Some("Nginx triage")
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).tool_for_test()),
+        None
+    );
+
+    // The Notes shortcut again closes the panel; the edited draft asks first.
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
+        Some(crate::app::notes::LeaveEditor::CloseSidePanel)
+    );
+    click(cx, "notes.discard.confirm");
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(
+        terminal_focused(cx),
+        "closing the panel gives the terminal the keyboard"
+    );
+
+    // The AI shortcut opens the AI tab and, again, closes it to the terminal.
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(!terminal_focused(cx));
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(terminal_focused(cx));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("check nginx 502"),
+        "closing the panel keeps the AI draft"
+    );
+
+    // The header's Close does the same.
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    click(cx, "ai.side.close");
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(terminal_focused(cx));
+
+    // Disabling Notes in a fresh window omits the tabs completely.
     drop(view);
     let (view2, cx2) = remote_view(app_cx);
     let _session2 = live_remote(cx2, &view2);
@@ -72686,6 +72774,236 @@ fn t4_ai_notes_side_panel_segmented_header_and_pop_out_dock_preserve_state(
     assert!(cx2.debug_bounds("ai.side_panel").is_some());
     assert!(cx2.debug_bounds("side_panel.segmented").is_none());
     assert!(cx2.debug_bounds("ai.side.switch_notes").is_none());
+}
+
+/// Beside a local terminal every AI and Notes entry - the shortcuts, the session
+/// bar, the palette's Open notes, New note, Notes panel and AI assistant, and the
+/// new-note shortcut - opens the right-hand side panel on its tab, never a dialog
+/// over the terminal, and the terminal keeps at least its least width (R1, ADR-1).
+#[gpui::test]
+fn every_ai_and_notes_entry_beside_a_local_terminal_opens_the_side_panel(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    let Some(session) = start_local_session(cx, &view) else {
+        eprintln!("no shell on this machine, skipping");
+        return;
+    };
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(session).cloned())
+        .expect("the session has a terminal");
+    let side_by_side = |cx: &mut VisualTestContext, label: &str| {
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).tool_for_test()),
+            None,
+            "{label}: no dialog"
+        );
+        assert!(
+            cx.debug_bounds("tool.ai").is_none(),
+            "{label}: no AI dialog"
+        );
+        assert!(
+            cx.debug_bounds("tool.notes").is_none(),
+            "{label}: no notes dialog"
+        );
+        let split = bounds_of(cx, "side_panel.split");
+        let divider = bounds_of(cx, "side_panel.divider");
+        let terminal = divider.left() - split.left();
+        assert!(
+            terminal >= px(crate::app::view::SIDE_PANEL_MIN_TERMINAL_WIDTH) - px(0.5),
+            "{label}: the terminal keeps its least width beside the panel ({terminal:?})"
+        );
+    };
+    let palette = |cx: &mut VisualTestContext, command: crate::app::palette::Command| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.run_palette_for_test(command, window, cx)
+            });
+        });
+        cx.run_until_parked();
+    };
+    let terminal_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window))
+    };
+
+    // The shortcuts.
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    side_by_side(cx, "AI shortcut");
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    side_by_side(cx, "Notes shortcut");
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(terminal_focused(cx));
+
+    // The session bar.
+    click(cx, "session.ai");
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    side_by_side(cx, "session bar");
+    click(cx, "session.ai");
+    assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert!(terminal_focused(cx));
+
+    // The palette.
+    palette(cx, crate::app::palette::Command::OpenNotes);
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    side_by_side(cx, "palette Open notes");
+    palette(cx, crate::app::palette::Command::OpenAiAssistant);
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    side_by_side(cx, "palette AI assistant");
+    palette(cx, crate::app::palette::Command::NewNote);
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    side_by_side(cx, "palette New note");
+    palette(cx, crate::app::palette::Command::ToggleNotesPanel);
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(terminal_focused(cx));
+
+    // The new-note shortcut.
+    cx.dispatch_action(crate::app::keymap::NotesNew);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    side_by_side(cx, "new-note shortcut");
+}
+
+/// The notes on the side panel go list -> note -> editor in one column: a note is
+/// written and saved, found again from the list's search, opened, and attached to
+/// the AI, which takes the panel with the chip showing - with no dialog at any
+/// point (R3, ADR-3).
+#[gpui::test]
+fn a_note_is_written_found_and_attached_to_the_ai_inside_the_side_panel(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+    let no_dialog = |cx: &mut VisualTestContext, label: &str| {
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).tool_for_test()),
+            None,
+            "{label}: no dialog"
+        );
+        assert!(cx.debug_bounds("tool.notes").is_none(), "{label}");
+        assert!(cx.debug_bounds("tool.ai").is_none(), "{label}");
+    };
+
+    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.empty.library").is_some(),
+        "a first note is offered"
+    );
+    no_dialog(cx, "list");
+
+    // New -> Save.
+    click(cx, "notes.empty.new");
+    assert!(cx.debug_bounds("notes.editor").is_some());
+    type_here(cx, "Restart nginx safely");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test("Run `nginx -t` first.", cx);
+        });
+    });
+    cx.run_until_parked();
+    no_dialog(cx, "editor");
+    click(cx, "notes.editor.save");
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    let saved = cx
+        .update(|_window, app| view.read(app).notes_side_detail_for_test())
+        .expect("the saved note opens on its own page");
+    assert!(cx.debug_bounds("notes.detail.back").is_some());
+    no_dialog(cx, "saved note");
+
+    // Back to the list, which a search narrows to the note.
+    click(cx, "notes.detail.back");
+    assert!(cx.debug_bounds("notes.list").is_some());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Rotate certificates",
+                Vec::new(),
+                shellune_core::NoteScope::Global,
+                "certbot renew",
+                cx,
+            )
+            .expect("second note");
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test().len()),
+        2
+    );
+    click(cx, "notes.search");
+    type_here(cx, "nginx");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_visible_ids_for_test()),
+        vec![saved]
+    );
+    no_dialog(cx, "search");
+
+    // Open the note, then attach it to the AI.
+    click(cx, "notes.row.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
+        Some(saved)
+    );
+    click(cx, "notes.detail.attach_ai");
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+    assert!(cx.debug_bounds("ai.chip.0").is_some());
+    no_dialog(cx, "attached");
+
+    // Back on the Notes tab the note's page is still open.
+    click(cx, "ai.side.switch_notes");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
+        Some(saved)
+    );
+    assert!(cx.debug_bounds("notes.detail").is_some());
+}
+
+/// The side panel's width is the window's: dragged once, it is the same after
+/// switching to another session and back (R1).
+#[gpui::test]
+fn the_side_panel_keeps_its_dragged_width_across_sessions(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    show_remote_terminal(cx, &view, first);
+    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+    cx.run_until_parked();
+
+    let before = bounds_of(cx, "ai.side_panel").size.width;
+    let divider = bounds_of(cx, "side_panel.divider");
+    let start = divider.center();
+    let end = gpui::point(start.x - px(90.0), start.y);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(
+        end,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let dragged = bounds_of(cx, "ai.side_panel").size.width;
+    assert!(dragged > before + px(60.0), "{dragged:?} after {before:?}");
+
+    show_remote_terminal(cx, &view, second);
+    assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
+    let on_second = bounds_of(cx, "ai.side_panel").size.width;
+    assert!(
+        (on_second - dragged).abs() < px(0.5),
+        "{on_second:?} vs {dragged:?}"
+    );
+    show_remote_terminal(cx, &view, first);
+    let back = bounds_of(cx, "ai.side_panel").size.width;
+    assert!((back - dragged).abs() < px(0.5), "{back:?} vs {dragged:?}");
 }
 
 #[gpui::test]
@@ -72981,22 +73299,46 @@ fn t4_ai_notes_side_panel_segmented_header_stays_within_bounds_at_min_width_and_
     cx.run_until_parked();
 
     let assert_header_no_overflow = |cx: &mut VisualTestContext, label: &str| {
-        let panel = bounds_of(cx, "ai.side_panel");
-        let segmented = bounds_of(cx, "side_panel.segmented");
-        let pop_out = bounds_of(cx, "ai.side.pop_out");
-        let close = bounds_of(cx, "ai.side.close");
-        assert!(
-            segmented.right() <= pop_out.left() + px(0.5),
-            "{label}: segmented {segmented:?} overlaps pop_out {pop_out:?}"
-        );
-        assert!(
-            pop_out.right() <= close.left() + px(0.5),
-            "{label}: pop_out {pop_out:?} overlaps close {close:?}"
-        );
-        assert!(
-            close.right() <= panel.right() + px(0.5),
-            "{label}: close {close:?} overflows panel {panel:?}"
-        );
+        for (panel, close, other_tab) in [
+            ("ai.side_panel", "ai.side.close", "ai.side.switch_notes"),
+            (
+                "notes.side_panel",
+                "notes.side.close",
+                "notes.side.switch_ai",
+            ),
+        ] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    if panel == "ai.side_panel" {
+                        view.open_ai_panel(cx);
+                    } else {
+                        view.open_notes_tool(cx);
+                    }
+                });
+            });
+            cx.run_until_parked();
+            let panel = bounds_of(cx, panel);
+            let header = bounds_of(cx, "side_panel.header");
+            let segmented = bounds_of(cx, "side_panel.segmented");
+            let tab = bounds_of(cx, other_tab);
+            let close = bounds_of(cx, close);
+            assert!(
+                segmented.right() <= close.left() + px(0.5),
+                "{label}: tabs {segmented:?} overlap close {close:?}"
+            );
+            assert!(
+                tab.right() <= segmented.right() + px(0.5),
+                "{label}: tab {tab:?} spills out of the tabs {segmented:?}"
+            );
+            assert!(
+                close.right() <= panel.right() + px(0.5),
+                "{label}: close {close:?} overflows panel {panel:?}"
+            );
+            assert!(
+                segmented.size.height <= header.size.height,
+                "{label}: the tabs stay on one line of the header"
+            );
+        }
     };
     assert_header_no_overflow(cx, "en 100% at 300px min width");
 
@@ -73079,7 +73421,7 @@ fn t4_open_mcp_settings_respects_note_and_ai_provider_draft_guards(cx: &mut Test
 }
 
 #[gpui::test]
-fn t4_escape_closes_floating_session_menu_before_ai_notes_side_panel_and_toggle_closes_popped_modal(
+fn t4_escape_closes_floating_session_menu_before_ai_notes_side_panel_and_toggles_close_them(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
@@ -73110,23 +73452,39 @@ fn t4_escape_closes_floating_session_menu_before_ai_notes_side_panel_and_toggle_
     assert!(!cx.update(|_window, app| view.read(app).session_more_open()));
     assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
 
-    // 2. Pop out AI side panel to modal over active session -> AiTogglePanel closes modal.
-    click(cx, "ai.side.pop_out");
-    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    // 2. AiTogglePanel on the AI tab closes the side panel; no dialog is involved.
     cx.dispatch_action(crate::app::keymap::AiTogglePanel);
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
     assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
 
-    // 3. Open Notes side panel, pop out to modal -> NotesTogglePanel closes modal.
-    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    // 3. NotesTogglePanel opens the Notes tab, and again closes it.
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
     cx.run_until_parked();
-    click(cx, "notes.side.pop_out");
-    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
     cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
+
+    // 4. Without a terminal on screen the AI and the notes are dialogs, with no way to
+    //    dock them, and their shortcuts close them again.
+    click(cx, "nav.hosts");
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    assert!(cx.debug_bounds("ai.modal.dock").is_none());
+    cx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).ai_modal_open_for_test()));
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
+    assert!(cx.debug_bounds("notes.modal.dock").is_none());
+    cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).notes_modal_open_for_test()));
 }
 
 #[gpui::test]
@@ -74662,43 +75020,56 @@ fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
         "# Alpha Runbook\n\nFirst real paragraph."
     );
 
-    // Narrow side-panel list collapse & pop-out ergonomics.
+    // The side panel navigates list -> note in one column: the list alone, a row
+    // opens the note on the panel's own page, and Back returns to the list (ADR-3).
     let (remote_v, rcx) = remote_view(cx);
     live_remote(rcx, &remote_v);
-    rcx.update(|_window, app| {
+    let side_id = rcx.update(|_window, app| {
         remote_v.update(app, |view, cx| {
-            view.notes_create_for_test(
-                "Long Side Note",
-                vec!["ops".to_owned()],
-                shellune_core::NoteScope::Global,
-                "Detailed runbook steps.",
-                cx,
-            )
-            .expect("side note");
+            let id = view
+                .notes_create_for_test(
+                    "Long Side Note",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "Detailed runbook steps.",
+                    cx,
+                )
+                .expect("side note");
             view.toggle_notes_side_panel(cx);
-        });
+            id
+        })
     });
     rcx.run_until_parked();
-    assert!(!rcx.update(|_window, app| remote_v.read(app).notes_side_list_collapsed_for_test()));
-    assert!(rcx.debug_bounds("notes.list").is_some());
-    let detail_height_before = bounds_of(rcx, "notes.detail").size.height;
-
-    click(rcx, "notes.side.toggle_list");
-    assert!(rcx.update(|_window, app| remote_v.read(app).notes_side_list_collapsed_for_test()));
-    assert!(rcx.debug_bounds("notes.side.collapsed_bar").is_some());
-    assert!(rcx.debug_bounds("notes.side.focus_pop_out").is_some());
-    let detail_height_collapsed = bounds_of(rcx, "notes.detail").size.height;
-    assert!(
-        detail_height_collapsed > detail_height_before,
-        "collapsing the side-panel list must expand the reader ({detail_height_collapsed:?} > {detail_height_before:?})"
+    assert_eq!(
+        rcx.update(|_window, app| remote_v.read(app).notes_side_detail_for_test()),
+        None
     );
+    assert!(rcx.debug_bounds("notes.list").is_some());
+    assert!(rcx.debug_bounds("notes.detail").is_none());
+    let list_height = bounds_of(rcx, "notes.list").size.height;
 
-    // Pop out from collapsed side panel -> opens standalone modal.
-    click(rcx, "notes.side.focus_pop_out");
+    click(rcx, "notes.row.0");
+    assert_eq!(
+        rcx.update(|_window, app| remote_v.read(app).notes_side_detail_for_test()),
+        Some(side_id)
+    );
+    assert!(rcx.debug_bounds("notes.detail.back").is_some());
+    let detail_height = bounds_of(rcx, "notes.detail").size.height;
+    assert!(
+        detail_height >= list_height,
+        "the note page takes the panel the list had ({detail_height:?} >= {list_height:?})"
+    );
     assert_eq!(
         rcx.update(|_window, app| remote_v.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
+        None
     );
+
+    click(rcx, "notes.detail.back");
+    assert_eq!(
+        rcx.update(|_window, app| remote_v.read(app).notes_side_detail_for_test()),
+        None
+    );
+    assert!(rcx.debug_bounds("notes.list").is_some());
 }
 
 #[gpui::test]
@@ -74786,6 +75157,7 @@ fn t6_notes_interactive_checklist_persistence_rollback_and_parameterized_templat
         });
     });
     rcx.run_until_parked();
+    click(rcx, "notes.row.0");
 
     let sent_before = snippet_sent(rcx, &rview, session);
     click(rcx, "notes.code.insert.0");
@@ -75580,10 +75952,9 @@ fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_
         "clicking terminal target must jump to the target terminal session"
     );
 
-    // 4b. Open a dirty Notes modal over session_2 (the same active session as req_1!):
-    //     clicking Copy/Next/Prev keeps the Notes modal open, and clicking the terminal
-    //     target must trigger the Notes discard prompt instead of silently moving keyboard
-    //     focus into the hidden live terminal behind modal.scrim.
+    // 4b. A dirty note beside session_2 (the same active session as req_1!) is edited
+    //     on the side panel, not in a dialog over the terminal: Copy keeps it, and the
+    //     terminal target keeps the draft on screen instead of dropping it (ADR-1).
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.open_new_note_tool(cx);
@@ -75593,41 +75964,30 @@ fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes)
+        None
     );
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
     click(cx, "mcp.approval.copy");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes),
-        "clicking Copy on floating approval banner must keep open Notes modal open"
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_editor_open_for_test()),
+        "clicking Copy on floating approval banner must keep the note draft open"
     );
-    let pane_2 = cx.update(|_window, app| {
-        view.read(app)
-            .pane_for_test(session_2)
-            .expect("session_2 pane")
-            .clone()
-    });
     click(cx, "mcp.approval.target");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
-        Some(crate::app::view::Tool::Notes),
-        "clicking terminal target with a dirty Notes modal must keep the Notes modal open"
+        None,
+        "no dialog comes up over the terminal target"
     );
     assert!(
-        cx.debug_bounds("notes.discard_confirm_bar").is_some(),
-        "clicking terminal target with a dirty Notes modal must show the discard prompt"
-    );
-    assert!(
-        !cx.update(|window, app| pane_2.read(app).focus_handle().is_focused(window)),
-        "focus must NEVER slip into the hidden live terminal behind a dirty Notes modal"
+        cx.update(|_window, app| view.read(app).notes_editor_open_for_test()),
+        "the dirty draft beside the terminal is kept"
     );
     // Discard the dirty note draft to return to the clean terminal view for the remaining steps.
+    cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
+    cx.run_until_parked();
     click(cx, "notes.discard.confirm");
     cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tool_for_test()),
-        None
-    );
+    assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
 
     // 5. Queue navigation: Next moves to req_2 (AppendNote), Prev returns to req_1.
     assert_eq!(
@@ -75853,6 +76213,7 @@ fn t6_notes_template_fill_modal_focus_isolation_mcp_jump_markdown_copy_and_disab
         });
     });
     cx.run_until_parked();
+    click(cx, "notes.row.0");
     assert_eq!(
         cx.update(|_window, app| view.read(app).tool_for_test()),
         None,
@@ -75958,7 +76319,9 @@ fn t6_notes_template_fill_modal_focus_isolation_mcp_jump_markdown_copy_and_disab
     );
 
     // Re-enable Notes and verify partial Markdown selection is preserved in Notes Editor
-    // Split and Preview modes, and cleared again in raw Edit mode.
+    // Split and Preview modes, and cleared again in raw Edit mode. Split is the notes
+    // dialog's, which opens on a page without a terminal.
+    click(cx, "nav.hosts");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.set_notes_enabled(true, cx);
@@ -76081,8 +76444,8 @@ fn side_panel_redesign_keeps_terminal_full_height_and_prevents_notes_and_ai_layo
     let seg_track = bounds_of(cx, "side_panel.segmented");
     assert_inside_bounds(notes_tab, seg_track, "ai.side.switch_notes");
     assert!(
-        f32::from(notes_tab.size.width) >= 60.0,
-        "side panel Notes segment should keep its full label width: {notes_tab:?}"
+        f32::from(notes_tab.size.width) >= 48.0,
+        "side panel Notes tab should keep its icon and full \"Notes\" label: {notes_tab:?}"
     );
     assert!(
         f32::from(empty_chat.size.width) >= f32::from(transcript.size.width) * 0.85,

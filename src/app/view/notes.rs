@@ -158,18 +158,35 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens the standalone Runbook notes modal tool (R2).
+    /// Opens the Runbook notes: the Notes tab of the session side panel beside a
+    /// terminal, or the standalone notes dialog on pages without one (ADR-1).
     ///
-    /// An edited draft is not dropped for a fresh list: it is shown with the
-    /// question, and the list opens once the draft is discarded (ADR-5).
+    /// In the dialog an edited draft is not dropped for a fresh list: it is shown
+    /// with the question, and the list opens once the draft is discarded (ADR-5).
+    /// The side panel shows the notes as they were left, the draft included.
     pub fn open_notes_tool(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled {
+            return;
+        }
+        if self.side_panel_context() {
+            self.open_notes_side_tab(cx);
             return;
         }
         if self.notes_ask_before(LeaveEditor::OpenList(NotesEntry::Tool), cx) {
             return;
         }
         self.open_notes_list_now(NotesEntry::Tool, cx);
+    }
+
+    /// Shows the Notes tab of the session side panel. Switched to from the AI tab it
+    /// is as it was left - the list, an open note or the editor (ADR-3); opened
+    /// with the panel closed and no draft kept, it starts on the session's list.
+    fn open_notes_side_tab(&mut self, cx: &mut Context<Self>) {
+        if self.session_side_panel.is_none() && self.notes_panel.editor.is_none() {
+            self.open_notes_list_now(NotesEntry::SidePanel, cx);
+            return;
+        }
+        self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
     }
 
     /// Opens a notes list fresh, dropping whatever editor or question was open.
@@ -186,22 +203,11 @@ impl ShelluneView {
                 self.open_tool(Tool::Notes, cx);
             }
             NotesEntry::SidePanel => {
-                self.notes_close_files_for_side_panel(cx);
                 self.notes_panel.scope_filter = NotesFilter::Session;
+                self.notes_panel.side_detail = None;
                 self.ensure_selected_note();
-                self.session_side_panel = Some(super::SessionSidePanel::Notes);
-                cx.notify();
+                self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
             }
-        }
-    }
-
-    /// The files view and the notes side panel share the session's side: the files
-    /// close for the notes.
-    fn notes_close_files_for_side_panel(&mut self, cx: &mut Context<Self>) {
-        if let Some(session_id) = self.active
-            && self.files.is_open(session_id)
-        {
-            self.toggle_files(session_id, cx);
         }
     }
 
@@ -221,7 +227,8 @@ impl ShelluneView {
     }
 
     /// Asks before `to` would drop an edited draft: the draft is brought back on
-    /// screen - into the notes dialog when nothing shows it - with the inline
+    /// screen - onto the side panel's Notes tab beside a terminal, into the notes
+    /// dialog elsewhere - with the inline
     /// question, and `to` waits for "Discard". The first way out asked for is the
     /// one that waits. Returns whether the caller must stop here.
     pub(super) fn notes_ask_before(&mut self, to: LeaveEditor, cx: &mut Context<Self>) -> bool {
@@ -229,8 +236,7 @@ impl ShelluneView {
             return false;
         }
         if !self.notes_editor_shown() {
-            self.ensure_notes_search_field(cx);
-            self.open_tool(Tool::Notes, cx);
+            self.notes_show_editor(cx);
         }
         if let Some(editor) = self.notes_panel.editor.as_mut()
             && editor.confirm_leave.is_none()
@@ -239,6 +245,17 @@ impl ShelluneView {
         }
         cx.notify();
         true
+    }
+
+    /// Brings the note editor on screen: the side panel's Notes tab beside a
+    /// terminal, the notes dialog elsewhere.
+    fn notes_show_editor(&mut self, cx: &mut Context<Self>) {
+        self.ensure_notes_search_field(cx);
+        if self.side_panel_context() {
+            self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
+        } else {
+            self.open_tool(Tool::Notes, cx);
+        }
     }
 
     /// Before another session is shown: an edited draft asks first, and the session
@@ -301,7 +318,8 @@ impl ShelluneView {
         self.open_notes_list_now(entry, cx);
     }
 
-    /// Opens the Runbook notes manager directly on a blank new-note editor (R2).
+    /// Opens a blank new-note editor: on the side panel's Notes tab beside a
+    /// terminal, in the notes dialog elsewhere (R2, ADR-1).
     pub fn open_new_note_tool(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled {
             return;
@@ -316,29 +334,17 @@ impl ShelluneView {
         self.ensure_notes_search_field(cx);
         let default_scope = self.default_scope_for_active_session();
         self.start_note_editor(None, default_scope, "", "", "", cx);
-        self.open_tool(Tool::Notes, cx);
+        self.notes_show_editor(cx);
     }
 
-    /// Opens or closes the Runbook notes session side panel (R2).
-    ///
-    /// Coming from the AI panel with an edited draft kept behind it, the panel shows
-    /// that draft and asks before a fresh list replaces it (ADR-5).
+    /// Opens the Notes tab of the session side panel, or closes the panel when it
+    /// already shows the notes (R2, ADR-1). Without a terminal on screen the notes
+    /// dialog opens instead.
     pub fn toggle_notes_side_panel(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled {
             return;
         }
-        if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
-            self.notes_close_side_panel(cx);
-            return;
-        }
-        if self.notes_draft_dirty(cx) {
-            self.notes_close_files_for_side_panel(cx);
-            self.ensure_notes_search_field(cx);
-            self.session_side_panel = Some(super::SessionSidePanel::Notes);
-            self.notes_ask_before(LeaveEditor::OpenList(NotesEntry::SidePanel), cx);
-            return;
-        }
-        self.open_notes_list_now(NotesEntry::SidePanel, cx);
+        self.toggle_side_panel_tab(super::SessionSidePanel::Notes, cx);
     }
 
     /// Stages a Runbook or AI command block into the active live terminal (R3, R6).
@@ -446,14 +452,11 @@ impl ShelluneView {
         if !self.notes_enabled {
             return;
         }
-        let in_side_panel = self.tool != Some(Tool::Ai)
-            && self.shows_terminal(self.workspace.destination())
-            && self.active.is_some();
+        let in_side_panel = self.side_panel_context();
         if self.notes_draft_dirty(cx) {
             if in_side_panel {
-                self.notes_close_files_for_side_panel(cx);
                 self.ensure_notes_search_field(cx);
-                self.session_side_panel = Some(super::SessionSidePanel::Notes);
+                self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
             } else {
                 self.open_tool(Tool::Notes, cx);
             }
@@ -491,11 +494,7 @@ impl ShelluneView {
         self.ensure_notes_search_field(cx);
         self.start_note_editor(None, scope, &clean_title, "ai", &body, cx);
         if in_side_panel {
-            self.notes_close_files_for_side_panel(cx);
-            if self.tool == Some(Tool::Ai) || self.tool == Some(Tool::Notes) {
-                self.tool = None;
-            }
-            self.session_side_panel = Some(super::SessionSidePanel::Notes);
+            self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
         } else {
             self.open_tool(Tool::Notes, cx);
         }
@@ -599,7 +598,7 @@ impl ShelluneView {
         }
     }
 
-    fn ensure_notes_search_field(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_notes_search_field(&mut self, cx: &mut Context<Self>) {
         if self.notes_panel.search.is_some() {
             return;
         }
@@ -1107,6 +1106,8 @@ impl ShelluneView {
             LeaveEditor::CloseSidePanel => {
                 if self.session_side_panel == Some(super::SessionSidePanel::Notes) {
                     self.session_side_panel = None;
+                    // The terminal the panel stood beside takes the keyboard back.
+                    self.pane_focus_pending = self.active;
                 }
                 self.markdown_selection.clear();
                 self.notes_panel.reset_transient();
@@ -1225,6 +1226,11 @@ impl ShelluneView {
         match result {
             Ok(saved_id) => {
                 self.note_data_changed(cx);
+                // In the side panel a saved note opens on its own page, from which the
+                // list is one step back (ADR-3).
+                if self.notes_side_panel_drawn() {
+                    self.notes_panel.side_detail = Some(saved_id);
+                }
                 self.notes_panel.editor = None;
                 self.notes_panel.selected = Some(saved_id);
                 self.toast(
@@ -1734,6 +1740,9 @@ impl ShelluneView {
             Ok(true) => {
                 self.note_data_changed(cx);
                 self.notes_panel.pending_delete = None;
+                if self.notes_panel.side_detail == Some(id) {
+                    self.notes_panel.side_detail = None;
+                }
                 if self.notes_panel.selected == Some(id) {
                     self.notes_panel.selected = None;
                     self.ensure_selected_note();
@@ -1938,24 +1947,6 @@ impl ShelluneView {
         // While a note is edited the dialog's height goes to the body; the line about
         // what notes are is for the list.
         let editing = self.notes_panel.editor.as_ref();
-        let shared = copy::shared_for(self.workspace.locale());
-        let dock_button = self.can_dock_side_panel(cx).then(|| {
-            components::compact_button("", Variant::Ghost, metrics)
-                .id("notes.modal.dock")
-                .debug_selector(|| "notes.modal.dock".to_owned())
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .tooltip(components::tooltip(shared.dock_panel_hint))
-                .child(icons::icon(
-                    Icon::Sidebar,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_SECONDARY),
-                ))
-                .child(shared.dock_panel)
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.dock_modal_to_side_panel(super::SessionSidePanel::Notes, cx);
-                }))
-                .into_any_element()
-        });
         let modal_title = match editing {
             Some(editor) if editor.id.is_none() => strings.new_note.to_owned(),
             Some(_) => strings.edit_note.to_owned(),
@@ -1965,7 +1956,7 @@ impl ShelluneView {
             Some(Icon::File),
             modal_title,
             editing.is_none().then(|| strings.subtitle.to_owned()),
-            dock_button,
+            None,
             "notes.close",
             cx,
             guarded,
@@ -2186,62 +2177,18 @@ impl ShelluneView {
             ));
         }
 
-        let visible = self.filtered_notes();
-        let collapsed_side_list =
-            in_side_panel && self.notes_panel.side_list_collapsed && !visible.is_empty();
-
-        if collapsed_side_list {
-            let shared = copy::shared_for(self.workspace.locale());
-            let show_label = copy::fill(
-                strings.side_show_list,
-                &[("count", &visible.len().to_string())],
-            );
-            let mut bar = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .w_full()
-                .min_w_0()
-                .debug_selector(|| "notes.side.collapsed_bar".to_owned())
-                .child(
-                    components::compact_button("", Variant::Secondary, metrics)
-                        .id("notes.side.toggle_list")
-                        .debug_selector(|| "notes.side.toggle_list".to_owned())
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(icons::icon(
-                            Icon::ChevronDown,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_SECONDARY),
-                        ))
-                        .child(SharedString::from(show_label))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.notes_panel.side_list_collapsed = false;
-                            cx.notify();
-                        })),
-                )
-                .child(div().flex_1());
-            bar = bar.child(
-                components::compact_button("", Variant::Ghost, metrics)
-                    .id("notes.side.focus_pop_out")
-                    .debug_selector(|| "notes.side.focus_pop_out".to_owned())
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .tooltip(components::tooltip(shared.pop_out_hint))
-                    .child(icons::icon(
-                        Icon::Maximize,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_SECONDARY),
-                    ))
-                    .child(shared.pop_out)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.pop_out_side_panel(super::SessionSidePanel::Notes, cx);
-                    })),
-            );
-            let detail = self
-                .active_note_in(&visible)
-                .map(|note| self.note_detail_view(note, NotesFit::SidePanel, cx));
-            return root.child(bar).children(detail);
+        // The side panel is one column: the open note has the panel to itself, with
+        // the way back to the list at its top (ADR-3).
+        if in_side_panel
+            && let Some(note) = self
+                .notes_panel
+                .side_detail
+                .and_then(|id| self.notes.get(id))
+        {
+            return root.child(self.note_detail_view(note, NotesFit::SidePanel, cx));
         }
+
+        let visible = self.filtered_notes();
 
         // Toolbar: Search + New note button.
         let mut toolbar = div()
@@ -2295,11 +2242,7 @@ impl ShelluneView {
                 this.notes_start_new(cx);
             })),
         );
-        root = root.child(toolbar).child(self.notes_filter_bar(
-            in_side_panel,
-            !visible.is_empty(),
-            cx,
-        ));
+        root = root.child(toolbar).child(self.notes_filter_bar(cx));
 
         if visible.is_empty() {
             return root.child(self.notes_empty_state(cx));
@@ -2310,6 +2253,9 @@ impl ShelluneView {
             (None, false) => NotesFit::Stacked,
         };
         let list = self.notes_list(&visible, fit, cx);
+        if fit == NotesFit::SidePanel {
+            return root.child(list);
+        }
         // Resolved strictly against the visible notes.
         let detail = self
             .active_note_in(&visible)
@@ -2347,6 +2293,30 @@ impl ShelluneView {
             ),
             None => root.child(list).children(detail),
         }
+    }
+
+    /// Opens `id` on its own page of the side panel.
+    fn notes_open_side_detail(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        self.notes_panel.selected = Some(id);
+        self.notes_panel.side_detail = Some(id);
+        self.notes_panel.pending_delete = None;
+        self.notes_panel
+            .detail_scroll
+            .set_offset(gpui::Point::default());
+        cx.notify();
+    }
+
+    /// Leaves the side panel's note page for the list, keeping the note selected.
+    fn notes_close_side_detail(&mut self, cx: &mut Context<Self>) {
+        self.notes_panel.side_detail = None;
+        self.notes_panel.pending_delete = None;
+        if matches!(
+            self.open_picker_kind(),
+            Some(PickerKind::NotesDetailMore(_) | PickerKind::NotesRebind(_))
+        ) {
+            self.open_picker = None;
+        }
+        cx.notify();
     }
 
     /// Opens a blank editor scoped to the active session's host.
@@ -2457,13 +2427,8 @@ impl ShelluneView {
     }
 
     /// The filters: the scope as one row of segments, then the group, tag, and sort
-    /// drop-downs (plus list collapse in the narrow session side panel).
-    fn notes_filter_bar(
-        &self,
-        in_side_panel: bool,
-        has_visible_notes: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// drop-downs.
+    fn notes_filter_bar(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
         let filter = self.notes_panel.scope_filter.clone();
@@ -2674,25 +2639,6 @@ impl ShelluneView {
             ));
         bar = bar.child(sort_control);
 
-        if in_side_panel && has_visible_notes {
-            bar = bar.child(
-                components::compact_button("", Variant::Ghost, metrics)
-                    .id("notes.side.toggle_list")
-                    .debug_selector(|| "notes.side.toggle_list".to_owned())
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(icons::icon(
-                        Icon::ChevronUp,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_SECONDARY),
-                    ))
-                    .child(strings.side_hide_list)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_panel.side_list_collapsed = true;
-                        cx.notify();
-                    })),
-            );
-        }
-
         // Each condition clears on its own; one button clears them all at once.
         if self.notes_narrowed() {
             bar = bar.child(
@@ -2859,21 +2805,33 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .when(fit == NotesFit::Columns, |list| list.h_full().min_h_0())
-            .when(fit != NotesFit::Columns, |list| {
-                list.flex_none().max_h(metrics.scale(NOTE_LIST_MAX_HEIGHT))
+            .map(|list| match fit {
+                NotesFit::Columns => list.h_full().min_h_0(),
+                // The list is the side panel's whole page and takes what is left.
+                NotesFit::SidePanel => list.flex_1().min_h_0(),
+                NotesFit::Stacked => list.flex_none().max_h(metrics.scale(NOTE_LIST_MAX_HEIGHT)),
             })
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.list_scroll);
+        let opens_page = fit == NotesFit::SidePanel;
         for (idx, note) in visible.iter().enumerate() {
-            list = list.child(self.note_row(idx, note, now, cx));
+            list = list.child(self.note_row(idx, note, now, opens_page, cx));
         }
         list
     }
 
     /// One row of the list: the title and when it changed, an excerpt of the body,
     /// then the scope and the first tags.
-    fn note_row(&self, idx: usize, note: &Note, now: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// `opens_page`: a click opens the note on its own page (the side panel's single
+    /// column) rather than beside the list.
+    fn note_row(
+        &self,
+        idx: usize,
+        note: &Note,
+        now: u64,
+        opens_page: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::notes_for(locale);
@@ -2953,7 +2911,9 @@ impl ShelluneView {
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.notes_panel.selected = Some(id);
                 this.notes_panel.pending_delete = None;
-                if let Some(focus) = this.notes_panel.focus.clone() {
+                if opens_page {
+                    this.notes_open_side_detail(id, cx);
+                } else if let Some(focus) = this.notes_panel.focus.clone() {
                     window.focus(&focus);
                 }
                 cx.notify();
@@ -3212,6 +3172,30 @@ impl ShelluneView {
                         cx.notify();
                     })),
             );
+        // On the side panel's own page of the note, the way back to the list leads
+        // the title (ADR-3).
+        let title: gpui::AnyElement = if fit == NotesFit::SidePanel {
+            div()
+                .flex()
+                .items_start()
+                .gap(metrics.scale(spacing::HALF))
+                .w_full()
+                .min_w_0()
+                .child(
+                    components::icon_only_button(Icon::ChevronLeft, metrics)
+                        .flex_none()
+                        .id("notes.detail.back")
+                        .debug_selector(|| "notes.detail.back".to_owned())
+                        .tooltip(components::tooltip(strings.back_to_list))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.notes_close_side_detail(cx);
+                        })),
+                )
+                .child(div().flex_1().min_w_0().child(title))
+                .into_any_element()
+        } else {
+            title.into_any_element()
+        };
         detail = detail.child(title).child(
             div()
                 .flex()
@@ -4452,6 +4436,10 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn notes_select_for_test(&mut self, id: NoteId, cx: &mut Context<Self>) {
         self.notes_panel.selected = Some(id);
+        // In the side panel's single column, choosing a note opens its page.
+        if self.notes_side_panel_drawn() {
+            self.notes_panel.side_detail = Some(id);
+        }
         cx.notify();
     }
 
@@ -4702,8 +4690,8 @@ impl ShelluneView {
 
     /// Whether the narrow side-panel list is collapsed, for a test.
     #[cfg(test)]
-    pub(crate) fn notes_side_list_collapsed_for_test(&self) -> bool {
-        self.notes_panel.side_list_collapsed
+    pub(crate) fn notes_side_detail_for_test(&self) -> Option<NoteId> {
+        self.notes_panel.side_detail
     }
 
     /// Whether the `{{var}}` parameter-fill dialog is currently open, for a test.

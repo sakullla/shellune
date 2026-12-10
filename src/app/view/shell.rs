@@ -778,8 +778,13 @@ impl ShelluneView {
                     .size(metrics.hit_target())
                     .flex_none()
                     .on_click(cx.listener(|view, _event, _window, cx| {
-                        if view.session_side_panel == Some(super::SessionSidePanel::Notes) {
-                            view.notes_close_side_panel(cx);
+                        // Shown on either tab, the panel closes; closed, it opens on
+                        // the AI tab (ADR-1).
+                        let shown = view
+                            .session_side_panel
+                            .is_some_and(|tab| view.side_panel_tab_drawn(tab));
+                        if shown {
+                            view.close_side_panel(cx);
                         } else {
                             view.toggle_ai_side_panel(cx);
                         }

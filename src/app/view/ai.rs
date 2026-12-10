@@ -472,38 +472,37 @@ impl ShelluneView {
         false
     }
 
-    /// Opens the Built-in AI Assistant: as a session side panel when viewing a
-    /// session, or as a standalone modal dialog from Home/Settings (R5).
+    /// Opens the Built-in AI Assistant: on the AI tab of the session side panel
+    /// beside a terminal, or as a standalone dialog on pages without one (ADR-1).
     pub fn open_ai_panel(&mut self, cx: &mut Context<Self>) {
         if !self.ai_enabled {
             return;
         }
-        // The AI takes the place of the notes: an edited note draft on screen asks
-        // first, and the AI opens once the draft is discarded (ADR-5).
+        if self.side_panel_context() {
+            // The notes are kept behind the AI tab, an edited draft included.
+            self.show_side_panel_tab(super::SessionSidePanel::Ai, cx);
+            return;
+        }
+        // The AI dialog takes the place of the notes dialog: an edited note draft on
+        // screen asks first, and the AI opens once the draft is discarded (ADR-5).
         if self.notes_editor_shown()
             && self.notes_ask_before(crate::app::notes::LeaveEditor::OpenAi, cx)
         {
             return;
         }
+        self.ai_prepare_for_display(cx);
+        self.open_tool(Tool::Ai, cx);
+        cx.notify();
+    }
+
+    /// Readies the AI surface about to be shown: the composer exists, the transcript
+    /// follows the active conversation, and the composer takes the keyboard.
+    pub(super) fn ai_prepare_for_display(&mut self, cx: &mut Context<Self>) {
         self.ensure_ai_prompt_field(cx);
         let slack = self.metrics().scale(AI_FOLLOW_SLACK);
         let conversation = self.ai_conversation_id();
         self.ai_panel.sync_transcript(&conversation, slack);
-        if self.shows_terminal(self.workspace.destination()) && self.active.is_some() {
-            if let Some(session_id) = self.active
-                && self.files.is_open(session_id)
-            {
-                self.toggle_files(session_id, cx);
-            }
-            if self.tool == Some(Tool::Notes) || self.tool == Some(Tool::Ai) {
-                self.tool = None;
-            }
-            self.session_side_panel = Some(super::SessionSidePanel::Ai);
-        } else {
-            self.open_tool(Tool::Ai, cx);
-        }
         self.focus_ai_prompt_pending = true;
-        cx.notify();
     }
 
     /// Whether the session's AI side panel is currently drawn on screen.
@@ -515,21 +514,13 @@ impl ShelluneView {
             && !self.active.is_some_and(|id| self.files.is_open(id))
     }
 
-    /// Toggles the Built-in AI Assistant side panel in the active session (R5).
+    /// Opens the AI tab of the session side panel, or closes the panel when it
+    /// already shows the AI (R1).
     pub fn toggle_ai_side_panel(&mut self, cx: &mut Context<Self>) {
         if !self.ai_enabled {
             return;
         }
-        if self.session_side_panel == Some(super::SessionSidePanel::Ai) {
-            self.session_side_panel = None;
-            self.drop_ai_pickers();
-            self.ai_reset_transient_ui();
-            self.markdown_selection.clear();
-            cx.notify();
-        } else {
-            self.markdown_selection.clear();
-            self.open_ai_panel(cx);
-        }
+        self.toggle_side_panel_tab(super::SessionSidePanel::Ai, cx);
     }
 
     /// Explicitly attaches one Runbook note as an AI context chip (deduplicated) and opens AI (R3, R5).
@@ -1687,29 +1678,11 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
-        let shared = copy::shared_for(self.workspace.locale());
-        let dock_button = self.can_dock_side_panel(cx).then(|| {
-            components::compact_button("", Variant::Ghost, metrics)
-                .id("ai.modal.dock")
-                .debug_selector(|| "ai.modal.dock".to_owned())
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .tooltip(components::tooltip(shared.dock_panel_hint))
-                .child(icons::icon(
-                    Icon::Sidebar,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_SECONDARY),
-                ))
-                .child(shared.dock_panel)
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.dock_modal_to_side_panel(super::SessionSidePanel::Ai, cx);
-                }))
-                .into_any_element()
-        });
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Sparkle),
             strings.panel_title.to_owned(),
             None,
-            dock_button,
+            None,
             "ai.close",
             cx,
             close,
