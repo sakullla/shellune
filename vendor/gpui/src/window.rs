@@ -3586,6 +3586,16 @@ impl Window {
         subscription
     }
 
+    /// The cursor the last drawn frame asks for where the mouse is, as
+    /// `reset_cursor_style` would set it on a hovered window. Test windows are never
+    /// hovered, so the platform cursor is not set there; tests read this instead.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cursor_style_for_test(&self) -> CursorStyle {
+        self.rendered_frame
+            .cursor_style(self)
+            .unwrap_or(CursorStyle::Arrow)
+    }
+
     fn reset_cursor_style(&self, cx: &mut App) {
         // Set the cursor only if we're the active window.
         if self.is_window_hovered() {

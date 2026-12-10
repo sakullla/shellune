@@ -5227,7 +5227,6 @@ pub(crate) type NotesEditorFieldsForTest = (
     gpui::Point<Pixels>,
 );
 
-/// How the list and the open note share the space they are drawn in.
 /// What a row of the side panel's group and tag drop-down narrows the notes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SideFilterPick {
@@ -5246,6 +5245,7 @@ enum SideDetailAction {
     Delete,
 }
 
+/// How the list and the open note share the space they are drawn in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotesFit {
     /// Side by side in the notes dialog: each column fills the height it is given.

@@ -5980,7 +5980,8 @@ impl TerminalPane {
     }
 
     /// Files dropped on the terminal: on a server reached over SSH, uploaded over its
-    /// file channel first; anywhere else, sent with trzsz (R8).
+    /// file channel first; in a local shell, their paths typed at the cursor (R5); on
+    /// a Telnet device or a serial line, sent with trzsz (R8).
     fn drop_paths(
         &mut self,
         paths: &[std::path::PathBuf],
@@ -12915,8 +12916,11 @@ pub fn quote_posix_path(path: &str) -> String {
 /// How a local shell reads a quoted path typed at its prompt (R5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellQuoting {
-    /// A POSIX shell (sh, bash, zsh, fish, WSL, Git Bash): single quotes.
+    /// A POSIX shell (sh, bash, zsh, fish, Git Bash): single quotes.
     Posix,
+    /// A WSL distribution on Windows: the Windows path as WSL mounts it, in POSIX
+    /// quotes (`C:\x` is `/mnt/c/x`, `\\wsl$\<distro>\x` is `/x`).
+    Wsl,
     /// PowerShell: single quotes, a quote inside written twice.
     PowerShell,
     /// cmd, and any other Windows program: double quotes when needed.
@@ -12925,10 +12929,12 @@ pub enum ShellQuoting {
 
 impl ShellQuoting {
     /// The quoting `shell` takes. On Windows the built-in and custom entries are told
-    /// apart only by their program; WSL and Git Bash are POSIX shells everywhere.
+    /// apart only by their program; WSL and Git Bash are POSIX shells everywhere, and
+    /// WSL on Windows also sees Windows paths where it mounts them.
     #[must_use]
     pub fn for_shell(shell: &LocalShell, windows: bool) -> Self {
         match shell.kind() {
+            LocalShellKind::Wsl { .. } if windows => Self::Wsl,
             LocalShellKind::Wsl { .. } | LocalShellKind::GitBash => Self::Posix,
             LocalShellKind::Builtin | LocalShellKind::Custom if windows => {
                 let program = shell.program().trim().trim_matches('"');
@@ -12954,6 +12960,7 @@ impl ShellQuoting {
 pub fn quote_path_for_shell(path: &str, quoting: ShellQuoting) -> String {
     match quoting {
         ShellQuoting::Posix => quote_posix_path(path),
+        ShellQuoting::Wsl => quote_posix_path(&wsl_path(path)),
         ShellQuoting::PowerShell => {
             let plain = !path.is_empty()
                 && path
@@ -12984,10 +12991,71 @@ pub fn quote_path_for_shell(path: &str, quoting: ShellQuoting) -> String {
                 path.to_owned()
             } else {
                 // A Windows path cannot hold `"`; one that does is typed without it.
-                format!("\"{}\"", path.replace('"', ""))
+                // cmd expands `%NAME%` even inside double quotes, so each `%` is typed
+                // outside them and escaped: `"a"^%"b"`. The `%` that starts a name
+                // then ends at a quote, which no variable holds, so nothing expands,
+                // and the caret leaves a plain `%`. Backslashes right before a quote
+                // are doubled, so a program reading its arguments the Windows way does
+                // not take `\"` for a quote inside the path.
+                let mut quoted = String::with_capacity(path.len() + 2);
+                let mut backslashes = 0;
+                let close = |quoted: &mut String, backslashes: usize| {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes));
+                    quoted.push('"');
+                };
+                quoted.push('"');
+                for c in path.chars().filter(|c| *c != '"') {
+                    match c {
+                        '\\' => {
+                            backslashes += 1;
+                            quoted.push(c);
+                        }
+                        '%' => {
+                            close(&mut quoted, backslashes);
+                            quoted.push_str("^%\"");
+                            backslashes = 0;
+                        }
+                        _ => {
+                            backslashes = 0;
+                            quoted.push(c);
+                        }
+                    }
+                }
+                close(&mut quoted, backslashes);
+                quoted
             }
         }
     }
+}
+
+/// A Windows path as WSL sees it: a drive is mounted under `/mnt/<letter>`, and a
+/// path into the distribution itself (`\\wsl$\<distro>\...` or
+/// `\\wsl.localhost\<distro>\...`) is that path inside it. Anything else is kept.
+#[must_use]
+pub fn wsl_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = path[2..].replace('\\', "/");
+        let rest = rest.trim_start_matches('/');
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        return if rest.is_empty() {
+            format!("/mnt/{drive}")
+        } else {
+            format!("/mnt/{drive}/{rest}")
+        };
+    }
+    let unified = path.replace('\\', "/");
+    let lower = unified.to_ascii_lowercase();
+    for prefix in ["//wsl$/", "//wsl.localhost/"] {
+        if lower.starts_with(prefix) {
+            let after = &unified[prefix.len()..];
+            return match after.find('/') {
+                Some(slash) => after[slash..].to_owned(),
+                None => "/".to_owned(),
+            };
+        }
+    }
+    path.to_owned()
 }
 
 /// A Kitty graphics command, `ESC _ G <control> ; <base64 of payload> ESC \`, as a
@@ -14801,6 +14869,39 @@ mod ink_tests {
             quote_path_for_shell("C:\\Program Files\\a&b.png", cmd),
             "\"C:\\Program Files\\a&b.png\""
         );
+        assert_eq!(
+            quote_path_for_shell("C:\\%PATH%\\a b.png", cmd),
+            "\"C:\\\\\"^%\"PATH\"^%\"\\a b.png\"",
+            "a percent sign is typed escaped, outside the quotes"
+        );
+        assert_eq!(
+            quote_path_for_shell("C:\\My Dir\\", cmd),
+            "\"C:\\My Dir\\\\\"",
+            "a trailing backslash does not escape the closing quote"
+        );
+        let wsl = ShellQuoting::Wsl;
+        assert_eq!(
+            quote_path_for_shell("C:\\Users\\me\\a.png", wsl),
+            "/mnt/c/Users/me/a.png"
+        );
+        assert_eq!(
+            quote_path_for_shell("D:\\My Files\\it's.png", wsl),
+            "'/mnt/d/My Files/it'\\''s.png'"
+        );
+        assert_eq!(
+            quote_path_for_shell("\\\\wsl$\\Ubuntu\\home\\me\\a.txt", wsl),
+            "/home/me/a.txt"
+        );
+        assert_eq!(
+            quote_path_for_shell("\\\\wsl.localhost\\Ubuntu\\home\\me", wsl),
+            "/home/me"
+        );
+        assert_eq!(super::wsl_path("C:\\"), "/mnt/c");
+        assert_eq!(
+            super::wsl_path("\\\\server\\share\\a"),
+            "\\\\server\\share\\a",
+            "a share WSL does not mount is kept as it is"
+        );
     }
 
     #[test]
@@ -14842,6 +14943,11 @@ mod ink_tests {
             ShellQuoting::for_shell(&git_bash, true),
             ShellQuoting::Posix
         );
+        let wsl = builtin("wsl.exe").with_kind(LocalShellKind::Wsl {
+            distro: "Ubuntu".to_owned(),
+        });
+        assert_eq!(ShellQuoting::for_shell(&wsl, true), ShellQuoting::Wsl);
+        assert_eq!(ShellQuoting::for_shell(&wsl, false), ShellQuoting::Posix);
     }
 
     #[test]
@@ -14853,6 +14959,65 @@ mod ink_tests {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+
+    #[gpui::test]
+    async fn the_pointer_keeps_one_shape_over_a_redrawing_program_and_overlays_set_theirs_only_when_hovered(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = cx.add_window_view(|_, cx| {
+            TerminalPane::without_process(
+                LocalShell::new("Test shell", "test-shell"),
+                EventTag::new(shellune_core::SessionId::new(), 0),
+                GridSize::new(80, 24),
+                shellune_terminal::DEFAULT_FONT_SIZE,
+                theme::Appearance::Dark,
+                Locale::English,
+                cx,
+            )
+        });
+        // History above the screen, so the scrollbar track is drawn over the grid.
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                for line in 0..80 {
+                    pane.feed_for_test(format!("line {line}\r\n").as_bytes(), cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+        let viewport = cx
+            .debug_bounds("terminal.viewport")
+            .expect("the grid is drawn");
+        let thumb = cx
+            .debug_bounds("terminal.scrollbar.thumb")
+            .expect("history draws the scrollbar");
+        cx.simulate_mouse_move(viewport.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let cursor = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.cursor_style_for_test())
+        };
+        assert_eq!(cursor(cx), gpui::CursorStyle::IBeam);
+        // A program redrawing under a still pointer, spinner title and all, leaves the
+        // pointer as it is: no frame falls back to the arrow (R4).
+        for frame in ["⠋", "⠙", "⠹", "⠸"].iter().cycle().take(12) {
+            cx.update(|_, app| {
+                pane.update(app, |pane, cx| {
+                    pane.feed_for_test(
+                        format!("\x1b]0;{frame} omp\x07\r{frame} working").as_bytes(),
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(cursor(cx), gpui::CursorStyle::IBeam, "frame {frame}");
+        }
+        // The scrollbar asks for its own pointer only under the mouse.
+        cx.simulate_mouse_move(thumb.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_ne!(cursor(cx), gpui::CursorStyle::IBeam);
+        cx.simulate_mouse_move(viewport.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), gpui::CursorStyle::IBeam);
+    }
 
     #[gpui::test]
     async fn history_completion_accepts_edits_and_preserves_tab(cx: &mut gpui::TestAppContext) {
