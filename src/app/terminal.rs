@@ -29,7 +29,9 @@ use gpui::{
 };
 use std::ops::Range;
 
-use shellune_core::{EventTag, LocalShell, SessionFailure, TerminalMode, program_title_in_limits};
+use shellune_core::{
+    EventTag, LocalShell, LocalShellKind, SessionFailure, TerminalMode, program_title_in_limits,
+};
 use shellune_ssh::{
     AgentForwardStatus, ChainEvent, ChainSession, RemoteEvent, RemoteSession, SharedSshTransport,
     ShellSession, X11Status,
@@ -5989,16 +5991,37 @@ impl TerminalPane {
             return;
         }
         window.focus(&self.focus);
-        match self.origin {
+        match &self.origin {
             PaneOrigin::Remote { .. } => cx.emit(PaneRequest::UploadFiles(paths.to_vec())),
-            // A local shell, a Telnet device and a serial line have no file channel of
-            // their own: the files go inside the terminal stream, with `trz` typed for
-            // them (R8). A local shell that is not logged in anywhere says so in its
-            // own words, and the pane says trzsz did not answer.
-            PaneOrigin::Local(_) | PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => {
+            // A local shell reads the files where they are: their paths are typed at
+            // the cursor as the shell quotes them, with no line break, through the
+            // paste path so bracketed paste and broadcast apply (R5).
+            PaneOrigin::Local(shell) => {
+                let quoting = ShellQuoting::for_shell(shell, cfg!(windows));
+                self.insert_dropped_paths(paths, quoting, cx);
+            }
+            // A Telnet device and a serial line have no file channel of their own: the
+            // files go inside the terminal stream, with `trz` typed for them (R8).
+            PaneOrigin::Serial { .. } | PaneOrigin::Telnet { .. } => {
                 self.start_trzsz_upload(paths.to_vec(), cx);
             }
         }
+    }
+
+    /// Types `paths` at the cursor, quoted for the shell, then a space (R5).
+    fn insert_dropped_paths(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        quoting: ShellQuoting,
+        cx: &mut Context<Self>,
+    ) {
+        let mut text = paths
+            .iter()
+            .map(|path| quote_path_for_shell(&path.to_string_lossy(), quoting))
+            .collect::<Vec<_>>()
+            .join(" ");
+        text.push(' ');
+        self.stage_paste(&text, cx);
     }
 
     /// Drops files on the terminal, as a drag from the file manager does.
@@ -12889,6 +12912,84 @@ pub fn quote_posix_path(path: &str) -> String {
     }
 }
 
+/// How a local shell reads a quoted path typed at its prompt (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellQuoting {
+    /// A POSIX shell (sh, bash, zsh, fish, WSL, Git Bash): single quotes.
+    Posix,
+    /// PowerShell: single quotes, a quote inside written twice.
+    PowerShell,
+    /// cmd, and any other Windows program: double quotes when needed.
+    Cmd,
+}
+
+impl ShellQuoting {
+    /// The quoting `shell` takes. On Windows the built-in and custom entries are told
+    /// apart only by their program; WSL and Git Bash are POSIX shells everywhere.
+    #[must_use]
+    pub fn for_shell(shell: &LocalShell, windows: bool) -> Self {
+        match shell.kind() {
+            LocalShellKind::Wsl { .. } | LocalShellKind::GitBash => Self::Posix,
+            LocalShellKind::Builtin | LocalShellKind::Custom if windows => {
+                let program = shell.program().trim().trim_matches('"');
+                let file = program
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(program)
+                    .to_ascii_lowercase();
+                let stem = file.strip_suffix(".exe").unwrap_or(&file);
+                match stem {
+                    "pwsh" | "powershell" => Self::PowerShell,
+                    "bash" | "sh" | "zsh" | "fish" | "wsl" => Self::Posix,
+                    _ => Self::Cmd,
+                }
+            }
+            LocalShellKind::Builtin | LocalShellKind::Custom => Self::Posix,
+        }
+    }
+}
+
+/// `path` as the shell that `quoting` names reads it, quoted only when it needs it (R5).
+#[must_use]
+pub fn quote_path_for_shell(path: &str, quoting: ShellQuoting) -> String {
+    match quoting {
+        ShellQuoting::Posix => quote_posix_path(path),
+        ShellQuoting::PowerShell => {
+            let plain = !path.is_empty()
+                && path
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/\\._-:".contains(c));
+            if plain {
+                path.to_owned()
+            } else {
+                // PowerShell takes the typographic single quotes as quotes too.
+                let mut quoted = String::with_capacity(path.len() + 2);
+                quoted.push('\'');
+                for c in path.chars() {
+                    if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                        quoted.push(c);
+                    }
+                    quoted.push(c);
+                }
+                quoted.push('\'');
+                quoted
+            }
+        }
+        ShellQuoting::Cmd => {
+            let plain = !path.is_empty()
+                && !path
+                    .chars()
+                    .any(|c| c.is_whitespace() || "&()[]{}^=;!'+,`~%<>|\"".contains(c));
+            if plain {
+                path.to_owned()
+            } else {
+                // A Windows path cannot hold `"`; one that does is typed without it.
+                format!("\"{}\"", path.replace('"', ""))
+            }
+        }
+    }
+}
+
 /// A Kitty graphics command, `ESC _ G <control> ; <base64 of payload> ESC \`, as a
 /// program writes it (R10). The tests and the capture scenario draw Kitty images
 /// through the bytes a real program sends; the application only ever reads them.
@@ -14663,6 +14764,84 @@ mod ink_tests {
         );
         assert_eq!(quote_posix_path("it's"), "'it'\\''s'");
         assert_eq!(quote_posix_path("~/下载/x"), "'~/下载/x'");
+    }
+
+    #[test]
+    fn a_dropped_path_is_quoted_the_way_its_shell_reads_it() {
+        use super::{ShellQuoting, quote_path_for_shell};
+        let posix = ShellQuoting::Posix;
+        assert_eq!(quote_path_for_shell("/tmp/a.png", posix), "/tmp/a.png");
+        assert_eq!(
+            quote_path_for_shell("/tmp/my file.png", posix),
+            "'/tmp/my file.png'"
+        );
+        assert_eq!(
+            quote_path_for_shell("/tmp/it's.png", posix),
+            "'/tmp/it'\\''s.png'"
+        );
+        let pwsh = ShellQuoting::PowerShell;
+        assert_eq!(
+            quote_path_for_shell("C:\\Users\\me\\a.png", pwsh),
+            "C:\\Users\\me\\a.png"
+        );
+        assert_eq!(
+            quote_path_for_shell("C:\\Users\\me\\my file.png", pwsh),
+            "'C:\\Users\\me\\my file.png'"
+        );
+        assert_eq!(
+            quote_path_for_shell("C:\\it's $x.png", pwsh),
+            "'C:\\it''s $x.png'"
+        );
+        let cmd = ShellQuoting::Cmd;
+        assert_eq!(
+            quote_path_for_shell("C:\\Users\\me\\a.png", cmd),
+            "C:\\Users\\me\\a.png"
+        );
+        assert_eq!(
+            quote_path_for_shell("C:\\Program Files\\a&b.png", cmd),
+            "\"C:\\Program Files\\a&b.png\""
+        );
+    }
+
+    #[test]
+    fn the_quoting_follows_the_shell_program() {
+        use super::ShellQuoting;
+        use shellune_core::LocalShellKind;
+        let builtin = |program: &str| shellune_core::LocalShell::new("x", program);
+        assert_eq!(
+            ShellQuoting::for_shell(&builtin("/bin/zsh"), false),
+            ShellQuoting::Posix
+        );
+        assert_eq!(
+            ShellQuoting::for_shell(&builtin("pwsh"), false),
+            ShellQuoting::Posix,
+            "outside Windows every shell takes POSIX quotes"
+        );
+        assert_eq!(
+            ShellQuoting::for_shell(
+                &builtin("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+                true
+            ),
+            ShellQuoting::PowerShell
+        );
+        assert_eq!(
+            ShellQuoting::for_shell(&builtin("pwsh.exe"), true),
+            ShellQuoting::PowerShell
+        );
+        assert_eq!(
+            ShellQuoting::for_shell(&builtin("C:\\Windows\\System32\\cmd.exe"), true),
+            ShellQuoting::Cmd
+        );
+        assert_eq!(
+            ShellQuoting::for_shell(&builtin("C:\\tools\\nu.exe"), true),
+            ShellQuoting::Cmd
+        );
+        let git_bash =
+            builtin("C:\\Program Files\\Git\\bin\\bash.exe").with_kind(LocalShellKind::GitBash);
+        assert_eq!(
+            ShellQuoting::for_shell(&git_bash, true),
+            ShellQuoting::Posix
+        );
     }
 
     #[test]

@@ -1061,6 +1061,14 @@ impl TextField {
         self.masked
     }
 
+    /// Whether the field draws a box and a leading icon of its own, for the tests that
+    /// check a search box framed by its caller is drawn once (R8).
+    #[cfg(test)]
+    #[must_use]
+    pub fn draws_own_frame_for_test(&self) -> (bool, bool) {
+        (!self.bare, self.leading.is_some() && !self.bare)
+    }
+
     /// The words shown while the field is empty.
     #[cfg(test)]
     #[must_use]

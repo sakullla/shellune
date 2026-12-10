@@ -2484,7 +2484,7 @@ impl ShelluneView {
                     }))
                 }),
             )
-            // Broadcast input of this tab: started when it has two terminals; once it
+            // Broadcast input of this tab: offered only when it has two terminals; once it
             // runs, its members are chosen again or it is stopped from here (R1).
             .when_some(tab, |menu, tab_id| {
                 let broadcast = copy::broadcast_for(self.workspace.locale());
@@ -2519,23 +2519,26 @@ impl ShelluneView {
                             },
                         )),
                     )
-                } else {
-                    let possible = self.broadcast_possible(tab_id);
+                } else if self.broadcast_possible(tab_id) {
                     menu.child(
                         item(
                             broadcast.start,
                             "tab.menu.broadcast.start",
                             Icon::Broadcast,
                             self.keymap.label("broadcast.toggle"),
-                            possible,
+                            true,
                         )
-                        .when(possible, |entry| {
-                            entry.on_click(cx.listener(move |this, _event, window, cx| {
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
                                 this.close_tab_menu(window, cx);
                                 this.start_broadcast(tab_id, window, cx);
-                            }))
-                        }),
+                            },
+                        )),
                     )
+                } else {
+                    // A tab with fewer than two terminals has nothing to broadcast to,
+                    // so the entry is not offered at all (R7).
+                    menu
                 }
             })
             .when_some(forward_host, |menu, host| {

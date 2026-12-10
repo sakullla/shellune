@@ -766,8 +766,10 @@ impl ShelluneView {
         let strings = copy::snippet_vars_for(self.workspace.locale());
         let search = cx.new(|cx| {
             let mut field = TextField::new(strings.picker_search, cx);
-            field.set_leading_icon(Icon::Search, cx);
             field.set_clearable(true, cx);
+            // `components::search_field` draws the frame and the magnifier; a boxed
+            // field inside it drew two of each (R8).
+            field.set_bare(true, cx);
             field
         });
         cx.observe(&search, |view, field, cx| {
@@ -1115,6 +1117,13 @@ impl ShelluneView {
     /// Whether the chooser is open.
     pub fn snippet_picker_open_for_test(&self) -> bool {
         self.snippet_picker.is_some()
+    }
+
+    /// The chooser's search field.
+    pub fn snippet_picker_search_for_test(&self) -> Option<Entity<TextField>> {
+        self.snippet_picker
+            .as_ref()
+            .map(|picker| picker.search.clone())
     }
 
     /// The names the chooser lists for what is typed.

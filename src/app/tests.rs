@@ -86512,6 +86512,103 @@ async fn broadcast_ends_with_its_members_and_its_tab(cx: &mut TestAppContext) {
     assert!(!saved, "no file of the data directory mentions a broadcast");
 }
 
+/// Right-clicks the first tab, which opens its menu.
+fn open_first_tab_menu(cx: &mut VisualTestContext) {
+    let center = bounds_of(cx, "session.tab.0").center();
+    cx.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("tab.menu").is_some(),
+        "the tab menu is open"
+    );
+}
+
+/// The tab menu offers broadcast input only when the tab has two terminals: a single
+/// terminal shows no start entry, and the shortcut still says why. Once a second
+/// terminal is split in the entry appears and opens the picker; a running broadcast
+/// keeps its choose and stop entries (R7).
+#[gpui::test]
+async fn the_tab_menu_offers_broadcast_only_with_two_terminals(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("a valid host");
+    let mut scripts = Vec::new();
+    let mut ssh = Vec::new();
+    let mut script = shellune_ssh::ScriptedSession::new();
+    let session = script.take_session();
+    scripts.push(script);
+    ssh.push(cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_live_remote_session_for_test(&host, session, cx)
+        })
+    }));
+    cx.run_until_parked();
+    focus_broadcast_pane(cx, &view, ssh[0]);
+
+    open_first_tab_menu(cx);
+    assert!(
+        cx.debug_bounds("tab.menu.broadcast.start").is_none(),
+        "one terminal has nothing to broadcast to"
+    );
+    assert!(cx.debug_bounds("tab.menu.broadcast.choose").is_none());
+    assert!(cx.debug_bounds("tab.menu.broadcast.stop").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    cx.simulate_keystrokes(&broadcast_key());
+    cx.run_until_parked();
+    let strings = copy::broadcast_for(Locale::English);
+    assert_eq!(
+        toasts_titled(&view, cx, strings.too_few).len(),
+        1,
+        "the shortcut still says why nothing started"
+    );
+    assert_eq!(broadcast_members(cx, &view), Vec::<SessionId>::new());
+
+    // A second terminal split into the tab.
+    let mut script = shellune_ssh::ScriptedSession::new();
+    let session = script.take_session();
+    scripts.push(script);
+    ssh.push(cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(
+                view.workspace_mut_for_test()
+                    .arm_split(SplitAxis::LeftRight)
+            );
+            view.attach_live_remote_session_for_test(&host, session, cx)
+        })
+    }));
+    cx.run_until_parked();
+    focus_broadcast_pane(cx, &view, ssh[0]);
+    open_first_tab_menu(cx);
+    assert!(cx.debug_bounds("tab.menu.broadcast.stop").is_none());
+    click(cx, "tab.menu.broadcast.start");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).broadcast_picker_open_for_test()),
+        "the entry opens the member picker"
+    );
+    assert_eq!(broadcast_members(cx, &view), ssh);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // While it runs, the menu chooses and stops it.
+    assert_eq!(
+        broadcast_members(cx, &view),
+        ssh,
+        "Escape only closes the picker"
+    );
+    // (A test frame keeps the bounds of every selector it ever drew, so the start
+    // entry drawn above cannot be checked absent here; choose and stop are new.)
+    open_first_tab_menu(cx);
+    assert!(cx.debug_bounds("tab.menu.broadcast.choose").is_some());
+    click(cx, "tab.menu.broadcast.stop");
+    cx.run_until_parked();
+    assert_eq!(broadcast_members(cx, &view), Vec::<SessionId>::new());
+    drop(scripts);
+}
+
 /// Moving the tab to another window ends its group before the panes leave (R1).
 #[gpui::test]
 async fn a_tab_moved_out_of_the_window_stops_broadcasting(cx: &mut TestAppContext) {
@@ -87200,6 +87297,17 @@ async fn the_bar_button_opens_a_searchable_chooser_for_its_terminal(cx: &mut Tes
         "the bar's button opens the chooser"
     );
     assert!(cx.debug_bounds("snippet.picker").is_some());
+    // One search box: the frame and the magnifier are `components::search_field`'s,
+    // and the field inside it is bare (R8).
+    assert!(cx.debug_bounds("snippet.picker.search").is_some());
+    let search = cx
+        .update(|_window, app| view.read(app).snippet_picker_search_for_test())
+        .expect("the chooser has a search field");
+    assert_eq!(
+        cx.update(|_window, app| search.read(app).draws_own_frame_for_test()),
+        (false, false),
+        "the field draws no box and no magnifier of its own"
+    );
     assert_eq!(
         cx.update(|_window, app| view.read(app).snippet_picker_names_for_test()),
         vec!["check disk".to_owned(), "check mem".to_owned()]
@@ -89375,11 +89483,109 @@ async fn a_broadcasting_terminal_refuses_a_transfer(cx: &mut TestAppContext) {
     );
 }
 
-/// Files dropped on a local terminal or a serial line go with trzsz: `trz` is typed,
-/// the line says it waits, and a remote end without trzsz is reported after 10 s (R8).
+/// Files dropped on a local terminal are typed at the cursor as paths the shell
+/// reads, quoted where needed and followed by a space, never by a line break; a shell
+/// that asked for bracketed paste gets them bracketed, and a full-screen program gets
+/// them too, with no trzsz notice (R5).
+#[gpui::test]
+async fn a_drop_on_a_local_shell_types_the_quoted_paths(cx: &mut TestAppContext) {
+    let (view, cx, _id, pane, prompts, _downloads) = inband_window(cx);
+    let dropped = vec![
+        PathBuf::from("/tmp/my file.png"),
+        PathBuf::from("/tmp/a.txt"),
+    ];
+    let drop = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                pane.drop_paths_for_test(&dropped, window, cx)
+            });
+        });
+        cx.run_until_parked();
+    };
+    let sent = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| String::from_utf8_lossy(pane.read(app).sent()).into_owned())
+    };
+    drop(cx);
+    assert_eq!(sent(cx), "'/tmp/my file.png' /tmp/a.txt ");
+    assert!(!sent(cx).contains('\r') && !sent(cx).contains('\n'));
+    assert!(!inband_status(cx, &pane).awaiting_trz, "no trz is typed");
+    assert!(cx.debug_bounds("terminal.inband").is_none());
+    assert!(prompts.pending().is_empty());
+
+    // A shell that turned bracketed paste on gets the paths bracketed.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\x1b[?2004h", cx));
+    });
+    cx.run_until_parked();
+    let before = sent(cx).len();
+    drop(cx);
+    assert_eq!(
+        &sent(cx)[before..],
+        "\x1b[200~'/tmp/my file.png' /tmp/a.txt \x1b[201~"
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\x1b[?2004l", cx));
+    });
+
+    // A full-screen program takes them as typed text, and nothing says trzsz.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| pane.feed_live_for_test(b"\x1b[?1049h", cx));
+    });
+    cx.run_until_parked();
+    let before = sent(cx).len();
+    drop(cx);
+    assert_eq!(&sent(cx)[before..], "'/tmp/my file.png' /tmp/a.txt ");
+    let strings = copy::inband_for(Locale::English);
+    assert!(toasts_titled(&view, cx, strings.full_screen_title).is_empty());
+    assert!(!inband_status(cx, &pane).awaiting_trz);
+}
+
+/// Both ends of a scripted serial line, kept so the line stays open.
+type SerialPorts = (Arc<FakePort>, Arc<FakePort>);
+
+/// A serial line held for an in-band transfer test, with the downloads folder
+/// remembered and the scripted file dialog installed. The ports are handed back so the
+/// line stays open for as long as the test runs.
+fn inband_serial_window(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ShelluneView>,
+    &mut VisualTestContext,
+    Entity<TerminalPane>,
+    crate::app::file_prompt::ScriptedPrompts,
+    PathBuf,
+    SerialPorts,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let prompts = cx.update(|_window, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+    let downloads = crate::app::view::scratch_run_root()
+        .join(format!("inband-serial-downloads-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&downloads).expect("the downloads folder can be made");
+    crate::app::view::remove_with_this_test(downloads.clone());
+    cx.update(|_window, app| {
+        view.update(app, |view, _cx| {
+            view.remember_download_dir_for_test(&downloads)
+        });
+    });
+    let (link, device, peer) = scripted_serial();
+    let id = mount_scripted_serial(&view, cx, "bench", "/dev/ttyFAKE3", false, link);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("a terminal");
+    cx.update(|window, app| {
+        let focus = pane.read(app).focus_handle().clone();
+        window.focus(&focus);
+    });
+    cx.run_until_parked();
+    (view, cx, pane, prompts, downloads, (device, peer))
+}
+
+/// Files dropped on a line without a file channel go with trzsz: `trz` is typed, the
+/// line says it waits, and a remote end without trzsz is reported after 10 s (R8).
 #[gpui::test]
 async fn a_drop_without_a_file_channel_starts_trz(cx: &mut TestAppContext) {
-    let (view, cx, _id, pane, prompts, downloads) = inband_window(cx);
+    let (view, cx, pane, prompts, downloads, _ports) = inband_serial_window(cx);
     let file = downloads.join("drop.txt");
     std::fs::write(&file, b"dropped").unwrap();
     let dropped = vec![file.clone()];
@@ -89476,11 +89682,12 @@ async fn a_drop_on_a_serial_line_types_trz_for_the_device(cx: &mut TestAppContex
     assert!(inband_status(cx, &pane).awaiting_trz);
 }
 
-/// Files dropped while a full-screen program runs are not typed into it as `trz`: the
-/// user is told why, and the same drop goes through once the program has exited (R8).
+/// Files dropped on a serial line while a full-screen program runs are not typed into
+/// it as `trz`: the user is told why, and the same drop goes through once the program
+/// has exited (R8).
 #[gpui::test]
 async fn a_drop_on_a_full_screen_program_does_not_type_trz_into_it(cx: &mut TestAppContext) {
-    let (view, cx, _id, pane, prompts, downloads) = inband_window(cx);
+    let (view, cx, pane, prompts, downloads, _ports) = inband_serial_window(cx);
     let file = downloads.join("drop.txt");
     std::fs::write(&file, b"dropped").unwrap();
     let dropped = vec![file];
