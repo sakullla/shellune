@@ -1231,6 +1231,11 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_title(&mut self, title: &str) {
+        // Shellune: retitling the window relayouts the title bar, which resets the
+        // mouse pointer; skip it when the title is unchanged.
+        if self.get_title() == title {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let window = self.0.lock().native_window;

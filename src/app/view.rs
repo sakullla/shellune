@@ -29575,14 +29575,22 @@ impl ShelluneView {
         }
     }
 
-    /// The title of the system window: the label of the tab on screen followed by
-    /// the product name, or the product name alone when no tab is shown.
+    /// The title of the system window: the trusted label of the tab on screen (the
+    /// user's own name, else the automatic one) followed by the product name, or the
+    /// product name alone when no tab is shown.
+    ///
+    /// The title a program gives its window (OSC 0/2) stays on the tab strip only.
+    /// A program could otherwise pass itself off as another application, and one
+    /// that animates its title (a spinner, as `omp` does) would retitle the system
+    /// window many times a second: on macOS every `setTitle:` relayouts the title
+    /// bar, which resets the mouse pointer to an arrow until the next frame sets it
+    /// back, so the pointer flickers over the terminal (R4).
     fn desired_window_title(&self) -> String {
         let label = self
             .active
             .filter(|_| self.shows_terminal(self.workspace.destination()))
             .filter(|id| self.workspace.session(*id).is_some())
-            .map(|id| self.tab_label(id).0)
+            .map(|id| self.tab_trusted_title(id))
             .filter(|label| !label.is_empty());
         match label {
             Some(label) => format!("{label} — {}", crate::app::product::NAME),

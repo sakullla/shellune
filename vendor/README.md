@@ -17,6 +17,7 @@ re-run the check each one names before accepting the upgrade.
 | Clipboard images and mixed items | `src/platform.rs`, `src/platform/windows/{clipboard,dib}.rs`, `src/platform/windows.rs`, `src/platform/linux/x11/{client,clipboard}.rs`, `src/platform/linux/wayland/clipboard.rs`, `src/platform/mac/platform.rs` | remote-desktop clipboard: screenshots and text-plus-image copies; macOS and Windows expose the pasteboard change count so an unchanged image need not be read again |
 | Truncated text measure cache | `src/elements/text.rs` | a truncated line draws its "…" instead of a cut letter |
 | Scroll chaining | `src/elements/div.rs` | the innermost scroll container that can still move takes the wheel and stops it; one at its end passes it on, so a list inside a scrolling dialog no longer turns both |
+| Unchanged window title | `src/platform/mac/window.rs` | `set_title` returns early when the title is the one the window already has, so a repeated title does not relayout the title bar and reset the mouse pointer |
 
 ### Frame readback
 
@@ -254,3 +255,17 @@ scroll listener is registered before the element's own mouse listeners, so its
 consumes the wheel - the settings page drops its pending category reveal there. Check
 after re-applying: a host picker in the port-forwarding dialog scrolls without moving
 the dialog, and keeps scrolling the dialog once the picker reaches its end.
+
+### Unchanged window title
+
+On macOS the released `set_title` always calls `changeWindowsItem:title:filename:`,
+`setTitle:` and `move_traffic_light()`. Each call relayouts the title bar, and
+AppKit then resets the mouse pointer to an arrow until GPUI's next frame sets the
+element's cursor again, so a window retitled many times a second makes the pointer
+flicker. The patch compares the requested title with the window's current one
+(`get_title`) and returns without touching AppKit when they are equal. Shellune
+itself no longer gives the window a program's (animated) title; this guard covers
+any other caller that repeats a title. Other platforms are unchanged. Check after
+re-applying: on macOS, run
+`while :; do for s in ⠋ ⠙ ⠹ ⠸; do printf '\e]0;%s omp\a' $s; sleep 0.08; done; done`
+in a local shell and hold the pointer over the terminal: it stays an I-beam.

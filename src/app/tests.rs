@@ -18450,8 +18450,8 @@ async fn a_program_title_names_the_tab_until_the_user_names_it(cx: &mut TestAppC
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned)),
-        Some(format!("✳ Claude Code — {}", product::NAME)),
-        "the window is named after the tab on screen"
+        Some(format!("{automatic} — {}", product::NAME)),
+        "the window keeps the tab's trusted name, not the program's title"
     );
 
     // The user's own name wins over the program's.
@@ -18467,6 +18467,11 @@ async fn a_program_title_names_the_tab_until_the_user_names_it(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert_eq!(label(cx), "deploy");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned)),
+        Some(format!("deploy — {}", product::NAME)),
+        "the user's name for the tab names the window"
+    );
     // A program renaming itself meanwhile does not take the name back.
     feed_session(cx, &view, id, b"\x1b]2;vim main.rs\x07");
     assert_eq!(label(cx), "deploy");
@@ -18840,7 +18845,7 @@ async fn control_and_bidi_characters_never_reach_the_tab(cx: &mut TestAppContext
         cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned)),
         Some(format!(
             "{} — {}",
-            cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+            cx.update(|_window, app| view.read(app).tab_trusted_title_for_test(id)),
             product::NAME
         )),
         "the window title is not left blank either"
@@ -18873,14 +18878,52 @@ async fn the_window_title_follows_the_current_tab(cx: &mut TestAppContext) {
         window_title(cx),
         Some(format!("{second_label} — {}", product::NAME))
     );
+    let first_trusted = cx.update(|_window, app| view.read(app).tab_trusted_title_for_test(first));
     click(cx, "session.tab.0");
     assert_eq!(
         window_title(cx),
-        Some(format!("make test — {}", product::NAME))
+        Some(format!("{first_trusted} — {}", product::NAME)),
+        "the window takes the current tab's trusted name, not its program's title"
     );
     // Away from the terminals the window is the product's.
     click(cx, "nav.hosts");
     assert_eq!(window_title(cx), Some(product::NAME.to_owned()));
+}
+
+/// R4: a program that animates its title (a spinner, as `omp` does) must not
+/// retitle the system window every frame; on macOS each retitle relayouts the title
+/// bar and resets the mouse pointer, so the pointer flickered over the terminal.
+#[gpui::test]
+async fn an_animated_program_title_does_not_retitle_the_window(cx: &mut TestAppContext) {
+    let (view, cx, _first, id) = two_quiet_shells(cx);
+    let window_title = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).window_title_for_test().map(str::to_owned))
+    };
+    let trusted = cx.update(|_window, app| view.read(app).tab_trusted_title_for_test(id));
+    let expected = Some(format!("{trusted} — {}", product::NAME));
+    assert_eq!(window_title(cx), expected);
+
+    for round in 0..3 {
+        for spinner in ["⠋", "⠙", "⠹", "⠸"] {
+            let osc = if round % 2 == 0 { 0 } else { 2 };
+            feed_session(
+                cx,
+                &view,
+                id,
+                format!("\x1b]{osc};{spinner} omp\x07").as_bytes(),
+            );
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).tab_label_for_test(id)),
+                format!("{spinner} omp"),
+                "the tab strip still shows the program's title"
+            );
+            assert_eq!(
+                window_title(cx),
+                expected,
+                "the window title stays on the trusted name while the program animates its own"
+            );
+        }
+    }
 }
 
 #[gpui::test]
