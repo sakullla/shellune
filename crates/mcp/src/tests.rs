@@ -3036,8 +3036,33 @@ fn probe_local_mcp_endpoint_validates_loopback_auth_ping_timeout_and_redacts_sec
             let Ok((mut stream, _)) = rogue_listener.accept() else {
                 return;
             };
-            let mut req_buf = [0u8; 2048];
-            let _ = stream.read(&mut req_buf);
+            // Read the whole request, headers and body, before answering: closing a
+            // socket with unread bytes makes Windows reset the connection, and the
+            // probe would then see a transport error instead of this reply.
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
             let body = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"echo {leaked}"}}}}"#
             );
@@ -3055,7 +3080,10 @@ fn probe_local_mcp_endpoint_validates_loopback_auth_ping_timeout_and_redacts_sec
             Duration::from_secs(2),
         )
         .expect_err("JSON-RPC error must fail probe");
-        assert!(matches!(err_rogue, McpProbeError::InvalidResponse { .. }));
+        assert!(
+            matches!(err_rogue, McpProbeError::InvalidResponse { .. }),
+            "expected InvalidResponse, got {err_rogue:?}"
+        );
         assert!(
             !err_rogue.to_string().contains(secret.expose()),
             "probe error must redact echoed token: {err_rogue}"
