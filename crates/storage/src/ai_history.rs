@@ -624,6 +624,7 @@ impl AiHistoryBook {
         if index >= conv.messages.len() {
             return false;
         }
+        conv.next_message_id = conv.effective_next_message_id();
         conv.messages.truncate(index);
         true
     }
@@ -638,6 +639,7 @@ impl AiHistoryBook {
             .last()
             .is_some_and(|msg| msg.role == AiMessageRole::Assistant && msg.cancelled)
         {
+            conv.next_message_id = conv.effective_next_message_id();
             conv.messages.pop();
             true
         } else {
@@ -764,6 +766,7 @@ impl AiHistoryBook {
                     .get(conv.messages.len() - 2)
                     .is_some_and(|m| m.role == AiMessageRole::User && m.content == message.content);
             if matches_after_cancelled {
+                conv.next_message_id = conv.effective_next_message_id();
                 conv.messages.pop();
             }
 
@@ -1366,5 +1369,95 @@ mod tests {
         assert_eq!(book.get(&tid).expect("exists").messages[0].id, Some(205));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_v062_truncate_and_pop_cancelled_preserve_monotonic_message_ids() {
+        // Simulate a legacy v0.6.2 ai_history.json (next_message_id == 0, messages have id: None).
+        let legacy_json = r#"{
+            "version": 1,
+            "conversations": [
+                {
+                    "id": "conv-truncate",
+                    "updated_unix": 100,
+                    "messages": [
+                        {"role": "user", "content": "q0", "created_unix": 10},
+                        {"role": "assistant", "content": "a1", "created_unix": 20},
+                        {"role": "user", "content": "q2", "created_unix": 30}
+                    ]
+                },
+                {
+                    "id": "conv-pop",
+                    "updated_unix": 100,
+                    "messages": [
+                        {"role": "user", "content": "q0", "created_unix": 10},
+                        {"role": "assistant", "content": "partial", "created_unix": 20, "cancelled": true}
+                    ]
+                },
+                {
+                    "id": "conv-retry",
+                    "updated_unix": 100,
+                    "messages": [
+                        {"role": "user", "content": "q0", "created_unix": 10},
+                        {"role": "assistant", "content": "partial", "created_unix": 20, "cancelled": true}
+                    ]
+                }
+            ]
+        }"#;
+        let mut book: AiHistoryBook = serde_json::from_str(legacy_json).expect("legacy parses");
+        assert_eq!(book.get("conv-truncate").expect("c1").next_message_id, 0);
+        assert_eq!(
+            book.get("conv-truncate").expect("c1").message_id_at(1),
+            Some(1)
+        );
+        assert_eq!(
+            book.get("conv-truncate").expect("c1").message_id_at(2),
+            Some(2)
+        );
+
+        // Truncating from index 1 must advance next_message_id to 3 before removing fallback IDs 1 & 2.
+        assert!(book.truncate_from("conv-truncate", 1));
+        assert_eq!(book.get("conv-truncate").expect("c1").next_message_id, 3);
+        book.push_message(
+            "conv-truncate",
+            None,
+            AiHistoryMessage::assistant("regenerated", 40, false),
+        );
+        let c1 = book.get("conv-truncate").expect("c1");
+        assert_eq!(c1.messages.len(), 2);
+        assert_eq!(c1.messages[0].id, Some(0));
+        assert_eq!(
+            c1.messages[1].id,
+            Some(3),
+            "must never reuse removed fallback id 1 or 2"
+        );
+
+        // Popping trailing cancelled assistant on legacy conversation must advance next_message_id to 2.
+        assert!(book.pop_trailing_cancelled_assistant("conv-pop"));
+        assert_eq!(book.get("conv-pop").expect("c2").next_message_id, 2);
+        book.push_message(
+            "conv-pop",
+            None,
+            AiHistoryMessage::assistant("fresh reply", 50, false),
+        );
+        let c2 = book.get("conv-pop").expect("c2");
+        assert_eq!(c2.messages.len(), 2);
+        assert_eq!(c2.messages[0].id, Some(0));
+        assert_eq!(
+            c2.messages[1].id,
+            Some(2),
+            "must never reuse popped cancelled assistant fallback id 1"
+        );
+
+        // Retry via ensure_last_user_turn after legacy cancelled assistant also advances next_message_id to 2.
+        book.ensure_last_user_turn("conv-retry", None, None, AiHistoryMessage::user("q0", 60));
+        assert_eq!(book.get("conv-retry").expect("c3").next_message_id, 2);
+        book.push_message(
+            "conv-retry",
+            None,
+            AiHistoryMessage::assistant("retried reply", 61, false),
+        );
+        let c3 = book.get("conv-retry").expect("c3");
+        assert_eq!(c3.messages[1].id, Some(2));
     }
 }

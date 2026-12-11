@@ -2922,8 +2922,8 @@ fn document_is_empty(document: &ShelluneData) -> bool {
         && shared.forwards().rules().is_empty()
         && shared.snippets().is_empty()
         && shared.known_hosts().is_empty()
-        && shared.notes().is_empty()
-        && shared.ai_providers().is_empty()
+        && shared.notes().is_completely_empty()
+        && shared.ai_providers().is_completely_empty()
 }
 
 fn hash(bytes: &[u8]) -> String {

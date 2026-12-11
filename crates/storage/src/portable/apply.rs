@@ -1237,6 +1237,10 @@ fn plan_ai_providers(
     let merged_slash_raw = merge_by(local.slash_templates(), incoming.slash_templates(), |tpl| {
         tpl.id.clone()
     });
+    let normalize_cmd = |command: &str| {
+        shellune_core::normalize_ai_slash_command(command)
+            .unwrap_or_else(|_| command.trim().trim_start_matches('/').to_ascii_lowercase())
+    };
     let incoming_ids: std::collections::HashSet<&str> = incoming
         .slash_templates()
         .iter()
@@ -1245,12 +1249,12 @@ fn plan_ai_providers(
     let incoming_cmds: std::collections::HashSet<String> = incoming
         .slash_templates()
         .iter()
-        .map(|tpl| tpl.command.trim_start_matches('/').to_ascii_lowercase())
+        .map(|tpl| normalize_cmd(&tpl.command))
         .collect();
     let mut seen_cmds = std::collections::HashSet::new();
     let mut merged_slash = Vec::with_capacity(merged_slash_raw.len());
     for tpl in merged_slash_raw {
-        let cmd = tpl.command.trim_start_matches('/').to_ascii_lowercase();
+        let cmd = normalize_cmd(&tpl.command);
         if !incoming_ids.contains(tpl.id.as_str()) && incoming_cmds.contains(&cmd) {
             continue;
         }

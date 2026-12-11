@@ -4072,3 +4072,96 @@ fn auto_remembered_secret_syncs_and_local_master_and_window_bounds_never_leak() 
     );
     assert!(!LocalMasterStore::at(&b.root).is_configured());
 }
+
+#[test]
+fn first_sync_does_not_overwrite_remote_note_templates_or_ai_rules_when_notes_and_providers_are_empty()
+ {
+    // Case 1: Remote has ONLY a custom NoteTemplate (0 notes, 0 hosts).
+    let server_notes = WebDavServer::start(USER, DAV_PASSWORD);
+    let remote_note_machine = Machine::new("first-sync-note-tpl-remote", Platform::Linux);
+    let local_note_machine = Machine::new("first-sync-note-tpl-local", Platform::Linux);
+    remote_note_machine.connect(&server_notes);
+    local_note_machine.connect(&server_notes);
+
+    let mut tpl_id = String::new();
+    remote_note_machine.edit(|state| {
+        tpl_id = state
+            .notes
+            .create_template(
+                "Incident Checklist",
+                "Incident: {{service}}",
+                ["ops".to_owned()],
+                "## Triage\n",
+            )
+            .expect("create note template");
+    });
+    expect_uploaded(remote_note_machine.service.sync());
+    let before_notes_remote = server_notes.file(REMOTE_PATH).expect("remote uploaded");
+
+    local_note_machine.edit(|state| {
+        state
+            .hosts
+            .insert(HostConfig::new("local-only", "10.0.0.9", 22, "root").expect("host"))
+            .expect("insert");
+    });
+    match local_note_machine.service.sync().expect("sync outcome") {
+        SyncOutcome::Conflict(report) => {
+            assert!(
+                report.first_sync,
+                "first sync against remote custom note templates must raise a first-sync conflict"
+            );
+        }
+        other => {
+            panic!("expected first-sync conflict protecting remote note templates, got {other:?}")
+        }
+    }
+    assert_eq!(
+        server_notes.file(REMOTE_PATH).expect("remote intact"),
+        before_notes_remote,
+        "remote custom note template must not be overwritten on first sync"
+    );
+
+    // Case 2: Remote has ONLY AI global system rule + slash template (0 providers, 0 hosts).
+    let server_ai = WebDavServer::start(USER, DAV_PASSWORD);
+    let remote_ai_machine = Machine::new("first-sync-ai-rules-remote", Platform::Linux);
+    let local_ai_machine = Machine::new("first-sync-ai-rules-local", Platform::Linux);
+    remote_ai_machine.connect(&server_ai);
+    local_ai_machine.connect(&server_ai);
+
+    remote_ai_machine.edit(|state| {
+        state
+            .ai_providers
+            .set_global_system_prompt(Some("Always check backups first.".to_owned()))
+            .expect("global rule");
+        state
+            .ai_providers
+            .create_slash_template("triage", "Triage", "Inspect system health")
+            .expect("slash template");
+    });
+    expect_uploaded(remote_ai_machine.service.sync());
+    let before_ai_remote = server_ai.file(REMOTE_PATH).expect("remote uploaded");
+
+    local_ai_machine.edit(|state| {
+        state
+            .hosts
+            .insert(HostConfig::new("local-box", "10.0.0.10", 22, "root").expect("host"))
+            .expect("insert");
+    });
+    match local_ai_machine.service.sync().expect("sync outcome") {
+        SyncOutcome::Conflict(report) => {
+            assert!(
+                report.first_sync,
+                "first sync against remote AI rules/slash templates must raise a first-sync conflict"
+            );
+        }
+        other => panic!(
+            "expected first-sync conflict protecting remote AI rules/templates, got {other:?}"
+        ),
+    }
+    assert_eq!(
+        server_ai.file(REMOTE_PATH).expect("remote intact"),
+        before_ai_remote,
+        "remote AI rules and slash templates must not be overwritten on first sync"
+    );
+    let _ = tpl_id;
+}

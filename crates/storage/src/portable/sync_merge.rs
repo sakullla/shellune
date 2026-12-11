@@ -393,12 +393,21 @@ impl Merger<'_> {
                     record_ids_for_path(path, local_items),
                     record_ids_for_path(path, remote_items),
                 ) {
-                    return Some(Value::Array(self.merge_records(
+                    let mut merged = self.merge_records(
                         path,
                         base_ids.into_iter().zip(base_items).collect(),
                         local_ids.into_iter().zip(local_items).collect(),
                         remote_ids.into_iter().zip(remote_items).collect(),
-                    )));
+                    );
+                    if is_ai_slash_templates(path) {
+                        merged = self.reconcile_slash_template_commands(
+                            path,
+                            local_items,
+                            remote_items,
+                            merged,
+                        );
+                    }
+                    return Some(Value::Array(merged));
                 }
                 if local_items.iter().all(is_plain) && remote_items.iter().all(is_plain) {
                     return Some(Value::Array(merge_set(
@@ -456,6 +465,105 @@ impl Merger<'_> {
         // A record both sides deleted is gone; one deleted on one side only and
         // untouched on the other went through `merge` above as absent.
         out
+    }
+
+    /// Reconciles duplicate normalized `command` values produced when two
+    /// distinct slash template records independently claim the same command on
+    /// local and remote.
+    ///
+    /// Identical `(command, title, prompt)` auto-merges cleanly; differing
+    /// content emits a user-resolvable [`DocumentConflict`] under
+    /// [`ConflictSection::AiProvider`] instead of failing with
+    /// [`PortableError::Corrupt`].
+    fn reconcile_slash_template_commands(
+        &mut self,
+        path: &mut Vec<Segment>,
+        local_items: &[Value],
+        remote_items: &[Value],
+        merged: Vec<Value>,
+    ) -> Vec<Value> {
+        let mut by_cmd: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, item) in merged.iter().enumerate() {
+            if let Some(cmd) = slash_template_normalized_command(item) {
+                by_cmd.entry(cmd).or_default().push(idx);
+            }
+        }
+        if by_cmd.values().all(|indices| indices.len() <= 1) {
+            return merged;
+        }
+
+        let local_cmd_by_id: HashMap<String, String> = local_items
+            .iter()
+            .filter_map(|item| Some((record_id(item)?, slash_template_normalized_command(item)?)))
+            .collect();
+        let remote_cmd_by_id: HashMap<String, String> = remote_items
+            .iter()
+            .filter_map(|item| Some((record_id(item)?, slash_template_normalized_command(item)?)))
+            .collect();
+
+        let mut drop_indices: HashSet<usize> = HashSet::new();
+        let mut replacements: HashMap<usize, Value> = HashMap::new();
+
+        for (cmd, indices) in by_cmd {
+            if indices.len() <= 1 {
+                continue;
+            }
+            let local_idx = indices.iter().copied().find(|&idx| {
+                record_id(&merged[idx])
+                    .and_then(|id| local_cmd_by_id.get(&id))
+                    .is_some_and(|c| c == &cmd)
+            });
+            let remote_idx = indices.iter().copied().find(|&idx| {
+                record_id(&merged[idx])
+                    .and_then(|id| remote_cmd_by_id.get(&id))
+                    .is_some_and(|c| c == &cmd)
+            });
+            if let (Some(l_idx), Some(r_idx)) = (local_idx, remote_idx)
+                && l_idx != r_idx
+            {
+                let local_item = &merged[l_idx];
+                let remote_item = &merged[r_idx];
+                let chosen = if same_slash_template_content(local_item, remote_item) {
+                    Some(remote_item.clone())
+                } else {
+                    path.push(Segment::Record {
+                        id: format!("command:{cmd}"),
+                        label: format!("/{cmd}"),
+                    });
+                    let resolved = self.conflict(path, Some(local_item), Some(remote_item));
+                    path.pop();
+                    resolved
+                };
+                let first_slot = indices[0];
+                for &idx in &indices {
+                    if idx != first_slot {
+                        drop_indices.insert(idx);
+                    }
+                }
+                match chosen {
+                    Some(value) => {
+                        replacements.insert(first_slot, value);
+                    }
+                    None => {
+                        drop_indices.insert(first_slot);
+                    }
+                }
+            }
+        }
+
+        merged
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                if drop_indices.contains(&idx) {
+                    None
+                } else if let Some(replaced) = replacements.remove(&idx) {
+                    Some(replaced)
+                } else {
+                    Some(item)
+                }
+            })
+            .collect()
     }
 
     /// Records one conflict and returns the answered side's value, or the
@@ -556,6 +664,41 @@ fn trust_entry_id(value: &Value) -> Option<String> {
     let port = obj.get("port")?.as_u64()?;
     let alg = obj.get("algorithm")?.as_str()?;
     Some(format!("{host}:{port}|{alg}"))
+}
+
+/// Whether `path` points at `/shared/ai_providers/slash_templates`.
+fn is_ai_slash_templates(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(ai_providers),
+            Segment::Key(slash_templates),
+        ] if shared == "shared"
+            && ai_providers == "ai_providers"
+            && slash_templates == "slash_templates"
+    )
+}
+
+/// Returns the normalized slash command for a serialized `AiSlashTemplate` entry.
+fn slash_template_normalized_command(value: &Value) -> Option<String> {
+    let raw = value.as_object()?.get("command")?.as_str()?;
+    shellune_core::normalize_ai_slash_command(raw).ok()
+}
+
+/// Whether two serialized `AiSlashTemplate` objects represent the same command,
+/// title, and prompt (differing only in UUID).
+fn same_slash_template_content(local: &Value, remote: &Value) -> bool {
+    let (Some(l_obj), Some(r_obj)) = (local.as_object(), remote.as_object()) else {
+        return false;
+    };
+    let same_cmd =
+        slash_template_normalized_command(local) == slash_template_normalized_command(remote);
+    let same_title = l_obj.get("title").and_then(Value::as_str).map(str::trim)
+        == r_obj.get("title").and_then(Value::as_str).map(str::trim);
+    let same_prompt =
+        l_obj.get("prompt").and_then(Value::as_str) == r_obj.get("prompt").and_then(Value::as_str);
+    same_cmd && same_title && same_prompt
 }
 
 /// Whether `path` points at `/shared/ai_providers/host_system_prompts`.
@@ -1566,5 +1709,92 @@ mod tests {
         assert!(conflict.document.is_none());
         assert_eq!(conflict.conflicts.len(), 1);
         assert_eq!(conflict.conflicts[0].section, ConflictSection::AiProvider);
+    }
+
+    #[test]
+    fn concurrent_same_command_slash_templates_emit_resolvable_conflict_and_identical_auto_merges()
+    {
+        use shellune_core::AiProviderBook;
+
+        let base_providers = AiProviderBook::new();
+        let base = document_from_state(LocalState {
+            ai_providers: base_providers.clone(),
+            ..LocalState::default()
+        });
+
+        // Both devices independently create /triage with different content, plus identical /diag.
+        let mut local_providers = base_providers.clone();
+        let local_triage = local_providers
+            .create_slash_template("triage", "Local Triage", "Inspect local logs")
+            .expect("local triage");
+        local_providers
+            .create_slash_template("diag", "Diagnostics", "Run uname -a")
+            .expect("local diag");
+
+        let mut remote_providers = base_providers;
+        let remote_triage = remote_providers
+            .create_slash_template("/TRIAGE", "Remote Triage", "Inspect remote metrics")
+            .expect("remote triage");
+        let remote_diag = remote_providers
+            .create_slash_template("diag", "Diagnostics", "Run uname -a")
+            .expect("remote diag");
+
+        let local_doc = document_from_state(LocalState {
+            ai_providers: local_providers,
+            ..LocalState::default()
+        });
+        let remote_doc = document_from_state(LocalState {
+            ai_providers: remote_providers,
+            ..LocalState::default()
+        });
+
+        // Unanswered merge reports 1 user-resolvable conflict for /triage (identical /diag auto-merges).
+        let pending = merge_documents(
+            &base,
+            &local_doc,
+            &remote_doc,
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("must return conflict rather than PortableError::Corrupt");
+        assert!(pending.document.is_none());
+        assert_eq!(pending.unanswered, 1);
+        assert_eq!(pending.conflicts.len(), 1, "{:?}", pending.conflicts);
+        let conflict = &pending.conflicts[0];
+        assert_eq!(conflict.section, ConflictSection::AiProvider);
+        assert_eq!(conflict.record.as_deref(), Some("/triage"));
+        assert_eq!(conflict.field, "");
+
+        // Answering Local keeps local's /triage and one /diag without validation errors.
+        let chose_local = merge_documents(
+            &base,
+            &local_doc,
+            &remote_doc,
+            Platform::Linux,
+            &BTreeMap::from([(conflict.key.clone(), MergeSide::Local)]),
+        )
+        .expect("local resolution merges cleanly");
+        let local_merged = chose_local.document.expect("merged doc");
+        let local_book = local_merged.shared().ai_providers();
+        assert_eq!(local_book.slash_templates().len(), 2);
+        assert!(local_book.get_slash_template(&local_triage).is_some());
+        assert!(local_book.get_slash_template(&remote_triage).is_none());
+        assert!(local_book.get_slash_template(&remote_diag).is_some());
+
+        // Answering Remote keeps remote's /triage and one /diag without validation errors.
+        let chose_remote = merge_documents(
+            &base,
+            &local_doc,
+            &remote_doc,
+            Platform::Linux,
+            &BTreeMap::from([(conflict.key.clone(), MergeSide::Remote)]),
+        )
+        .expect("remote resolution merges cleanly");
+        let remote_merged = chose_remote.document.expect("merged doc");
+        let remote_book = remote_merged.shared().ai_providers();
+        assert_eq!(remote_book.slash_templates().len(), 2);
+        assert!(remote_book.get_slash_template(&remote_triage).is_some());
+        assert!(remote_book.get_slash_template(&local_triage).is_none());
+        assert!(remote_book.get_slash_template(&remote_diag).is_some());
     }
 }

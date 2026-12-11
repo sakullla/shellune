@@ -558,12 +558,28 @@ impl McpAuditStore {
         save_versioned(&self.root, AUDIT_FILE_NAME, AUDIT_LABEL, &bytes)
     }
 
-    /// Appends one redacted record to `mcp_audit.json` and persists atomically.
+    /// Appends one redacted record to `mcp_audit.json` and persists atomically
+    /// under [`crate::StorageLock`].
     ///
     /// # Errors
     ///
-    /// Returns [`PersistError`] if reading or writing fails.
+    /// Returns [`PersistError`] if acquiring the lock, reading, or writing fails.
     pub fn append(&self, record: McpAuditRecord) -> Result<McpAuditLog, PersistError> {
+        let _lock =
+            crate::store::StorageLock::acquire(&self.root).map_err(|error| match error {
+                crate::error::StorageError::CreateDirectory { path, reason } => {
+                    PersistError::CreateDirectory {
+                        label: AUDIT_LABEL,
+                        path,
+                        reason,
+                    }
+                }
+                other => PersistError::Write {
+                    label: AUDIT_LABEL,
+                    path: self.path(),
+                    reason: other.to_string(),
+                },
+            })?;
         let mut log = self.load()?;
         log.push(record);
         self.save(&log)?;
@@ -751,6 +767,48 @@ mod tests {
         let msg = err.expect("error reported").to_string();
         assert!(msg.contains("token"), "{msg}");
         assert!(!msg.contains("mcp-secret-leak"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_audit_appends_preserve_all_records_under_storage_lock() {
+        let dir = scratch("audit-concurrent");
+        let store = McpAuditStore::at(&dir);
+        let threads = 4usize;
+        let per_thread = 10usize;
+
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let store = store.clone();
+                scope.spawn(move || {
+                    for i in 0..per_thread {
+                        store
+                            .append(McpAuditRecord {
+                                id: format!("t{t}-e{i}"),
+                                timestamp_unix: 1_700_000_000 + (t * 100 + i) as u64,
+                                caller: format!("Client-{t}"),
+                                tool_name: "read_terminal_output".to_owned(),
+                                target_summary: Some(format!("session-{t}-{i}")),
+                                outcome: McpAuditRecordOutcome::ReadAllowed,
+                                duration_ms: 5,
+                                error_summary: None,
+                                high_risk: false,
+                            })
+                            .expect("concurrent append succeeds");
+                    }
+                });
+            }
+        });
+
+        let loaded = store.load().expect("loads final log");
+        assert_eq!(
+            loaded.len(),
+            threads * per_thread,
+            "StorageLock must prevent lost updates across concurrent appends"
+        );
+        let ids: HashSet<&str> = loaded.events().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.len(), threads * per_thread);
 
         let _ = std::fs::remove_dir_all(dir);
     }

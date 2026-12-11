@@ -703,6 +703,10 @@ fn repair_note_timestamps(book: &mut Value, ours: &Value, theirs: &Value) {
 ///    preserves `allow_insecure_http: true` when a source side explicitly
 ///    confirmed that exact non-loopback `http://` URL (never synthesizing
 ///    confirmation for an unconfirmed URL).
+/// 3. Deduplicates `slash_templates` sharing the same normalized `command`
+///    (via [`shellune_core::normalize_ai_slash_command`]), preferring the
+///    record present in `sources[0]` (`ours` / newer local intent) when
+///    concurrent writers independently created templates with the same command.
 pub(super) fn repair_ai_providers(book: &mut Value, sources: &[&Value]) {
     let Some(object) = book.as_object_mut() else {
         return;
@@ -730,55 +734,105 @@ pub(super) fn repair_ai_providers(book: &mut Value, sources: &[&Value]) {
             }
         }
     }
-    let Some(providers) = object.get_mut("providers").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for provider in providers {
-        let Some(provider_obj) = provider.as_object_mut() else {
-            continue;
-        };
-        if let Some(Value::Array(models)) = provider_obj.get_mut("models") {
-            let mut seen_models = HashSet::new();
-            models.retain(|item| {
-                item.as_str()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                    .is_some_and(|m| seen_models.insert(m.to_owned()))
-            });
-        }
-        let Some(resolved_url) = provider_obj
-            .get("base_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let needs_insecure =
-            shellune_core::ai_requires_insecure_http_confirmation(&resolved_url).is_some();
-        if !needs_insecure {
-            provider_obj.remove("allow_insecure_http");
-            continue;
-        }
-        let Some(id) = provider_obj.get("id").cloned() else {
-            continue;
-        };
-        let explicitly_confirmed = sources.iter().any(|source| {
-            source
-                .get("providers")
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item.get("id") == Some(&id)
-                            && item.get("base_url").and_then(Value::as_str)
-                                == Some(resolved_url.as_str())
-                            && item.get("allow_insecure_http").and_then(Value::as_bool)
-                                == Some(true)
+    if let Some(providers) = object.get_mut("providers").and_then(Value::as_array_mut) {
+        for provider in providers {
+            let Some(provider_obj) = provider.as_object_mut() else {
+                continue;
+            };
+            if let Some(Value::Array(models)) = provider_obj.get_mut("models") {
+                let mut seen_models = HashSet::new();
+                models.retain(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .is_some_and(|m| seen_models.insert(m.to_owned()))
+                });
+            }
+            let Some(resolved_url) = provider_obj
+                .get("base_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let needs_insecure =
+                shellune_core::ai_requires_insecure_http_confirmation(&resolved_url).is_some();
+            if !needs_insecure {
+                provider_obj.remove("allow_insecure_http");
+                continue;
+            }
+            let Some(id) = provider_obj.get("id").cloned() else {
+                continue;
+            };
+            let explicitly_confirmed = sources.iter().any(|source| {
+                source
+                    .get("providers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().any(|item| {
+                            item.get("id") == Some(&id)
+                                && item.get("base_url").and_then(Value::as_str)
+                                    == Some(resolved_url.as_str())
+                                && item.get("allow_insecure_http").and_then(Value::as_bool)
+                                    == Some(true)
+                        })
                     })
-                })
-        });
-        if explicitly_confirmed {
-            provider_obj.insert("allow_insecure_http".to_owned(), Value::Bool(true));
+            });
+            if explicitly_confirmed {
+                provider_obj.insert("allow_insecure_http".to_owned(), Value::Bool(true));
+            }
         }
+    }
+    let preferred_slash_ids: HashMap<String, String> = sources
+        .first()
+        .and_then(|source| source.get("slash_templates"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = record_id(item)?;
+                    let cmd = item
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| shellune_core::normalize_ai_slash_command(raw).ok())?;
+                    Some((cmd, id))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(templates) = object
+        .get_mut("slash_templates")
+        .and_then(Value::as_array_mut)
+    {
+        let present_cmd_ids: HashSet<(String, String)> = templates
+            .iter()
+            .filter_map(|item| {
+                let id = record_id(item)?;
+                let cmd = item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| shellune_core::normalize_ai_slash_command(raw).ok())?;
+                Some((cmd, id))
+            })
+            .collect();
+        let mut seen_cmds = HashSet::new();
+        templates.retain(|item| {
+            let Some(cmd) = item
+                .get("command")
+                .and_then(Value::as_str)
+                .and_then(|raw| shellune_core::normalize_ai_slash_command(raw).ok())
+            else {
+                return true;
+            };
+            if let Some(preferred_id) = preferred_slash_ids.get(&cmd)
+                && present_cmd_ids.contains(&(cmd.clone(), preferred_id.clone()))
+                && record_id(item).as_deref() != Some(preferred_id.as_str())
+            {
+                return false;
+            }
+            seen_cmds.insert(cmd)
+        });
     }
 }
 
@@ -1406,5 +1460,95 @@ mod tests {
         );
         assert!(rebased.notes.get_template(&tpl_ours).is_some());
         assert!(rebased.notes.get_template(&tpl_theirs).is_some());
+    }
+
+    #[test]
+    fn concurrent_same_command_slash_templates_rebase_prefers_local_without_dropping() {
+        use shellune_core::AiProviderBook;
+
+        let base_ai = AiProviderBook::new();
+
+        let mut ours_ai = base_ai.clone();
+        let ours_triage = ours_ai
+            .create_slash_template("triage", "Local Triage", "Local triage instructions")
+            .expect("ours triage");
+        let ours_only = ours_ai
+            .create_slash_template("net", "Net", "Check sockets")
+            .expect("ours net");
+
+        let mut theirs_ai = base_ai.clone();
+        let theirs_triage = theirs_ai
+            .create_slash_template("TRIAGE", "Remote Triage", "Remote triage instructions")
+            .expect("theirs triage");
+        let theirs_only = theirs_ai
+            .create_slash_template("disk", "Disk", "Check disk usage")
+            .expect("theirs disk");
+
+        let (rebased, dropped) = rebase_state(
+            &LocalState {
+                ai_providers: base_ai,
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: ours_ai,
+                ..LocalState::default()
+            },
+            &LocalState {
+                ai_providers: theirs_ai,
+                ..LocalState::default()
+            },
+            Touched {
+                ai_providers: true,
+                ..Touched::default()
+            },
+        );
+        assert!(
+            dropped.is_empty(),
+            "same-command slash templates must reconcile instead of dropping ai_providers: {dropped:?}"
+        );
+        assert_eq!(rebased.ai_providers.validate(), Ok(()));
+        assert!(
+            rebased
+                .ai_providers
+                .get_slash_template(&ours_only)
+                .is_some()
+        );
+        assert!(
+            rebased
+                .ai_providers
+                .get_slash_template(&theirs_only)
+                .is_some()
+        );
+        let kept = rebased
+            .ai_providers
+            .get_slash_template(&ours_triage)
+            .expect("ours (local newer intent) wins command collision");
+        assert_eq!(kept.title, "Local Triage");
+        assert!(
+            rebased
+                .ai_providers
+                .get_slash_template(&theirs_triage)
+                .is_none(),
+            "colliding remote duplicate must be deduplicated"
+        );
+
+        // Direct repair_ai_providers test with whitespace + leading slash + uppercase variants.
+        let mut raw = json!({
+            "version": 1,
+            "providers": [],
+            "slash_templates": [
+                {"id": "r1", "command": " /TRIAGE ", "title": "Remote", "prompt": "remote"},
+                {"id": "l1", "command": "triage", "title": "Local", "prompt": "local"}
+            ]
+        });
+        let local_source = json!({
+            "slash_templates": [
+                {"id": "l1", "command": "triage", "title": "Local", "prompt": "local"}
+            ]
+        });
+        repair_ai_providers(&mut raw, &[&local_source]);
+        let kept_list = raw["slash_templates"].as_array().expect("array");
+        assert_eq!(kept_list.len(), 1);
+        assert_eq!(kept_list[0]["id"], "l1");
     }
 }
