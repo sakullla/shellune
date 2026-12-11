@@ -124,6 +124,8 @@ pub struct CommandBlock {
     pub status: BlockStatus,
     /// Time from output start to command end, when both markers arrived.
     pub duration: Option<Duration>,
+    /// Working directory reported by the shell via OSC 7 when this command ran, if known.
+    pub cwd: Option<String>,
 }
 
 /// Which part of a block goes to the clipboard (R2).
@@ -1040,10 +1042,11 @@ struct OpenBlock {
     output_at: Option<GridAnchor>,
     phase: Phase,
     started: Option<Instant>,
+    cwd: Option<String>,
 }
 
 impl OpenBlock {
-    fn prompt(id: CommandBlockId) -> Self {
+    fn prompt(id: CommandBlockId, cwd: Option<String>) -> Self {
         Self {
             id,
             explicit: None,
@@ -1053,6 +1056,7 @@ impl OpenBlock {
             output_at: None,
             phase: Phase::Prompt,
             started: None,
+            cwd,
         }
     }
 
@@ -1068,6 +1072,7 @@ impl OpenBlock {
             output_omitted: output.omitted,
             status: BlockStatus::Running,
             duration: None,
+            cwd: self.cwd.clone(),
         }
     }
 
@@ -1083,6 +1088,7 @@ impl OpenBlock {
             output_omitted: output.omitted,
             status,
             duration,
+            cwd: self.cwd,
         }
     }
 }
@@ -1253,7 +1259,26 @@ impl BlockBook {
         }
     }
 
-    pub(crate) fn prompt_start(&mut self) {
+    /// Records an OSC 7 working directory report on the current open block.
+    ///
+    /// While the block is in the prompt or input phase, newer OSC 7 reports update
+    /// `cwd` because many shells emit OSC 7 after `133;A`. Once command output has
+    /// started, an already captured `cwd` is preserved as the directory where the
+    /// command began, while an absent `cwd` is filled in if the shell reports one.
+    pub(crate) fn set_directory(&mut self, cwd: &str) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let should_update = open.phase != Phase::Output || open.cwd.is_none();
+        if should_update && open.cwd.as_deref() != Some(cwd) {
+            open.cwd = Some(cwd.to_owned());
+            if open.phase != Phase::Prompt {
+                self.changed();
+            }
+        }
+    }
+
+    pub(crate) fn prompt_start(&mut self, cwd: Option<&str>) {
         self.seen = true;
         let previous = self.open.take();
         if let Some(previous) = previous
@@ -1262,21 +1287,27 @@ impl BlockBook {
             // A new prompt without a command-end marker is not a successful command.
             self.record(previous.close(BlockStatus::Unknown, None));
         }
-        self.open = Some(OpenBlock::prompt(self.allocate()));
+        self.open = Some(OpenBlock::prompt(self.allocate(), cwd.map(str::to_owned)));
         self.changed();
     }
 
-    pub(crate) fn input_start(&mut self, anchor: GridAnchor) {
+    pub(crate) fn input_start(&mut self, anchor: GridAnchor, cwd: Option<&str>) {
         self.seen = true;
-        let open = self.ensure_open();
+        let open = self.ensure_open(cwd);
+        if let Some(cwd) = cwd {
+            open.cwd = Some(cwd.to_owned());
+        }
         open.phase = Phase::Input;
         open.input_at = Some(anchor);
         self.changed();
     }
 
-    pub(crate) fn set_explicit_command(&mut self, command: String) {
+    pub(crate) fn set_explicit_command(&mut self, command: String, cwd: Option<&str>) {
         self.seen = true;
-        let open = self.ensure_open();
+        let open = self.ensure_open(cwd);
+        if open.cwd.is_none() {
+            open.cwd = cwd.map(str::to_owned);
+        }
         let command = tidy_command(&command);
         open.explicit = Some(command.clone());
         open.command = command;
@@ -1288,9 +1319,13 @@ impl BlockBook {
         scraped: Option<String>,
         anchor: GridAnchor,
         now: Instant,
+        cwd: Option<&str>,
     ) {
         self.seen = true;
-        let open = self.ensure_open();
+        let open = self.ensure_open(cwd);
+        if let Some(cwd) = cwd {
+            open.cwd = Some(cwd.to_owned());
+        }
         if let Some(explicit) = open.explicit.clone() {
             open.command = explicit;
         } else if let Some(scraped) = scraped {
@@ -1321,19 +1356,23 @@ impl BlockBook {
         output: Option<OutputTail>,
         exit: ExitCodeField,
         now: Instant,
+        cwd: Option<&str>,
     ) -> bool {
         self.seen = true;
         if matches!(exit, ExitCodeField::Unreadable) {
             self.failed = true;
             self.changed();
         }
-        let Some(open) = self.open.take() else {
+        let Some(mut open) = self.open.take() else {
             // An end marker with no command does not invent a successful block.
             return false;
         };
         self.changed();
         // A block that never left the prompt has no command to report as ended.
         let ended_a_command = open.phase != Phase::Prompt || !open.command.is_empty();
+        if open.cwd.is_none() {
+            open.cwd = cwd.map(str::to_owned);
+        }
         if let Some(output) = output {
             let (text, omitted) = tidy_output(&output);
             let mut current = open
@@ -1411,6 +1450,7 @@ impl BlockBook {
                     output_omitted: output.omitted,
                     status: BlockStatus::Running,
                     duration: None,
+                    cwd: open.cwd.clone(),
                 });
             }
         }
@@ -1536,14 +1576,16 @@ impl BlockBook {
 
     fn record(&mut self, block: CommandBlock) {
         self.changed();
-        self.finished_bytes += block.command.len() + block.output.len();
+        self.finished_bytes +=
+            block.command.len() + block.output.len() + block.cwd.as_ref().map_or(0, String::len);
         self.finished.push(block);
         let mut remove = 0;
         while self.finished.len() - remove > MAX_FINISHED_BLOCKS
             || self.finished_bytes > MAX_FINISHED_BLOCK_BYTES
         {
             let old = &self.finished[remove];
-            self.finished_bytes -= old.command.len() + old.output.len();
+            self.finished_bytes -=
+                old.command.len() + old.output.len() + old.cwd.as_ref().map_or(0, String::len);
             remove += 1;
         }
         if remove > 0 {
@@ -1561,10 +1603,10 @@ impl BlockBook {
         self.record(open.close(status, duration));
     }
 
-    fn ensure_open(&mut self) -> &mut OpenBlock {
+    fn ensure_open(&mut self, cwd: Option<&str>) -> &mut OpenBlock {
         if self.open.is_none() {
             let id = self.allocate();
-            self.open = Some(OpenBlock::prompt(id));
+            self.open = Some(OpenBlock::prompt(id, cwd.map(str::to_owned)));
         }
         self.open
             .as_mut()
@@ -1609,6 +1651,7 @@ mod tests {
                 output_omitted: false,
                 status: BlockStatus::Exited(0),
                 duration: None,
+                cwd: None,
             });
         }
         assert!(book.finished.len() <= MAX_FINISHED_BLOCKS);
@@ -1653,12 +1696,12 @@ mod tests {
 
     /// Opens a new block whose command `command` has started running.
     fn start(book: &mut BlockBook, command: &str) {
-        book.prompt_start();
-        book.input_start(ANCHOR);
+        book.prompt_start(None);
+        book.input_start(ANCHOR, None);
         if !command.is_empty() {
-            book.set_explicit_command(command.to_owned());
+            book.set_explicit_command(command.to_owned(), None);
         }
-        book.output_start(None, ANCHOR, Instant::now());
+        book.output_start(None, ANCHOR, Instant::now(), None);
     }
 
     fn finish_with(book: &mut BlockBook, output: &str, code: i32) {
@@ -1669,6 +1712,7 @@ mod tests {
             }),
             ExitCodeField::Known(code),
             Instant::now(),
+            None,
         );
     }
 
@@ -1703,6 +1747,7 @@ mod tests {
             output_omitted: true,
             status: BlockStatus::Exited(0),
             duration: None,
+            cwd: None,
         };
         assert_eq!(block.copy_part(CopyPart::Command), "cargo test");
         assert_eq!(block.copy_part(CopyPart::Output), "ok\nall passed");
@@ -1734,13 +1779,13 @@ mod tests {
             last = book.generation();
         };
 
-        book.prompt_start();
+        book.prompt_start(None);
         moved(&book, "a prompt");
-        book.input_start(ANCHOR);
+        book.input_start(ANCHOR, None);
         moved(&book, "input start");
         book.set_scraped_command(Some("ls".to_owned()));
         moved(&book, "a new scraped command");
-        book.output_start(None, ANCHOR, Instant::now());
+        book.output_start(None, ANCHOR, Instant::now(), None);
         moved(&book, "output start");
         let tail = |text: &str| OutputTail {
             text: text.to_owned(),
@@ -1751,7 +1796,12 @@ mod tests {
         let same = book.generation();
         book.set_running_output(Some(tail("a")));
         assert_eq!(book.generation(), same, "the same output is not a change");
-        book.finish(Some(tail("a\nb")), ExitCodeField::Known(0), Instant::now());
+        book.finish(
+            Some(tail("a\nb")),
+            ExitCodeField::Known(0),
+            Instant::now(),
+            None,
+        );
         moved(&book, "a finished block");
 
         let cleared = book.cleared();
@@ -2203,26 +2253,26 @@ mod tests {
             column: 0,
         };
         // Nothing was running, so an end marker reports no completion.
-        assert!(!book.finish(None, ExitCodeField::Known(0), now));
+        assert!(!book.finish(None, ExitCodeField::Known(0), now, None));
 
-        book.prompt_start();
-        book.input_start(anchor);
-        book.set_explicit_command("true".to_owned());
-        book.output_start(None, anchor, now);
+        book.prompt_start(None);
+        book.input_start(anchor, None);
+        book.set_explicit_command("true".to_owned(), None);
+        book.output_start(None, anchor, now, None);
         assert!(
-            book.finish(None, ExitCodeField::Known(0), now),
+            book.finish(None, ExitCodeField::Known(0), now, None),
             "a running command the shell ended is one reported completion"
         );
 
         // A new prompt without an end marker closes the block as unknown, and that is
         // not something the shell reported as ended.
-        book.prompt_start();
-        book.input_start(anchor);
-        book.set_explicit_command("sleep 5".to_owned());
-        book.output_start(None, anchor, now);
-        book.prompt_start();
+        book.prompt_start(None);
+        book.input_start(anchor, None);
+        book.set_explicit_command("sleep 5".to_owned(), None);
+        book.output_start(None, anchor, now, None);
+        book.prompt_start(None);
         // Nor is an end marker that arrives at a bare prompt: no command ran.
-        assert!(!book.finish(None, ExitCodeField::Missing, now));
+        assert!(!book.finish(None, ExitCodeField::Missing, now, None));
         assert_eq!(
             book.recent(usize::MAX)
                 .1
@@ -2419,5 +2469,47 @@ mod tests {
             assert!(!segments.iter().any(|s| matches!(s, Segment::Sixel { .. })));
             assert_eq!(plain(&segments), b"text");
         }
+    }
+
+    #[test]
+    fn block_book_captures_and_retains_cwd_on_open_and_finished_blocks() {
+        let mut book = BlockBook::new();
+        let now = Instant::now();
+
+        book.prompt_start(Some("/home/ops"));
+        book.set_directory("/var/log");
+        book.input_start(ANCHOR, Some("/var/log"));
+        book.set_explicit_command("tail -n 5 syslog".to_owned(), Some("/var/log"));
+        book.output_start(None, ANCHOR, now, Some("/var/log"));
+
+        // Running snapshot and search both expose the captured cwd.
+        let running = book.recent(1).1.next().unwrap();
+        assert_eq!(running.cwd.as_deref(), Some("/var/log"));
+        let searched = book
+            .search("syslog", BlockFilter::Running, SearchOptions::literal())
+            .unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].cwd.as_deref(), Some("/var/log"));
+
+        // Mid-output directory change keeps the starting cwd on the running block.
+        book.set_directory("/tmp");
+        assert_eq!(
+            book.recent(1).1.next().unwrap().cwd.as_deref(),
+            Some("/var/log")
+        );
+
+        assert!(book.finish(None, ExitCodeField::Known(0), now, Some("/tmp")));
+        assert_eq!(
+            book.last_finished().unwrap().cwd.as_deref(),
+            Some("/var/log")
+        );
+
+        // Next prompt picks up the updated directory.
+        book.prompt_start(Some("/tmp"));
+        book.input_start(ANCHOR, Some("/tmp"));
+        book.set_explicit_command("ls".to_owned(), Some("/tmp"));
+        book.output_start(None, ANCHOR, now, Some("/tmp"));
+        assert!(book.finish(None, ExitCodeField::Known(0), now, Some("/tmp")));
+        assert_eq!(book.last_finished().unwrap().cwd.as_deref(), Some("/tmp"));
     }
 }

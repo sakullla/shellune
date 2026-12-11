@@ -1789,7 +1789,9 @@ impl TerminalCore {
                     // one and is never drawn: the grid has already received nothing
                     // for these bytes (R15).
                     self.note_history();
-                    effects.directory = Some(directory.path().to_owned());
+                    let path = directory.path().to_owned();
+                    self.blocks.set_directory(&path);
+                    effects.directory = Some(path);
                     self.directory = Some(directory);
                 }
             }
@@ -3570,16 +3572,20 @@ impl TerminalCore {
                     }
                 }
                 self.running_output_dirty.store(false, Ordering::Release);
-                self.blocks.prompt_start();
+                let cwd = self.directory.as_ref().map(WorkingDirectory::path);
+                self.blocks.prompt_start(cwd);
                 false
             }
             IntegrationEvent::InputStart => {
-                self.blocks.input_start(self.anchor_now());
+                let anchor = self.anchor_now();
+                let cwd = self.directory.as_ref().map(WorkingDirectory::path);
+                self.blocks.input_start(anchor, cwd);
                 self.completion_echo = CompletionEcho::Ready;
                 false
             }
             IntegrationEvent::CommandText(command) => {
-                self.blocks.set_explicit_command(command);
+                let cwd = self.directory.as_ref().map(WorkingDirectory::path);
+                self.blocks.set_explicit_command(command, cwd);
                 false
             }
             IntegrationEvent::OutputStart => {
@@ -3594,7 +3600,9 @@ impl TerminalCore {
                 if let Ok(mut last) = self.running_output_refreshed_at.lock() {
                     *last = Some(now);
                 }
-                self.blocks.output_start(scraped, self.anchor_now(), now);
+                let anchor = self.anchor_now();
+                let cwd = self.directory.as_ref().map(WorkingDirectory::path);
+                self.blocks.output_start(scraped, anchor, now, cwd);
                 false
             }
             IntegrationEvent::CommandFinished { exit } => {
@@ -3606,7 +3614,8 @@ impl TerminalCore {
                         .and_then(|anchor| self.output_between(anchor, self.anchor_now()))
                 };
                 self.running_output_dirty.store(false, Ordering::Release);
-                self.blocks.finish(output, exit, now)
+                let cwd = self.directory.as_ref().map(WorkingDirectory::path);
+                self.blocks.finish(output, exit, now, cwd)
             }
         }
     }
@@ -9286,5 +9295,54 @@ mod tests {
         terminal.set_scrollback(MIN_SCROLLBACK);
         assert_eq!(terminal.image_count(), 1);
         assert_eq!(terminal.snapshot().images.len(), 1);
+    }
+
+    #[test]
+    fn command_blocks_record_real_osc7_cwd_across_prompt_running_and_cd_transitions() {
+        let mut terminal = TerminalCore::new(80, 10, MIN_SCROLLBACK);
+
+        // 1. Without any OSC 7 report, block cwd stays None (never guessed from output).
+        terminal.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07/var/log\r\n\x1b]133;D;0\x07",
+        );
+        let blocks = terminal.command_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].command, "pwd");
+        assert_eq!(blocks[0].cwd, None);
+
+        // 2. OSC 7 emitted before 133;A is captured on the running and finished block.
+        terminal.feed(b"\x1b]7;file://host/home/dev\x07");
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07README.md\r\n");
+        let running = terminal.command_blocks();
+        assert_eq!(running.len(), 2);
+        assert_eq!(running[1].status, BlockStatus::Running);
+        assert_eq!(running[1].cwd.as_deref(), Some("/home/dev"));
+        // Even if OSC 7 changes mid-execution (e.g. a cd command), the executing block
+        // keeps the directory where it started, and the next block inherits the new cwd.
+        terminal.feed(b"\x1b]7;file://host/var/log\x07\x1b]133;D;0\x07");
+        let finished = terminal.command_blocks();
+        assert_eq!(finished[1].status, BlockStatus::Exited(0));
+        assert_eq!(finished[1].cwd.as_deref(), Some("/home/dev"));
+        assert_eq!(terminal.directory(), Some("/var/log"));
+
+        // 3. OSC 7 emitted between 133;A and 133;B updates the upcoming block's cwd.
+        terminal.feed(
+            b"\x1b]133;A\x07\x1b]7;file://host/etc/nginx\x07$ \x1b]133;B\x07nginx -t\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+        );
+        let blocks = terminal.command_blocks();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[2].command, "nginx -t");
+        assert_eq!(blocks[2].cwd.as_deref(), Some("/etc/nginx"));
+    }
+
+    #[test]
+    fn command_block_captures_late_osc7_when_no_prior_cwd_existed() {
+        let mut terminal = TerminalCore::new(80, 10, MIN_SCROLLBACK);
+        terminal.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07init\r\n\x1b]133;C\x07ready\r\n\x1b]7;file://host/srv/app\x07\x1b]133;D;0\x07",
+        );
+        let blocks = terminal.command_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].cwd.as_deref(), Some("/srv/app"));
     }
 }

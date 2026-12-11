@@ -17,7 +17,7 @@
 //! Requests and answers are the domain values from shellune-core, which is what lets
 //! the browser's state machine be tested without a server at all.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config, SftpSession};
@@ -34,6 +34,12 @@ use crate::session::Command;
 
 /// Chunk size for temp-file download/upload operations (64 KiB).
 const FILE_OP_CHUNK: usize = 64 * 1024;
+
+/// Default maximum number of entries returned by [`SftpClient::list_dir`] (R7).
+pub const DEFAULT_LIST_DIR_LIMIT: usize = 500;
+
+/// Default maximum byte budget for [`SftpClient::read_text_file`] (256 KiB, R7).
+pub const DEFAULT_READ_TEXT_MAX_BYTES: usize = 256 * 1024;
 
 /// The subsystem name a directory listing needs.
 pub const SFTP_SUBSYSTEM: &str = "sftp";
@@ -59,6 +65,734 @@ pub(crate) enum ChannelFailure {
         /// What the transport said.
         reason: String,
     },
+}
+
+/// Bounded directory listing returned by [`SftpClient::list_dir`] (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpDirListing {
+    /// Resolved remote directory path.
+    pub path: String,
+    /// Sorted directory entries, truncated to the caller's entry cap.
+    pub entries: Vec<DirEntry>,
+    /// Total number of entries found in the directory before applying the cap.
+    pub total_entries: usize,
+    /// Whether entries were omitted to stay within the cap.
+    pub truncated: bool,
+}
+
+/// Bounded UTF-8 text file content returned by [`SftpClient::read_text_file`] (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpTextRead {
+    /// Remote file path read.
+    pub path: String,
+    /// Valid UTF-8 text content read from the remote file.
+    pub content: String,
+    /// Number of UTF-8 bytes returned in [`Self::content`].
+    pub bytes_read: usize,
+    /// Total file size in bytes reported by the server (or at least [`Self::bytes_read`]).
+    pub total_bytes: u64,
+    /// Whether the file was larger than the requested byte limit.
+    pub truncated: bool,
+}
+
+/// Outcome of writing UTF-8 text to a remote file via [`SftpClient::write_text_file`] (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpWriteResult {
+    /// Remote file path written.
+    pub path: String,
+    /// Number of UTF-8 bytes written.
+    pub bytes_written: u64,
+    /// Whether a file already existed at [`Self::path`] before the write.
+    pub existed_before: bool,
+    /// Refreshed remote metadata after writing, when reported by the server.
+    pub meta: Option<RemoteFileMeta>,
+}
+
+/// Outcome of uploading or downloading one file via [`SftpClient`] (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpTransferResult {
+    /// Local filesystem path.
+    pub local_path: PathBuf,
+    /// Remote SFTP path.
+    pub remote_path: String,
+    /// Total bytes transferred.
+    pub bytes_transferred: u64,
+    /// Remote metadata snapshot associated with the transfer, when available.
+    pub remote_meta: Option<RemoteFileMeta>,
+}
+
+/// Outcome of deleting one remote path via [`SftpClient::delete_path`] (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpDeleteResult {
+    /// Target remote path that was deleted.
+    pub path: String,
+    /// Detected entry kind of the target path before deletion.
+    pub kind: FileKind,
+    /// Remote paths removed, leaves before parent directories.
+    pub removed_paths: Vec<String>,
+    /// Detailed per-path mutation outcome.
+    pub outcome: MutationOutcome,
+}
+
+/// Outcome of renaming or moving one remote path via [`SftpClient::rename_path`] (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpRenameResult {
+    /// Original remote path.
+    pub from: String,
+    /// New remote path.
+    pub to: String,
+}
+
+/// Independent async SFTP client multiplexed over an existing [`crate::SharedSshTransport`] (R7).
+///
+/// Opens its own SFTP subsystem channel through [`Command::Sftp`] without touching Vault
+/// credentials or disturbing the file-browser UI's [`FileLink`] state.
+pub struct SftpClient {
+    session: SftpSession,
+}
+
+impl SftpClient {
+    /// Opens a fresh multiplexed SFTP session on the connection behind `commands`.
+    pub(crate) async fn open(commands: &UnboundedSender<Command>) -> Result<Self, BrowseFailure> {
+        let session = open_raw_session(commands).await?;
+        Ok(Self { session })
+    }
+
+    /// Borrows the underlying `russh-sftp` session.
+    #[must_use]
+    pub fn session(&self) -> &SftpSession {
+        &self.session
+    }
+
+    /// Consumes this helper and returns the underlying `russh-sftp` session.
+    #[must_use]
+    pub fn into_session(self) -> SftpSession {
+        self.session
+    }
+
+    /// Resolves a remote path to its canonical form on the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] describing why the server rejected or lost the request.
+    pub async fn canonicalize(&self, path: &str) -> Result<String, BrowseFailure> {
+        validate_non_empty_path(path, "remote path")?;
+        canonicalize(&self.session, path).await
+    }
+
+    /// Fetches metadata for one remote path, following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] if the path does not exist, is inaccessible, or the link drops.
+    pub async fn metadata(&self, path: &str) -> Result<RemoteFileMeta, BrowseFailure> {
+        validate_non_empty_path(path, "remote path")?;
+        let meta = self
+            .session
+            .metadata(path)
+            .await
+            .map_err(|error| describe(&error, path))?;
+        Ok(meta_from_sftp(&meta))
+    }
+
+    /// Lists entries in `path`, deterministically sorted and capped at `max_entries`.
+    ///
+    /// An empty path or `"."` resolves the server's login directory via SFTP `canonicalize(".")`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::NotADirectory`] when `path` is a regular file, or another
+    /// [`BrowseFailure`] variant on permission, missing-path, or transport errors.
+    pub async fn list_dir(
+        &self,
+        path: &str,
+        max_entries: usize,
+    ) -> Result<SftpDirListing, BrowseFailure> {
+        let resolved = if path.trim().is_empty() || path == "." {
+            canonicalize(&self.session, ".").await?
+        } else {
+            path.to_owned()
+        };
+        let raw_entries: Vec<DirEntry> = match self.session.read_dir(&resolved).await {
+            Ok(read_dir) => read_dir
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let metadata = entry.metadata();
+                    let kind = kind_of(&metadata);
+                    let size = match kind {
+                        FileKind::Directory => None,
+                        _ => metadata.size,
+                    };
+                    DirEntry::new(name, kind, size).map(|item| {
+                        item.with_modified(metadata.mtime.map(u64::from))
+                            .with_permissions(metadata.permissions)
+                    })
+                })
+                .collect(),
+            Err(error) => {
+                let failure = describe(&error, &resolved);
+                if matches!(
+                    failure,
+                    BrowseFailure::Refused { .. } | BrowseFailure::NotFound { .. }
+                ) && let Ok(metadata) = self.session.metadata(&resolved).await
+                    && !metadata.is_dir()
+                {
+                    return Err(BrowseFailure::NotADirectory { path: resolved });
+                }
+                return Err(failure);
+            }
+        };
+        let listing = DirectoryListing::new(&resolved, raw_entries);
+        let normalized_path = listing.path().to_owned();
+        let total_entries = listing.entries().len();
+        let truncated = total_entries > max_entries;
+        let mut entries: Vec<DirEntry> = listing
+            .entries()
+            .iter()
+            .take(max_entries)
+            .cloned()
+            .collect();
+        for entry in &mut entries {
+            if entry.kind() == FileKind::Symlink {
+                let full = join_path(&normalized_path, entry.name());
+                if let Ok(target) = self.session.read_link(&full).await {
+                    *entry = entry.clone().with_link_target(Some(target));
+                }
+            }
+        }
+        Ok(SftpDirListing {
+            path: normalized_path,
+            entries,
+            total_entries,
+            truncated,
+        })
+    }
+
+    /// Reads at most `max_bytes` of a remote UTF-8 text file, rejecting binary content.
+    ///
+    /// Rejects directories, files containing NUL (`0x00`) bytes, and invalid UTF-8 sequences.
+    /// When a valid UTF-8 file is truncated mid-character at `max_bytes`, the incomplete
+    /// trailing UTF-8 sequence is trimmed cleanly instead of failing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::Refused`] for directories or binary/non-UTF-8 files, or another
+    /// [`BrowseFailure`] on missing-path, permission, or connection errors.
+    pub async fn read_text_file(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<SftpTextRead, BrowseFailure> {
+        validate_non_empty_path(path, "remote path")?;
+        let metadata = self
+            .session
+            .metadata(path)
+            .await
+            .map_err(|error| describe(&error, path))?;
+        if metadata.is_dir() {
+            return Err(BrowseFailure::Refused {
+                reason: format!("{path} is a directory"),
+            });
+        }
+        let mut remote = self
+            .session
+            .open(path)
+            .await
+            .map_err(|error| describe(&error, path))?;
+        let read_cap = max_bytes.saturating_add(1);
+        let mut raw = Vec::with_capacity(read_cap.min(FILE_OP_CHUNK));
+        let mut chunk = vec![0u8; FILE_OP_CHUNK.min(read_cap.max(1))];
+        while raw.len() < read_cap {
+            let remaining = read_cap - raw.len();
+            let to_read = remaining.min(chunk.len());
+            let read = remote.read(&mut chunk[..to_read]).await.map_err(|error| {
+                BrowseFailure::ConnectionLost {
+                    reason: error.to_string(),
+                }
+            })?;
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+        }
+        let truncated = raw.len() > max_bytes;
+        let slice = &raw[..raw.len().min(max_bytes)];
+        let content = decode_bounded_utf8(path, slice, truncated)?;
+        let bytes_read = content.len();
+        let reported_size = metadata.size.unwrap_or(raw.len() as u64);
+        let total_bytes = reported_size.max(raw.len() as u64);
+        Ok(SftpTextRead {
+            path: path.to_owned(),
+            content,
+            bytes_read,
+            total_bytes,
+            truncated,
+        })
+    }
+
+    /// Writes UTF-8 text to `path`, creating or truncating the remote file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::Refused`] if `path` is a directory, or another [`BrowseFailure`]
+    /// on permission, missing-parent, or transport errors.
+    pub async fn write_text_file(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<SftpWriteResult, BrowseFailure> {
+        validate_non_empty_path(path, "remote path")?;
+        let existed_before = match self.session.metadata(path).await {
+            Ok(metadata) => {
+                if metadata.is_dir() {
+                    return Err(BrowseFailure::Refused {
+                        reason: format!("{path} is a directory"),
+                    });
+                }
+                true
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => false,
+            Err(error) => return Err(describe(&error, path)),
+        };
+        let mut remote = self
+            .session
+            .open_with_flags(
+                path,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|error| describe(&error, path))?;
+        let bytes = content.as_bytes();
+        for piece in bytes.chunks(FILE_OP_CHUNK) {
+            remote
+                .write_all(piece)
+                .await
+                .map_err(|error| BrowseFailure::ConnectionLost {
+                    reason: error.to_string(),
+                })?;
+        }
+        remote
+            .flush()
+            .await
+            .map_err(|error| BrowseFailure::ConnectionLost {
+                reason: error.to_string(),
+            })?;
+        let _ = remote.shutdown().await;
+        drop(remote);
+
+        let meta = self
+            .session
+            .metadata(path)
+            .await
+            .ok()
+            .map(|m| meta_from_sftp(&m));
+        Ok(SftpWriteResult {
+            path: path.to_owned(),
+            bytes_written: bytes.len() as u64,
+            existed_before,
+            meta,
+        })
+    }
+
+    /// Uploads a local file to `remote_path` over this SFTP channel.
+    ///
+    /// When `overwrite` is `false` and `remote_path` already exists, returns
+    /// [`BrowseFailure::AlreadyExists`] without modifying the remote file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] on missing/invalid local or remote paths, overwrite refusal,
+    /// permission errors, or transport failure.
+    pub async fn upload_file(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        overwrite: bool,
+    ) -> Result<SftpTransferResult, BrowseFailure> {
+        validate_non_empty_path(remote_path, "remote path")?;
+        let local_meta = tokio::fs::metadata(local_path)
+            .await
+            .map_err(|error| local_io_failure(&error, local_path))?;
+        if local_meta.is_dir() {
+            return Err(BrowseFailure::Refused {
+                reason: format!("{} is a directory", local_path.display()),
+            });
+        }
+        match self.session.metadata(remote_path).await {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(BrowseFailure::Refused {
+                        reason: format!("{remote_path} is a directory"),
+                    });
+                }
+                if !overwrite {
+                    return Err(BrowseFailure::AlreadyExists {
+                        path: remote_path.to_owned(),
+                    });
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
+            Err(error) => return Err(describe(&error, remote_path)),
+        }
+        let mut local = tokio::fs::File::open(local_path)
+            .await
+            .map_err(|error| local_io_failure(&error, local_path))?;
+        let flags = if overwrite {
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+        } else {
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE
+        };
+        let mut remote = self
+            .session
+            .open_with_flags(remote_path, flags)
+            .await
+            .map_err(|error| describe(&error, remote_path))?;
+        let mut buf = vec![0u8; FILE_OP_CHUNK];
+        let mut bytes_transferred: u64 = 0;
+        loop {
+            let read = local
+                .read(&mut buf)
+                .await
+                .map_err(|error| local_io_failure(&error, local_path))?;
+            if read == 0 {
+                break;
+            }
+            remote.write_all(&buf[..read]).await.map_err(|error| {
+                BrowseFailure::ConnectionLost {
+                    reason: error.to_string(),
+                }
+            })?;
+            bytes_transferred = bytes_transferred.saturating_add(read as u64);
+        }
+        remote
+            .flush()
+            .await
+            .map_err(|error| BrowseFailure::ConnectionLost {
+                reason: error.to_string(),
+            })?;
+        let _ = remote.shutdown().await;
+        drop(remote);
+
+        let remote_meta = self
+            .session
+            .metadata(remote_path)
+            .await
+            .ok()
+            .map(|m| meta_from_sftp(&m));
+        Ok(SftpTransferResult {
+            local_path: local_path.to_path_buf(),
+            remote_path: remote_path.to_owned(),
+            bytes_transferred,
+            remote_meta,
+        })
+    }
+
+    /// Downloads `remote_path` to `local_path` over this SFTP channel.
+    ///
+    /// Creates missing parent directories locally. When `overwrite` is `false` and `local_path`
+    /// already exists, returns [`BrowseFailure::AlreadyExists`] without modifying the local file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] on remote or local path errors, overwrite refusal, or
+    /// transport failure.
+    pub async fn download_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        overwrite: bool,
+    ) -> Result<SftpTransferResult, BrowseFailure> {
+        validate_non_empty_path(remote_path, "remote path")?;
+        let remote_metadata = self
+            .session
+            .metadata(remote_path)
+            .await
+            .map_err(|error| describe(&error, remote_path))?;
+        if remote_metadata.is_dir() {
+            return Err(BrowseFailure::Refused {
+                reason: format!("{remote_path} is a directory"),
+            });
+        }
+        if let Ok(local_meta) = tokio::fs::metadata(local_path).await {
+            if local_meta.is_dir() {
+                return Err(BrowseFailure::Refused {
+                    reason: format!("{} is a directory", local_path.display()),
+                });
+            }
+            if !overwrite {
+                return Err(BrowseFailure::AlreadyExists {
+                    path: local_path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+        if let Some(parent) = local_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| local_io_failure(&error, parent))?;
+        }
+        let mut remote = self
+            .session
+            .open(remote_path)
+            .await
+            .map_err(|error| describe(&error, remote_path))?;
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.write(true);
+        if overwrite {
+            open_opts.create(true).truncate(true);
+        } else {
+            open_opts.create_new(true);
+        }
+        let mut local = open_opts
+            .open(local_path)
+            .await
+            .map_err(|error| local_io_failure(&error, local_path))?;
+        let mut buf = vec![0u8; FILE_OP_CHUNK];
+        let mut bytes_transferred: u64 = 0;
+        loop {
+            let read =
+                remote
+                    .read(&mut buf)
+                    .await
+                    .map_err(|error| BrowseFailure::ConnectionLost {
+                        reason: error.to_string(),
+                    })?;
+            if read == 0 {
+                break;
+            }
+            local
+                .write_all(&buf[..read])
+                .await
+                .map_err(|error| local_io_failure(&error, local_path))?;
+            bytes_transferred = bytes_transferred.saturating_add(read as u64);
+        }
+        local
+            .flush()
+            .await
+            .map_err(|error| local_io_failure(&error, local_path))?;
+        Ok(SftpTransferResult {
+            local_path: local_path.to_path_buf(),
+            remote_path: remote_path.to_owned(),
+            bytes_transferred,
+            remote_meta: Some(meta_from_sftp(&remote_metadata)),
+        })
+    }
+
+    /// Deletes a remote file, symlink, or directory.
+    ///
+    /// Symlinks are inspected via `symlink_metadata` so the link itself is removed rather than
+    /// traversing into its target. When `path` is a directory and `recursive` is `false`, only
+    /// an empty directory can be removed; when `recursive` is `true`, entries are removed
+    /// bottom-up. Refuses `"/"` unconditionally.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] if the path is invalid, missing, refused, or not completely
+    /// deleted.
+    pub async fn delete_path(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<SftpDeleteResult, BrowseFailure> {
+        validate_deletable_path(path)?;
+        let metadata = self
+            .session
+            .symlink_metadata(path)
+            .await
+            .map_err(|error| describe(&error, path))?;
+        let kind = kind_of(&metadata);
+        let action = MutationAction::Delete {
+            path: path.to_owned(),
+            kind,
+        };
+        if kind.is_directory() {
+            if recursive {
+                let outcome = delete(&self.session, path.to_owned(), kind).await;
+                if !outcome.succeeded() {
+                    return Err(outcome.first_failure().cloned().unwrap_or_else(|| {
+                        BrowseFailure::Refused {
+                            reason: format!("failed to delete directory {path}"),
+                        }
+                    }));
+                }
+                let removed_paths = outcome
+                    .steps()
+                    .iter()
+                    .filter(|step| step.is_done())
+                    .map(|step| step.path().to_owned())
+                    .collect();
+                return Ok(SftpDeleteResult {
+                    path: path.to_owned(),
+                    kind,
+                    removed_paths,
+                    outcome,
+                });
+            }
+            self.session
+                .remove_dir(path)
+                .await
+                .map_err(|error| describe(&error, path))?;
+            let outcome = MutationOutcome::new(
+                action,
+                vec![MutationStep::done(path.to_owned(), Some(kind))],
+            );
+            return Ok(SftpDeleteResult {
+                path: path.to_owned(),
+                kind,
+                removed_paths: vec![path.to_owned()],
+                outcome,
+            });
+        }
+        self.session
+            .remove_file(path)
+            .await
+            .map_err(|error| describe(&error, path))?;
+        let outcome = MutationOutcome::new(
+            action,
+            vec![MutationStep::done(path.to_owned(), Some(kind))],
+        );
+        Ok(SftpDeleteResult {
+            path: path.to_owned(),
+            kind,
+            removed_paths: vec![path.to_owned()],
+            outcome,
+        })
+    }
+
+    /// Renames or moves `from` to `to` on the remote host.
+    ///
+    /// When `overwrite` is `false` and `to` already exists, returns
+    /// [`BrowseFailure::AlreadyExists`]. When `overwrite` is `true` and the server rejects
+    /// SFTP v3 rename onto an existing non-directory destination, removes the destination file
+    /// and retries once; existing directories are never silently replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] if `from` does not exist, `to` collides when `!overwrite`, or
+    /// the server refuses the rename.
+    pub async fn rename_path(
+        &self,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+    ) -> Result<SftpRenameResult, BrowseFailure> {
+        validate_non_empty_path(from, "source path")?;
+        validate_non_empty_path(to, "destination path")?;
+        self.session
+            .symlink_metadata(from)
+            .await
+            .map_err(|error| describe(&error, from))?;
+        if from == to {
+            return Ok(SftpRenameResult {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            });
+        }
+        if !overwrite {
+            match self.session.try_exists(to).await {
+                Ok(true) => {
+                    return Err(BrowseFailure::AlreadyExists {
+                        path: to.to_owned(),
+                    });
+                }
+                Ok(false) => {}
+                Err(error) => return Err(describe(&error, to)),
+            }
+        }
+        match self.session.rename(from, to).await {
+            Ok(()) => Ok(SftpRenameResult {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            }),
+            Err(error) if overwrite => {
+                if let Ok(dest_meta) = self.session.symlink_metadata(to).await
+                    && !dest_meta.is_dir()
+                {
+                    self.session
+                        .remove_file(to)
+                        .await
+                        .map_err(|remove_err| describe(&remove_err, to))?;
+                    self.session
+                        .rename(from, to)
+                        .await
+                        .map_err(|retry_err| describe(&retry_err, to))?;
+                    return Ok(SftpRenameResult {
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    });
+                }
+                Err(describe(&error, to))
+            }
+            Err(error) => Err(describe(&error, to)),
+        }
+    }
+
+    /// Cleanly closes this SFTP subsystem channel without disturbing the SSH transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BrowseFailure`] if closing the SFTP channel fails.
+    pub async fn close(self) -> Result<(), BrowseFailure> {
+        self.session
+            .close()
+            .await
+            .map_err(|error| describe(&error, ""))
+    }
+}
+
+fn validate_non_empty_path(path: &str, label: &str) -> Result<(), BrowseFailure> {
+    if path.trim().is_empty() {
+        return Err(BrowseFailure::Refused {
+            reason: format!("{label} must not be empty"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_deletable_path(path: &str) -> Result<(), BrowseFailure> {
+    validate_non_empty_path(path, "remote path")?;
+    let trimmed = path.trim();
+    if trimmed == "/" || trimmed.bytes().all(|byte| byte == b'/') {
+        return Err(BrowseFailure::Refused {
+            reason: "refusing to delete root directory '/'".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates and decodes bounded bytes as UTF-8 text while rejecting binary content.
+fn decode_bounded_utf8(path: &str, bytes: &[u8], truncated: bool) -> Result<String, BrowseFailure> {
+    if bytes.contains(&0) {
+        return Err(BrowseFailure::Refused {
+            reason: format!("{path} appears to be a binary file (contains NUL bytes)"),
+        });
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(error) if truncated && error.error_len().is_none() => {
+            let valid = &bytes[..error.valid_up_to()];
+            let text = std::str::from_utf8(valid).map_err(|_| BrowseFailure::Refused {
+                reason: format!("{path} is not valid UTF-8 text"),
+            })?;
+            Ok(text.to_owned())
+        }
+        Err(_) => Err(BrowseFailure::Refused {
+            reason: format!("{path} is not valid UTF-8 text"),
+        }),
+    }
+}
+
+fn local_io_failure(error: &std::io::Error, path: &Path) -> BrowseFailure {
+    let display = path.to_string_lossy().into_owned();
+    match error.kind() {
+        std::io::ErrorKind::NotFound => BrowseFailure::NotFound { path: display },
+        std::io::ErrorKind::PermissionDenied => BrowseFailure::PermissionDenied { path: display },
+        std::io::ErrorKind::AlreadyExists => BrowseFailure::AlreadyExists { path: display },
+        _ => BrowseFailure::Refused {
+            reason: format!("{display}: {error}"),
+        },
+    }
 }
 
 /// Snapshot of a remote file's size, mtime, and permissions used for conflict checks (R9).
@@ -895,42 +1629,49 @@ fn kind_of(metadata: &russh_sftp::client::fs::Metadata) -> FileKind {
     }
 }
 
-/// The SFTP session of this connection, opened on first use./// The SFTP session of this connection, opened on first use.
+/// Opens a raw SFTP subsystem session over `commands` via [`Command::Sftp`].
+async fn open_raw_session(
+    commands: &UnboundedSender<Command>,
+) -> Result<SftpSession, BrowseFailure> {
+    let (reply, answer) = oneshot::channel();
+    if commands.send(Command::Sftp(reply)).is_err() {
+        return Err(BrowseFailure::ConnectionLost {
+            reason: "the SSH connection is no longer open".to_owned(),
+        });
+    }
+    let channel = answer
+        .await
+        .map_err(|_| BrowseFailure::ConnectionLost {
+            reason: "the SSH connection ended before the channel was opened".to_owned(),
+        })?
+        .map_err(|failure| match failure {
+            ChannelFailure::Unavailable { reason } => BrowseFailure::Unavailable { reason },
+            ChannelFailure::Lost { reason } => BrowseFailure::ConnectionLost { reason },
+        })?;
+    let config = Config {
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        ..Config::default()
+    };
+    // A server without the subsystem accepts the channel request and then says
+    // nothing, so the handshake that never answers is what "no SFTP here" looks
+    // like from this side. The reason says which of the two happened.
+    SftpSession::new_with_config(channel.into_stream(), config)
+        .await
+        .map_err(|error| BrowseFailure::Unavailable {
+            reason: match error {
+                SftpError::Timeout => "the server did not answer the sftp handshake".to_owned(),
+                other => other.to_string(),
+            },
+        })
+}
+
+/// The SFTP session of this connection, opened on first use.
 async fn open_session<'a>(
     slot: &'a mut Option<SftpSession>,
     commands: &UnboundedSender<Command>,
 ) -> Result<&'a mut SftpSession, BrowseFailure> {
     if slot.is_none() {
-        let (reply, answer) = oneshot::channel();
-        if commands.send(Command::Sftp(reply)).is_err() {
-            return Err(BrowseFailure::ConnectionLost {
-                reason: "the SSH connection is no longer open".to_owned(),
-            });
-        }
-        let channel = answer
-            .await
-            .map_err(|_| BrowseFailure::ConnectionLost {
-                reason: "the SSH connection ended before the channel was opened".to_owned(),
-            })?
-            .map_err(|failure| match failure {
-                ChannelFailure::Unavailable { reason } => BrowseFailure::Unavailable { reason },
-                ChannelFailure::Lost { reason } => BrowseFailure::ConnectionLost { reason },
-            })?;
-        let config = Config {
-            request_timeout_secs: REQUEST_TIMEOUT_SECS,
-            ..Config::default()
-        };
-        // A server without the subsystem accepts the channel request and then says
-        // nothing, so the handshake that never answers is what "no SFTP here" looks
-        // like from this side. The reason says which of the two happened.
-        let opened = SftpSession::new_with_config(channel.into_stream(), config)
-            .await
-            .map_err(|error| BrowseFailure::Unavailable {
-                reason: match error {
-                    SftpError::Timeout => "the server did not answer the sftp handshake".to_owned(),
-                    other => other.to_string(),
-                },
-            })?;
+        let opened = open_raw_session(commands).await?;
         *slot = Some(opened);
     }
     slot.as_mut().ok_or(BrowseFailure::Unavailable {
@@ -1181,5 +1922,732 @@ mod tests {
             directory: "/tmp".to_owned(),
             name: "other.txt".to_owned(),
         }));
+    }
+
+    #[test]
+    fn decode_bounded_utf8_rejects_binary_and_handles_truncated_multibyte_boundary() {
+        assert_eq!(
+            decode_bounded_utf8("/a.txt", b"hello", false).unwrap(),
+            "hello"
+        );
+        assert_eq!(decode_bounded_utf8("/empty.txt", b"", false).unwrap(), "");
+
+        // "你好" is 6 bytes; truncating to 5 bytes splits '好' cleanly back to "你".
+        let cjk = "你好".as_bytes();
+        assert_eq!(
+            decode_bounded_utf8("/cjk.txt", &cjk[..5], true).unwrap(),
+            "你"
+        );
+        // Same incomplete bytes without truncation are genuinely corrupt UTF-8.
+        assert!(matches!(
+            decode_bounded_utf8("/cjk.txt", &cjk[..5], false),
+            Err(BrowseFailure::Refused { .. })
+        ));
+
+        // NUL bytes indicate binary content and must be refused even when truncated.
+        assert!(matches!(
+            decode_bounded_utf8("/bin", b"\x7fELF\x00\x01", false),
+            Err(BrowseFailure::Refused { .. })
+        ));
+        assert!(matches!(
+            decode_bounded_utf8("/bin", b"abc\x00def", true),
+            Err(BrowseFailure::Refused { .. })
+        ));
+
+        // Non-UTF-8 bytes without NUL are also refused.
+        assert!(matches!(
+            decode_bounded_utf8("/latin1", &[0xff, 0xfe, 0x80], false),
+            Err(BrowseFailure::Refused { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_paths_rejects_empty_and_root_delete() {
+        assert!(matches!(
+            validate_non_empty_path("", "remote path"),
+            Err(BrowseFailure::Refused { .. })
+        ));
+        assert!(matches!(
+            validate_non_empty_path("   ", "remote path"),
+            Err(BrowseFailure::Refused { .. })
+        ));
+        assert!(matches!(
+            validate_deletable_path("/"),
+            Err(BrowseFailure::Refused { .. })
+        ));
+        assert!(matches!(
+            validate_deletable_path("///"),
+            Err(BrowseFailure::Refused { .. })
+        ));
+        assert!(validate_deletable_path("/tmp/file.txt").is_ok());
+    }
+
+    #[test]
+    fn open_sftp_reports_connection_lost_when_command_channel_is_closed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (tx, rx) = unbounded_channel::<Command>();
+        drop(rx);
+        let result = runtime.block_on(SftpClient::open(&tx));
+        assert!(matches!(result, Err(BrowseFailure::ConnectionLost { .. })));
+    }
+
+    fn find_sftp_server_binary() -> Option<&'static str> {
+        [
+            "/usr/lib/openssh/sftp-server",
+            "/usr/libexec/openssh/sftp-server",
+            "/usr/libexec/sftp-server",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+    }
+
+    struct InProcessSftpServer {
+        port: u16,
+        known: crate::KnownHostKey,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn start_in_process_sftp_server(
+        runtime: &tokio::runtime::Runtime,
+        sftp_bin: Option<&'static str>,
+        seed: u8,
+    ) -> InProcessSftpServer {
+        use russh::server::{self, ChannelOpenHandle};
+        use russh::{Channel, ChannelId};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        struct SftpPeer {
+            sftp_bin: Option<&'static str>,
+            channels: HashMap<ChannelId, UnboundedSender<Vec<u8>>>,
+        }
+
+        impl server::Handler for SftpPeer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<server::Msg>,
+                reply: ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn subsystem_request(
+                &mut self,
+                channel: ChannelId,
+                name: &str,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let Some(sftp_bin) = self.sftp_bin else {
+                    return session.channel_failure(channel);
+                };
+                if name != "sftp" {
+                    return session.channel_failure(channel);
+                }
+                let mut child = tokio::process::Command::new(sftp_bin)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(russh::Error::IO)?;
+                let mut stdin = child.stdin.take().expect("sftp stdin");
+                let mut stdout = child.stdout.take().expect("sftp stdout");
+                let (in_tx, mut in_rx) = unbounded_channel::<Vec<u8>>();
+                self.channels.insert(channel, in_tx);
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    while let Some(chunk) = in_rx.recv().await {
+                        if stdin.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                    let _ = stdin.shutdown().await;
+                });
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        match stdout.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                    let _ = child.kill().await;
+                });
+                session.channel_success(channel)
+            }
+
+            async fn data(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if let Some(tx) = self.channels.get(&channel) {
+                    let _ = tx.send(data.to_vec());
+                }
+                Ok(())
+            }
+
+            async fn channel_eof(
+                &mut self,
+                channel: ChannelId,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                self.channels.remove(&channel);
+                Ok(())
+            }
+
+            async fn channel_close(
+                &mut self,
+                channel: ChannelId,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                self.channels.remove(&channel);
+                Ok(())
+            }
+        }
+
+        let key =
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]));
+        let known = crate::KnownHostKey::Trusted {
+            fingerprint: key
+                .public_key()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string(),
+        };
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind sftp test server");
+        let port = listener.local_addr().expect("local addr").port();
+        let task = runtime.spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(
+                        config,
+                        socket,
+                        SftpPeer {
+                            sftp_bin,
+                            channels: HashMap::new(),
+                        },
+                    )
+                    .await
+                    {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+        InProcessSftpServer { port, known, task }
+    }
+
+    #[test]
+    fn shared_transport_open_sftp_direct_session_supports_all_operations_without_touching_file_link()
+     {
+        use crate::{ConnectRequest, PtySize, RemoteEvent, RemoteSession};
+        use shellune_core::AuthMethod;
+        use std::time::{Duration, Instant};
+
+        let Some(sftp_bin) = find_sftp_server_binary() else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let server = start_in_process_sftp_server(&runtime, Some(sftp_bin), 41);
+
+        let work_dir = std::env::temp_dir().join(format!(
+            "shellune-shared-sftp-direct-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let remote_dir = work_dir.join("remote");
+        let local_dir = work_dir.join("local");
+        std::fs::create_dir_all(&remote_dir).expect("create remote dir");
+        std::fs::create_dir_all(&local_dir).expect("create local dir");
+
+        let mut session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                server.port,
+                "alice",
+                AuthMethod::password("test"),
+                PtySize::default(),
+                server.known,
+            )
+            .without_shell(),
+        );
+        let mut file_link = session.take_file_link().expect("file link");
+        let transport = session.shared_transport().expect("shared transport");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(err) => panic!("direct sftp test session failed: {err}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for connect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let remote_root = remote_dir.to_string_lossy().into_owned();
+        let nested_dir = remote_dir.join("sub");
+        std::fs::create_dir_all(&nested_dir).expect("create sub dir");
+
+        runtime.block_on(async {
+            let client = transport.open_sftp().await.expect("open multiplexed sftp");
+
+            // 1. write_text_file: create new, overwrite existing, refuse directory.
+            let notes_path = format!("{remote_root}/notes.txt");
+            let first = client
+                .write_text_file(&notes_path, "hello 世界\nline2")
+                .await
+                .expect("write new file");
+            assert!(!first.existed_before);
+            assert_eq!(first.bytes_written, "hello 世界\nline2".len() as u64);
+            assert!(first.meta.is_some());
+
+            let second = client
+                .write_text_file(&notes_path, "你好世界")
+                .await
+                .expect("overwrite file");
+            assert!(second.existed_before);
+            assert_eq!(second.bytes_written, "你好世界".len() as u64);
+
+            assert!(matches!(
+                client.write_text_file(&remote_root, "nope").await,
+                Err(BrowseFailure::Refused { .. })
+            ));
+
+            // 2. read_text_file: full read, bounded multi-byte truncation, binary & dir rejection.
+            let full = client
+                .read_text_file(&notes_path, DEFAULT_READ_TEXT_MAX_BYTES)
+                .await
+                .expect("read full text");
+            assert_eq!(full.content, "你好世界");
+            assert!(!full.truncated);
+            assert_eq!(full.bytes_read, "你好世界".len());
+            assert_eq!(full.total_bytes, "你好世界".len() as u64);
+
+            let bounded = client
+                .read_text_file(&notes_path, 5)
+                .await
+                .expect("read bounded cjk text");
+            assert_eq!(bounded.content, "你");
+            assert!(bounded.truncated);
+            assert_eq!(bounded.total_bytes, "你好世界".len() as u64);
+
+            let bin_path = remote_dir.join("blob.bin");
+            std::fs::write(&bin_path, b"\x7fELF\x00\x01\x02binary").expect("write bin");
+            assert!(matches!(
+                client
+                    .read_text_file(&bin_path.to_string_lossy(), DEFAULT_READ_TEXT_MAX_BYTES)
+                    .await,
+                Err(BrowseFailure::Refused { .. })
+            ));
+
+            let bad_utf8_path = remote_dir.join("invalid.dat");
+            std::fs::write(&bad_utf8_path, [0xffu8, 0xfe, 0x80]).expect("write invalid utf8");
+            assert!(matches!(
+                client
+                    .read_text_file(
+                        &bad_utf8_path.to_string_lossy(),
+                        DEFAULT_READ_TEXT_MAX_BYTES
+                    )
+                    .await,
+                Err(BrowseFailure::Refused { .. })
+            ));
+
+            assert!(matches!(
+                client
+                    .read_text_file(&remote_root, DEFAULT_READ_TEXT_MAX_BYTES)
+                    .await,
+                Err(BrowseFailure::Refused { .. })
+            ));
+
+            // 3. list_dir: sorted entries, metadata populated, cap truncation, NotADirectory on file.
+            let listing = client
+                .list_dir(&remote_root, DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list dir");
+            assert!(!listing.truncated);
+            assert_eq!(listing.total_entries, 4);
+            assert_eq!(listing.entries[0].name(), "sub");
+            assert!(listing.entries[0].is_directory());
+            let notes_entry = listing
+                .entries
+                .iter()
+                .find(|entry| entry.name() == "notes.txt")
+                .expect("notes entry");
+            assert_eq!(notes_entry.size(), Some("你好世界".len() as u64));
+            assert!(notes_entry.permissions().is_some());
+            assert!(notes_entry.modified().is_some());
+
+            let capped = client.list_dir(&remote_root, 2).await.expect("capped list");
+            assert!(capped.truncated);
+            assert_eq!(capped.total_entries, 4);
+            assert_eq!(capped.entries.len(), 2);
+
+            assert!(matches!(
+                client.list_dir(&notes_path, 10).await,
+                Err(BrowseFailure::NotADirectory { .. })
+            ));
+
+            // 4. upload_file: upload binary, refuse overwrite when false, overwrite when true.
+            let local_src = local_dir.join("payload.bin");
+            let payload: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&local_src, &payload).expect("write local src");
+            let remote_upload = format!("{remote_root}/uploaded.bin");
+
+            let uploaded = client
+                .upload_file(&local_src, &remote_upload, false)
+                .await
+                .expect("upload new");
+            assert_eq!(uploaded.bytes_transferred, payload.len() as u64);
+            assert_eq!(
+                std::fs::read(remote_dir.join("uploaded.bin")).unwrap(),
+                payload
+            );
+
+            assert!(matches!(
+                client.upload_file(&local_src, &remote_upload, false).await,
+                Err(BrowseFailure::AlreadyExists { .. })
+            ));
+
+            let short_src = local_dir.join("short.bin");
+            std::fs::write(&short_src, b"short\x00data").expect("write short");
+            let overwritten = client
+                .upload_file(&short_src, &remote_upload, true)
+                .await
+                .expect("overwrite upload");
+            assert_eq!(overwritten.bytes_transferred, 10);
+            assert_eq!(
+                std::fs::read(remote_dir.join("uploaded.bin")).unwrap(),
+                b"short\x00data"
+            );
+
+            // 5. download_file: creates parent dirs, verifies bytes, enforces overwrite flag.
+            let local_dst = local_dir.join("nested").join("downloaded.bin");
+            let downloaded = client
+                .download_file(&remote_upload, &local_dst, false)
+                .await
+                .expect("download");
+            assert_eq!(downloaded.bytes_transferred, 10);
+            assert_eq!(std::fs::read(&local_dst).unwrap(), b"short\x00data");
+
+            assert!(matches!(
+                client
+                    .download_file(&remote_upload, &local_dst, false)
+                    .await,
+                Err(BrowseFailure::AlreadyExists { .. })
+            ));
+
+            let redownloaded = client
+                .download_file(&notes_path, &local_dst, true)
+                .await
+                .expect("overwrite download");
+            assert_eq!(redownloaded.bytes_transferred, "你好世界".len() as u64);
+            assert_eq!(std::fs::read_to_string(&local_dst).unwrap(), "你好世界");
+
+            // 6. rename_path: normal rename, collision refusal, overwrite rename.
+            let renamed_path = format!("{remote_root}/renamed.txt");
+            client
+                .rename_path(&notes_path, &renamed_path, false)
+                .await
+                .expect("rename");
+            assert!(!remote_dir.join("notes.txt").exists());
+            assert_eq!(
+                std::fs::read_to_string(remote_dir.join("renamed.txt")).unwrap(),
+                "你好世界"
+            );
+
+            let other_path = format!("{remote_root}/other.txt");
+            client
+                .write_text_file(&other_path, "other")
+                .await
+                .expect("write other");
+            assert!(matches!(
+                client.rename_path(&other_path, &renamed_path, false).await,
+                Err(BrowseFailure::AlreadyExists { .. })
+            ));
+            client
+                .rename_path(&other_path, &renamed_path, true)
+                .await
+                .expect("overwrite rename");
+            assert_eq!(
+                std::fs::read_to_string(remote_dir.join("renamed.txt")).unwrap(),
+                "other"
+            );
+
+            // 7. delete_path: refuse root, delete file, refuse non-empty dir without recursive,
+            //    recursively delete directory tree.
+            assert!(matches!(
+                client.delete_path("/", true).await,
+                Err(BrowseFailure::Refused { .. })
+            ));
+
+            let del_file = client
+                .delete_path(&renamed_path, false)
+                .await
+                .expect("delete file");
+            assert_eq!(del_file.kind, FileKind::File);
+            assert_eq!(del_file.removed_paths, vec![renamed_path.clone()]);
+            assert!(!remote_dir.join("renamed.txt").exists());
+
+            let child_file = format!("{remote_root}/sub/child.txt");
+            client
+                .write_text_file(&child_file, "inside")
+                .await
+                .expect("write child");
+            let sub_str = nested_dir.to_string_lossy().into_owned();
+            assert!(client.delete_path(&sub_str, false).await.is_err());
+
+            let del_dir = client
+                .delete_path(&sub_str, true)
+                .await
+                .expect("recursive delete");
+            assert_eq!(del_dir.kind, FileKind::Directory);
+            assert!(del_dir.outcome.succeeded());
+            assert_eq!(del_dir.removed_paths.len(), 2);
+            assert!(!nested_dir.exists());
+
+            client.close().await.expect("close sftp client");
+        });
+
+        // FileLink UI state was never disturbed by SharedSshTransport::open_sftp.
+        assert!(file_link.drain().is_empty());
+        assert!(file_link.drain_ops().is_empty());
+        assert!(transport.is_alive());
+
+        // FileLink can still browse independently over its own channel.
+        assert!(file_link.send(BrowseRequest::List {
+            request: 99,
+            path: remote_root,
+        }));
+        let browse_deadline = Instant::now() + Duration::from_secs(10);
+        let listed = loop {
+            if let Some(resp) = file_link.drain().into_iter().next() {
+                break resp;
+            }
+            assert!(
+                Instant::now() < browse_deadline,
+                "file link browse timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(listed, BrowseResponse::Listed { request: 99, .. }));
+
+        drop(transport);
+        session.close();
+        server.task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn shared_transport_open_sftp_jump_chain_multiplexes_through_hop() {
+        use crate::jumpserver::JumpServer;
+        use crate::{ChainEvent, ChainRequest, ChainSession, HopAuth, PtySize};
+        use shellune_core::{AuthMethod, HostConfig};
+        use std::time::{Duration, Instant};
+
+        let Some(sftp_bin) = find_sftp_server_binary() else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let mut jump = JumpServer::start().expect("start jump server");
+        let target_server = start_in_process_sftp_server(&runtime, Some(sftp_bin), 53);
+
+        let work_dir = std::env::temp_dir().join(format!(
+            "shellune-shared-sftp-chain-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let jump_host =
+            HostConfig::new("bastion", jump.host(), jump.port(), "jump").expect("jump host config");
+        let mut target_host = HostConfig::new("target", "127.0.0.1", target_server.port, "deploy")
+            .expect("target host config");
+        target_host.set_jumps([jump_host.id()]);
+
+        let request = ChainRequest::new(
+            vec![jump_host.clone(), target_host.clone()],
+            target_host.id(),
+            vec![
+                HopAuth::new(jump_host.id(), AuthMethod::password("jump"), jump.known()),
+                HopAuth::new(
+                    target_host.id(),
+                    AuthMethod::password("target"),
+                    target_server.known,
+                ),
+            ],
+            PtySize::default(),
+        )
+        .without_shell();
+
+        let mut chain = ChainSession::connect(request);
+        let transport = chain.shared_transport().expect("chain shared transport");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut connected = false;
+            for event in chain.drain() {
+                match event {
+                    ChainEvent::Connected { .. } => connected = true,
+                    ChainEvent::Failed(err) => panic!("jump chain failed: {err}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "chain connect timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let work_root = work_dir.to_string_lossy().into_owned();
+        runtime.block_on(async {
+            let client = transport
+                .open_sftp()
+                .await
+                .expect("open sftp over jump chain");
+            let path = format!("{work_root}/via-jump.txt");
+            client
+                .write_text_file(&path, "through bastion")
+                .await
+                .expect("write via jump");
+            let read = client
+                .read_text_file(&path, DEFAULT_READ_TEXT_MAX_BYTES)
+                .await
+                .expect("read via jump");
+            assert_eq!(read.content, "through bastion");
+
+            let listing = client
+                .list_dir(&work_root, DEFAULT_LIST_DIR_LIMIT)
+                .await
+                .expect("list via jump");
+            assert!(listing.entries.iter().any(|e| e.name() == "via-jump.txt"));
+
+            let moved = format!("{work_root}/via-jump-renamed.txt");
+            client
+                .rename_path(&path, &moved, false)
+                .await
+                .expect("rename via jump");
+            client
+                .delete_path(&moved, false)
+                .await
+                .expect("delete via jump");
+            assert!(!work_dir.join("via-jump-renamed.txt").exists());
+            client.close().await.expect("close chain sftp");
+        });
+
+        assert_eq!(
+            jump.direct_tcpip_requests(),
+            vec![format!("127.0.0.1:{}", target_server.port)]
+        );
+        assert!(transport.is_alive());
+
+        drop(transport);
+        chain.close();
+        target_server.task.abort();
+        jump.stop();
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn shared_transport_open_sftp_reports_unavailable_without_dropping_transport() {
+        use crate::{ConnectRequest, PtySize, RemoteEvent, RemoteSession};
+        use shellune_core::AuthMethod;
+        use std::time::{Duration, Instant};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let server = start_in_process_sftp_server(&runtime, None, 67);
+        let mut session = RemoteSession::connect(
+            ConnectRequest::new(
+                "127.0.0.1",
+                server.port,
+                "ops",
+                AuthMethod::password("any"),
+                PtySize::default(),
+                server.known,
+            )
+            .without_shell(),
+        );
+        let transport = session.shared_transport().expect("shared transport");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut connected = false;
+            for event in session.drain() {
+                match event {
+                    RemoteEvent::Connected => connected = true,
+                    RemoteEvent::Failed(err) => panic!("session failed: {err}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let err = runtime
+            .block_on(transport.open_sftp())
+            .err()
+            .expect("server refused sftp subsystem");
+        assert!(
+            matches!(err, BrowseFailure::Unavailable { .. }),
+            "expected Unavailable, got {err:?}"
+        );
+        assert!(
+            transport.is_alive(),
+            "refused SFTP subsystem must not tear down the SSH transport"
+        );
+
+        drop(transport);
+        session.close();
+        server.task.abort();
     }
 }

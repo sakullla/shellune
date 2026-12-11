@@ -95,7 +95,11 @@ pub use session::{
     AUTH_CHALLENGE_TIMEOUT, AuthChallenge, AuthChallengePrompt, CONNECT_TIMEOUT, ConnectRequest,
     PtySize, RemoteEvent, RemoteSession, SharedSshTransport, ShellSession, TERM_VALUE, TrustAnswer,
 };
-pub use sftp::{FileLink, FileOpRequest, FileOpResponse, RemoteFileMeta, remote_file_changed};
+pub use sftp::{
+    DEFAULT_LIST_DIR_LIMIT, DEFAULT_READ_TEXT_MAX_BYTES, FileLink, FileOpRequest, FileOpResponse,
+    RemoteFileMeta, SftpClient, SftpDeleteResult, SftpDirListing, SftpRenameResult, SftpTextRead,
+    SftpTransferResult, SftpWriteResult, remote_file_changed,
+};
 pub use transfer::{TransferCommand, TransferLink, TransferRequest};
 /// What a session's X11 forwarding is doing, and why it is not (R11).
 pub use x11::{X11Failure, X11Status};

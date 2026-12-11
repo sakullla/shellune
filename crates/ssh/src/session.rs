@@ -421,6 +421,28 @@ impl SharedSshTransport {
         crate::DirectTcpOpening::request(&self.inner.commands, host, port)
     }
 
+    /// Opens an independent multiplexed [`SftpClient`](crate::SftpClient) over this
+    /// authenticated SSH transport (R7).
+    ///
+    /// Works identically for direct [`RemoteSession`] and multi-hop
+    /// [`ChainSession`](crate::ChainSession) transports by sending [`Command::Sftp`] to
+    /// the existing SSH connection loop without touching Vault credentials or disturbing
+    /// the file-browser UI's [`FileLink`] state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`shellune_core::BrowseFailure::ConnectionLost`] if the transport is already
+    /// closed or drops before the channel opens, or [`shellune_core::BrowseFailure::Unavailable`]
+    /// if the server refuses or does not answer the SFTP subsystem handshake.
+    pub async fn open_sftp(&self) -> Result<crate::sftp::SftpClient, shellune_core::BrowseFailure> {
+        if !self.is_alive() {
+            return Err(shellune_core::BrowseFailure::ConnectionLost {
+                reason: "the SSH connection is no longer open".to_owned(),
+            });
+        }
+        crate::sftp::SftpClient::open(&self.inner.commands).await
+    }
+
     /// Opens a sibling PTY shell channel over this existing SSH transport (R10).
     ///
     /// Returns immediately with a [`ShellSession`] that delivers
