@@ -6444,11 +6444,14 @@ impl TerminalPane {
         self.progress.last_output_at
     }
 
-    /// Returns the newest finished command block recorded after `previous_generation`, if any (R7).
+    /// Returns the newest finished command block recorded after `previous_completed_blocks`, if any (R7).
     #[allow(dead_code)]
     #[must_use]
-    pub fn latest_completed_block_since(&self, previous_generation: u64) -> Option<CommandBlock> {
-        if self.core.block_generation() <= previous_generation {
+    pub fn latest_completed_block_since(
+        &self,
+        previous_completed_blocks: u64,
+    ) -> Option<CommandBlock> {
+        if self.terminal_progress().completed_blocks <= previous_completed_blocks {
             return None;
         }
         let (_, recent) = self.core.recent_command_blocks(8);
@@ -16403,6 +16406,86 @@ mod search_isolation_tests {
             theme::TerminalScheme::SolarizedLight.appearance(theme::Appearance::Dark),
             theme::Appearance::Light
         );
+    }
+
+    #[gpui::test]
+    async fn latest_completed_block_since_waits_for_new_running_block_to_finish(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pane, cx) = test_pane(cx);
+        let initial_completed =
+            cx.update(|_, app| pane.read(app).terminal_progress().completed_blocks);
+        assert_eq!(initial_completed, 0);
+
+        // First command completes with exit code 0.
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test(
+                    b"\x1b]133;A\x07$ \x1b]133;B\x07echo first\r\n\x1b]133;C\x07first\r\n\x1b]133;D;0\x07",
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let after_first = cx.update(|_, app| {
+            let pane = pane.read(app);
+            let progress = pane.terminal_progress();
+            assert_eq!(progress.completed_blocks, 1);
+            let completed = pane
+                .latest_completed_block_since(initial_completed)
+                .expect("first completed block is returned");
+            assert_eq!(completed.command.trim(), "echo first");
+            assert_eq!(completed.status, BlockStatus::Exited(0));
+            progress
+        });
+
+        // Second command starts running and streams output without finishing yet.
+        // Even though `block_generation` advances, `latest_completed_block_since` must
+        // return `None` rather than surfacing the stale first completed block.
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test(
+                    b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 5\r\n\x1b]133;C\x07still running...\r\n",
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            let progress = pane.terminal_progress();
+            assert!(
+                progress.block_generation > after_first.block_generation,
+                "starting a running block advances block_generation"
+            );
+            assert_eq!(progress.completed_blocks, after_first.completed_blocks);
+            assert_eq!(
+                pane.latest_completed_block_since(after_first.completed_blocks),
+                None,
+                "must not return prior finished block while new command is still running"
+            );
+        });
+
+        // Second command finishes with exit code 7.
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.feed_for_test(b"done\r\n\x1b]133;D;7\x07", cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            let progress = pane.terminal_progress();
+            assert_eq!(progress.completed_blocks, 2);
+            let completed = pane
+                .latest_completed_block_since(after_first.completed_blocks)
+                .expect("second completed block is returned once D marker arrives");
+            assert_eq!(completed.command.trim(), "sleep 5");
+            assert_eq!(completed.status, BlockStatus::Exited(7));
+        });
     }
 }
 

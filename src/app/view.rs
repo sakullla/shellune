@@ -10940,9 +10940,25 @@ impl ShelluneView {
             Destination::Notes if !self.notes_enabled => return,
             _ => {}
         }
+        if self.workspace.destination() == Destination::Settings
+            && destination != Destination::Settings
+        {
+            if !self.request_ai_provider_editor_leave(
+                ai::AiProviderLeaveIntent::Destination(destination),
+                cx,
+            ) {
+                return;
+            }
+            self.reset_ai_provider_reveal(cx);
+        }
+        self.security_reset_reveal();
+        if destination != Destination::Settings {
+            self.forget_home_pull();
+        }
         self.shell_menu_open = false;
         self.tool = None;
         self.remember_tool_focus_pending = false;
+        self.drop_ai_pickers();
         if self.focus_mode {
             self.focus_mode = false;
             self.sync_panes_focus_mode(cx);

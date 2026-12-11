@@ -261,12 +261,35 @@ impl MarkdownHeadingAnchors {
     /// Scrolls `scroll` so `heading_index` aligns near the top of the viewport.
     /// Returns `true` when the heading offset was known and applied.
     pub fn scroll_to_heading(&self, heading_index: usize, scroll: &ScrollHandle) -> bool {
-        let Some(offset) = self.offset_for(heading_index) else {
+        let mounted = scroll.bounds().size.height > px(0.0);
+        let old_y = scroll.offset().y;
+        let Some(offset) = (if mounted {
+            self.state
+                .borrow()
+                .headings
+                .get(&heading_index)
+                .copied()
+                .map(|top| (top - scroll.bounds().top() - old_y).max(px(0.0)))
+        } else {
+            self.offset_for(heading_index)
+        }) else {
             return false;
         };
         let max_y = scroll.max_offset().height.max(px(0.0));
         let target = offset.min(max_y).max(px(0.0));
         scroll.set_offset(point(scroll.offset().x, -target));
+        if mounted {
+            let delta_y = scroll.offset().y - old_y;
+            if delta_y != px(0.0) {
+                let mut state = self.state.borrow_mut();
+                if let Some(origin) = state.container_top.as_mut() {
+                    *origin += delta_y;
+                }
+                for top in state.headings.values_mut() {
+                    *top += delta_y;
+                }
+            }
+        }
         true
     }
 }
@@ -2260,6 +2283,107 @@ mod tests {
         assert!(anchors.scroll_to_heading(1, &scroll));
         anchors.clear();
         assert_eq!(anchors.offset_for(1), None);
+    }
+
+    struct HeadingScrollHost {
+        scroll: ScrollHandle,
+        anchors: MarkdownHeadingAnchors,
+        blocks: Vec<MdBlock>,
+        header_height: Pixels,
+    }
+
+    impl gpui::Render for HeadingScrollHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let options = MarkdownOptions::new("host", Locale::English)
+                .with_heading_anchors(self.anchors.clone());
+            div()
+                .id("heading.scroll.host")
+                .w(px(360.0))
+                .h(px(240.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .child(div().h(self.header_height).w_full())
+                        .child(render_markdown(&self.blocks, &options, Metrics::default()))
+                        .child(div().h(px(600.0)).w_full()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_to_heading_accounts_for_content_above_markdown_and_current_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let header_height = px(200.0);
+        let markdown = format!(
+            "# First Section\n\n{}\n\n## Second Section\n\nBody text.",
+            (0..12)
+                .map(|idx| format!(
+                    "Paragraph line {idx} with enough text to occupy vertical space."
+                ))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
+        let blocks = parse_markdown(&markdown);
+        let scroll = ScrollHandle::new();
+        let anchors = MarkdownHeadingAnchors::new();
+        let scroll_ref = scroll.clone();
+        let anchors_ref = anchors.clone();
+
+        let (view, cx) = cx.add_window_view(move |_window, _cx| HeadingScrollHost {
+            scroll: scroll_ref,
+            anchors: anchors_ref,
+            blocks,
+            header_height,
+        });
+        cx.run_until_parked();
+
+        // From scroll offset 0, scrolling to heading 0 must advance past the 200px header
+        // above `render_markdown` rather than staying at 0.
+        let heading_0_rel = anchors.offset_for(0).expect("heading 0 recorded");
+        assert_eq!(heading_0_rel, px(0.0));
+        let heading_1_rel = anchors.offset_for(1).expect("heading 1 recorded");
+        assert!(heading_1_rel > px(100.0));
+
+        cx.update(|_window, app| {
+            assert!(anchors.scroll_to_heading(0, &scroll));
+            view.update(app, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        let scrolled_to_0 = -scroll.offset().y;
+        assert!(
+            (scrolled_to_0 - header_height).abs() <= px(2.0),
+            "expected scroll offset near header_height ({header_height:?}), got {scrolled_to_0:?}"
+        );
+
+        // After repainting at the non-zero scroll offset, scrolling to heading 1 must align
+        // heading 1 near the top of the scroll viewport (header_height + heading_1_rel).
+        cx.update(|_window, app| {
+            assert!(anchors.scroll_to_heading(1, &scroll));
+            view.update(app, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        let scrolled_to_1 = -scroll.offset().y;
+        let expected_1 = header_height + heading_1_rel;
+        assert!(
+            (scrolled_to_1 - expected_1).abs() <= px(2.0),
+            "expected scroll offset near {expected_1:?}, got {scrolled_to_1:?}"
+        );
+
+        // Even consecutive scroll_to_heading calls without an intervening repaint stay exact.
+        cx.update(|_window, _app| {
+            assert!(anchors.scroll_to_heading(0, &scroll));
+            assert!(anchors.scroll_to_heading(1, &scroll));
+        });
+        let scrolled_again = -scroll.offset().y;
+        assert!(
+            (scrolled_again - expected_1).abs() <= px(2.0),
+            "expected consecutive scroll offset near {expected_1:?}, got {scrolled_again:?}"
+        );
     }
 
     #[test]

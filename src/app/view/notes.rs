@@ -2504,6 +2504,7 @@ impl ShelluneView {
 
         let split_height = self.notes_split_height(window);
         let editor_split_available = self.notes_editor_split_available(window);
+        let stacked_or_editing = split_height.is_none() || editing.is_some();
         let content = self.notes_body(
             false,
             split_height,
@@ -2522,11 +2523,13 @@ impl ShelluneView {
             .child(header)
             .child(
                 div()
+                    .id("notes.fullscreen.body")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .when(stacked_or_editing, |body| body.overflow_y_scroll())
                     .px(metrics.scale(spacing::LOOSE))
                     .py(metrics.scale(spacing::SNUG))
                     .child(content),
@@ -3549,9 +3552,10 @@ impl ShelluneView {
     }
 
     /// The scope the surface showing the list opens with: the session in the
-    /// session's side panel, every note in the dialog.
+    /// session's side panel, every note in the full-screen workspace or dialog.
     fn notes_base_scope(&self) -> NotesFilter {
-        if self.tool != Some(Tool::Notes)
+        if self.workspace.destination() != Destination::Notes
+            && self.tool != Some(Tool::Notes)
             && self.session_side_panel == Some(super::SessionSidePanel::Notes)
         {
             NotesFilter::Session
@@ -5303,8 +5307,8 @@ impl ShelluneView {
     }
 
     /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft; Cmd/Ctrl+B/I/E/K apply Markdown
-    /// formatting when the body editor is focused; Cmd/Ctrl+Shift+E toggles Edit/Preview
-    /// (keeping Cmd/Ctrl+Shift+P exclusively for the Command Palette).
+    /// formatting when the body editor is focused. Preview toggling is dispatched via
+    /// the configurable `notes.toggle_preview` keymap action.
     fn notes_save_shortcut(
         &mut self,
         event: &KeyDownEvent,
@@ -5319,17 +5323,6 @@ impl ShelluneView {
         {
             cx.stop_propagation();
             self.save_note_editor(cx);
-            return;
-        }
-        if key == "e"
-            && modifiers.number_of_modifiers() == 2
-            && modifiers.secondary()
-            && modifiers.shift
-        {
-            if self.notes_panel.editor.is_some() {
-                self.notes_toggle_editor_preview(cx);
-                cx.stop_propagation();
-            }
             return;
         }
         if modifiers.number_of_modifiers() == 1 && modifiers.secondary() {

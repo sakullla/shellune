@@ -1015,23 +1015,34 @@ fn is_delimited_by(before: &str, after: &str, marker: &str, avoid_double: bool) 
     }
 }
 
+/// Returns `true` when `selected` itself starts and ends with `marker`, guarding
+/// single-character markers (`*`, `` ` ``) against colliding with doubled markers (`**`, ```` ``` ````)
+/// using byte runs so multi-byte UTF-8 selections are never sliced mid-character.
+fn is_wrapped_selection(selected: &str, marker: &str, avoid_double: bool) -> bool {
+    let m = marker.len();
+    if selected.len() < m * 2 || !selected.starts_with(marker) || !selected.ends_with(marker) {
+        return false;
+    }
+    if !avoid_double || m != 1 {
+        return true;
+    }
+    let ch = marker.as_bytes()[0];
+    let left_run = selected.bytes().take_while(|&b| b == ch).count();
+    let right_run = selected.bytes().rev().take_while(|&b| b == ch).count();
+    if ch == b'*' {
+        left_run % 2 == 1 && right_run % 2 == 1
+    } else {
+        left_run == 1 && right_run == 1
+    }
+}
+
 /// Applies a bidirectional inline Markdown delimiter toggle (`**`, `*`, `` ` ``, `~~`).
 fn toggle_inline_wrap(model: &mut LineModel, marker: &str, avoid_double: bool) {
     let sel = model.selection();
     let m = marker.len();
     if let Some(selected) = model.selected_text().map(str::to_owned) {
         // Case 1: selection itself includes the delimiters (e.g. `**foo**`).
-        if selected.len() >= m * 2
-            && selected.starts_with(marker)
-            && selected.ends_with(marker)
-            && (!avoid_double
-                || is_delimited_by(
-                    &selected[..selected.len().min(3)],
-                    &selected[selected.len().saturating_sub(3)..],
-                    marker,
-                    true,
-                ))
-        {
+        if is_wrapped_selection(&selected, marker, avoid_double) {
             let inner = selected[m..selected.len() - m].to_owned();
             let start = sel.start;
             model.insert(&inner);
@@ -2160,6 +2171,44 @@ mod tests {
         apply_markdown_format_to_model(&mut tpl, MarkdownFormat::TemplateVar);
         assert_eq!(tpl.text(), "{{var}}");
         assert_eq!(tpl.selected_text(), Some("var"));
+    }
+
+    #[test]
+    fn toggle_inline_wrap_handles_selected_delimiters_for_utf8_and_ascii() {
+        let mut cjk_italic = LineModel::new("*中文*");
+        cjk_italic.set_keeps_line_breaks(true);
+        cjk_italic.select_all();
+        apply_markdown_format_to_model(&mut cjk_italic, MarkdownFormat::Italic);
+        assert_eq!(cjk_italic.text(), "中文");
+        assert_eq!(cjk_italic.selected_text(), Some("中文"));
+
+        let mut cjk_code = LineModel::new("`中文`");
+        cjk_code.set_keeps_line_breaks(true);
+        cjk_code.select_all();
+        apply_markdown_format_to_model(&mut cjk_code, MarkdownFormat::InlineCode);
+        assert_eq!(cjk_code.text(), "中文");
+        assert_eq!(cjk_code.selected_text(), Some("中文"));
+
+        let mut ascii_italic = LineModel::new("*abc*");
+        ascii_italic.set_keeps_line_breaks(true);
+        ascii_italic.select_all();
+        apply_markdown_format_to_model(&mut ascii_italic, MarkdownFormat::Italic);
+        assert_eq!(ascii_italic.text(), "abc");
+        assert_eq!(ascii_italic.selected_text(), Some("abc"));
+
+        let mut bold_selection = LineModel::new("**bold**");
+        bold_selection.set_keeps_line_breaks(true);
+        bold_selection.select_all();
+        apply_markdown_format_to_model(&mut bold_selection, MarkdownFormat::Italic);
+        assert_eq!(bold_selection.text(), "***bold***");
+        assert_eq!(bold_selection.selected_text(), Some("**bold**"));
+
+        let mut both_selection = LineModel::new("***both***");
+        both_selection.set_keeps_line_breaks(true);
+        both_selection.select_all();
+        apply_markdown_format_to_model(&mut both_selection, MarkdownFormat::Italic);
+        assert_eq!(both_selection.text(), "**both**");
+        assert_eq!(both_selection.selected_text(), Some("**both**"));
     }
 
     #[gpui::test]
