@@ -1,13 +1,17 @@
-//! Exact MCP tool catalog, strict argument validation, and approval-gated dispatch (R8, R10).
+//! Exact MCP tool catalog, strict argument validation, output schemas,
+//! secret redaction, and approval-gated dispatch (R7, R8, R10, R11).
 //!
-//! Exposed tools (exactly 10):
-//! * Read-only desensitized: `list_hosts`, `list_sessions`, `read_terminal_output`,
-//!   `read_command_blocks`, `search_notes`, `get_note`
-//! * Approval-gated write/exec: `insert_terminal_text`, `execute_terminal_command`,
-//!   `create_note`, `append_note`
+//! Exposed tools (20 total):
+//! * Read-only desensitized (9): `list_hosts`, `list_sessions`,
+//!   `read_terminal_output`, `read_command_blocks`, `search_notes`, `get_note`,
+//!   `list_snippets`, `sftp_list_dir`, `sftp_read_file`
+//! * Approval-gated write/exec/connect (11): `insert_terminal_text`,
+//!   `execute_terminal_command`, `create_note`, `update_note`, `append_note`,
+//!   `sftp_write_file`, `sftp_upload_file`, `sftp_download_file`,
+//!   `sftp_delete_path`, `sftp_rename_path`, `connect_host`
 //!
-//! Explicitly excluded (R10): no auto-connect/dial tools, no SFTP file mutation
-//! tools, no Vault/credential read tools, and no auto-run/skip-approval parameter.
+//! Explicitly excluded (R10, R11): zero Vault/credential read tools and zero
+//! auto-run or skip-approval bypass parameters.
 
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -22,17 +26,22 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::approval::{
-    ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalRequest, McpCallerInfo,
+    ApprovalContext, ApprovalDecision, ApprovalGate, ApprovalOperation, ApprovalRequest,
+    EditedApprovalPayload, McpCallerInfo, assess_approval_risk_with_context,
 };
 use crate::audit::{McpAuditEvent, McpAuditOutcome};
 use crate::backend::{
     CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES, DEFAULT_COMMAND_BLOCKS_LIMIT,
-    DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_NOTES_LIMIT,
-    MAX_BLOCK_MAX_OUTPUT_BYTES, MAX_COMMAND_BLOCKS_LIMIT, MAX_READ_MAX_BYTES, MAX_READ_MAX_LINES,
-    MAX_SEARCH_NOTES_LIMIT, MAX_TERMINAL_INPUT_BYTES, McpBackend, McpTerminalOutput,
-    SearchNotesQuery, enforce_bounded_terminal_text,
+    DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_LIST_SNIPPETS_LIMIT, DEFAULT_READ_MAX_BYTES,
+    DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_NOTES_LIMIT, DEFAULT_SFTP_LIST_LIMIT,
+    DEFAULT_SFTP_READ_MAX_BYTES, ExecuteCommandOptions, MAX_BLOCK_MAX_OUTPUT_BYTES,
+    MAX_COMMAND_BLOCKS_LIMIT, MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT,
+    MAX_READ_MAX_BYTES, MAX_READ_MAX_LINES, MAX_SEARCH_NOTES_LIMIT, MAX_SFTP_LIST_LIMIT,
+    MAX_SFTP_READ_MAX_BYTES, MAX_SFTP_WRITE_BYTES, MAX_TERMINAL_INPUT_BYTES, McpBackend,
+    McpTerminalOutput, SearchNotesQuery, UpdateNoteInput, enforce_bounded_terminal_text,
 };
 use crate::error::{ApprovalError, McpBackendError};
+use crate::redact::redact_sensitive_text_with_secret;
 
 /// Default timeout waiting for interactive approval in the Shellune window (ADR-5).
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -45,10 +54,20 @@ pub const EXPOSED_TOOL_NAMES: &[&str] = &[
     "read_command_blocks",
     "search_notes",
     "get_note",
+    "list_snippets",
+    "sftp_list_dir",
+    "sftp_read_file",
     "insert_terminal_text",
     "execute_terminal_command",
     "create_note",
+    "update_note",
     "append_note",
+    "sftp_write_file",
+    "sftp_upload_file",
+    "sftp_download_file",
+    "sftp_delete_path",
+    "sftp_rename_path",
+    "connect_host",
 ];
 
 /// Tool names that require interactive per-call user approval in the Shellune window.
@@ -56,10 +75,26 @@ pub const APPROVAL_GATED_TOOL_NAMES: &[&str] = &[
     "insert_terminal_text",
     "execute_terminal_command",
     "create_note",
+    "update_note",
+    "append_note",
+    "sftp_write_file",
+    "sftp_upload_file",
+    "sftp_download_file",
+    "sftp_delete_path",
+    "sftp_rename_path",
+    "connect_host",
+];
+
+/// Note-module tool names hidden dynamically when Runbook Notes are disabled (R7).
+const NOTE_TOOL_NAMES: &[&str] = &[
+    "search_notes",
+    "get_note",
+    "create_note",
+    "update_note",
     "append_note",
 ];
 
-/// MCP `tools/list` entry.
+/// MCP `tools/list` entry (MCP `2025-06-18` with `outputSchema`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDefinition {
@@ -69,15 +104,17 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema for tool arguments.
     pub input_schema: Value,
+    /// JSON Schema for structured tool output (`structuredContent`, MCP `2025-06-18`).
+    pub output_schema: Value,
     /// MCP tool safety annotations.
     pub annotations: ToolAnnotations,
 }
 
-/// MCP 2025-03-26 tool annotations describing read-only vs mutating behavior.
+/// MCP tool annotations describing read-only vs mutating behavior.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolAnnotations {
-    /// Whether the tool does not modify any terminal, host, or note state.
+    /// Whether the tool does not modify any terminal, host, file, or note state.
     pub read_only_hint: bool,
     /// Whether the tool can perform destructive or external side effects.
     pub destructive_hint: bool,
@@ -97,14 +134,28 @@ pub(crate) enum ToolCallOutcome {
     InvalidParams(String),
 }
 
-/// Returns the exact 10-tool catalog exposed by `tools/list` (R8, R10).
+/// Returns the full 20-tool catalog exposed by `tools/list` when all modules are enabled (R7, R8).
 #[must_use]
 pub fn tool_catalog() -> Vec<ToolDefinition> {
+    tool_catalog_for(true)
+}
+
+/// Returns the dynamic tool catalog filtered by module state (hides note tools
+/// when `notes_enabled == false`, R7).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn tool_catalog_for(notes_enabled: bool) -> Vec<ToolDefinition> {
     let read_only = ToolAnnotations {
         read_only_hint: true,
         destructive_hint: false,
         idempotent_hint: true,
         open_world_hint: false,
+    };
+    let sftp_read = ToolAnnotations {
+        read_only_hint: true,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: true,
     };
     let terminal_draft = ToolAnnotations {
         read_only_hint: false,
@@ -124,8 +175,93 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         idempotent_hint: false,
         open_world_hint: false,
     };
+    let sftp_write = ToolAnnotations {
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: false,
+        open_world_hint: true,
+    };
+    let sftp_destructive = ToolAnnotations {
+        read_only_hint: false,
+        destructive_hint: true,
+        idempotent_hint: false,
+        open_world_hint: true,
+    };
+    let connect_op = ToolAnnotations {
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: false,
+        open_world_hint: true,
+    };
 
-    vec![
+    let session_summary_schema = || {
+        json!({
+            "type": "object",
+            "properties": {
+                "session_id": { "type": "string" },
+                "pane_id": { "type": "string" },
+                "tab_id": { "type": "string" },
+                "tab_title": { "type": "string" },
+                "title": { "type": "string" },
+                "protocol": { "type": "string" },
+                "host_id": { "type": "string" },
+                "host_name": { "type": "string" },
+                "is_live": { "type": "boolean" },
+                "is_active": { "type": "boolean" },
+                "split_pane_count": { "type": "integer" },
+                "supports_terminal_io": { "type": "boolean" },
+                "cwd": { "type": "string" },
+                "is_alternate_screen": { "type": "boolean" }
+            },
+            "required": [
+                "session_id", "pane_id", "tab_id", "tab_title", "title",
+                "protocol", "is_live", "is_active", "split_pane_count",
+                "supports_terminal_io", "is_alternate_screen"
+            ]
+        })
+    };
+
+    let note_detail_schema = || {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "scope": { "type": "string" },
+                "body": { "type": "string" },
+                "updated_unix": { "type": "integer" },
+                "code_blocks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": { "type": "integer" },
+                            "language": { "type": "string" },
+                            "code": { "type": "string" }
+                        },
+                        "required": ["index", "code"]
+                    }
+                }
+            },
+            "required": ["id", "title", "tags", "scope", "body", "updated_unix", "code_blocks"]
+        })
+    };
+
+    let sftp_transfer_schema = || {
+        json!({
+            "type": "object",
+            "properties": {
+                "session_id": { "type": "string" },
+                "local_path": { "type": "string" },
+                "remote_path": { "type": "string" },
+                "bytes_transferred": { "type": "integer" }
+            },
+            "required": ["session_id", "local_path", "remote_path", "bytes_transferred"]
+        })
+    };
+
+    let all = vec![
         ToolDefinition {
             name: "list_hosts".to_owned(),
             description: "List desensitized metadata (id, name, protocol, address, port, group) for saved Shellune hosts. Never returns credentials or secrets.".to_owned(),
@@ -143,29 +279,60 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "hosts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "protocol": { "type": "string" },
+                                "address": { "type": "string" },
+                                "port": { "type": "integer" },
+                                "group": { "type": "string" }
+                            },
+                            "required": ["id", "name", "protocol"]
+                        }
+                    }
+                },
+                "required": ["hosts"]
+            }),
             annotations: read_only.clone(),
         },
         ToolDefinition {
             name: "list_sessions".to_owned(),
-            description: "List currently open Shellune sessions and split-pane states (read-only, desensitized).".to_owned(),
+            description: "List currently open Shellune sessions and split-pane states, including live status, working directory, and alternate-screen TUI mode (read-only, desensitized).".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sessions": {
+                        "type": "array",
+                        "items": session_summary_schema()
+                    }
+                },
+                "required": ["sessions"]
             }),
             annotations: read_only.clone(),
         },
         ToolDefinition {
             name: "read_terminal_output".to_owned(),
             description: format!(
-                "Read bounded plain-text scrollback tail from an open terminal session. Defaults to {DEFAULT_READ_MAX_LINES} lines (max {MAX_READ_MAX_LINES}) and {DEFAULT_READ_MAX_BYTES} UTF-8 bytes (max {MAX_READ_MAX_BYTES}), reporting whether output was truncated."
+                "Read bounded, secret-redacted plain-text scrollback tail from an open or disconnected terminal pane. Defaults to {DEFAULT_READ_MAX_LINES} lines (max {MAX_READ_MAX_LINES}) and {DEFAULT_READ_MAX_BYTES} UTF-8 bytes (max {MAX_READ_MAX_BYTES}), reporting truncation, liveness, and redaction."
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "Identifier of the open terminal session from list_sessions."
+                        "description": "Identifier of the terminal session from list_sessions."
                     },
                     "max_lines": {
                         "type": "integer",
@@ -185,17 +352,36 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "required": ["session_id"],
                 "additionalProperties": false
             }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "lines_returned": { "type": "integer" },
+                    "total_lines": { "type": "integer" },
+                    "truncated": { "type": "boolean" },
+                    "max_lines_applied": { "type": "integer" },
+                    "max_bytes_applied": { "type": "integer" },
+                    "is_live": { "type": "boolean" },
+                    "redacted": { "type": "boolean" }
+                },
+                "required": [
+                    "session_id", "text", "lines_returned", "total_lines",
+                    "truncated", "max_lines_applied", "max_bytes_applied",
+                    "is_live", "redacted"
+                ]
+            }),
             annotations: read_only.clone(),
         },
         ToolDefinition {
             name: "read_command_blocks".to_owned(),
-            description: "Read recent OSC 133/633 shell-integration command blocks (command, exit code, cwd, bounded output) from an open terminal session.".to_owned(),
+            description: "Read recent OSC 133/633 shell-integration command blocks (command, exit code, OSC 7 cwd, bounded redacted output) from an open or disconnected terminal session.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "Identifier of the open terminal session from list_sessions."
+                        "description": "Identifier of the terminal session from list_sessions."
                     },
                     "limit": {
                         "type": "integer",
@@ -214,6 +400,34 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 },
                 "required": ["session_id"],
                 "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "blocks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "integer" },
+                                "command": { "type": "string" },
+                                "output": { "type": "string" },
+                                "output_truncated": { "type": "boolean" },
+                                "status": { "type": "string" },
+                                "exit_code": { "type": "integer" },
+                                "cwd": { "type": "string" },
+                                "duration_ms": { "type": "integer" }
+                            },
+                            "required": ["id", "command", "output", "output_truncated", "status"]
+                        }
+                    },
+                    "total_blocks": { "type": "integer" },
+                    "truncated": { "type": "boolean" },
+                    "redacted": { "type": "boolean" },
+                    "is_live": { "type": "boolean" }
+                },
+                "required": ["session_id", "blocks", "total_blocks", "truncated", "redacted"]
             }),
             annotations: read_only.clone(),
         },
@@ -249,6 +463,29 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "notes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "scope": { "type": "string" },
+                                "updated_unix": { "type": "integer" },
+                                "excerpt": { "type": "string" }
+                            },
+                            "required": ["id", "title", "tags", "scope", "updated_unix", "excerpt"]
+                        }
+                    },
+                    "total_matched": { "type": "integer" },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["notes", "total_matched", "truncated"]
+            }),
             annotations: read_only.clone(),
         },
         ToolDefinition {
@@ -265,7 +502,158 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "required": ["note_id"],
                 "additionalProperties": false
             }),
+            output_schema: note_detail_schema(),
+            annotations: read_only.clone(),
+        },
+        ToolDefinition {
+            name: "list_snippets".to_owned(),
+            description: "List read-only saved shortcut command snippets with optional query, tag, or folder filters.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive query matching snippet name, body, tags, or folder."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional exact tag filter."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Optional exact or prefix folder path filter."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_LIST_SNIPPETS_LIMIT,
+                        "default": DEFAULT_LIST_SNIPPETS_LIMIT,
+                        "description": "Maximum number of snippets to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "snippets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "body": { "type": "string" },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "folder": { "type": "string" }
+                            },
+                            "required": ["id", "name", "body"]
+                        }
+                    },
+                    "total_matched": { "type": "integer" },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["snippets", "total_matched", "truncated"]
+            }),
             annotations: read_only,
+        },
+        ToolDefinition {
+            name: "sftp_list_dir".to_owned(),
+            description: format!(
+                "List directory entries over an already-authenticated SSH session's multiplexed SFTP channel (read-only, max {MAX_SFTP_LIST_LIMIT} entries, zero Vault credential access)."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Remote directory path to list (for example '.' or '/etc/nginx')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SFTP_LIST_LIMIT,
+                        "default": DEFAULT_SFTP_LIST_LIMIT,
+                        "description": "Maximum number of directory entries to return."
+                    }
+                },
+                "required": ["session_id", "path"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "entries": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "path": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "size": { "type": "integer" },
+                                "permissions": { "type": "integer" },
+                                "modified_unix": { "type": "integer" }
+                            },
+                            "required": ["name", "path", "kind", "size"]
+                        }
+                    },
+                    "total_entries": { "type": "integer" },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["session_id", "path", "entries", "total_entries", "truncated"]
+            }),
+            annotations: sftp_read.clone(),
+        },
+        ToolDefinition {
+            name: "sftp_read_file".to_owned(),
+            description: format!(
+                "Read a bounded, secret-redacted UTF-8 text file over an already-authenticated SSH session's multiplexed SFTP channel (max {MAX_SFTP_READ_MAX_BYTES} bytes; rejects binary files)."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Remote file path to read."
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SFTP_READ_MAX_BYTES,
+                        "default": DEFAULT_SFTP_READ_MAX_BYTES,
+                        "description": "Maximum UTF-8 bytes to read from the remote file."
+                    }
+                },
+                "required": ["session_id", "path"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "bytes_read": { "type": "integer" },
+                    "total_bytes": { "type": "integer" },
+                    "truncated": { "type": "boolean" },
+                    "redacted": { "type": "boolean" }
+                },
+                "required": ["session_id", "path", "content", "bytes_read", "total_bytes", "truncated", "redacted"]
+            }),
+            annotations: sftp_read,
         },
         ToolDefinition {
             name: "insert_terminal_text".to_owned(),
@@ -286,11 +674,22 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "required": ["session_id", "text"],
                 "additionalProperties": false
             }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "inserted_bytes": { "type": "integer" },
+                    "executed": { "type": "boolean" }
+                },
+                "required": ["session_id", "inserted_bytes", "executed"]
+            }),
             annotations: terminal_draft,
         },
         ToolDefinition {
             name: "execute_terminal_command".to_owned(),
-            description: "Submit and execute a command in an open, live terminal session. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            description: format!(
+                "Submit and execute a command in an open, live terminal session. Requires explicit per-call human approval in the Shellune window. Optionally set wait_for_completion=true (up to {MAX_EXECUTE_WAIT_TIMEOUT_SECS}s) to capture exit code and redacted output."
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -302,10 +701,40 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Exact command to run in the terminal."
+                    },
+                    "wait_for_completion": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Optional flag to wait for command completion via OSC 133/633 block or output-idle window."
+                    },
+                    "wait_timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_EXECUTE_WAIT_TIMEOUT_SECS,
+                        "default": DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS,
+                        "description": "Optional maximum seconds to wait when wait_for_completion is true (capped at 30)."
                     }
                 },
                 "required": ["session_id", "command"],
                 "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "submitted": { "type": "boolean" },
+                    "command": { "type": "string" },
+                    "hint": { "type": "string" },
+                    "completed": { "type": "boolean" },
+                    "exit_code": { "type": "integer" },
+                    "output": { "type": "string" },
+                    "output_truncated": { "type": "boolean" },
+                    "completion_source": { "type": "string" },
+                    "timed_out": { "type": "boolean" },
+                    "duration_ms": { "type": "integer" },
+                    "redacted": { "type": "boolean" }
+                },
+                "required": ["session_id", "submitted", "command", "hint", "redacted"]
             }),
             annotations: terminal_exec,
         },
@@ -337,6 +766,38 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "required": ["title", "body"],
                 "additionalProperties": false
             }),
+            output_schema: note_detail_schema(),
+            annotations: note_write.clone(),
+        },
+        ToolDefinition {
+            name: "update_note".to_owned(),
+            description: "Replace the title, tags, and Markdown body of an existing Runbook note. Requires explicit per-call human approval in the Shellune window and Runbook notes to be enabled.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "note_id": {
+                        "type": "string",
+                        "description": "Stable UUID of the existing note."
+                    },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Replacement note title (non-empty, no control characters)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Replacement Markdown body of the note."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Replacement list of tags."
+                    }
+                },
+                "required": ["note_id", "title", "body"],
+                "additionalProperties": false
+            }),
+            output_schema: note_detail_schema(),
             annotations: note_write.clone(),
         },
         ToolDefinition {
@@ -358,9 +819,205 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "required": ["note_id", "addition"],
                 "additionalProperties": false
             }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "appended_bytes": { "type": "integer" }
+                },
+                "required": ["note_id", "title", "appended_bytes"]
+            }),
             annotations: note_write,
         },
-    ]
+        ToolDefinition {
+            name: "sftp_write_file".to_owned(),
+            description: format!(
+                "Write UTF-8 text to a remote file over an existing SSH session's multiplexed SFTP channel (max {MAX_SFTP_WRITE_BYTES} bytes). Requires explicit per-call human approval in the Shellune window."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Remote file path to create or overwrite."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full UTF-8 text content to write."
+                    }
+                },
+                "required": ["session_id", "path", "content"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "bytes_written": { "type": "integer" },
+                    "existed_before": { "type": "boolean" }
+                },
+                "required": ["session_id", "path", "bytes_written", "existed_before"]
+            }),
+            annotations: sftp_write.clone(),
+        },
+        ToolDefinition {
+            name: "sftp_upload_file".to_owned(),
+            description: "Upload a local file to a remote path over an existing SSH session's multiplexed SFTP channel. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "local_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Source file path on the local machine."
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Destination file path on the remote host."
+                    }
+                },
+                "required": ["session_id", "local_path", "remote_path"],
+                "additionalProperties": false
+            }),
+            output_schema: sftp_transfer_schema(),
+            annotations: sftp_write.clone(),
+        },
+        ToolDefinition {
+            name: "sftp_download_file".to_owned(),
+            description: "Download a remote file to a local path over an existing SSH session's multiplexed SFTP channel. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Source file path on the remote host."
+                    },
+                    "local_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Destination file path on the local machine."
+                    }
+                },
+                "required": ["session_id", "remote_path", "local_path"],
+                "additionalProperties": false
+            }),
+            output_schema: sftp_transfer_schema(),
+            annotations: sftp_write.clone(),
+        },
+        ToolDefinition {
+            name: "sftp_delete_path".to_owned(),
+            description: "Delete a remote file or directory over an existing SSH session's multiplexed SFTP channel. Always flagged high-risk and requires explicit per-call human approval in the Shellune window.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Remote file or directory path to delete."
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether to recursively delete a non-empty directory."
+                    }
+                },
+                "required": ["session_id", "path"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "removed_paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["session_id", "path", "kind", "removed_paths"]
+            }),
+            annotations: sftp_destructive,
+        },
+        ToolDefinition {
+            name: "sftp_rename_path".to_owned(),
+            description: "Rename or move a remote file or directory over an existing SSH session's multiplexed SFTP channel. Requires explicit per-call human approval in the Shellune window.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Identifier of a live SSH session from list_sessions."
+                    },
+                    "from_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Existing remote path."
+                    },
+                    "to_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "New remote path."
+                    }
+                },
+                "required": ["session_id", "from_path", "to_path"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "from_path": { "type": "string" },
+                    "to_path": { "type": "string" }
+                },
+                "required": ["session_id", "from_path", "to_path"]
+            }),
+            annotations: sftp_write,
+        },
+        ToolDefinition {
+            name: "connect_host".to_owned(),
+            description: "Open a session to a saved Shellune host using Shellune's local Vault and authentication UI. Requires explicit per-call human approval and returns only a desensitized session summary (never credentials).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "host_id": {
+                        "type": "string",
+                        "description": "Stable UUID of the saved host from list_hosts."
+                    }
+                },
+                "required": ["host_id"],
+                "additionalProperties": false
+            }),
+            output_schema: session_summary_schema(),
+            annotations: connect_op,
+        },
+    ];
+
+    if notes_enabled {
+        all
+    } else {
+        all.into_iter()
+            .filter(|tool| !NOTE_TOOL_NAMES.contains(&tool.name.as_str()))
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +1079,19 @@ struct GetNoteArgs {
     note_id: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListSnippetsArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InsertTerminalTextArgs {
@@ -434,6 +1104,10 @@ struct InsertTerminalTextArgs {
 struct ExecuteTerminalCommandArgs {
     session_id: String,
     command: String,
+    #[serde(default)]
+    wait_for_completion: Option<bool>,
+    #[serde(default)]
+    wait_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,9 +1123,84 @@ struct CreateNoteArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct UpdateNoteArgs {
+    note_id: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppendNoteArgs {
     note_id: String,
     addition: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpListDirArgs {
+    session_id: String,
+    path: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpReadFileArgs {
+    session_id: String,
+    path: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpWriteFileArgs {
+    session_id: String,
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpUploadFileArgs {
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpDownloadFileArgs {
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpDeletePathArgs {
+    session_id: String,
+    path: String,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpRenamePathArgs {
+    session_id: String,
+    from_path: String,
+    to_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectHostArgs {
+    host_id: String,
 }
 
 struct ToolDispatchResult {
@@ -459,6 +1208,7 @@ struct ToolDispatchResult {
     target_summary: Option<String>,
     audit_outcome: McpAuditOutcome,
     error_summary: Option<String>,
+    high_risk: bool,
 }
 
 impl ToolDispatchResult {
@@ -468,6 +1218,7 @@ impl ToolDispatchResult {
             outcome: ToolCallOutcome::InvalidParams(message),
             target_summary: None,
             audit_outcome: McpAuditOutcome::Failed,
+            high_risk: false,
         }
     }
 
@@ -477,28 +1228,39 @@ impl ToolDispatchResult {
             target_summary,
             audit_outcome: McpAuditOutcome::ReadAllowed,
             error_summary: None,
+            high_risk: false,
         }
     }
 
-    fn approved_ok(payload: Value, target_summary: Option<String>) -> Self {
+    fn approved_ok(payload: Value, target_summary: Option<String>, high_risk: bool) -> Self {
         Self {
             outcome: ToolCallOutcome::Result(payload),
             target_summary,
             audit_outcome: McpAuditOutcome::Approved,
             error_summary: None,
+            high_risk,
         }
     }
 
-    fn backend_err(error: &McpBackendError, target_summary: Option<String>) -> Self {
+    fn backend_err(
+        error: &McpBackendError,
+        target_summary: Option<String>,
+        high_risk: bool,
+    ) -> Self {
         Self {
             outcome: ToolCallOutcome::Result(tool_backend_error(error)),
             target_summary,
             audit_outcome: McpAuditOutcome::Failed,
             error_summary: Some(error.to_string()),
+            high_risk,
         }
     }
 
-    fn approval_err(error: &ApprovalError, target_summary: Option<String>) -> Self {
+    fn approval_err(
+        error: &ApprovalError,
+        target_summary: Option<String>,
+        high_risk: bool,
+    ) -> Self {
         let (audit_outcome, error_summary) = match error {
             ApprovalError::Denied { reason } => (
                 McpAuditOutcome::Denied,
@@ -509,15 +1271,15 @@ impl ToolDispatchResult {
                     .map(str::to_owned),
             ),
             ApprovalError::TimedOut { .. } => (McpAuditOutcome::TimedOut, Some(error.to_string())),
-            ApprovalError::Cancelled | ApprovalError::Unavailable => {
-                (McpAuditOutcome::Failed, Some(error.to_string()))
-            }
+            ApprovalError::Cancelled => (McpAuditOutcome::Cancelled, Some(error.to_string())),
+            ApprovalError::Unavailable => (McpAuditOutcome::Failed, Some(error.to_string())),
         };
         Self {
             outcome: ToolCallOutcome::Result(tool_approval_error(error)),
             target_summary,
             audit_outcome,
             error_summary,
+            high_risk,
         }
     }
 }
@@ -536,6 +1298,8 @@ pub(crate) async fn dispatch_tool_call(
     active_token: &RwLock<SecretString>,
     shutdown_rx: &mut watch::Receiver<bool>,
     session_closed_rx: &mut watch::Receiver<bool>,
+    request_cancelled_rx: &mut watch::Receiver<bool>,
+    token_epoch_rx: &mut watch::Receiver<u64>,
 ) -> ToolCallOutcome {
     let started = Instant::now();
     let caller_label = caller.display_label();
@@ -547,8 +1311,11 @@ pub(crate) async fn dispatch_tool_call(
         backend,
         approval_gate,
         approval_timeout,
+        active_token,
         shutdown_rx,
         session_closed_rx,
+        request_cancelled_rx,
+        token_epoch_rx,
     )
     .await;
 
@@ -565,6 +1332,7 @@ pub(crate) async fn dispatch_tool_call(
                 dispatched.audit_outcome,
                 duration_ms,
                 dispatched.error_summary.as_deref(),
+                dispatched.high_risk,
                 Some(&token_guard),
             )
         };
@@ -572,6 +1340,23 @@ pub(crate) async fn dispatch_tool_call(
     }
 
     dispatched.outcome
+}
+
+fn current_active_token(active_token: &RwLock<SecretString>) -> SecretString {
+    active_token
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn validate_non_empty_path(field: &str, path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if path.contains('\0') {
+        return Err(format!("{field} must not contain NUL bytes"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -582,8 +1367,11 @@ async fn dispatch_tool_call_inner(
     backend: &dyn McpBackend,
     approval_gate: &dyn ApprovalGate,
     approval_timeout: Duration,
+    active_token: &RwLock<SecretString>,
     shutdown_rx: &mut watch::Receiver<bool>,
     session_closed_rx: &mut watch::Receiver<bool>,
+    request_cancelled_rx: &mut watch::Receiver<bool>,
+    token_epoch_rx: &mut watch::Receiver<u64>,
 ) -> ToolDispatchResult {
     let args_value = if raw_arguments.is_null() {
         json!({})
@@ -607,7 +1395,7 @@ async fn dispatch_tool_call_inner(
                 Ok(hosts) => {
                     ToolDispatchResult::read_ok(tool_ok(json!({ "hosts": hosts })), target)
                 }
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         "list_sessions" => {
@@ -619,7 +1407,7 @@ async fn dispatch_tool_call_inner(
                 Ok(sessions) => {
                     ToolDispatchResult::read_ok(tool_ok(json!({ "sessions": sessions })), None)
                 }
-                Err(error) => ToolDispatchResult::backend_err(&error, None),
+                Err(error) => ToolDispatchResult::backend_err(&error, None, false),
             }
         }
         "read_terminal_output" => {
@@ -643,23 +1431,28 @@ async fn dispatch_tool_call_inner(
             let target = Some(args.session_id.clone());
 
             match backend
-                .read_terminal_output(args.session_id.clone(), max_lines, max_bytes)
+                .read_terminal_output_with_state(args.session_id.clone(), max_lines, max_bytes)
                 .await
             {
-                Ok(raw) => {
-                    let bounded = enforce_bounded_terminal_text(raw, max_lines, max_bytes);
+                Ok(readable) => {
+                    let bounded =
+                        enforce_bounded_terminal_text(readable.output, max_lines, max_bytes);
+                    let token = current_active_token(active_token);
+                    let scrubbed = redact_sensitive_text_with_secret(&bounded.text, Some(&token));
                     let payload = McpTerminalOutput {
                         session_id: args.session_id,
-                        text: bounded.text,
+                        text: scrubbed.text,
                         lines_returned: bounded.lines_returned,
                         total_lines: bounded.total_lines,
                         truncated: bounded.truncated,
                         max_lines_applied: max_lines,
                         max_bytes_applied: max_bytes,
+                        is_live: readable.is_live,
+                        redacted: scrubbed.redacted,
                     };
                     ToolDispatchResult::read_ok(tool_ok_serialize(&payload), target)
                 }
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         "read_command_blocks" => {
@@ -686,8 +1479,27 @@ async fn dispatch_tool_call_inner(
                 .read_command_blocks(args.session_id, limit, max_output_bytes)
                 .await
             {
-                Ok(response) => ToolDispatchResult::read_ok(tool_ok_serialize(&response), target),
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+                Ok(mut response) => {
+                    let token = current_active_token(active_token);
+                    let mut any_redacted = response.redacted;
+                    for block in &mut response.blocks {
+                        let cmd_redacted =
+                            redact_sensitive_text_with_secret(&block.command, Some(&token));
+                        if cmd_redacted.redacted {
+                            block.command = cmd_redacted.text;
+                            any_redacted = true;
+                        }
+                        let out_redacted =
+                            redact_sensitive_text_with_secret(&block.output, Some(&token));
+                        if out_redacted.redacted {
+                            block.output = out_redacted.text;
+                            any_redacted = true;
+                        }
+                    }
+                    response.redacted = any_redacted;
+                    ToolDispatchResult::read_ok(tool_ok_serialize(&response), target)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         "search_notes" => {
@@ -732,7 +1544,7 @@ async fn dispatch_tool_call_inner(
             };
             match backend.search_notes(query).await {
                 Ok(response) => ToolDispatchResult::read_ok(tool_ok_serialize(&response), target),
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         "get_note" => {
@@ -753,7 +1565,92 @@ async fn dispatch_tool_call_inner(
                     });
                     ToolDispatchResult::read_ok(tool_ok_serialize(&detail), target)
                 }
-                Err(error) => ToolDispatchResult::backend_err(&error, fallback_target),
+                Err(error) => ToolDispatchResult::backend_err(&error, fallback_target, false),
+            }
+        }
+        "list_snippets" => {
+            let args: ListSnippetsArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_LIST_SNIPPETS_LIMIT)
+                .clamp(1, MAX_LIST_SNIPPETS_LIMIT);
+            let tag = args.tag.filter(|t| !t.trim().is_empty());
+            let folder = args.folder.filter(|f| !f.trim().is_empty());
+            let target = folder
+                .as_deref()
+                .map(|f| format!("folder:{f}"))
+                .or_else(|| tag.as_deref().map(|t| format!("#{t}")));
+            match backend.list_snippets(args.query, tag, folder, limit).await {
+                Ok(response) => ToolDispatchResult::read_ok(tool_ok_serialize(&response), target),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "sftp_list_dir" => {
+            let args: SftpListDirArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("path", &args.path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_SFTP_LIST_LIMIT)
+                .clamp(1, MAX_SFTP_LIST_LIMIT);
+            let target = Some(format!("{}:{}", args.session_id, args.path));
+            match backend
+                .sftp_list_dir(args.session_id, args.path, limit)
+                .await
+            {
+                Ok(result) => ToolDispatchResult::read_ok(tool_ok_serialize(&result), target),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "sftp_read_file" => {
+            let args: SftpReadFileArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("path", &args.path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let max_bytes = args
+                .max_bytes
+                .unwrap_or(DEFAULT_SFTP_READ_MAX_BYTES)
+                .clamp(1, MAX_SFTP_READ_MAX_BYTES);
+            let target = Some(format!("{}:{}", args.session_id, args.path));
+            match backend
+                .sftp_read_file(args.session_id, args.path.clone(), max_bytes)
+                .await
+            {
+                Ok(mut result) => {
+                    if result.content.contains('\0') {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::BinaryFileRejected { path: args.path },
+                            target,
+                            false,
+                        );
+                    }
+                    let token = current_active_token(active_token);
+                    let scrubbed = redact_sensitive_text_with_secret(&result.content, Some(&token));
+                    result.content = scrubbed.text;
+                    result.redacted = result.redacted || scrubbed.redacted;
+                    ToolDispatchResult::read_ok(tool_ok_serialize(&result), target)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         "insert_terminal_text" => {
@@ -766,54 +1663,87 @@ async fn dispatch_tool_call_inner(
                     "session_id must not be empty".to_owned(),
                 );
             }
-            if args.text.is_empty() {
-                return ToolDispatchResult::invalid_params("text must not be empty".to_owned());
+            if let Err(msg) = validate_terminal_draft_text(&args.text) {
+                return ToolDispatchResult::invalid_params(msg);
             }
-            if args.text.len() > MAX_TERMINAL_INPUT_BYTES {
-                return ToolDispatchResult::invalid_params(format!(
-                    "text exceeds the {MAX_TERMINAL_INPUT_BYTES}-byte limit"
-                ));
-            }
-            if shellune_terminal::paste_needs_confirmation(&args.text) {
-                return ToolDispatchResult::invalid_params(
-                    "insert_terminal_text only accepts single-line draft text without line breaks or control/escape characters; use execute_terminal_command to execute commands".to_owned(),
-                );
-            }
-            let session_label = match backend
-                .preflight_terminal_session(args.session_id.clone())
+            let preflight = match backend
+                .preflight_terminal_session_info(args.session_id.clone())
                 .await
             {
-                Ok(label) => label,
+                Ok(info) => info,
                 Err(error) => {
-                    return ToolDispatchResult::backend_err(&error, Some(args.session_id));
+                    return ToolDispatchResult::backend_err(&error, Some(args.session_id), false);
                 }
+            };
+            let context = ApprovalContext {
+                is_alternate_screen: preflight.is_alternate_screen,
             };
 
             let operation = ApprovalOperation::InsertTerminalText {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 text: args.text.clone(),
             };
             let target = Some(operation.target_label());
-            if let Err(error) = await_approval(
+            let initial_high_risk =
+                assess_approval_risk_with_context(&operation, context).is_high();
+
+            let edited = match await_approval(
                 caller,
-                operation,
+                operation.clone(),
+                context,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
                 session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
             )
             .await
             {
-                return ToolDispatchResult::approval_err(&error, target);
-            }
+                Ok(edit) => edit,
+                Err(error) => {
+                    return ToolDispatchResult::approval_err(&error, target, initial_high_risk);
+                }
+            };
+
+            let (final_text, final_high_risk) = if let Some(edit) = edited {
+                let updated_op = match operation.apply_edit(&edit) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::InvalidInput { reason },
+                            target,
+                            initial_high_risk,
+                        );
+                    }
+                };
+                let ApprovalOperation::InsertTerminalText { text, .. } = &updated_op else {
+                    unreachable!("apply_edit preserves InsertTerminalText variant");
+                };
+                let risk = assess_approval_risk_with_context(&updated_op, context).is_high();
+                if let Err(reason) = validate_terminal_draft_text(text) {
+                    return ToolDispatchResult::backend_err(
+                        &McpBackendError::InvalidInput { reason },
+                        target,
+                        risk,
+                    );
+                }
+                (text.clone(), risk)
+            } else {
+                (args.text, initial_high_risk)
+            };
 
             match backend
-                .insert_terminal_text(args.session_id, args.text)
+                .insert_terminal_text(args.session_id, final_text)
                 .await
             {
-                Ok(result) => ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target),
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+                Ok(result) => ToolDispatchResult::approved_ok(
+                    tool_ok_serialize(&result),
+                    target,
+                    final_high_risk,
+                ),
+                Err(error) => ToolDispatchResult::backend_err(&error, target, final_high_risk),
             }
         }
         "execute_terminal_command" => {
@@ -826,49 +1756,116 @@ async fn dispatch_tool_call_inner(
                     "session_id must not be empty".to_owned(),
                 );
             }
-            if args.command.trim().is_empty() {
-                return ToolDispatchResult::invalid_params("command must not be empty".to_owned());
+            if let Err(msg) = validate_terminal_command(&args.command) {
+                return ToolDispatchResult::invalid_params(msg);
             }
-            if args.command.len() > MAX_TERMINAL_INPUT_BYTES {
-                return ToolDispatchResult::invalid_params(format!(
-                    "command exceeds the {MAX_TERMINAL_INPUT_BYTES}-byte limit"
-                ));
-            }
-            let session_label = match backend
-                .preflight_terminal_session(args.session_id.clone())
+            let wait_for_completion = args.wait_for_completion.unwrap_or(false);
+            let wait_timeout_secs = args
+                .wait_timeout_secs
+                .map(|secs| secs.clamp(1, MAX_EXECUTE_WAIT_TIMEOUT_SECS));
+
+            let preflight = match backend
+                .preflight_terminal_session_info(args.session_id.clone())
                 .await
             {
-                Ok(label) => label,
+                Ok(info) => info,
                 Err(error) => {
-                    return ToolDispatchResult::backend_err(&error, Some(args.session_id));
+                    return ToolDispatchResult::backend_err(&error, Some(args.session_id), false);
                 }
+            };
+            let context = ApprovalContext {
+                is_alternate_screen: preflight.is_alternate_screen,
             };
 
             let operation = ApprovalOperation::ExecuteTerminalCommand {
                 session_id: args.session_id.clone(),
-                session_label,
+                session_label: preflight.label,
                 command: args.command.clone(),
             };
             let target = Some(operation.target_label());
-            if let Err(error) = await_approval(
+            let initial_high_risk =
+                assess_approval_risk_with_context(&operation, context).is_high();
+
+            let edited = match await_approval(
                 caller,
-                operation,
+                operation.clone(),
+                context,
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
                 session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
             )
             .await
             {
-                return ToolDispatchResult::approval_err(&error, target);
-            }
+                Ok(edit) => edit,
+                Err(error) => {
+                    return ToolDispatchResult::approval_err(&error, target, initial_high_risk);
+                }
+            };
 
-            match backend
-                .execute_terminal_command(args.session_id, args.command)
-                .await
-            {
-                Ok(result) => ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target),
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+            let (final_command, final_high_risk) = if let Some(edit) = edited {
+                let updated_op = match operation.apply_edit(&edit) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::InvalidInput { reason },
+                            target,
+                            initial_high_risk,
+                        );
+                    }
+                };
+                let ApprovalOperation::ExecuteTerminalCommand { command, .. } = &updated_op else {
+                    unreachable!("apply_edit preserves ExecuteTerminalCommand variant");
+                };
+                let risk = assess_approval_risk_with_context(&updated_op, context).is_high();
+                if let Err(reason) = validate_terminal_command(command) {
+                    return ToolDispatchResult::backend_err(
+                        &McpBackendError::InvalidInput { reason },
+                        target,
+                        risk,
+                    );
+                }
+                (command.clone(), risk)
+            } else {
+                (args.command, initial_high_risk)
+            };
+
+            let exec_res = if wait_for_completion {
+                backend
+                    .execute_terminal_command_with_options(
+                        args.session_id,
+                        final_command,
+                        ExecuteCommandOptions {
+                            wait_for_completion: true,
+                            wait_timeout_secs: Some(
+                                wait_timeout_secs.unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS),
+                            ),
+                        },
+                    )
+                    .await
+            } else {
+                backend
+                    .execute_terminal_command(args.session_id, final_command)
+                    .await
+            };
+
+            match exec_res {
+                Ok(mut result) => {
+                    if let Some(ref output) = result.output {
+                        let token = current_active_token(active_token);
+                        let scrubbed = redact_sensitive_text_with_secret(output, Some(&token));
+                        result.output = Some(scrubbed.text);
+                        result.redacted = result.redacted || scrubbed.redacted;
+                    }
+                    ToolDispatchResult::approved_ok(
+                        tool_ok_serialize(&result),
+                        target,
+                        final_high_risk,
+                    )
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, final_high_risk),
             }
         }
         "create_note" => {
@@ -876,21 +1873,8 @@ async fn dispatch_tool_call_inner(
                 Ok(a) => a,
                 Err(msg) => return ToolDispatchResult::invalid_params(msg),
             };
-            if let Err(problem) = check_note_title(&args.title) {
-                return ToolDispatchResult::invalid_params(problem.to_string());
-            }
-            if let Err(problem) = check_note_body(&args.body) {
-                return ToolDispatchResult::invalid_params(problem.to_string());
-            }
-            if args.tags.len() > MAX_NOTE_TAGS {
-                return ToolDispatchResult::invalid_params(format!(
-                    "a note can have at most {MAX_NOTE_TAGS} tags"
-                ));
-            }
-            for tag in &args.tags {
-                if let Err(problem) = check_note_tag(tag) {
-                    return ToolDispatchResult::invalid_params(problem.to_string());
-                }
+            if let Err(msg) = validate_note_fields(&args.title, &args.body, &args.tags) {
+                return ToolDispatchResult::invalid_params(msg);
             }
             let scope = match parse_note_scope(args.scope.as_deref()) {
                 Ok(scope) => scope,
@@ -903,6 +1887,7 @@ async fn dispatch_tool_call_inner(
                 return ToolDispatchResult::backend_err(
                     &error,
                     Some(format!("{trimmed_title} [{scope_label}]")),
+                    false,
                 );
             }
 
@@ -913,28 +1898,162 @@ async fn dispatch_tool_call_inner(
                 body: args.body.clone(),
             };
             let target = Some(operation.target_label());
-            if let Err(error) = await_approval(
+            let edited = match await_approval(
                 caller,
-                operation,
+                operation.clone(),
+                ApprovalContext::default(),
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
                 session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
             )
             .await
             {
-                return ToolDispatchResult::approval_err(&error, target);
+                Ok(edit) => edit,
+                Err(error) => return ToolDispatchResult::approval_err(&error, target, false),
+            };
+
+            let input = if let Some(edit) = edited {
+                let updated = match operation.apply_edit(&edit) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::InvalidInput { reason },
+                            target,
+                            false,
+                        );
+                    }
+                };
+                let ApprovalOperation::CreateNote {
+                    title, tags, body, ..
+                } = updated
+                else {
+                    unreachable!("apply_edit preserves CreateNote variant");
+                };
+                if let Err(reason) = validate_note_fields(&title, &body, &tags) {
+                    return ToolDispatchResult::backend_err(
+                        &McpBackendError::InvalidInput { reason },
+                        target,
+                        false,
+                    );
+                }
+                CreateNoteInput {
+                    title: title.trim().to_owned(),
+                    tags,
+                    scope,
+                    body,
+                }
+            } else {
+                CreateNoteInput {
+                    title: trimmed_title,
+                    tags: args.tags,
+                    scope,
+                    body: args.body,
+                }
+            };
+
+            match backend.create_note(input).await {
+                Ok(detail) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target, false)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "update_note" => {
+            let args: UpdateNoteArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.note_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params("note_id must not be empty".to_owned());
+            }
+            if let Err(msg) = validate_note_fields(&args.title, &args.body, &args.tags) {
+                return ToolDispatchResult::invalid_params(msg);
             }
 
-            let input = CreateNoteInput {
-                title: trimmed_title,
-                tags: args.tags,
-                scope,
-                body: args.body,
+            let note_title = match backend.preflight_update_note(args.note_id.clone()).await {
+                Ok(title) => title,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(&error, Some(args.note_id), false);
+                }
             };
-            match backend.create_note(input).await {
-                Ok(detail) => ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target),
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+
+            let trimmed_title = args.title.trim().to_owned();
+            let operation = ApprovalOperation::UpdateNote {
+                note_id: args.note_id.clone(),
+                note_title,
+                title: trimmed_title.clone(),
+                tags: args.tags.clone(),
+                body: args.body.clone(),
+            };
+            let target = Some(operation.target_label());
+            let edited = match await_approval(
+                caller,
+                operation.clone(),
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                Ok(edit) => edit,
+                Err(error) => return ToolDispatchResult::approval_err(&error, target, false),
+            };
+
+            let input = if let Some(edit) = edited {
+                let updated = match operation.apply_edit(&edit) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::InvalidInput { reason },
+                            target,
+                            false,
+                        );
+                    }
+                };
+                let ApprovalOperation::UpdateNote {
+                    note_id,
+                    title,
+                    tags,
+                    body,
+                    ..
+                } = updated
+                else {
+                    unreachable!("apply_edit preserves UpdateNote variant");
+                };
+                if let Err(reason) = validate_note_fields(&title, &body, &tags) {
+                    return ToolDispatchResult::backend_err(
+                        &McpBackendError::InvalidInput { reason },
+                        target,
+                        false,
+                    );
+                }
+                UpdateNoteInput {
+                    note_id,
+                    title: title.trim().to_owned(),
+                    tags,
+                    body,
+                }
+            } else {
+                UpdateNoteInput {
+                    note_id: args.note_id,
+                    title: trimmed_title,
+                    tags: args.tags,
+                    body: args.body,
+                }
+            };
+
+            match backend.update_note(input).await {
+                Ok(detail) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target, false)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         "append_note" => {
@@ -945,17 +2064,14 @@ async fn dispatch_tool_call_inner(
             if args.note_id.trim().is_empty() {
                 return ToolDispatchResult::invalid_params("note_id must not be empty".to_owned());
             }
-            if args.addition.trim().is_empty() {
-                return ToolDispatchResult::invalid_params("addition must not be empty".to_owned());
-            }
-            if let Err(problem) = check_note_body(&args.addition) {
-                return ToolDispatchResult::invalid_params(problem.to_string());
+            if let Err(msg) = validate_note_addition(&args.addition) {
+                return ToolDispatchResult::invalid_params(msg);
             }
 
             let note_title = match backend.preflight_append_note(args.note_id.clone()).await {
                 Ok(title) => title,
                 Err(error) => {
-                    return ToolDispatchResult::backend_err(&error, Some(args.note_id));
+                    return ToolDispatchResult::backend_err(&error, Some(args.note_id), false);
                 }
             };
 
@@ -965,37 +2081,518 @@ async fn dispatch_tool_call_inner(
                 addition: args.addition.clone(),
             };
             let target = Some(operation.target_label());
-            if let Err(error) = await_approval(
+            let edited = match await_approval(
                 caller,
-                operation,
+                operation.clone(),
+                ApprovalContext::default(),
                 approval_gate,
                 approval_timeout,
                 shutdown_rx,
                 session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
             )
             .await
             {
-                return ToolDispatchResult::approval_err(&error, target);
-            }
+                Ok(edit) => edit,
+                Err(error) => return ToolDispatchResult::approval_err(&error, target, false),
+            };
 
-            match backend.append_note(args.note_id, args.addition).await {
-                Ok(result) => ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target),
-                Err(error) => ToolDispatchResult::backend_err(&error, target),
+            let final_addition = if let Some(edit) = edited {
+                let updated = match operation.apply_edit(&edit) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::InvalidInput { reason },
+                            target,
+                            false,
+                        );
+                    }
+                };
+                let ApprovalOperation::AppendNote { addition, .. } = updated else {
+                    unreachable!("apply_edit preserves AppendNote variant");
+                };
+                if let Err(reason) = validate_note_addition(&addition) {
+                    return ToolDispatchResult::backend_err(
+                        &McpBackendError::InvalidInput { reason },
+                        target,
+                        false,
+                    );
+                }
+                addition
+            } else {
+                args.addition
+            };
+
+            match backend.append_note(args.note_id, final_addition).await {
+                Ok(result) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, false)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "sftp_write_file" => {
+            let args: SftpWriteFileArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("path", &args.path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            if args.content.len() > MAX_SFTP_WRITE_BYTES {
+                return ToolDispatchResult::invalid_params(format!(
+                    "content exceeds the {MAX_SFTP_WRITE_BYTES}-byte limit"
+                ));
+            }
+            let session_label = match backend
+                .preflight_sftp_session(args.session_id.clone())
+                .await
+            {
+                Ok(label) => label,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(
+                        &error,
+                        Some(format!("{}:{}", args.session_id, args.path)),
+                        false,
+                    );
+                }
+            };
+            let operation = ApprovalOperation::SftpWriteFile {
+                session_id: args.session_id.clone(),
+                session_label,
+                remote_path: args.path.clone(),
+                content: args.content.clone(),
+            };
+            let target = Some(operation.target_label());
+            let high_risk =
+                assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
+            let edited = match await_approval(
+                caller,
+                operation.clone(),
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                Ok(edit) => edit,
+                Err(error) => return ToolDispatchResult::approval_err(&error, target, high_risk),
+            };
+
+            let final_content = if let Some(edit) = edited {
+                let updated = match operation.apply_edit(&edit) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        return ToolDispatchResult::backend_err(
+                            &McpBackendError::InvalidInput { reason },
+                            target,
+                            high_risk,
+                        );
+                    }
+                };
+                let ApprovalOperation::SftpWriteFile { content, .. } = updated else {
+                    unreachable!("apply_edit preserves SftpWriteFile variant");
+                };
+                if content.len() > MAX_SFTP_WRITE_BYTES {
+                    return ToolDispatchResult::backend_err(
+                        &McpBackendError::InvalidInput {
+                            reason: format!(
+                                "content exceeds the {MAX_SFTP_WRITE_BYTES}-byte limit"
+                            ),
+                        },
+                        target,
+                        high_risk,
+                    );
+                }
+                content
+            } else {
+                args.content
+            };
+
+            match backend
+                .sftp_write_file(args.session_id, args.path, final_content)
+                .await
+            {
+                Ok(result) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, high_risk)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, high_risk),
+            }
+        }
+        "sftp_upload_file" => {
+            let args: SftpUploadFileArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("local_path", &args.local_path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            if let Err(msg) = validate_non_empty_path("remote_path", &args.remote_path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let session_label = match backend
+                .preflight_sftp_session(args.session_id.clone())
+                .await
+            {
+                Ok(label) => label,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(
+                        &error,
+                        Some(format!("{}:{}", args.session_id, args.remote_path)),
+                        false,
+                    );
+                }
+            };
+            let operation = ApprovalOperation::SftpUploadFile {
+                session_id: args.session_id.clone(),
+                session_label,
+                local_path: args.local_path.clone(),
+                remote_path: args.remote_path.clone(),
+            };
+            let target = Some(operation.target_label());
+            let high_risk =
+                assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
+            if let Err(error) = await_approval(
+                caller,
+                operation,
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                return ToolDispatchResult::approval_err(&error, target, high_risk);
+            }
+            match backend
+                .sftp_upload_file(args.session_id, args.local_path, args.remote_path)
+                .await
+            {
+                Ok(result) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, high_risk)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, high_risk),
+            }
+        }
+        "sftp_download_file" => {
+            let args: SftpDownloadFileArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("remote_path", &args.remote_path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            if let Err(msg) = validate_non_empty_path("local_path", &args.local_path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let session_label = match backend
+                .preflight_sftp_session(args.session_id.clone())
+                .await
+            {
+                Ok(label) => label,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(
+                        &error,
+                        Some(format!("{}:{}", args.session_id, args.remote_path)),
+                        false,
+                    );
+                }
+            };
+            let operation = ApprovalOperation::SftpDownloadFile {
+                session_id: args.session_id.clone(),
+                session_label,
+                remote_path: args.remote_path.clone(),
+                local_path: args.local_path.clone(),
+            };
+            let target = Some(operation.target_label());
+            if let Err(error) = await_approval(
+                caller,
+                operation,
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                return ToolDispatchResult::approval_err(&error, target, false);
+            }
+            match backend
+                .sftp_download_file(args.session_id, args.remote_path, args.local_path)
+                .await
+            {
+                Ok(result) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, false)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
+            }
+        }
+        "sftp_delete_path" => {
+            let args: SftpDeletePathArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("path", &args.path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let recursive = args.recursive.unwrap_or(false);
+            let session_label = match backend
+                .preflight_sftp_session(args.session_id.clone())
+                .await
+            {
+                Ok(label) => label,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(
+                        &error,
+                        Some(format!("{}:{}", args.session_id, args.path)),
+                        true,
+                    );
+                }
+            };
+            let operation = ApprovalOperation::SftpDeletePath {
+                session_id: args.session_id.clone(),
+                session_label,
+                remote_path: args.path.clone(),
+                recursive,
+            };
+            let target = Some(operation.target_label());
+            let high_risk =
+                assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
+            if let Err(error) = await_approval(
+                caller,
+                operation,
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                return ToolDispatchResult::approval_err(&error, target, high_risk);
+            }
+            match backend
+                .sftp_delete_path(args.session_id, args.path, recursive)
+                .await
+            {
+                Ok(result) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, high_risk)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, high_risk),
+            }
+        }
+        "sftp_rename_path" => {
+            let args: SftpRenamePathArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if args.session_id.trim().is_empty() {
+                return ToolDispatchResult::invalid_params(
+                    "session_id must not be empty".to_owned(),
+                );
+            }
+            if let Err(msg) = validate_non_empty_path("from_path", &args.from_path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            if let Err(msg) = validate_non_empty_path("to_path", &args.to_path) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let session_label = match backend
+                .preflight_sftp_session(args.session_id.clone())
+                .await
+            {
+                Ok(label) => label,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(
+                        &error,
+                        Some(format!("{}:{}", args.session_id, args.from_path)),
+                        false,
+                    );
+                }
+            };
+            let operation = ApprovalOperation::SftpRenamePath {
+                session_id: args.session_id.clone(),
+                session_label,
+                from_path: args.from_path.clone(),
+                to_path: args.to_path.clone(),
+            };
+            let target = Some(operation.target_label());
+            let high_risk =
+                assess_approval_risk_with_context(&operation, ApprovalContext::default()).is_high();
+            if let Err(error) = await_approval(
+                caller,
+                operation,
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                return ToolDispatchResult::approval_err(&error, target, high_risk);
+            }
+            match backend
+                .sftp_rename_path(args.session_id, args.from_path, args.to_path)
+                .await
+            {
+                Ok(result) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&result), target, high_risk)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, high_risk),
+            }
+        }
+        "connect_host" => {
+            let args: ConnectHostArgs = match parse_args(tool_name, args_value) {
+                Ok(a) => a,
+                Err(msg) => return ToolDispatchResult::invalid_params(msg),
+            };
+            if let Err(msg) = parse_host_id(&args.host_id) {
+                return ToolDispatchResult::invalid_params(msg);
+            }
+            let host_summary = match backend.preflight_connect_host(args.host_id.clone()).await {
+                Ok(summary) => summary,
+                Err(error) => {
+                    return ToolDispatchResult::backend_err(&error, Some(args.host_id), false);
+                }
+            };
+            let operation = ApprovalOperation::ConnectHost {
+                host_id: host_summary.id,
+                host_name: host_summary.name,
+                protocol: host_summary.protocol,
+                address: host_summary.address,
+                port: host_summary.port,
+                group: host_summary.group,
+            };
+            let target = Some(operation.target_label());
+            if let Err(error) = await_approval(
+                caller,
+                operation,
+                ApprovalContext::default(),
+                approval_gate,
+                approval_timeout,
+                shutdown_rx,
+                session_closed_rx,
+                request_cancelled_rx,
+                token_epoch_rx,
+            )
+            .await
+            {
+                return ToolDispatchResult::approval_err(&error, target, false);
+            }
+            match backend.connect_host(args.host_id).await {
+                Ok(session) => {
+                    ToolDispatchResult::approved_ok(tool_ok_serialize(&session), target, false)
+                }
+                Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
         other => ToolDispatchResult::invalid_params(format!("unknown tool '{other}'")),
     }
 }
 
+fn validate_terminal_draft_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("text must not be empty".to_owned());
+    }
+    if text.len() > MAX_TERMINAL_INPUT_BYTES {
+        return Err(format!(
+            "text exceeds the {MAX_TERMINAL_INPUT_BYTES}-byte limit"
+        ));
+    }
+    if shellune_terminal::paste_needs_confirmation(text) {
+        return Err("insert_terminal_text only accepts single-line draft text without line breaks or control/escape characters; use execute_terminal_command to execute commands".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_terminal_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("command must not be empty".to_owned());
+    }
+    if command.len() > MAX_TERMINAL_INPUT_BYTES {
+        return Err(format!(
+            "command exceeds the {MAX_TERMINAL_INPUT_BYTES}-byte limit"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_note_fields(title: &str, body: &str, tags: &[String]) -> Result<(), String> {
+    if let Err(problem) = check_note_title(title) {
+        return Err(problem.to_string());
+    }
+    if let Err(problem) = check_note_body(body) {
+        return Err(problem.to_string());
+    }
+    if tags.len() > MAX_NOTE_TAGS {
+        return Err(format!("a note can have at most {MAX_NOTE_TAGS} tags"));
+    }
+    for tag in tags {
+        if let Err(problem) = check_note_tag(tag) {
+            return Err(problem.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_note_addition(addition: &str) -> Result<(), String> {
+    if addition.trim().is_empty() {
+        return Err("addition must not be empty".to_owned());
+    }
+    if let Err(problem) = check_note_body(addition) {
+        return Err(problem.to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn await_approval(
     caller: McpCallerInfo,
     operation: ApprovalOperation,
+    context: ApprovalContext,
     approval_gate: &dyn ApprovalGate,
     timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
     session_closed_rx: &mut watch::Receiver<bool>,
-) -> Result<(), ApprovalError> {
-    if *shutdown_rx.borrow() || *session_closed_rx.borrow() {
+    request_cancelled_rx: &mut watch::Receiver<bool>,
+    token_epoch_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<EditedApprovalPayload>, ApprovalError> {
+    if *shutdown_rx.borrow() || *session_closed_rx.borrow() || *request_cancelled_rx.borrow() {
         return Err(ApprovalError::Cancelled);
     }
 
@@ -1011,8 +2608,10 @@ async fn await_approval(
         use std::future::Future as _;
         let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
         let mut session_closed_fut = std::pin::pin!(session_closed_rx.changed());
+        let mut request_cancelled_fut = std::pin::pin!(request_cancelled_rx.changed());
+        let mut token_epoch_fut = std::pin::pin!(token_epoch_rx.changed());
         let mut sleep_fut = std::pin::pin!(tokio::time::sleep(timeout));
-        let mut approval_fut = approval_gate.request_approval(request);
+        let mut approval_fut = approval_gate.request_approval_with_context(request, context);
 
         enum WaitOutcome {
             Cancelled,
@@ -1023,6 +2622,8 @@ async fn await_approval(
         let outcome = std::future::poll_fn(|cx| {
             if shutdown_fut.as_mut().poll(cx).is_ready()
                 || session_closed_fut.as_mut().poll(cx).is_ready()
+                || request_cancelled_fut.as_mut().poll(cx).is_ready()
+                || token_epoch_fut.as_mut().poll(cx).is_ready()
             {
                 return std::task::Poll::Ready(WaitOutcome::Cancelled);
             }
@@ -1044,7 +2645,8 @@ async fn await_approval(
     };
 
     match decision {
-        ApprovalDecision::Approved => Ok(()),
+        ApprovalDecision::Approved => Ok(None),
+        ApprovalDecision::ApprovedWithEdit(payload) => Ok(Some(payload)),
         ApprovalDecision::Denied { reason } => Err(ApprovalError::Denied { reason }),
     }
 }

@@ -57,6 +57,8 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
             is_active: true,
             split_pane_count: 2,
             supports_terminal_io: true,
+            cwd: Some("/srv/app".to_owned()),
+            is_alternate_screen: false,
         },
         scrollback: lines.join("\n"),
         blocks: vec![
@@ -83,6 +85,21 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
         ],
         inserted_texts: Vec::new(),
         executed_commands: Vec::new(),
+        sftp_files: std::collections::HashMap::from([
+            (
+                "/etc/nginx/nginx.conf".to_owned(),
+                b"worker_processes auto;\n# token=shl_mcp_secret99999999\n".to_vec(),
+            ),
+            (
+                "/srv/app/readme.txt".to_owned(),
+                b"hello from sftp\n".to_vec(),
+            ),
+            (
+                "/srv/app/binary.bin".to_owned(),
+                vec![0x7f, b'E', b'L', b'F', 0x00, 0x01, 0x02],
+            ),
+        ]),
+        wait_completion_reply: None,
     });
 
     backend.add_session(MockSession {
@@ -99,11 +116,15 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
             is_active: false,
             split_pane_count: 2,
             supports_terminal_io: true,
+            cwd: Some("/var/log".to_owned()),
+            is_alternate_screen: false,
         },
         scrollback: "closed output".to_owned(),
         blocks: Vec::new(),
         inserted_texts: Vec::new(),
         executed_commands: Vec::new(),
+        sftp_files: std::collections::HashMap::new(),
+        wait_completion_reply: None,
     });
 
     backend.add_session(MockSession {
@@ -120,11 +141,15 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
             is_active: false,
             split_pane_count: 1,
             supports_terminal_io: false,
+            cwd: None,
+            is_alternate_screen: false,
         },
         scrollback: String::new(),
         blocks: Vec::new(),
         inserted_texts: Vec::new(),
         executed_commands: Vec::new(),
+        sftp_files: std::collections::HashMap::new(),
+        wait_completion_reply: None,
     });
 
     {
@@ -394,18 +419,25 @@ fn security_primitives_enforce_loopback_origin_and_constant_time_bearer() {
 }
 
 #[test]
-fn tool_catalog_exposes_exact_ten_tools_and_zero_excluded_capabilities() {
+fn tool_catalog_exposes_exact_twenty_tools_with_output_schemas_and_zero_excluded_capabilities() {
     let catalog = tool_catalog();
     let names: Vec<&str> = catalog.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, EXPOSED_TOOL_NAMES);
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 20);
+    assert_eq!(APPROVAL_GATED_TOOL_NAMES.len(), 11);
 
-    // Every tool explicitly sets additionalProperties: false so no hidden bypass parameter exists.
+    // Every tool explicitly sets additionalProperties: false and defines a valid object outputSchema.
     for tool in &catalog {
         assert_eq!(
             tool.input_schema["additionalProperties"],
             Value::Bool(false),
             "tool {} must forbid unknown parameters",
+            tool.name
+        );
+        assert_eq!(
+            tool.output_schema["type"],
+            Value::String("object".to_owned()),
+            "tool {} must expose an MCP 2025-06-18 object outputSchema",
             tool.name
         );
         let schema_text = serde_json::to_string(&tool.input_schema).expect("json");
@@ -426,14 +458,10 @@ fn tool_catalog_exposes_exact_ten_tools_and_zero_excluded_capabilities() {
         }
     }
 
-    // Explicitly excluded capabilities (R10): auto-connect, SFTP file mutations, Vault reads, auto-run.
+    // Explicitly excluded capabilities (R10, R11): zero Vault/credential reads or auto-run tools.
     for excluded in [
-        "connect_host",
         "open_session",
         "dial_ssh",
-        "sftp_read",
-        "sftp_write",
-        "sftp_upload",
         "sftp_delete",
         "delete_file",
         "write_file",
@@ -670,7 +698,8 @@ fn http_enforces_origin_host_auth_token_rotation_sse_and_shutdown() {
         assert!(sse_output.contains("text/event-stream"), "{sse_output}");
         assert!(sse_output.contains(": connected"), "{sse_output}");
 
-        // Old token immediately gets 401; new token succeeds immediately.
+        // Old token immediately gets 401; old session is closed by token rotation (404),
+        // and a fresh session initialized under token2 succeeds immediately.
         let old_ping = post_json(
             addr,
             token1.expose(),
@@ -681,12 +710,26 @@ fn http_enforces_origin_host_auth_token_rotation_sse_and_shutdown() {
         .await;
         assert_eq!(old_ping.status, 401);
 
-        let new_ping = post_json(
+        let stale_session_ping = post_json(
             addr,
             token2.expose(),
             Some(&session_id),
             None,
             &json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(
+            stale_session_ping.status, 404,
+            "rotate_token must close all pre-rotation sessions"
+        );
+
+        let session_id = initialize_session(addr, token2.expose()).await;
+        let new_ping = post_json(
+            addr,
+            token2.expose(),
+            Some(&session_id),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}),
         )
         .await;
         assert_eq!(new_ping.status, 200);
@@ -1343,13 +1386,32 @@ fn notes_disabled_and_closed_or_non_terminal_sessions_return_structured_errors()
             "disabled notes must not emit approval prompts"
         );
 
-        // 2. Closed session -> `session_closed` for both read and write without popping approval.
+        // 2. Closed session -> reads succeed with `is_live: false`, while write/exec return `session_closed` without popping approval.
+        let closed_read = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": { "name": "read_terminal_output", "arguments": { "session_id": "sess-closed-2" } }
+            }),
+        )
+        .await;
+        let closed_read_json: Value = serde_json::from_str(&closed_read.body).expect("json");
+        assert_eq!(closed_read_json["result"]["isError"], false);
+        assert_eq!(
+            closed_read_json["result"]["structuredContent"]["is_live"],
+            false
+        );
+        assert_eq!(
+            closed_read_json["result"]["structuredContent"]["text"],
+            "closed output"
+        );
+
         for (id, name, arguments) in [
-            (
-                34,
-                "read_terminal_output",
-                json!({ "session_id": "sess-closed-2" }),
-            ),
             (
                 35,
                 "execute_terminal_command",
@@ -1520,17 +1582,23 @@ fn stdio_bridge_forwards_jsonrpc_strictly_and_redacts_token_from_stderr() {
         .expect("join");
 
         // Notification produced no stdout line -> exactly 3 JSON-RPC response lines.
-        let out_lines: Vec<&str> = stdout_text.lines().collect();
-        assert_eq!(out_lines.len(), 3, "stdout: {stdout_text}");
-        let r1: Value = serde_json::from_str(out_lines[0]).expect("line 1 json");
-        let r2: Value = serde_json::from_str(out_lines[1]).expect("line 2 json");
-        let r3: Value = serde_json::from_str(out_lines[2]).expect("line 3 json");
-        assert_eq!(r1["id"], 1);
-        assert_eq!(r1["result"]["serverInfo"]["name"], "shellune-mcp");
-        assert_eq!(r2["id"], 2);
-        assert_eq!(r2["result"]["tools"].as_array().expect("tools").len(), 10);
-        assert_eq!(r3["id"], 3);
-        assert_eq!(r3["result"]["isError"], false);
+        let parsed_lines: Vec<Value> = stdout_text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("stdout line json"))
+            .collect();
+        assert_eq!(parsed_lines.len(), 3, "stdout: {stdout_text}");
+        let by_id = |target: i64| -> &Value {
+            parsed_lines
+                .iter()
+                .find(|v| v["id"] == target)
+                .unwrap_or_else(|| panic!("missing response id={target} in {stdout_text}"))
+        };
+        assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "shellune-mcp");
+        assert_eq!(
+            by_id(2)["result"]["tools"].as_array().expect("tools").len(),
+            EXPOSED_TOOL_NAMES.len()
+        );
+        assert_eq!(by_id(3)["result"]["isError"], false);
         assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
 
         // 2. Wrong token via stdio bridge logs to stderr (without leaking token) and emits JSON-RPC -32001 on stdout.
@@ -1729,8 +1797,29 @@ fn owned_handle_starts_rotates_and_stops_without_ambient_tokio_runtime() {
     );
     assert_eq!(send_raw_http(addr, old_req.as_bytes()).status, 401);
 
-    let new_req = format!(
+    // Old session id was closed by token rotation -> 404; re-initializing with tok2 succeeds.
+    let stale_req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
+        addr.port(),
+        tok2.expose(),
+        ping_body.len()
+    );
+    assert_eq!(send_raw_http(addr, stale_req.as_bytes()).status, 404);
+
+    let reinit_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+        addr.port(),
+        tok2.expose(),
+        init_body.len()
+    );
+    let reinit_reply = send_raw_http(addr, reinit_req.as_bytes());
+    assert_eq!(reinit_reply.status, 200);
+    let new_sid = reinit_reply
+        .header("Mcp-Session-Id")
+        .expect("new session id")
+        .to_owned();
+    let new_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {new_sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
         addr.port(),
         tok2.expose(),
         ping_body.len()
@@ -2336,9 +2425,11 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
             assert_eq!(reply.status, 200);
         }
 
-        // 5. Rotate token live, then trigger Failed calls containing rotated token, PEM key, and long UTF-8.
+        // 5. Rotate token live (closing pre-rotation sessions), establish a new session under rotated_token,
+        // then trigger Failed calls containing rotated token, PEM key, and long UTF-8.
         let rotated_token = SecretString::new("rotated-live-secret-token-4242".to_owned());
         server.rotate_token(rotated_token.clone()).expect("rotate");
+        let session_id = initialize_session(addr, rotated_token.expose()).await;
 
         let long_secret_id = format!(
             "{}-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----{}",
@@ -2385,12 +2476,26 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
         let recorded = events.lock().expect("lock").clone();
         assert_eq!(recorded.len(), 14, "expected 6 read + 4 write + 4 non-ok");
 
-        // All 10 exposed tools are represented in the first 10 records.
+        // First 10 records cover the core 6 read + 4 write tools.
         let first_ten_names: Vec<&str> = recorded[..10]
             .iter()
             .map(|e| e.tool_name.as_str())
             .collect();
-        assert_eq!(first_ten_names, EXPOSED_TOOL_NAMES);
+        assert_eq!(
+            first_ten_names,
+            vec![
+                "list_hosts",
+                "list_sessions",
+                "read_terminal_output",
+                "read_command_blocks",
+                "search_notes",
+                "get_note",
+                "insert_terminal_text",
+                "execute_terminal_command",
+                "create_note",
+                "append_note",
+            ]
+        );
 
         for ev in &recorded[..6] {
             assert_eq!(ev.outcome, McpAuditOutcome::ReadAllowed);
@@ -2465,8 +2570,8 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
 }
 
 #[test]
-fn client_presets_build_valid_snippets_for_all_six_clients_without_leaking_secrets() {
-    assert_eq!(McpClientPreset::ALL.len(), 6);
+fn client_presets_build_valid_snippets_for_all_ten_clients_without_leaking_secrets() {
+    assert_eq!(McpClientPreset::ALL.len(), 10);
 
     let bin = "/opt/shellune/bin/shellune";
     let url = "http://127.0.0.1:39456/mcp";
@@ -3091,4 +3196,1588 @@ fn probe_local_mcp_endpoint_validates_loopback_auth_ping_timeout_and_redacts_sec
         assert!(err_rogue.to_string().contains("<redacted>"));
         let _ = responder.join();
     }
+}
+
+#[test]
+fn shared_redact_sensitive_text_scrubs_all_secret_classes_and_preserves_multiline_structure() {
+    use crate::{REDACTED_PLACEHOLDER, redact_sensitive_text};
+
+    let active_tok = "shl_mcp_liveactive0123456789abcdef";
+    let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----";
+    let input = format!(
+        "line1: clean status ok\n\
+         line2: active={active_tok}\n\
+         line3: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n\
+         line4: Authorization: Basic dXNlcjpwYXNz\n\
+         line5: openai=sk-proj-abcdefghijkl1234567890\n\
+         line6: github=ghp_1234567890abcdef1234567890abcdef1234\n\
+         line7: gitlab=glpat-abcdefghijklmnopqrst\n\
+         line8: aws=AKIAIOSFODNN7EXAMPLE\n\
+         line9: export DB_PASSWORD=\"super-secret-db-pass\"\n\
+         line10: {{\"api_key\": \"my-secret-key\", \"max_tokens\": 4096, \"has_password\": true}}\n\
+         line11: access_key: my_access_secret_99\n\
+         {pem}\n\
+         line12: tail ok"
+    );
+
+    let res = redact_sensitive_text(&input, &[active_tok]);
+    assert!(res.redacted);
+    assert!(res.text.contains("line1: clean status ok\n"));
+    assert!(res.text.contains("line12: tail ok"));
+    assert!(res.text.contains("\"max_tokens\": 4096"));
+    assert!(res.text.contains("\"has_password\": true"));
+    assert!(res.text.contains(REDACTED_PLACEHOLDER));
+
+    for leaked in [
+        active_tok,
+        "eyJhbGciOiJIUzI1NiJ9",
+        "dXNlcjpwYXNz",
+        "sk-proj-abcdefghijkl1234567890",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "glpat-abcdefghijklmnopqrst",
+        "AKIAIOSFODNN7EXAMPLE",
+        "super-secret-db-pass",
+        "my-secret-key",
+        "my_access_secret_99",
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=",
+        "BEGIN OPENSSH PRIVATE KEY",
+    ] {
+        assert!(
+            !res.text.contains(leaked),
+            "redacted output leaked '{leaked}':\n{}",
+            res.text
+        );
+    }
+
+    // JSON line remains valid JSON after redacting quoted value.
+    let json_line = res
+        .text
+        .lines()
+        .find(|l| l.starts_with("line10: "))
+        .expect("line10");
+    let parsed_json: Value =
+        serde_json::from_str(json_line.strip_prefix("line10: ").unwrap()).expect("valid json");
+    assert_eq!(parsed_json["api_key"], REDACTED_PLACEHOLDER);
+    assert_eq!(parsed_json["max_tokens"], 4096);
+
+    // Clean text returns redacted == false unchanged.
+    let clean = "INFO server ready on 127.0.0.1:8080\ntotal_tokens=256\n";
+    let clean_res = redact_sensitive_text(clean, &[active_tok]);
+    assert!(!clean_res.redacted);
+    assert_eq!(clean_res.text, clean);
+}
+
+#[test]
+fn expanded_risk_classifier_covers_new_patterns_tui_mode_and_sftp_delete() {
+    use crate::{ApprovalContext, assess_approval_risk_with_context};
+
+    let exec = |command: &str| ApprovalOperation::ExecuteTerminalCommand {
+        session_id: "sess-1".to_owned(),
+        session_label: "prod-web-01".to_owned(),
+        command: command.to_owned(),
+    };
+
+    let new_high_cases: &[(&str, ApprovalRiskReason)] = &[
+        (
+            "chmod -R 777 /tmp/app",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+        (
+            "chown -R nobody:nogroup /etc",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+        (
+            "chmod -R 644 /var/www",
+            ApprovalRiskReason::RecursivePermissionChange,
+        ),
+        (
+            "iptables -F",
+            ApprovalRiskReason::FirewallOrScheduleDisruption,
+        ),
+        (
+            "nft flush ruleset",
+            ApprovalRiskReason::FirewallOrScheduleDisruption,
+        ),
+        (
+            "ufw disable",
+            ApprovalRiskReason::FirewallOrScheduleDisruption,
+        ),
+        (
+            "crontab -r",
+            ApprovalRiskReason::FirewallOrScheduleDisruption,
+        ),
+        (
+            "firewall-cmd --panic-on",
+            ApprovalRiskReason::FirewallOrScheduleDisruption,
+        ),
+        (
+            "git push --force origin main",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "git reset --hard HEAD~3",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        ("git clean -fd", ApprovalRiskReason::DestructiveVcsOrInfra),
+        (
+            "kubectl -n prod delete pod api-0",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "helm uninstall ingress",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "terraform destroy -auto-approve",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "docker rm -f web-1",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "docker compose down -v",
+            ApprovalRiskReason::DestructiveVcsOrInfra,
+        ),
+        (
+            "psql -c \"DELETE FROM users\"",
+            ApprovalRiskReason::UnconditionalSqlDelete,
+        ),
+        (
+            "echo bad > /etc/hosts",
+            ApprovalRiskReason::RawDeviceOrEtcWrite,
+        ),
+        (
+            "cat zero > /dev/sda",
+            ApprovalRiskReason::RawDeviceOrEtcWrite,
+        ),
+        (
+            "echo root | tee -a /etc/passwd",
+            ApprovalRiskReason::RawDeviceOrEtcWrite,
+        ),
+        ("echo \x1b[31mhi", ApprovalRiskReason::ControlCharacters),
+    ];
+
+    for &(cmd, expected_reason) in new_high_cases {
+        let assessment = assess_approval_risk(&exec(cmd));
+        assert_eq!(
+            assessment.level,
+            ApprovalRiskLevel::High,
+            "expected High risk for `{cmd}`, got {assessment:?}"
+        );
+        assert!(
+            assessment.reasons.contains(&expected_reason),
+            "expected {expected_reason:?} for `{cmd}`, got {:?}",
+            assessment.reasons
+        );
+    }
+
+    // Benign commands must stay Standard.
+    for benign in [
+        "psql -c \"DELETE FROM users WHERE id = 42\"",
+        "echo ok > /dev/null 2>&1",
+        "chmod 644 /tmp/demo.txt",
+        "git push origin feature-branch",
+        "kubectl get pods -n prod",
+        "docker ps -a",
+    ] {
+        let assessment = assess_approval_risk(&exec(benign));
+        assert_eq!(
+            assessment.level,
+            ApprovalRiskLevel::Standard,
+            "benign command `{benign}` misclassified: {assessment:?}"
+        );
+    }
+
+    // Alternate-screen TUI mode elevates both ExecuteTerminalCommand and InsertTerminalText.
+    let tui_ctx = ApprovalContext {
+        is_alternate_screen: true,
+    };
+    let tui_exec = assess_approval_risk_with_context(&exec("ls -la"), tui_ctx);
+    assert!(tui_exec.is_high());
+    assert_eq!(
+        tui_exec.reasons,
+        vec![ApprovalRiskReason::AlternateScreenTui]
+    );
+
+    let insert = ApprovalOperation::InsertTerminalText {
+        session_id: "sess-1".to_owned(),
+        session_label: "vim".to_owned(),
+        text: "hello".to_owned(),
+    };
+    assert!(!assess_approval_risk(&insert).is_high());
+    let tui_insert = assess_approval_risk_with_context(&insert, tui_ctx);
+    assert!(tui_insert.is_high());
+    assert_eq!(
+        tui_insert.reasons,
+        vec![ApprovalRiskReason::AlternateScreenTui]
+    );
+
+    // SFTP delete is always high risk; writing to /etc is flagged RawDeviceOrEtcWrite.
+    let sftp_del = ApprovalOperation::SftpDeletePath {
+        session_id: "sess-1".to_owned(),
+        session_label: "prod".to_owned(),
+        remote_path: "/tmp/old.log".to_owned(),
+        recursive: false,
+    };
+    let del_risk = assess_approval_risk(&sftp_del);
+    assert!(del_risk.is_high());
+    assert_eq!(
+        del_risk.reasons,
+        vec![ApprovalRiskReason::DestructiveFilesystem]
+    );
+
+    let sftp_etc = ApprovalOperation::SftpWriteFile {
+        session_id: "sess-1".to_owned(),
+        session_label: "prod".to_owned(),
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        content: "worker_processes 1;".to_owned(),
+    };
+    assert!(
+        assess_approval_risk(&sftp_etc)
+            .reasons
+            .contains(&ApprovalRiskReason::RawDeviceOrEtcWrite)
+    );
+}
+
+#[test]
+fn from_terminal_block_propagates_real_osc7_cwd() {
+    let mut core = TerminalCore::new(80, 24, 100);
+    // Emit OSC 7 CWD followed by an OSC 133 command block.
+    let _ = core.feed(
+        b"\x1b]7;file://localhost/srv/project/api\x07\
+          \x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;E;pwd\x07\
+          \x1b]133;C\x07/srv/project/api\r\n\
+          \x1b]133;D;0\x07",
+    );
+    let blocks = core.command_blocks();
+    let block = blocks.last().expect("OSC 133 command block recorded");
+    assert_eq!(block.cwd.as_deref(), Some("/srv/project/api"));
+
+    let mcp_block = McpCommandBlock::from_terminal_block(block, 4096);
+    assert_eq!(mcp_block.cwd.as_deref(), Some("/srv/project/api"));
+    assert_eq!(mcp_block.exit_code, Some(0));
+}
+
+#[test]
+fn protocol_2025_06_18_resources_prompts_cancellation_and_sse_list_changed() {
+    use crate::MCP_PROTOCOL_VERSION;
+
+    block_on(async {
+        let backend = build_fixture_backend();
+        {
+            let mut guard = backend.state();
+            // Seed a Runbook note with {{var}} and {{var:default}} plus a snippet.
+            guard
+                .notes
+                .create(
+                    "Restart Service Runbook",
+                    vec!["ops".to_owned()],
+                    NoteScope::Global,
+                    "Restart `{{service}}` on port {{port:8080}}:\n```bash\nsystemctl restart {{service}}\n```",
+                    1_700_000_200,
+                )
+                .expect("create runbook note");
+            let snip_id = guard
+                .snippets
+                .create("Check Disk", "df -h")
+                .expect("create snippet");
+            guard
+                .snippets
+                .set_labels(snip_id, vec!["disk".to_owned()], None)
+                .expect("label snippet");
+            // Seed a secret into live session scrollback to verify resource redaction.
+            if let Some(sess) = guard.sessions.get_mut("sess-live-1") {
+                sess.scrollback
+                    .push_str("\nexport API_KEY=super-secret-api-key-999");
+            }
+        }
+
+        let events: Arc<Mutex<Vec<McpAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let (gate, mut rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0)
+                .with_approval_timeout(Duration::from_secs(30))
+                .with_audit_observer(Arc::new(move |ev| {
+                    events_sink.lock().expect("lock").push(ev);
+                })),
+            token.clone(),
+            backend.clone(),
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let addr = server.local_addr();
+
+        // 1. Default initialize negotiates 2025-06-18 and advertises listChanged capabilities.
+        let init_reply = post_json(
+            addr,
+            token.expose(),
+            None,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "proto-test", "version": "1.0" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(init_reply.status, 200);
+        assert_eq!(
+            init_reply.header("MCP-Protocol-Version"),
+            Some("2025-06-18")
+        );
+        let sid = init_reply.header("Mcp-Session-Id").expect("sid").to_owned();
+        let init_json: Value = serde_json::from_str(&init_reply.body).expect("json");
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(
+            init_json["result"]["capabilities"]["tools"]["listChanged"],
+            true
+        );
+        assert_eq!(
+            init_json["result"]["capabilities"]["resources"]["listChanged"],
+            true
+        );
+        assert_eq!(
+            init_json["result"]["capabilities"]["prompts"]["listChanged"],
+            true
+        );
+
+        // 2. Unsupported MCP-Protocol-Version header rejected with HTTP 400.
+        let bad_proto_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\nMCP-Protocol-Version: 2099-01-01\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            addr.port(),
+            token.expose()
+        );
+        let bad_proto_reply =
+            tokio::task::spawn_blocking(move || send_raw_http(addr, bad_proto_req.as_bytes()))
+                .await
+                .expect("join");
+        assert_eq!(bad_proto_reply.status, 400);
+        assert!(
+            bad_proto_reply
+                .body
+                .contains("unsupported_protocol_version")
+        );
+
+        // 3. Strict 2025-06-18 header rejects tools/list before notifications/initialized (but allows ping).
+        let strict_uninit_body =
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string();
+        let strict_uninit_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{strict_uninit_body}",
+            addr.port(),
+            token.expose(),
+            strict_uninit_body.len()
+        );
+        let uninit_reply =
+            tokio::task::spawn_blocking(move || send_raw_http(addr, strict_uninit_req.as_bytes()))
+                .await
+                .expect("join");
+        let uninit_json: Value = serde_json::from_str(&uninit_reply.body).expect("json");
+        assert_eq!(uninit_json["error"]["code"], -32600);
+
+        // Send notifications/initialized -> 202.
+        let notif = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(notif.status, 202);
+
+        // 4. Resources list, templates, and reads (with redaction).
+        let res_list = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "resources/list"}),
+        )
+        .await;
+        let res_list_json: Value = serde_json::from_str(&res_list.body).expect("json");
+        let uris: Vec<&str> = res_list_json["result"]["resources"]
+            .as_array()
+            .expect("resources")
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert!(uris.contains(&"shellune://hosts"));
+        assert!(uris.contains(&"shellune://sessions"));
+        assert!(uris.contains(&"shellune://snippets"));
+        assert!(uris.contains(&"shellune://notes"));
+
+        let tmpl_list = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "resources/templates/list"}),
+        )
+        .await;
+        let tmpl_json: Value = serde_json::from_str(&tmpl_list.body).expect("json");
+        let tmpls: Vec<&str> = tmpl_json["result"]["resourceTemplates"]
+            .as_array()
+            .expect("templates")
+            .iter()
+            .filter_map(|r| r["uriTemplate"].as_str())
+            .collect();
+        assert!(tmpls.contains(&"shellune://sessions/{session_id}/output"));
+        assert!(tmpls.contains(&"shellune://notes/{note_id}"));
+
+        // Read terminal output resource -> scrubs secret API_KEY.
+        let out_res = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": "shellune://sessions/sess-live-1/output" }
+            }),
+        )
+        .await;
+        let out_res_json: Value = serde_json::from_str(&out_res.body).expect("json");
+        let out_text = out_res_json["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("output text");
+        assert!(!out_text.contains("super-secret-api-key-999"));
+        assert!(out_text.contains("<redacted>"));
+
+        // Read snippets resource -> includes seeded snippet.
+        let snip_res = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "resources/read",
+                "params": { "uri": "shellune://snippets" }
+            }),
+        )
+        .await;
+        assert!(snip_res.body.contains("Check Disk"));
+
+        // Unknown resource URI -> -32002.
+        let bad_res = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "resources/read",
+                "params": { "uri": "shellune://nonexistent" }
+            }),
+        )
+        .await;
+        let bad_res_json: Value = serde_json::from_str(&bad_res.body).expect("json");
+        assert_eq!(bad_res_json["error"]["code"], -32002);
+
+        // 5. Prompts list + get (built-in + dynamic runbook/{note_id} with {{var}} args).
+        let prompts_list = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 20, "method": "prompts/list"}),
+        )
+        .await;
+        let prompts_json: Value = serde_json::from_str(&prompts_list.body).expect("json");
+        let prompt_items = prompts_json["result"]["prompts"]
+            .as_array()
+            .expect("prompts");
+        assert!(
+            prompt_items
+                .iter()
+                .any(|p| p["name"] == "troubleshoot_session")
+        );
+        assert!(
+            prompt_items
+                .iter()
+                .any(|p| p["name"] == "diagnose_failed_command")
+        );
+        let runbook_prompt = prompt_items
+            .iter()
+            .find(|p| {
+                p["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("Restart Service Runbook"))
+            })
+            .expect("dynamic runbook prompt");
+        let runbook_name = runbook_prompt["name"]
+            .as_str()
+            .expect("runbook name")
+            .to_owned();
+        assert!(runbook_name.starts_with("runbook/"));
+
+        // Missing required argument returns -32602.
+        let missing_arg = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "prompts/get",
+                "params": { "name": runbook_name, "arguments": {} }
+            }),
+        )
+        .await;
+        let missing_json: Value = serde_json::from_str(&missing_arg.body).expect("json");
+        assert_eq!(missing_json["error"]["code"], -32602);
+
+        // Supplying required `service` uses default `port:8080`.
+        let rendered_prompt = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "prompts/get",
+                "params": { "name": runbook_name, "arguments": { "service": "nginx" } }
+            }),
+        )
+        .await;
+        let rendered_json: Value = serde_json::from_str(&rendered_prompt.body).expect("json");
+        let prompt_text = rendered_json["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("rendered text");
+        assert!(
+            prompt_text.contains("systemctl restart nginx"),
+            "{prompt_text}"
+        );
+        assert!(prompt_text.contains("port 8080"), "{prompt_text}");
+
+        // Diagnose failed command prompt picks block #2 (exit_code 1).
+        let diag_prompt = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "prompts/get",
+                "params": { "name": "diagnose_failed_command", "arguments": { "session_id": "sess-live-1" } }
+            }),
+        )
+        .await;
+        assert!(diag_prompt.body.contains("cat /var/log/nginx/error.log"));
+        assert!(diag_prompt.body.contains("exit code 1"));
+
+        // 6. Disabling Notes dynamically hides note tools, note resources, and runbook prompts.
+        backend.set_notes_enabled(false);
+        let tools_no_notes = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 30, "method": "tools/list"}),
+        )
+        .await;
+        let tools_no_notes_json: Value = serde_json::from_str(&tools_no_notes.body).expect("json");
+        let hidden_names: Vec<&str> = tools_no_notes_json["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(hidden_names.len(), 15);
+        for note_tool in [
+            "search_notes",
+            "get_note",
+            "create_note",
+            "update_note",
+            "append_note",
+        ] {
+            assert!(!hidden_names.contains(&note_tool));
+        }
+        backend.set_notes_enabled(true);
+
+        // 7. `notifications/cancelled` immediately aborts pending approval and records Cancelled audit.
+        let tok_for_call = token.expose().to_owned();
+        let sid_for_call = sid.clone();
+        let call_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_for_call,
+                Some(&sid_for_call),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 404,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute_terminal_command",
+                        "arguments": { "session_id": "sess-live-1", "command": "echo cancel-me" }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending = recv_approval(&mut rx).await;
+        assert!(!pending.is_cancelled());
+
+        let cancel_notif = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 404, "reason": "user aborted" }
+            }),
+        )
+        .await;
+        assert_eq!(cancel_notif.status, 202);
+
+        let cancelled_reply = tokio::time::timeout(Duration::from_secs(2), call_task)
+            .await
+            .expect("cancelled call returned promptly")
+            .expect("join");
+        let cancelled_json: Value = serde_json::from_str(&cancelled_reply.body).expect("json");
+        assert_eq!(
+            cancelled_json["result"]["structuredContent"]["error"]["code"],
+            "approval_cancelled"
+        );
+        assert!(pending.is_cancelled());
+        let recorded = events.lock().expect("lock").clone();
+        assert_eq!(
+            recorded.last().expect("audit").outcome,
+            McpAuditOutcome::Cancelled
+        );
+
+        // 8. SSE `list_changed` notifications broadcast to active GET /mcp stream.
+        let sse_sid = sid.clone();
+        let sse_tok = token.expose().to_owned();
+        let sse_task = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect sse");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            let req = format!(
+                "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {sse_tok}\r\nMcp-Session-Id: {sse_sid}\r\nAccept: text/event-stream\r\n\r\n",
+                addr.port()
+            );
+            stream.write_all(req.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        server.notify_tools_list_changed();
+        server.notify_resources_list_changed();
+        server.notify_prompts_list_changed();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        server.shutdown().await;
+
+        let sse_text = sse_task.await.expect("join");
+        assert!(
+            sse_text.contains("notifications/tools/list_changed"),
+            "{sse_text}"
+        );
+        assert!(
+            sse_text.contains("notifications/resources/list_changed"),
+            "{sse_text}"
+        );
+        assert!(
+            sse_text.contains("notifications/prompts/list_changed"),
+            "{sse_text}"
+        );
+    });
+}
+
+#[test]
+fn new_tools_sftp_connect_host_update_note_snippets_wait_and_editable_approval_end_to_end() {
+    use crate::EditedApprovalPayload;
+
+    block_on(async {
+        let backend = build_fixture_backend();
+        let host_id = backend.state().hosts[0].id().to_string();
+        let note_id = backend.state().notes.notes()[0].id().to_string();
+        {
+            let mut guard = backend.state();
+            let snip_id = guard
+                .snippets
+                .create("Tail Nginx", "tail -f /var/log/nginx/error.log")
+                .expect("snippet");
+            guard
+                .snippets
+                .set_labels(snip_id, vec!["nginx".to_owned()], None)
+                .expect("label snippet");
+            if let Some(sess) = guard.sessions.get_mut("sess-live-1") {
+                sess.wait_completion_reply = Some((
+                    0,
+                    "ok output\nAuthorization: Bearer secret-wait-token-123\n".to_owned(),
+                ));
+            }
+        }
+
+        let events: Arc<Mutex<Vec<McpAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let (gate, mut rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0)
+                .with_approval_timeout(Duration::from_secs(30))
+                .with_audit_observer(Arc::new(move |ev| {
+                    events_sink.lock().expect("lock").push(ev);
+                })),
+            token.clone(),
+            backend.clone(),
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let addr = server.local_addr();
+        let sid = initialize_session(addr, token.expose()).await;
+
+        // 1. list_snippets (read-only).
+        let snips = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_snippets", "arguments": { "tag": "nginx" } }
+            }),
+        )
+        .await;
+        let snips_json: Value = serde_json::from_str(&snips.body).expect("json");
+        assert_eq!(snips_json["result"]["isError"], false);
+        assert_eq!(
+            snips_json["result"]["structuredContent"]["snippets"][0]["name"],
+            "Tail Nginx"
+        );
+
+        // 2. sftp_list_dir & sftp_read_file (with redaction & binary rejection).
+        let ls = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "sftp_list_dir", "arguments": { "session_id": "sess-live-1", "path": "/srv/app" } }
+            }),
+        )
+        .await;
+        let ls_json: Value = serde_json::from_str(&ls.body).expect("json");
+        assert_eq!(ls_json["result"]["isError"], false);
+        assert_eq!(ls_json["result"]["structuredContent"]["total_entries"], 2);
+
+        let read_secret = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "sftp_read_file", "arguments": { "session_id": "sess-live-1", "path": "/etc/nginx/nginx.conf" } }
+            }),
+        )
+        .await;
+        let read_secret_json: Value = serde_json::from_str(&read_secret.body).expect("json");
+        assert_eq!(read_secret_json["result"]["isError"], false);
+        assert_eq!(
+            read_secret_json["result"]["structuredContent"]["redacted"],
+            true
+        );
+        assert!(!read_secret.body.contains("shl_mcp_secret99999999"));
+
+        let read_bin = post_json(
+            addr,
+            token.expose(),
+            Some(&sid),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "sftp_read_file", "arguments": { "session_id": "sess-live-1", "path": "/srv/app/binary.bin" } }
+            }),
+        )
+        .await;
+        let read_bin_json: Value = serde_json::from_str(&read_bin.body).expect("json");
+        assert_eq!(
+            read_bin_json["result"]["structuredContent"]["error"]["code"],
+            "binary_file_rejected"
+        );
+
+        // 3. Editable approval on execute_terminal_command + wait_for_completion redaction + high_risk audit update.
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let exec_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute_terminal_command",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "command": "sudo rm -rf /tmp/dangerous",
+                            "wait_for_completion": true,
+                            "wait_timeout_secs": 99
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending = recv_approval(&mut rx).await;
+        assert!(pending.assess_risk().is_high());
+        assert!(
+            pending.approve_with_edit(EditedApprovalPayload::TerminalCommand {
+                command: "echo safe-edited".to_owned(),
+            })
+        );
+        let exec_reply = exec_task.await.expect("join");
+        let exec_json: Value = serde_json::from_str(&exec_reply.body).expect("json");
+        assert_eq!(exec_json["result"]["isError"], false);
+        assert_eq!(
+            exec_json["result"]["structuredContent"]["command"],
+            "echo safe-edited"
+        );
+        assert_eq!(exec_json["result"]["structuredContent"]["completed"], true);
+        assert_eq!(exec_json["result"]["structuredContent"]["exit_code"], 0);
+        assert_eq!(exec_json["result"]["structuredContent"]["redacted"], true);
+        assert!(!exec_reply.body.contains("secret-wait-token-123"));
+        assert_eq!(
+            backend.state().sessions["sess-live-1"].executed_commands,
+            vec!["echo safe-edited"]
+        );
+        assert!(
+            !events
+                .lock()
+                .expect("lock")
+                .last()
+                .expect("audit")
+                .high_risk,
+            "editing high-risk command down to benign command updates audit high_risk to false"
+        );
+
+        // 4. Alternate-screen TUI mode sets pending.is_alternate_screen() and audit high_risk=true.
+        backend.set_alternate_screen("sess-live-1", true);
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let tui_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "insert_terminal_text",
+                        "arguments": { "session_id": "sess-live-1", "text": "hello" }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending_tui = recv_approval(&mut rx).await;
+        assert!(pending_tui.is_alternate_screen());
+        assert!(
+            pending_tui
+                .assess_risk()
+                .reasons
+                .contains(&ApprovalRiskReason::AlternateScreenTui)
+        );
+        assert!(pending_tui.deny(Some("vim is open".to_owned())));
+        let tui_reply = tui_task.await.expect("join");
+        assert!(tui_reply.body.contains("vim is open"));
+        assert!(
+            events
+                .lock()
+                .expect("lock")
+                .last()
+                .expect("audit")
+                .high_risk
+        );
+        backend.set_alternate_screen("sess-live-1", false);
+
+        // 5. update_note (approval-gated).
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let nid_c = note_id.clone();
+        let upd_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "update_note",
+                        "arguments": {
+                            "note_id": nid_c,
+                            "title": "Nginx 502 Runbook v2",
+                            "tags": ["nginx", "updated"],
+                            "body": "Updated checklist"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending_upd = recv_approval(&mut rx).await;
+        assert!(matches!(
+            pending_upd.request().operation,
+            ApprovalOperation::UpdateNote { .. }
+        ));
+        assert!(pending_upd.approve());
+        let upd_reply = upd_task.await.expect("join");
+        let upd_json: Value = serde_json::from_str(&upd_reply.body).expect("json");
+        assert_eq!(upd_json["result"]["isError"], false);
+        assert_eq!(
+            upd_json["result"]["structuredContent"]["title"],
+            "Nginx 502 Runbook v2"
+        );
+
+        // 6. sftp_write_file (edited), sftp_rename_path, sftp_upload_file, sftp_download_file, sftp_delete_path (high risk).
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let write_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sftp_write_file",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "path": "/srv/app/config.toml",
+                            "content": "original=true"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending_w = recv_approval(&mut rx).await;
+        assert!(
+            pending_w.approve_with_edit(EditedApprovalPayload::SftpWriteFile {
+                content: "edited=true".to_owned(),
+            })
+        );
+        let write_reply = write_task.await.expect("join");
+        assert!(write_reply.body.contains("\"bytes_written\":11"));
+        assert_eq!(
+            backend.state().sessions["sess-live-1"].sftp_files["/srv/app/config.toml"],
+            b"edited=true"
+        );
+
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let ren_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sftp_rename_path",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "from_path": "/srv/app/config.toml",
+                            "to_path": "/srv/app/config.bak"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        assert!(recv_approval(&mut rx).await.approve());
+        let ren_reply = ren_task.await.expect("join");
+        assert!(ren_reply.body.contains("/srv/app/config.bak"));
+
+        // Upload & Download using temp files.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("shellune-mcp-sftp-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let local_src = tmp_dir.join("up.txt");
+        let local_dst = tmp_dir.join("down.txt");
+        std::fs::write(&local_src, b"upload payload").expect("write tmp");
+
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let src_str = local_src.to_string_lossy().into_owned();
+        let up_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sftp_upload_file",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "local_path": src_str,
+                            "remote_path": "/srv/app/uploaded.txt"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        assert!(recv_approval(&mut rx).await.approve());
+        let up_reply = up_task.await.expect("join");
+        assert!(up_reply.body.contains("\"bytes_transferred\":14"));
+
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let dst_str = local_dst.to_string_lossy().into_owned();
+        let down_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sftp_download_file",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "remote_path": "/srv/app/uploaded.txt",
+                            "local_path": dst_str
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        assert!(recv_approval(&mut rx).await.approve());
+        let down_reply = down_task.await.expect("join");
+        assert!(down_reply.body.contains("\"bytes_transferred\":14"));
+        assert_eq!(
+            std::fs::read(&local_dst).expect("read dst"),
+            b"upload payload"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // sftp_delete_path is always high risk.
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let del_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sftp_delete_path",
+                        "arguments": {
+                            "session_id": "sess-live-1",
+                            "path": "/srv/app/config.bak"
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let pending_del = recv_approval(&mut rx).await;
+        assert!(pending_del.assess_risk().is_high());
+        assert!(pending_del.approve());
+        let del_reply = del_task.await.expect("join");
+        assert!(del_reply.body.contains("/srv/app/config.bak"));
+        assert!(
+            events
+                .lock()
+                .expect("lock")
+                .last()
+                .expect("audit")
+                .high_risk
+        );
+
+        // 7. connect_host requires explicit approval and never leaks Vault/username/identity_file.
+        let tok_c = token.expose().to_owned();
+        let sid_c = sid.clone();
+        let hid_c = host_id.clone();
+        let conn_task = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": { "name": "connect_host", "arguments": { "host_id": hid_c } }
+                }),
+            )
+            .await
+        });
+        let pending_conn = recv_approval(&mut rx).await;
+        let conn_op_json = serde_json::to_string(&pending_conn.request().operation).expect("json");
+        assert!(conn_op_json.contains("prod-web-01"));
+        assert!(!conn_op_json.contains("root-secret-user"));
+        assert!(!conn_op_json.contains("id_prod_private_key"));
+        assert!(pending_conn.approve());
+        let conn_reply = conn_task.await.expect("join");
+        let conn_json: Value = serde_json::from_str(&conn_reply.body).expect("json");
+        assert_eq!(conn_json["result"]["isError"], false);
+        assert_eq!(conn_json["result"]["structuredContent"]["host_id"], host_id);
+        assert!(!conn_reply.body.contains("root-secret-user"));
+        assert!(!conn_reply.body.contains("id_prod_private_key"));
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn session_store_lru_eviction_active_sessions_revocation_and_token_rotation_cancel_approvals() {
+    block_on(async {
+        let backend = build_fixture_backend();
+        let events: Arc<Mutex<Vec<McpAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let (gate, mut rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0)
+                .with_approval_timeout(Duration::from_secs(30))
+                .with_audit_observer(Arc::new(move |ev| {
+                    events_sink.lock().expect("lock").push(ev);
+                })),
+            token.clone(),
+            backend.clone(),
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let addr = server.local_addr();
+
+        // 1. Active sessions inspection + single-session revocation cancels pending approval.
+        let sid_a = initialize_session(addr, token.expose()).await;
+        let sid_b = initialize_session(addr, token.expose()).await;
+        let active = server.active_sessions();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|s| s.session_id == sid_a));
+        assert!(active.iter().any(|s| s.session_id == sid_b));
+
+        let tok_c = token.expose().to_owned();
+        let sid_a_c = sid_a.clone();
+        let call_a = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_a_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": { "name": "execute_terminal_command", "arguments": { "session_id": "sess-live-1", "command": "echo revoked" } }
+                }),
+            )
+            .await
+        });
+        let pending_a = recv_approval(&mut rx).await;
+        assert!(server.revoke_session(&sid_a));
+        assert!(!server.revoke_session(&sid_a));
+
+        let reply_a = tokio::time::timeout(Duration::from_secs(2), call_a)
+            .await
+            .expect("revoked session call returned promptly")
+            .expect("join");
+        assert!(reply_a.body.contains("approval_cancelled"));
+        assert!(pending_a.is_cancelled());
+        assert_eq!(server.active_sessions().len(), 1);
+        assert_eq!(server.active_sessions()[0].session_id, sid_b);
+
+        // 2. Token rotation immediately cancels pending approvals and closes all sessions.
+        let tok_c = token.expose().to_owned();
+        let sid_b_c = sid_b.clone();
+        let call_b = tokio::spawn(async move {
+            post_json(
+                addr,
+                &tok_c,
+                Some(&sid_b_c),
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": { "name": "execute_terminal_command", "arguments": { "session_id": "sess-live-1", "command": "echo rotated" } }
+                }),
+            )
+            .await
+        });
+        let pending_b = recv_approval(&mut rx).await;
+        let token2 = server.rotate_random_token().expect("rotate");
+        let reply_b = tokio::time::timeout(Duration::from_secs(2), call_b)
+            .await
+            .expect("rotated token cancelled approval promptly")
+            .expect("join");
+        assert!(reply_b.body.contains("approval_cancelled"));
+        assert!(pending_b.is_cancelled());
+        assert!(server.active_sessions().is_empty());
+
+        let recorded = events.lock().expect("lock").clone();
+        assert!(
+            recorded
+                .iter()
+                .filter(|e| e.outcome == McpAuditOutcome::Cancelled)
+                .count()
+                >= 2
+        );
+
+        // 3. LRU eviction: create 128 sessions, touch s0 so s1 becomes LRU, then create 129th -> s1 evicted, s0 survives.
+        let mut sids = Vec::with_capacity(128);
+        for _ in 0..128 {
+            sids.push(initialize_session(addr, token2.expose()).await);
+        }
+        assert_eq!(server.active_sessions().len(), 128);
+        // Touch sids[0] with ping so it becomes most recently used.
+        let touch_reply = post_json(
+            addr,
+            token2.expose(),
+            Some(&sids[0]),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 999, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(touch_reply.status, 200);
+
+        // Creating 129th session evicts sids[1] (LRU), NOT sids[0].
+        let _s129 = initialize_session(addr, token2.expose()).await;
+        assert_eq!(server.active_sessions().len(), 128);
+        let s0_alive = post_json(
+            addr,
+            token2.expose(),
+            Some(&sids[0]),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 1000, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(
+            s0_alive.status, 200,
+            "recently used sids[0] must survive LRU eviction"
+        );
+        let s1_evicted = post_json(
+            addr,
+            token2.expose(),
+            Some(&sids[1]),
+            None,
+            &json!({"jsonrpc": "2.0", "id": 1001, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(
+            s1_evicted.status, 404,
+            "least recently used sids[1] must be evicted"
+        );
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn stdio_bridge_is_concurrent_without_hol_blocking_and_recovers_from_404_stale_session() {
+    use std::io;
+    use std::sync::mpsc;
+
+    struct ChannelReader {
+        rx: mpsc::Receiver<String>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl io::Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            while self.pos >= self.buf.len() {
+                let Ok(next) = self.rx.recv() else {
+                    return Ok(0);
+                };
+                self.buf = next.into_bytes();
+                self.pos = 0;
+            }
+            let avail = &self.buf[self.pos..];
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct ChannelLineWriter {
+        tx: mpsc::Sender<String>,
+        pending: Vec<u8>,
+    }
+
+    impl io::Write for ChannelLineWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.pending.extend_from_slice(buf);
+            while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.pending.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line_bytes).trim().to_owned();
+                let _ = self.tx.send(line);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    block_on(async {
+        let backend = build_fixture_backend();
+        let (gate, mut approval_rx) = approval_channel();
+        let token = generate_token().expect("token");
+        let server = McpServer::start(
+            McpServerConfig::localhost(0).with_approval_timeout(Duration::from_secs(30)),
+            token.clone(),
+            backend,
+            Arc::new(gate),
+        )
+        .await
+        .expect("start");
+        let cfg = StdioBridgeConfig::new(server.endpoint_url(), token.clone()).expect("cfg");
+
+        let (in_tx, in_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let bridge_handle = std::thread::spawn(move || {
+            let mut stderr = Vec::new();
+            let reader = BufReader::new(ChannelReader {
+                rx: in_rx,
+                buf: Vec::new(),
+                pos: 0,
+            });
+            let writer = ChannelLineWriter {
+                tx: out_tx,
+                pending: Vec::new(),
+            };
+            run_stdio_bridge_with_io(&cfg, reader, writer, &mut stderr).expect("bridge runs");
+            String::from_utf8(stderr).expect("utf8 stderr")
+        });
+
+        // 1. Handshake.
+        in_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": { "name": "concurrent-stdio", "version": "1.0" }
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send init");
+        let init_line = out_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("init reply");
+        let init_val: Value = serde_json::from_str(&init_line).expect("json");
+        assert_eq!(init_val["id"], 1);
+
+        in_tx
+            .send(
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string() + "\n",
+            )
+            .expect("send notif");
+
+        // 2. Start blocking approval-gated command (id=10).
+        in_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute_terminal_command",
+                        "arguments": { "session_id": "sess-live-1", "command": "echo blocked" }
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send blocked cmd");
+        let pending = recv_approval(&mut approval_rx).await;
+
+        // 3. While id=10 is still blocked on approval, send ping (id=11) -> MUST reply immediately without HOL blocking!
+        in_tx
+            .send(json!({"jsonrpc": "2.0", "id": 11, "method": "ping"}).to_string() + "\n")
+            .expect("send ping");
+        let ping_line = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ping must not be head-of-line blocked by pending approval");
+        let ping_val: Value = serde_json::from_str(&ping_line).expect("json");
+        assert_eq!(ping_val["id"], 11);
+        assert!(ping_val["result"].is_object());
+
+        // 4. Send notifications/cancelled for id=10 -> cancels pending approval immediately!
+        in_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 10 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send cancel");
+        let cancelled_line = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled reply");
+        let cancelled_val: Value = serde_json::from_str(&cancelled_line).expect("json");
+        assert_eq!(cancelled_val["id"], 10);
+        assert_eq!(
+            cancelled_val["result"]["structuredContent"]["error"]["code"],
+            "approval_cancelled"
+        );
+        assert!(pending.is_cancelled());
+
+        // 5. Simulate server restart/session expiry by revoking the active session -> next request transparently re-initializes and succeeds!
+        let old_sid = server.active_sessions()[0].session_id.clone();
+        assert!(server.revoke_session(&old_sid));
+
+        in_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": { "name": "list_hosts", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send after 404");
+        let recovered_line = out_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("auto-recovered list_hosts reply");
+        let recovered_val: Value = serde_json::from_str(&recovered_line).expect("json");
+        assert_eq!(recovered_val["id"], 12);
+        assert_eq!(recovered_val["result"]["isError"], false);
+
+        drop(in_tx);
+        let stderr_text = bridge_handle.join().expect("bridge thread");
+        assert!(
+            stderr_text.contains("automatic re-initialize"),
+            "{stderr_text}"
+        );
+        assert!(!stderr_text.contains(token.expose()));
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn new_client_presets_and_env_var_embed_mode_never_leak_plaintext_token() {
+    use crate::{TOKEN_ENV_TEMPLATE, TokenEmbedMode, client_config_snippet_with_mode};
+
+    let bin = "/opt/shellune/bin/shellune";
+    let url = "http://127.0.0.1:39456/mcp";
+    let secret = "shl_mcp_supersecret0123456789";
+
+    // Project-local presets default to EnvVar mode so Git repos don't commit secrets.
+    for preset in [
+        McpClientPreset::ClaudeCode,
+        McpClientPreset::Cursor,
+        McpClientPreset::VsCode,
+    ] {
+        assert!(preset.is_project_local_config());
+        assert_eq!(preset.default_token_embed_mode(), TokenEmbedMode::EnvVar);
+        let snippet =
+            client_config_snippet_with_mode(preset, bin, url, secret, TokenEmbedMode::EnvVar);
+        assert!(snippet.contains(TOKEN_ENV_TEMPLATE), "{snippet}");
+        assert!(!snippet.contains(secret), "{snippet}");
+    }
+
+    // Verify exact JSON schema for each of the 4 new presets.
+    let vscode: Value = serde_json::from_str(&McpClientPreset::VsCode.build_snippet_with_mode(
+        bin,
+        url,
+        secret,
+        TokenEmbedMode::EnvVar,
+    ))
+    .expect("vscode json");
+    assert_eq!(vscode["servers"]["shellune"]["type"], "http");
+    assert_eq!(vscode["servers"]["shellune"]["url"], url);
+    assert_eq!(
+        vscode["servers"]["shellune"]["headers"]["Authorization"],
+        format!("Bearer {TOKEN_ENV_TEMPLATE}")
+    );
+
+    let windsurf: Value =
+        serde_json::from_str(&McpClientPreset::Windsurf.build_snippet(bin, url, secret))
+            .expect("windsurf json");
+    assert_eq!(windsurf["mcpServers"]["shellune"]["serverUrl"], url);
+
+    let zed: Value = serde_json::from_str(&McpClientPreset::Zed.build_snippet(bin, url, secret))
+        .expect("zed json");
+    assert!(McpClientPreset::Zed.uses_stdio_bridge());
+    assert_eq!(zed["context_servers"]["shellune"]["command"]["path"], bin);
+    assert_eq!(
+        zed["context_servers"]["shellune"]["command"]["env"][DEFAULT_TOKEN_ENV],
+        secret
+    );
+
+    let gemini: Value =
+        serde_json::from_str(&McpClientPreset::GeminiCli.build_snippet(bin, url, secret))
+            .expect("gemini json");
+    assert_eq!(gemini["mcpServers"]["shellune"]["httpUrl"], url);
 }

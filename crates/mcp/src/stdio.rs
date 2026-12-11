@@ -1,18 +1,28 @@
-//! Lightweight `stdio` bridge client and one-click client configuration helpers (R7).
+//! Concurrent, auto-recovering `stdio` bridge client and one-click client
+//! configuration helpers (R7, R9).
 //!
 //! Invoked by `shellune mcp-stdio --url http://127.0.0.1:<port>/mcp` with the
 //! Bearer Token read from the environment (`SHELLUNE_MCP_TOKEN` by default,
 //! never passed on the command line).
 //!
 //! Strict transport discipline:
-//! * `stdin` reads newline-delimited JSON-RPC 2.0 messages;
-//! * `stdout` emits ONLY valid newline-delimited JSON-RPC 2.0 messages;
-//! * all diagnostic messages go strictly to `stderr` with the Bearer Token redacted;
+//! * `stdin` reads newline-delimited JSON-RPC 2.0 messages and dispatches
+//!   concurrent requests across bounded worker threads without head-of-line
+//!   blocking (so `ping`, `list_hosts`, and `notifications/cancelled` never
+//!   stall behind an approval-gated `tools/call`);
+//! * `stdout` emits ONLY valid newline-delimited JSON-RPC 2.0 messages
+//!   synchronized under a mutex;
+//! * all diagnostic messages go strictly to `stderr` with the Bearer Token
+//!   redacted;
+//! * HTTP `404` stale-session responses (for example after a local server
+//!   restart) trigger one transparent `initialize` + `notifications/initialized`
+//!   re-handshake and single automatic retry;
 //! * non-loopback endpoint URLs are rejected before any request is sent;
 //! * HTTP connections bypass environment proxies (`proxy(None)`) so localhost
 //!   traffic never leaves the machine.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,12 +35,18 @@ use crate::security::{is_ipv4_loopback_http_url, is_loopback_http_url};
 /// Default environment variable holding the Bearer Token for `shellune mcp-stdio`.
 pub const DEFAULT_TOKEN_ENV: &str = "SHELLUNE_MCP_TOKEN";
 
+/// Environment variable template reference emitted when [`TokenEmbedMode::EnvVar`] is selected.
+pub const TOKEN_ENV_TEMPLATE: &str = "${SHELLUNE_MCP_TOKEN}";
+
 /// Default per-request HTTP timeout for the `stdio` bridge (exceeds the 120s
 /// interactive approval window so pending approvals do not time out prematurely).
 pub const DEFAULT_STDIO_REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Default total timeout for [`probe_local_mcp_endpoint`] (`initialize` + `ping`).
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum concurrent in-flight HTTP requests dispatched by the `stdio` bridge.
+const MAX_CONCURRENT_STDIO_REQUESTS: usize = 16;
 
 /// Maximum response body size read from the local MCP endpoint (4 MiB).
 const MAX_BRIDGE_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
@@ -204,37 +220,528 @@ fn parse_timeout_secs(raw: &str) -> Result<u64, StdioBridgeError> {
     Ok(secs)
 }
 
+#[derive(Default)]
+struct BridgeSessionState {
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    cached_init_params: Option<Value>,
+}
+
+struct ConcurrencyGate {
+    in_flight: Mutex<usize>,
+    cvar: Condvar,
+    limit: usize,
+}
+
+impl ConcurrencyGate {
+    const fn new(limit: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            cvar: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(&self) -> ConcurrencyPermit<'_> {
+        let mut count = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count >= self.limit {
+            count = self
+                .cvar
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *count += 1;
+        ConcurrencyPermit { gate: self }
+    }
+}
+
+struct ConcurrencyPermit<'a> {
+    gate: &'a ConcurrencyGate,
+}
+
+impl Drop for ConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let mut count = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        self.gate.cvar.notify_one();
+    }
+}
+
+struct RawPostResponse {
+    status: u16,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    content_type: String,
+    body_bytes: Vec<u8>,
+}
+
+struct BridgeContext<'a, W, E> {
+    config: &'a StdioBridgeConfig,
+    agent: ureq::Agent,
+    auth_header: String,
+    session: Mutex<BridgeSessionState>,
+    reinit_lock: Mutex<()>,
+    writer: Mutex<W>,
+    stderr: Mutex<E>,
+    write_error: Mutex<Option<StdioBridgeError>>,
+}
+
+impl<W: Write, E: Write> BridgeContext<'_, W, E> {
+    fn log_stderr(&self, message: &str) {
+        let mut err = self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(err, "{message}");
+        let _ = err.flush();
+    }
+
+    fn emit_stdout(&self, value: &Value) -> Result<(), StdioBridgeError> {
+        let mut out = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write_json_line(&mut *out, value)
+    }
+
+    fn record_write_error(&self, err: StdioBridgeError) {
+        let mut slot = self
+            .write_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    fn session_snapshot(&self) -> (Option<String>, Option<String>) {
+        let guard = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.session_id.clone(), guard.protocol_version.clone())
+    }
+
+    fn send_post_raw(
+        &self,
+        payload: &[u8],
+        session_id: Option<&str>,
+        protocol_version: Option<&str>,
+    ) -> Result<RawPostResponse, String> {
+        let mut req = self
+            .agent
+            .post(&self.config.endpoint_url)
+            .header("Authorization", &self.auth_header)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(sid) = session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        if let Some(proto) = protocol_version {
+            req = req.header("MCP-Protocol-Version", proto);
+        }
+
+        let response = req
+            .send(payload)
+            .map_err(|error| redact_secret(&error.to_string(), &self.config.token))?;
+
+        let status = response.status().as_u16();
+        let resp_sid = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let resp_proto = response
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if status == 202 || status == 204 {
+            return Ok(RawPostResponse {
+                status,
+                session_id: resp_sid,
+                protocol_version: resp_proto,
+                content_type,
+                body_bytes: Vec::new(),
+            });
+        }
+
+        let mut body_bytes = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(MAX_BRIDGE_RESPONSE_BYTES)
+            .read_to_end(&mut body_bytes)
+            .map_err(|error| redact_secret(&error.to_string(), &self.config.token))?;
+
+        Ok(RawPostResponse {
+            status,
+            session_id: resp_sid,
+            protocol_version: resp_proto,
+            content_type,
+            body_bytes,
+        })
+    }
+
+    fn attempt_transparent_reinit(&self, stale_sid: Option<&str>) -> Result<String, String> {
+        let _reinit_guard = self
+            .reinit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let cached_params = {
+            let guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(current_sid) = guard.session_id.as_deref()
+                && stale_sid.is_some_and(|stale| stale != current_sid)
+            {
+                // Another concurrent worker already re-initialized the session.
+                return Ok(current_sid.to_owned());
+            }
+            guard.cached_init_params.clone()
+        };
+
+        let Some(init_params) = cached_params else {
+            return Err("no cached initialize parameters available for reconnection".to_owned());
+        };
+
+        self.log_stderr(
+            "[shellune-mcp-stdio] local MCP session expired (HTTP 404); attempting automatic re-initialize",
+        );
+
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": "shellune-stdio-reinit",
+            "method": "initialize",
+            "params": init_params,
+        });
+        let init_bytes = serde_json::to_vec(&init_payload)
+            .map_err(|err| format!("failed to serialize re-initialize request: {err}"))?;
+
+        let RawPostResponse {
+            status,
+            session_id: new_sid,
+            protocol_version: new_proto,
+            body_bytes,
+            ..
+        } = self.send_post_raw(&init_bytes, None, None)?;
+        if status != 200 {
+            let preview = redact_secret(&String::from_utf8_lossy(&body_bytes), &self.config.token);
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.session_id = None;
+            return Err(format!(
+                "re-initialize rejected with HTTP {status}: {}",
+                preview.trim()
+            ));
+        }
+
+        let Some(fresh_sid) = new_sid else {
+            return Err("re-initialize response omitted Mcp-Session-Id header".to_owned());
+        };
+
+        let negotiated_proto = new_proto.or_else(|| {
+            serde_json::from_slice::<Value>(&body_bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("result")
+                        .and_then(|r| r.get("protocolVersion"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+        });
+
+        let notif_bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .unwrap_or_default();
+        let _ = self.send_post_raw(&notif_bytes, Some(&fresh_sid), negotiated_proto.as_deref());
+
+        {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.session_id = Some(fresh_sid.clone());
+            if let Some(proto) = negotiated_proto {
+                guard.protocol_version = Some(proto);
+            }
+        }
+
+        self.log_stderr("[shellune-mcp-stdio] re-established local MCP session transparently");
+        Ok(fresh_sid)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_line(&self, trimmed: &str) {
+        let parsed_msg: Option<Value> = serde_json::from_str(trimmed).ok();
+        let request_id = parsed_msg
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("id"))
+            .cloned();
+        let method = parsed_msg
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("method"))
+            .and_then(Value::as_str);
+
+        if method == Some("initialize") {
+            let params = parsed_msg
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("params"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.cached_init_params = Some(params);
+        }
+
+        let (initial_sid, initial_proto) = if method == Some("initialize") {
+            (None, None)
+        } else {
+            self.session_snapshot()
+        };
+
+        let first = self.send_post_raw(
+            trimmed.as_bytes(),
+            initial_sid.as_deref(),
+            initial_proto.as_deref(),
+        );
+
+        let RawPostResponse {
+            status,
+            session_id: resp_sid,
+            protocol_version: resp_proto,
+            content_type,
+            body_bytes,
+        } = match first {
+            Ok(resp) => {
+                // Transparently recover once from HTTP 404 stale session after server restart.
+                if resp.status == 404 && method != Some("initialize") && initial_sid.is_some() {
+                    match self.attempt_transparent_reinit(initial_sid.as_deref()) {
+                        Ok(fresh_sid) => {
+                            let (_, fresh_proto) = self.session_snapshot();
+                            match self.send_post_raw(
+                                trimmed.as_bytes(),
+                                Some(&fresh_sid),
+                                fresh_proto.as_deref(),
+                            ) {
+                                Ok(retry_resp) => retry_resp,
+                                Err(retry_err) => {
+                                    self.log_stderr(&format!(
+                                        "[shellune-mcp-stdio] retry after re-initialize failed: {retry_err}"
+                                    ));
+                                    if let Some(id) = request_id {
+                                        let err_msg = jsonrpc_error(
+                                            id,
+                                            -32000,
+                                            &format!(
+                                                "MCP bridge reconnected after session expiry but retry failed: {retry_err}"
+                                            ),
+                                        );
+                                        if let Err(err) = self.emit_stdout(&err_msg) {
+                                            self.record_write_error(err);
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        Err(reinit_err) => {
+                            self.log_stderr(&format!(
+                                "[shellune-mcp-stdio] automatic session recovery failed: {reinit_err}"
+                            ));
+                            if let Some(id) = request_id {
+                                let err_msg = jsonrpc_error(
+                                    id,
+                                    -32000,
+                                    &format!(
+                                        "Local MCP session expired (HTTP 404) and automatic reconnection failed: {reinit_err}"
+                                    ),
+                                );
+                                if let Err(err) = self.emit_stdout(&err_msg) {
+                                    self.record_write_error(err);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    resp
+                }
+            }
+            Err(safe_err) => {
+                self.log_stderr(&format!("[shellune-mcp-stdio] transport error: {safe_err}"));
+                if let Some(id) = request_id {
+                    let err_msg = jsonrpc_error(
+                        id,
+                        -32000,
+                        &format!("MCP bridge could not reach local server: {safe_err}"),
+                    );
+                    if let Err(err) = self.emit_stdout(&err_msg) {
+                        self.record_write_error(err);
+                    }
+                }
+                return;
+            }
+        };
+
+        if resp_sid.is_some() || resp_proto.is_some() {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(sid) = resp_sid {
+                guard.session_id = Some(sid);
+            }
+            if let Some(proto) = resp_proto {
+                guard.protocol_version = Some(proto);
+            }
+        }
+
+        if status == 202 || status == 204 {
+            return;
+        }
+
+        if status == 200 {
+            if content_type.contains("text/event-stream") {
+                for payload in parse_sse_data_frames(&body_bytes) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                        self.record_negotiated_protocol_from_body(method, &value);
+                        if let Err(err) = self.emit_stdout(&value) {
+                            self.record_write_error(err);
+                            return;
+                        }
+                    }
+                }
+            } else if !body_bytes.is_empty() {
+                match serde_json::from_slice::<Value>(&body_bytes) {
+                    Ok(value) => {
+                        self.record_negotiated_protocol_from_body(method, &value);
+                        if let Err(err) = self.emit_stdout(&value) {
+                            self.record_write_error(err);
+                        }
+                    }
+                    Err(error) => {
+                        self.log_stderr(&format!(
+                            "[shellune-mcp-stdio] invalid JSON from server: {error}"
+                        ));
+                    }
+                }
+            }
+            return;
+        }
+
+        let body_preview = redact_secret(&String::from_utf8_lossy(&body_bytes), &self.config.token);
+        self.log_stderr(&format!(
+            "[shellune-mcp-stdio] server rejected request with HTTP {status}: {}",
+            body_preview.trim()
+        ));
+
+        if let Some(id) = request_id {
+            if let Ok(value) = serde_json::from_slice::<Value>(&body_bytes)
+                && value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                && value.get("error").is_some()
+            {
+                if let Err(err) = self.emit_stdout(&value) {
+                    self.record_write_error(err);
+                }
+            } else {
+                let code = if status == 401 || status == 403 {
+                    -32001
+                } else {
+                    -32000
+                };
+                let err_msg = jsonrpc_error(
+                    id,
+                    code,
+                    &format!("Local MCP server returned HTTP {status}"),
+                );
+                if let Err(err) = self.emit_stdout(&err_msg) {
+                    self.record_write_error(err);
+                }
+            }
+        }
+    }
+
+    fn record_negotiated_protocol_from_body(&self, method: Option<&str>, value: &Value) {
+        if method != Some("initialize") {
+            return;
+        }
+        if let Some(proto) = value
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.protocol_version = Some(proto.to_owned());
+        }
+    }
+}
+
 /// Runs the `stdio` <-> Streamable HTTP MCP bridge on the process's standard
-/// streams (`stdin`, `stdout`, `stderr`) until `stdin` reaches EOF (R7).
+/// streams (`stdin`, `stdout`, `stderr`) until `stdin` reaches EOF (R7, R9).
 ///
 /// # Errors
 ///
 /// Returns [`StdioBridgeError`] if configuration validation or stdio I/O fails.
 pub fn run_stdio_bridge(config: &StdioBridgeConfig) -> Result<(), StdioBridgeError> {
-    let stdin = io::stdin();
+    let stdin = BufReader::new(io::stdin());
     let stdout = io::stdout();
     let stderr = io::stderr();
-    run_stdio_bridge_with_io(config, stdin.lock(), stdout.lock(), stderr.lock())
+    run_stdio_bridge_with_io(config, stdin, stdout, stderr)
 }
 
-/// Runs the `stdio` <-> Streamable HTTP MCP bridge over injectable streams
-/// (`reader`, `writer`, `stderr`) so integration tests can verify exact
-/// stdin/stdout JSON-RPC framing and stderr-only logging without spawning a child.
+/// Runs the concurrent, auto-recovering `stdio` <-> Streamable HTTP MCP bridge
+/// over injectable streams (`reader`, `writer`, `stderr`) so integration tests
+/// can verify concurrent dispatch, stale-session recovery, exact stdin/stdout
+/// JSON-RPC framing, and stderr-only logging without spawning a child process.
 ///
 /// # Errors
 ///
 /// Returns [`StdioBridgeError`] if configuration validation or stream I/O fails.
-#[allow(clippy::too_many_lines)]
 pub fn run_stdio_bridge_with_io<R, W, E>(
     config: &StdioBridgeConfig,
     mut reader: R,
-    mut writer: W,
-    mut stderr: E,
+    writer: W,
+    stderr: E,
 ) -> Result<(), StdioBridgeError>
 where
     R: BufRead,
-    W: Write,
-    E: Write,
+    W: Write + Send,
+    E: Write + Send,
 {
     if !is_loopback_http_url(&config.endpoint_url) {
         return Err(StdioBridgeError::NonLoopbackUrl {
@@ -256,167 +763,96 @@ where
         .build()
         .into();
 
-    let auth_header = format!("Bearer {}", config.token.expose());
-    let mut session_id: Option<String> = None;
-    let mut line = String::new();
+    let ctx = BridgeContext {
+        config,
+        agent,
+        auth_header: format!("Bearer {}", config.token.expose()),
+        session: Mutex::new(BridgeSessionState::default()),
+        reinit_lock: Mutex::new(()),
+        writer: Mutex::new(writer),
+        stderr: Mutex::new(stderr),
+        write_error: Mutex::new(None),
+    };
+    let gate = ConcurrencyGate::new(MAX_CONCURRENT_STDIO_REQUESTS);
 
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| StdioBridgeError::Io {
-                reason: error.to_string(),
-            })?;
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let request_id = extract_jsonrpc_id(trimmed);
-
-        let mut req = agent
-            .post(&config.endpoint_url)
-            .header("Authorization", &auth_header)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-        if let Some(sid) = session_id.as_deref() {
-            req = req.header("Mcp-Session-Id", sid);
-        }
-
-        let response = match req.send(trimmed.as_bytes()) {
-            Ok(resp) => resp,
-            Err(error) => {
-                let safe_err = redact_secret(&error.to_string(), &config.token);
-                let _ = writeln!(stderr, "[shellune-mcp-stdio] transport error: {safe_err}");
-                let _ = stderr.flush();
-                if let Some(id) = request_id {
-                    let err_msg = jsonrpc_error(
-                        id,
-                        -32000,
-                        &format!("MCP bridge could not reach local server: {safe_err}"),
-                    );
-                    write_json_line(&mut writer, &err_msg)?;
-                }
+    let read_result: Result<(), StdioBridgeError> = std::thread::scope(|scope| {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| StdioBridgeError::Io {
+                    reason: error.to_string(),
+                })?;
+            if read == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-        };
 
-        let status = response.status().as_u16();
-        if let Some(sid) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            session_id = Some(sid.to_owned());
-        }
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if status == 202 || status == 204 {
-            continue;
-        }
-
-        let mut body_bytes = Vec::new();
-        let read_result = response
-            .into_body()
-            .into_reader()
-            .take(MAX_BRIDGE_RESPONSE_BYTES)
-            .read_to_end(&mut body_bytes);
-        if let Err(error) = read_result {
-            let safe_err = redact_secret(&error.to_string(), &config.token);
-            let _ = writeln!(
-                stderr,
-                "[shellune-mcp-stdio] failed reading response: {safe_err}"
-            );
-            let _ = stderr.flush();
-            if let Some(id) = request_id {
-                let err_msg = jsonrpc_error(
-                    id,
-                    -32000,
-                    &format!("MCP bridge failed reading server response: {safe_err}"),
-                );
-                write_json_line(&mut writer, &err_msg)?;
-            }
-            continue;
-        }
-
-        if status == 200 {
-            if content_type.contains("text/event-stream") {
-                for payload in parse_sse_data_frames(&body_bytes) {
-                    if let Ok(value) = serde_json::from_str::<Value>(&payload) {
-                        write_json_line(&mut writer, &value)?;
-                    }
-                }
-            } else if !body_bytes.is_empty() {
-                match serde_json::from_slice::<Value>(&body_bytes) {
-                    Ok(value) => write_json_line(&mut writer, &value)?,
-                    Err(error) => {
-                        let _ = writeln!(
-                            stderr,
-                            "[shellune-mcp-stdio] invalid JSON from server: {error}"
-                        );
-                        let _ = stderr.flush();
-                    }
-                }
-            }
-            continue;
-        }
-
-        let body_preview = redact_secret(&String::from_utf8_lossy(&body_bytes), &config.token);
-        let _ = writeln!(
-            stderr,
-            "[shellune-mcp-stdio] server rejected request with HTTP {status}: {}",
-            body_preview.trim()
-        );
-        let _ = stderr.flush();
-
-        if let Some(id) = request_id {
-            // If the server already returned a valid JSON-RPC error object, forward it.
-            if let Ok(value) = serde_json::from_slice::<Value>(&body_bytes)
-                && value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-                && value.get("error").is_some()
+            if ctx
+                .write_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
             {
-                write_json_line(&mut writer, &value)?;
+                break;
+            }
+
+            // Execute `initialize` and `notifications/initialized` synchronously
+            // so pipelined follow-up messages never race session establishment.
+            if is_handshake_message(trimmed) {
+                ctx.dispatch_line(trimmed);
             } else {
-                let code = if status == 401 || status == 403 {
-                    -32001
-                } else {
-                    -32000
-                };
-                let err_msg = jsonrpc_error(
-                    id,
-                    code,
-                    &format!("Local MCP server returned HTTP {status}"),
-                );
-                write_json_line(&mut writer, &err_msg)?;
+                let owned_line = trimmed.to_owned();
+                let permit = gate.acquire();
+                let ctx_ref = &ctx;
+                scope.spawn(move || {
+                    let _permit = permit;
+                    ctx_ref.dispatch_line(&owned_line);
+                });
             }
         }
-    }
+        Ok(())
+    });
 
     // Best-effort clean session termination on EOF.
-    if let Some(sid) = session_id.as_deref() {
-        let _ = agent
+    let (final_sid, final_proto) = ctx.session_snapshot();
+    if let Some(sid) = final_sid.as_deref() {
+        let mut del = ctx
+            .agent
             .delete(&config.endpoint_url)
-            .header("Authorization", &auth_header)
-            .header("Mcp-Session-Id", sid)
-            .call();
+            .header("Authorization", &ctx.auth_header)
+            .header("Mcp-Session-Id", sid);
+        if let Some(proto) = final_proto.as_deref() {
+            del = del.header("MCP-Protocol-Version", proto);
+        }
+        let _ = del.call();
+    }
+
+    read_result?;
+    if let Some(err) = ctx
+        .write_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        return Err(err);
     }
 
     Ok(())
 }
 
-fn extract_jsonrpc_id(raw: &str) -> Option<Value> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    value.as_object()?.get("id").cloned()
+fn is_handshake_message(raw: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    matches!(
+        value.get("method").and_then(Value::as_str),
+        Some("initialize" | "notifications/initialized")
+    )
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), StdioBridgeError> {
@@ -496,13 +932,30 @@ pub fn stdio_client_config_json(
     serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
 }
 
-/// Supported external MCP client configuration presets (R7).
+/// How a generated MCP client configuration snippet references the Bearer Token (R9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenEmbedMode {
+    /// Emit `${SHELLUNE_MCP_TOKEN}` so project-local config files never commit plaintext tokens to Git.
+    EnvVar,
+    /// Embed the supplied token value directly (masked placeholder for previews, literal token for inline copy).
+    Inline,
+}
+
+/// Supported external MCP client configuration presets (R7, R9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum McpClientPreset {
     /// Claude Code (`.mcp.json` / `~/.claude.json` Streamable HTTP).
     ClaudeCode,
     /// Cursor (`.cursor/mcp.json` Streamable HTTP).
     Cursor,
+    /// VS Code (`.vscode/mcp.json` Streamable HTTP).
+    VsCode,
+    /// Windsurf (`~/.codeium/windsurf/mcp_config.json` Streamable HTTP).
+    Windsurf,
+    /// Zed (`~/.config/zed/settings.json` via `shellune mcp-stdio`).
+    Zed,
+    /// Gemini CLI (`~/.gemini/settings.json` Streamable HTTP).
+    GeminiCli,
     /// Claude Desktop (`claude_desktop_config.json` via `shellune mcp-stdio`).
     ClaudeDesktop,
     /// OpenAI Codex (`~/.codex/config.toml` Streamable HTTP).
@@ -518,6 +971,10 @@ impl McpClientPreset {
     pub const ALL: &'static [Self] = &[
         Self::ClaudeCode,
         Self::Cursor,
+        Self::VsCode,
+        Self::Windsurf,
+        Self::Zed,
+        Self::GeminiCli,
         Self::ClaudeDesktop,
         Self::Codex,
         Self::GenericHttp,
@@ -527,7 +984,26 @@ impl McpClientPreset {
     /// Whether this preset connects through `shellune mcp-stdio` rather than direct HTTP.
     #[must_use]
     pub const fn uses_stdio_bridge(self) -> bool {
-        matches!(self, Self::ClaudeDesktop | Self::GenericStdio)
+        matches!(self, Self::ClaudeDesktop | Self::Zed | Self::GenericStdio)
+    }
+
+    /// Whether this preset typically lives inside a Git-tracked project repository
+    /// (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) where `${SHELLUNE_MCP_TOKEN}`
+    /// is strongly preferred over inline plaintext tokens (R9).
+    #[must_use]
+    pub const fn is_project_local_config(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::Cursor | Self::VsCode)
+    }
+
+    /// Recommended [`TokenEmbedMode`] for this client preset (`EnvVar` for
+    /// project-local configs, `Inline` for user-home configs).
+    #[must_use]
+    pub const fn default_token_embed_mode(self) -> TokenEmbedMode {
+        if self.is_project_local_config() {
+            TokenEmbedMode::EnvVar
+        } else {
+            TokenEmbedMode::Inline
+        }
     }
 
     /// Output syntax identifier (`"json"` or `"toml"`).
@@ -537,6 +1013,10 @@ impl McpClientPreset {
             Self::Codex => "toml",
             Self::ClaudeCode
             | Self::Cursor
+            | Self::VsCode
+            | Self::Windsurf
+            | Self::Zed
+            | Self::GeminiCli
             | Self::ClaudeDesktop
             | Self::GenericHttp
             | Self::GenericStdio => "json",
@@ -549,6 +1029,10 @@ impl McpClientPreset {
         match self {
             Self::ClaudeCode => ".mcp.json",
             Self::Cursor => ".cursor/mcp.json",
+            Self::VsCode => ".vscode/mcp.json",
+            Self::Windsurf => "~/.codeium/windsurf/mcp_config.json",
+            Self::Zed => "~/.config/zed/settings.json",
+            Self::GeminiCli => "~/.gemini/settings.json",
             Self::ClaudeDesktop => "claude_desktop_config.json",
             Self::Codex => "~/.codex/config.toml",
             Self::GenericHttp => "mcp.json (Streamable HTTP)",
@@ -556,11 +1040,9 @@ impl McpClientPreset {
         }
     }
 
-    /// Builds a copy-ready configuration snippet for this client preset (R7).
-    ///
-    /// Callers should pass a masked placeholder for on-screen previews and the
-    /// real Bearer Token only when copying to the clipboard. This function is
-    /// pure and never logs or persists the supplied token.
+    /// Builds a copy-ready configuration snippet for this client preset embedding
+    /// `bearer_token` inline (callers pass a masked placeholder for previews and
+    /// the literal token only when copying inline) (R7).
     #[must_use]
     pub fn build_snippet(
         self,
@@ -568,9 +1050,32 @@ impl McpClientPreset {
         endpoint_url: &str,
         bearer_token: &str,
     ) -> String {
+        self.build_snippet_with_mode(
+            binary_path,
+            endpoint_url,
+            bearer_token,
+            TokenEmbedMode::Inline,
+        )
+    }
+
+    /// Builds a copy-ready configuration snippet for this client preset using
+    /// the requested [`TokenEmbedMode`] (`EnvVar` emits `${SHELLUNE_MCP_TOKEN}`
+    /// and never exposes `bearer_token`; `Inline` embeds `bearer_token`) (R7, R9).
+    #[must_use]
+    pub fn build_snippet_with_mode(
+        self,
+        binary_path: &str,
+        endpoint_url: &str,
+        bearer_token: &str,
+        mode: TokenEmbedMode,
+    ) -> String {
+        let token_value = match mode {
+            TokenEmbedMode::EnvVar => TOKEN_ENV_TEMPLATE,
+            TokenEmbedMode::Inline => bearer_token,
+        };
         match self {
             Self::ClaudeCode | Self::GenericHttp => {
-                streamable_http_client_config_json(endpoint_url, bearer_token)
+                streamable_http_client_config_json(endpoint_url, token_value)
             }
             Self::Cursor => {
                 let snippet = json!({
@@ -578,7 +1083,63 @@ impl McpClientPreset {
                         "shellune": {
                             "url": endpoint_url,
                             "headers": {
-                                "Authorization": format!("Bearer {bearer_token}")
+                                "Authorization": format!("Bearer {token_value}")
+                            }
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
+            }
+            Self::VsCode => {
+                let snippet = json!({
+                    "servers": {
+                        "shellune": {
+                            "type": "http",
+                            "url": endpoint_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {token_value}")
+                            }
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
+            }
+            Self::Windsurf => {
+                let snippet = json!({
+                    "mcpServers": {
+                        "shellune": {
+                            "serverUrl": endpoint_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {token_value}")
+                            }
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
+            }
+            Self::Zed => {
+                let snippet = json!({
+                    "context_servers": {
+                        "shellune": {
+                            "command": {
+                                "path": binary_path,
+                                "args": ["mcp-stdio", "--url", endpoint_url],
+                                "env": {
+                                    DEFAULT_TOKEN_ENV: token_value
+                                }
+                            }
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
+            }
+            Self::GeminiCli => {
+                let snippet = json!({
+                    "mcpServers": {
+                        "shellune": {
+                            "httpUrl": endpoint_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {token_value}")
                             }
                         }
                     }
@@ -586,11 +1147,11 @@ impl McpClientPreset {
                 serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_owned())
             }
             Self::ClaudeDesktop | Self::GenericStdio => {
-                stdio_client_config_json(binary_path, endpoint_url, bearer_token)
+                stdio_client_config_json(binary_path, endpoint_url, token_value)
             }
             Self::Codex => {
                 let escaped_url = escape_toml_basic_string(endpoint_url);
-                let escaped_auth = escape_toml_basic_string(&format!("Bearer {bearer_token}"));
+                let escaped_auth = escape_toml_basic_string(&format!("Bearer {token_value}"));
                 format!(
                     "[mcp_servers.shellune]\nurl = \"{escaped_url}\"\nhttp_headers = {{ Authorization = \"{escaped_auth}\" }}\n"
                 )
@@ -608,6 +1169,18 @@ pub fn client_config_snippet(
     bearer_token: &str,
 ) -> String {
     preset.build_snippet(binary_path, endpoint_url, bearer_token)
+}
+
+/// Convenience wrapper for [`McpClientPreset::build_snippet_with_mode`].
+#[must_use]
+pub fn client_config_snippet_with_mode(
+    preset: McpClientPreset,
+    binary_path: &str,
+    endpoint_url: &str,
+    bearer_token: &str,
+    mode: TokenEmbedMode,
+) -> String {
+    preset.build_snippet_with_mode(binary_path, endpoint_url, bearer_token, mode)
 }
 
 fn escape_toml_basic_string(raw: &str) -> String {
@@ -696,6 +1269,7 @@ pub fn probe_local_mcp_endpoint_with_timeout(
         url,
         &auth_header,
         None,
+        None,
         &init_payload,
         token,
         timeout,
@@ -715,6 +1289,10 @@ pub fn probe_local_mcp_endpoint_with_timeout(
             reason: "initialize response missing expected MCP result fields".to_owned(),
         });
     }
+    let negotiated_proto = init_body
+        .get("result")
+        .and_then(|res| res.get("protocolVersion"))
+        .and_then(Value::as_str);
 
     // Step 2: Authenticated MCP `ping` on the newly created session.
     let Some(remaining) = timeout
@@ -732,6 +1310,7 @@ pub fn probe_local_mcp_endpoint_with_timeout(
         url,
         &auth_header,
         Some(&session_id),
+        negotiated_proto,
         &ping_payload,
         token,
         remaining,
@@ -763,10 +1342,12 @@ pub fn probe_local_mcp_endpoint_with_timeout(
     Ok(elapsed_ms)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_probe_jsonrpc(
     url: &str,
     auth_header: &str,
     session_id: Option<&str>,
+    protocol_version: Option<&str>,
     payload: &Value,
     token: &SecretString,
     request_timeout: Duration,
@@ -794,6 +1375,9 @@ fn send_probe_jsonrpc(
     if let Some(sid) = session_id {
         req = req.header("Mcp-Session-Id", sid);
     }
+    if let Some(proto) = protocol_version {
+        req = req.header("MCP-Protocol-Version", proto);
+    }
 
     let response = req.send(&body_bytes).map_err(|error| {
         if matches!(error, ureq::Error::Timeout(_)) {
@@ -808,16 +1392,6 @@ fn send_probe_jsonrpc(
     })?;
 
     let status = response.status().as_u16();
-    if status == 401 {
-        return Err(McpProbeError::Unauthorized);
-    }
-    if status == 403 {
-        return Err(McpProbeError::Forbidden);
-    }
-    if status != 200 {
-        return Err(McpProbeError::HttpStatus { status });
-    }
-
     let resp_session_id = response
         .headers()
         .get("mcp-session-id")
@@ -832,53 +1406,54 @@ fn send_probe_jsonrpc(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut raw = Vec::new();
+    match status {
+        401 => return Err(McpProbeError::Unauthorized),
+        403 => return Err(McpProbeError::Forbidden),
+        200 => {}
+        other => return Err(McpProbeError::HttpStatus { status: other }),
+    }
+
+    let mut raw_body = Vec::new();
     response
         .into_body()
         .into_reader()
         .take(MAX_PROBE_RESPONSE_BYTES)
-        .read_to_end(&mut raw)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                McpProbeError::TimedOut {
-                    timeout_ms: total_timeout_ms,
-                }
-            } else {
-                McpProbeError::Transport {
-                    reason: redact_secret(&error.to_string(), token),
-                }
-            }
+        .read_to_end(&mut raw_body)
+        .map_err(|error| McpProbeError::Transport {
+            reason: redact_secret(&error.to_string(), token),
         })?;
 
-    let value: Value = if content_type.contains("text/event-stream") {
-        let Some(first_frame) = parse_sse_data_frames(&raw).into_iter().next() else {
-            return Err(McpProbeError::InvalidResponse {
-                reason: "empty SSE response".to_owned(),
-            });
-        };
-        serde_json::from_str(&first_frame).map_err(|error| McpProbeError::InvalidResponse {
+    let parsed: Value = if content_type.contains("text/event-stream") {
+        let frames = parse_sse_data_frames(&raw_body);
+        let first = frames
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpProbeError::InvalidResponse {
+                reason: "SSE response contained no JSON-RPC data frame".to_owned(),
+            })?;
+        serde_json::from_str(&first).map_err(|error| McpProbeError::InvalidResponse {
             reason: redact_secret(&error.to_string(), token),
         })?
     } else {
-        serde_json::from_slice(&raw).map_err(|error| McpProbeError::InvalidResponse {
+        serde_json::from_slice(&raw_body).map_err(|error| McpProbeError::InvalidResponse {
             reason: redact_secret(&error.to_string(), token),
         })?
     };
 
-    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(McpProbeError::InvalidResponse {
             reason: "response is not a JSON-RPC 2.0 object".to_owned(),
         });
     }
-    if let Some(err_obj) = value.get("error") {
-        let msg = err_obj
+    if let Some(err_obj) = parsed.get("error") {
+        let detail = err_obj
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("JSON-RPC error returned");
+            .unwrap_or("JSON-RPC error");
         return Err(McpProbeError::InvalidResponse {
-            reason: redact_secret(msg, token),
+            reason: redact_secret(detail, token),
         });
     }
 
-    Ok((value, resp_session_id))
+    Ok((parsed, resp_session_id))
 }

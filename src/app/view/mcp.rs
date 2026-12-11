@@ -133,14 +133,20 @@ fn mcp_tool_description(strings: &copy::McpStrings, name: &str) -> &'static str 
 fn mcp_risk_reason_label(strings: &copy::McpStrings, reason: ApprovalRiskReason) -> &'static str {
     match reason {
         ApprovalRiskReason::PrivilegeEscalation => strings.risk_privilege_escalation,
-        ApprovalRiskReason::DestructiveFilesystem => strings.risk_destructive_filesystem,
+        ApprovalRiskReason::DestructiveFilesystem
+        | ApprovalRiskReason::RecursivePermissionChange
+        | ApprovalRiskReason::RawDeviceOrEtcWrite => strings.risk_destructive_filesystem,
         ApprovalRiskReason::SystemPowerControl => strings.risk_system_power_control,
-        ApprovalRiskReason::ServiceOrProcessDisruption => {
-            strings.risk_service_or_process_disruption
-        }
+        ApprovalRiskReason::ServiceOrProcessDisruption
+        | ApprovalRiskReason::FirewallOrScheduleDisruption
+        | ApprovalRiskReason::DestructiveVcsOrInfra => strings.risk_service_or_process_disruption,
         ApprovalRiskReason::RemotePipeToShell => strings.risk_remote_pipe_to_shell,
-        ApprovalRiskReason::DestructiveSql => strings.risk_destructive_sql,
-        ApprovalRiskReason::MultilineScript => strings.risk_multiline_script,
+        ApprovalRiskReason::DestructiveSql | ApprovalRiskReason::UnconditionalSqlDelete => {
+            strings.risk_destructive_sql
+        }
+        ApprovalRiskReason::MultilineScript
+        | ApprovalRiskReason::ControlCharacters
+        | ApprovalRiskReason::AlternateScreenTui => strings.risk_multiline_script,
     }
 }
 
@@ -152,7 +158,9 @@ fn mcp_audit_outcome_style(
     match outcome {
         McpAuditOutcome::ReadAllowed => (strings.audit_outcome_read, Tone::Neutral),
         McpAuditOutcome::Approved => (strings.audit_outcome_approved, Tone::Positive),
-        McpAuditOutcome::Denied => (strings.audit_outcome_denied, Tone::Warning),
+        McpAuditOutcome::Denied | McpAuditOutcome::Cancelled => {
+            (strings.audit_outcome_denied, Tone::Warning)
+        }
         McpAuditOutcome::TimedOut => (strings.audit_outcome_timed_out, Tone::Warning),
         McpAuditOutcome::Failed => (strings.audit_outcome_failed, Tone::Danger),
     }
@@ -464,7 +472,9 @@ impl ShelluneView {
                 std::collections::VecDeque::with_capacity(shared.pending_approvals.len());
             while let Some(pending) = shared.pending_approvals.pop_front() {
                 match pending.request().operation {
-                    ApprovalOperation::CreateNote { .. } | ApprovalOperation::AppendNote { .. } => {
+                    ApprovalOperation::CreateNote { .. }
+                    | ApprovalOperation::UpdateNote { .. }
+                    | ApprovalOperation::AppendNote { .. } => {
                         let request_id = pending.request_id();
                         let _ = pending.deny(Some(
                             "Runbook notes were disabled in Shellune settings".to_owned(),
@@ -1486,6 +1496,8 @@ impl ShelluneView {
                     is_active: self.active == Some(session_id),
                     split_pane_count,
                     supports_terminal_io,
+                    cwd: None,
+                    is_alternate_screen: false,
                 });
             }
         }
@@ -1567,6 +1579,8 @@ impl ShelluneView {
             blocks,
             total_blocks,
             truncated,
+            redacted: false,
+            is_live: Some(true),
         })
     }
 
@@ -1692,12 +1706,11 @@ impl ShelluneView {
                 session_id: session_id.to_owned(),
             });
         }
-        Ok(ExecuteCommandResult {
-            session_id: session_id.to_owned(),
-            submitted: true,
-            command: command.to_owned(),
-            hint: "Command submitted to the live terminal. Call read_terminal_output or read_command_blocks to inspect asynchronous output.".to_owned(),
-        })
+        Ok(ExecuteCommandResult::submitted(
+            session_id,
+            command,
+            "Command submitted to the live terminal. Call read_terminal_output or read_command_blocks to inspect asynchronous output.",
+        ))
     }
 
     fn mcp_create_note(
@@ -2627,16 +2640,30 @@ impl ShelluneView {
         };
         let op_icon = match request.operation {
             ApprovalOperation::InsertTerminalText { .. }
-            | ApprovalOperation::ExecuteTerminalCommand { .. } => Icon::Terminal,
-            ApprovalOperation::CreateNote { .. } | ApprovalOperation::AppendNote { .. } => {
-                Icon::Pencil
-            }
+            | ApprovalOperation::ExecuteTerminalCommand { .. }
+            | ApprovalOperation::ConnectHost { .. } => Icon::Terminal,
+            ApprovalOperation::CreateNote { .. }
+            | ApprovalOperation::UpdateNote { .. }
+            | ApprovalOperation::AppendNote { .. } => Icon::Pencil,
+            ApprovalOperation::SftpWriteFile { .. }
+            | ApprovalOperation::SftpUploadFile { .. }
+            | ApprovalOperation::SftpDownloadFile { .. }
+            | ApprovalOperation::SftpDeletePath { .. }
+            | ApprovalOperation::SftpRenamePath { .. } => Icon::File,
         };
         let op_label = match request.operation {
             ApprovalOperation::InsertTerminalText { .. } => strings.op_insert_terminal,
-            ApprovalOperation::ExecuteTerminalCommand { .. } => strings.op_execute_terminal,
+            ApprovalOperation::ExecuteTerminalCommand { .. }
+            | ApprovalOperation::ConnectHost { .. }
+            | ApprovalOperation::SftpWriteFile { .. }
+            | ApprovalOperation::SftpUploadFile { .. }
+            | ApprovalOperation::SftpDownloadFile { .. }
+            | ApprovalOperation::SftpDeletePath { .. }
+            | ApprovalOperation::SftpRenamePath { .. } => strings.op_execute_terminal,
             ApprovalOperation::CreateNote { .. } => strings.op_create_note,
-            ApprovalOperation::AppendNote { .. } => strings.op_append_note,
+            ApprovalOperation::UpdateNote { .. } | ApprovalOperation::AppendNote { .. } => {
+                strings.op_append_note
+            }
         };
         let caller_label = request.caller.display_label();
         let target_label = request.operation.target_label();
@@ -2912,7 +2939,14 @@ impl ShelluneView {
                             )),
                     )
             }
-            ApprovalOperation::CreateNote { .. } => meta_row(
+            ApprovalOperation::CreateNote { .. }
+            | ApprovalOperation::UpdateNote { .. }
+            | ApprovalOperation::ConnectHost { .. }
+            | ApprovalOperation::SftpWriteFile { .. }
+            | ApprovalOperation::SftpUploadFile { .. }
+            | ApprovalOperation::SftpDownloadFile { .. }
+            | ApprovalOperation::SftpDeletePath { .. }
+            | ApprovalOperation::SftpRenamePath { .. } => meta_row(
                 strings.approval_target,
                 target_label,
                 "mcp.approval.target",

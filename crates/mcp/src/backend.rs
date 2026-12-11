@@ -1,8 +1,8 @@
 //! Backend trait, desensitized data transfer objects, and bounded terminal
-//! truncation helpers for Shellune's local MCP Server (R8, R10).
+//! truncation helpers for Shellune's local MCP Server (R7, R8, R10, R11).
 
 use serde::{Deserialize, Serialize};
-use shellune_core::{ConnectionRecord, HostConfig, Note, NoteScope, extract_code_blocks};
+use shellune_core::{ConnectionRecord, HostConfig, Note, NoteScope, Snippet, extract_code_blocks};
 use shellune_terminal::{BlockStatus, BoundedTerminalText, CommandBlock};
 
 use crate::approval::BoxFuture;
@@ -38,11 +38,38 @@ pub const DEFAULT_SEARCH_NOTES_LIMIT: usize = 50;
 /// Hard upper limit on notes returned by `search_notes`.
 pub const MAX_SEARCH_NOTES_LIMIT: usize = 200;
 
+/// Default maximum snippets returned by `list_snippets`.
+pub const DEFAULT_LIST_SNIPPETS_LIMIT: usize = 50;
+
+/// Hard upper limit on snippets returned by `list_snippets`.
+pub const MAX_LIST_SNIPPETS_LIMIT: usize = 200;
+
 /// Maximum UTF-8 bytes for a single note excerpt in `search_notes`.
 pub const MAX_NOTE_EXCERPT_BYTES: usize = 240;
 
 /// Hard upper limit on terminal draft/command payload size (64 KiB).
 pub const MAX_TERMINAL_INPUT_BYTES: usize = 65_536;
+
+/// Default wait timeout when `execute_terminal_command` requests `wait_for_completion`.
+pub const DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS: u64 = 15;
+
+/// Hard upper limit on `wait_timeout_secs` for `execute_terminal_command` (30s, ADR-5).
+pub const MAX_EXECUTE_WAIT_TIMEOUT_SECS: u64 = 30;
+
+/// Default and maximum directory entries returned by `sftp_list_dir` (ADR-5).
+pub const DEFAULT_SFTP_LIST_LIMIT: usize = 500;
+
+/// Hard upper limit on directory entries returned by `sftp_list_dir`.
+pub const MAX_SFTP_LIST_LIMIT: usize = 500;
+
+/// Default maximum UTF-8 bytes read by `sftp_read_file` (256 KiB, ADR-5).
+pub const DEFAULT_SFTP_READ_MAX_BYTES: usize = 256 * 1024;
+
+/// Hard upper limit on UTF-8 bytes read by `sftp_read_file` (256 KiB, ADR-5).
+pub const MAX_SFTP_READ_MAX_BYTES: usize = 256 * 1024;
+
+/// Hard upper limit on UTF-8 bytes written by `sftp_write_file` (256 KiB, ADR-5).
+pub const MAX_SFTP_WRITE_BYTES: usize = 256 * 1024;
 
 /// Desensitized metadata for one saved host or connection (R8).
 ///
@@ -54,7 +81,7 @@ pub struct McpHostSummary {
     pub id: String,
     /// User-visible connection name.
     pub name: String,
-    /// Wire protocol (`ssh`, `rdp`, `vnc`, `serial`).
+    /// Wire protocol (`ssh`, `rdp`, `vnc`, `serial`, `telnet`).
     pub protocol: String,
     /// Hostname, IP address, or serial device path, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,7 +149,7 @@ impl McpHostSummary {
     }
 }
 
-/// Desensitized summary of one open session / split pane in Shellune (R8).
+/// Desensitized summary of one open session / split pane in Shellune (R7, R8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSessionSummary {
     /// Unique session identifier used in terminal read/write tools.
@@ -135,7 +162,7 @@ pub struct McpSessionSummary {
     pub tab_title: String,
     /// Pane/session display title.
     pub title: String,
-    /// Session protocol (`local`, `ssh`, `serial`, `rdp`, `vnc`).
+    /// Session protocol (`local`, `ssh`, `serial`, `telnet`, `rdp`, `vnc`).
     pub protocol: String,
     /// Optional saved host identifier if this session was opened from a saved host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,14 +178,20 @@ pub struct McpSessionSummary {
     pub split_pane_count: usize,
     /// Whether this session supports terminal output reading and text/command input.
     pub supports_terminal_io: bool,
+    /// Last reported working directory from OSC 7, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Whether the terminal pane is currently in alternate-screen TUI mode.
+    #[serde(default)]
+    pub is_alternate_screen: bool,
 }
 
-/// Bounded terminal scrollback tail returned by `read_terminal_output` (R8).
+/// Bounded terminal scrollback tail returned by `read_terminal_output` (R7, R8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpTerminalOutput {
     /// Target session identifier.
     pub session_id: String,
-    /// Plain-text tail joined by `\n`, bounded by `max_lines_applied` and `max_bytes_applied`.
+    /// Plain-text tail joined by `\n`, bounded and secret-redacted.
     pub text: String,
     /// Number of lines included in [`Self::text`].
     pub lines_returned: usize,
@@ -170,9 +203,37 @@ pub struct McpTerminalOutput {
     pub max_lines_applied: usize,
     /// Effective UTF-8 byte cap enforced for this call.
     pub max_bytes_applied: usize,
+    /// Whether the target terminal session is currently live (`false` when reading a disconnected pane).
+    #[serde(default = "default_true")]
+    pub is_live: bool,
+    /// Whether sensitive tokens or credentials were redacted from [`Self::text`].
+    #[serde(default)]
+    pub redacted: bool,
 }
 
-/// One OSC 133/633 command block returned by `read_command_blocks` (R8).
+const fn default_true() -> bool {
+    true
+}
+
+/// Terminal output coupled with the pane's current liveness state (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadableTerminalOutput {
+    /// Bounded terminal text captured from the pane's buffer.
+    pub output: BoundedTerminalText,
+    /// Whether the underlying terminal session is still live.
+    pub is_live: bool,
+}
+
+/// Preflight snapshot for a live terminal pane before presenting an approval prompt (R8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSessionPreflight {
+    /// Human-readable session label shown in the approval banner.
+    pub label: String,
+    /// Whether the pane is currently in alternate-screen TUI mode.
+    pub is_alternate_screen: bool,
+}
+
+/// One OSC 133/633 command block returned by `read_command_blocks` (R7, R8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCommandBlock {
     /// Stable block identifier inside the session.
@@ -188,7 +249,7 @@ pub struct McpCommandBlock {
     /// Shell-reported exit code, when status is `"exited"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    /// Working directory reported by shell integration, when known.
+    /// Working directory reported by shell integration (OSC 7), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// Execution duration in milliseconds, when both start and end markers arrived.
@@ -213,7 +274,7 @@ impl McpCommandBlock {
             output_truncated: block.output_omitted || clipped,
             status,
             exit_code,
-            cwd: None,
+            cwd: block.cwd.clone(),
             duration_ms: block
                 .duration
                 .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)),
@@ -232,6 +293,12 @@ pub struct McpCommandBlocksResponse {
     pub total_blocks: usize,
     /// Whether older command blocks were omitted due to `limit`.
     pub truncated: bool,
+    /// Whether sensitive tokens or credentials were redacted from any block.
+    #[serde(default)]
+    pub redacted: bool,
+    /// Whether the target terminal session is currently live (`false` for disconnected panes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_live: Option<bool>,
 }
 
 /// Summary of one Runbook note returned by `search_notes` (R8).
@@ -365,6 +432,70 @@ pub struct CreateNoteInput {
     pub body: String,
 }
 
+/// Validated input for `update_note` passed to the backend after human approval (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateNoteInput {
+    /// Target note identifier (`NoteId` UUID).
+    pub note_id: String,
+    /// Validated replacement title.
+    pub title: String,
+    /// Validated replacement tags.
+    pub tags: Vec<String>,
+    /// Validated replacement Markdown body.
+    pub body: String,
+}
+
+/// Read-only summary of one saved shortcut command snippet (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSnippetSummary {
+    /// Stable snippet identifier (`SnippetId` UUID).
+    pub id: String,
+    /// Snippet display name.
+    pub name: String,
+    /// Plaintext command template body.
+    pub body: String,
+    /// Optional tags attached to the snippet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional folder path label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+impl McpSnippetSummary {
+    /// Builds a read-only summary from a domain [`Snippet`].
+    #[must_use]
+    pub fn from_snippet(snippet: &Snippet) -> Self {
+        Self {
+            id: snippet.id().to_string(),
+            name: snippet.name().to_owned(),
+            body: snippet.body().to_owned(),
+            tags: snippet.tags().to_vec(),
+            folder: snippet.folder().map(ToString::to_string),
+        }
+    }
+}
+
+/// Result set returned by `list_snippets` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSnippetListResponse {
+    /// Matching saved snippets.
+    pub snippets: Vec<McpSnippetSummary>,
+    /// Total snippets matched before applying `limit`.
+    pub total_matched: usize,
+    /// Whether additional matching snippets were omitted due to `limit`.
+    pub truncated: bool,
+}
+
+/// Optional execution wait parameters for `execute_terminal_command` (R7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecuteCommandOptions {
+    /// Whether to wait for the submitted command to finish before returning.
+    pub wait_for_completion: bool,
+    /// Maximum seconds to wait (`1..=30`; defaults to [`DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS`]).
+    pub wait_timeout_secs: Option<u64>,
+}
+
 /// Result returned after approved `insert_terminal_text`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsertTerminalResult {
@@ -376,7 +507,7 @@ pub struct InsertTerminalResult {
     pub executed: bool,
 }
 
-/// Result returned after approved `execute_terminal_command`.
+/// Result returned after approved `execute_terminal_command` (R7, R8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecuteCommandResult {
     /// Target session identifier.
@@ -387,6 +518,55 @@ pub struct ExecuteCommandResult {
     pub command: String,
     /// Guidance for inspecting asynchronous terminal output safely.
     pub hint: String,
+    /// Whether the waited command completed before `wait_timeout_secs` (present when `wait_for_completion` was `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<bool>,
+    /// Shell-reported exit code when a completed OSC 133/633 command block was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Bounded, secret-redacted command output captured while waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Whether [`Self::output`] was truncated to stay within byte limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_truncated: Option<bool>,
+    /// How completion was detected: `"command_block"`, `"output_idle"`, or `"timed_out"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_source: Option<String>,
+    /// Whether the wait window timed out before completion was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    /// Execution duration in milliseconds, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Whether sensitive tokens or credentials were redacted from [`Self::output`].
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+impl ExecuteCommandResult {
+    /// Builds a fire-and-forget submission result without completion wait fields.
+    #[must_use]
+    pub fn submitted(
+        session_id: impl Into<String>,
+        command: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            submitted: true,
+            command: command.into(),
+            hint: hint.into(),
+            completed: None,
+            exit_code: None,
+            output: None,
+            output_truncated: None,
+            completion_source: None,
+            timed_out: None,
+            duration_ms: None,
+            redacted: false,
+        }
+    }
 }
 
 /// Result returned after approved `append_note`.
@@ -400,13 +580,122 @@ pub struct AppendNoteResult {
     pub appended_bytes: usize,
 }
 
+/// One directory entry returned by `sftp_list_dir` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpEntry {
+    /// Entry filename.
+    pub name: String,
+    /// Full remote path of this entry.
+    pub path: String,
+    /// Entry kind (`"file"`, `"dir"`, `"symlink"`, or `"other"`).
+    pub kind: String,
+    /// Size in bytes (when known).
+    pub size: u64,
+    /// POSIX mode bits (when reported by the server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<u32>,
+    /// Last modification time in seconds since the Unix epoch (when reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_unix: Option<u64>,
+}
+
+/// Result returned by read-only `sftp_list_dir` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpListDirResult {
+    /// Target SSH session identifier.
+    pub session_id: String,
+    /// Resolved remote directory path.
+    pub path: String,
+    /// Sorted, bounded directory entries.
+    pub entries: Vec<McpSftpEntry>,
+    /// Total entries found before applying the entry limit.
+    pub total_entries: usize,
+    /// Whether entries were omitted due to the entry cap.
+    pub truncated: bool,
+}
+
+/// Result returned by read-only `sftp_read_file` (R7, R8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpReadFileResult {
+    /// Target SSH session identifier.
+    pub session_id: String,
+    /// Remote file path read.
+    pub path: String,
+    /// Bounded, UTF-8, secret-redacted text content.
+    pub content: String,
+    /// UTF-8 byte length returned before redaction.
+    pub bytes_read: usize,
+    /// Total remote file size in bytes.
+    pub total_bytes: u64,
+    /// Whether the file exceeded the byte limit and was truncated.
+    pub truncated: bool,
+    /// Whether sensitive tokens or credentials were redacted from [`Self::content`].
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+/// Result returned after approved `sftp_write_file` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpWriteFileResult {
+    /// Target SSH session identifier.
+    pub session_id: String,
+    /// Remote file path written.
+    pub path: String,
+    /// Total UTF-8 bytes written.
+    pub bytes_written: u64,
+    /// Whether a file already existed at [`Self::path`] before the write.
+    pub existed_before: bool,
+}
+
+/// Result returned after approved `sftp_upload_file` or `sftp_download_file` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpTransferResult {
+    /// Target SSH session identifier.
+    pub session_id: String,
+    /// Local filesystem path.
+    pub local_path: String,
+    /// Remote SFTP path.
+    pub remote_path: String,
+    /// Total bytes transferred.
+    pub bytes_transferred: u64,
+}
+
+/// Result returned after approved `sftp_delete_path` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpDeleteResult {
+    /// Target SSH session identifier.
+    pub session_id: String,
+    /// Target remote path deleted.
+    pub path: String,
+    /// Entry kind deleted (`"file"`, `"dir"`, `"symlink"`, or `"other"`).
+    pub kind: String,
+    /// Remote paths removed.
+    pub removed_paths: Vec<String>,
+}
+
+/// Result returned after approved `sftp_rename_path` (R7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpRenameResult {
+    /// Target SSH session identifier.
+    pub session_id: String,
+    /// Original remote path.
+    pub from_path: String,
+    /// New remote path.
+    pub to_path: String,
+}
+
 /// Render-independent backend interface implemented by Shellune's application
-/// controller (and by in-memory mocks in tests) to serve MCP tools (R8, R10).
+/// controller (and by in-memory mocks in tests) to serve MCP tools, Resources,
+/// and Prompts (R7, R8, R10, R11).
 ///
-/// Notice what is intentionally ABSENT from this trait (R10):
-/// * no method to dial or open a new SSH/RDP/VNC/Serial connection;
-/// * no method to read, write, upload, download, or delete SFTP files;
-/// * no method to read Vault contents, passwords, private keys, or tokens.
+/// Security boundary (R11):
+/// * SFTP tools multiplex strictly over already-authenticated SSH transports
+///   and never access Vault credentials;
+/// * `connect_host` always passes through interactive human approval and opens
+///   SSH/RDP/VNC/Serial/Telnet sessions inside Shellune's local Vault/auth UI
+///   without ever returning secrets to MCP callers;
+/// * no method ever exposes Vault contents, passwords, passphrases, private
+///   keys, or Bearer Tokens.
 pub trait McpBackend: Send + Sync + 'static {
     /// Lists desensitized metadata for saved hosts/connections.
     fn list_hosts(
@@ -418,13 +707,32 @@ pub trait McpBackend: Send + Sync + 'static {
     /// Lists currently open sessions and their split-pane state.
     fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<McpSessionSummary>, McpBackendError>>;
 
-    /// Reads bounded plain-text scrollback tail from a live terminal session.
+    /// Reads bounded plain-text scrollback tail from a terminal session.
     fn read_terminal_output(
         &self,
         session_id: String,
         max_lines: usize,
         max_bytes: usize,
     ) -> BoxFuture<'_, Result<BoundedTerminalText, McpBackendError>>;
+
+    /// Reads bounded plain-text scrollback tail from a live or disconnected
+    /// terminal pane along with its current liveness state (R7).
+    fn read_terminal_output_with_state(
+        &self,
+        session_id: String,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, Result<ReadableTerminalOutput, McpBackendError>> {
+        Box::pin(async move {
+            let output = self
+                .read_terminal_output(session_id, max_lines, max_bytes)
+                .await?;
+            Ok(ReadableTerminalOutput {
+                output,
+                is_live: true,
+            })
+        })
+    }
 
     /// Reads recent OSC 133/633 command blocks from a terminal session.
     fn read_command_blocks(
@@ -443,12 +751,51 @@ pub trait McpBackend: Send + Sync + 'static {
     /// Reads one Runbook note by id when the Notes module is enabled.
     fn get_note(&self, note_id: String) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>>;
 
+    /// Reports whether the Runbook Notes module is currently enabled (R7).
+    fn is_notes_enabled(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.preflight_notes_enabled().await.is_ok() })
+    }
+
+    /// Lists read-only saved shortcut command snippets (R7).
+    fn list_snippets(
+        &self,
+        query: Option<String>,
+        tag: Option<String>,
+        folder: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpSnippetListResponse, McpBackendError>> {
+        let _ = (query, tag, folder, limit);
+        Box::pin(async move {
+            Ok(McpSnippetListResponse {
+                snippets: Vec::new(),
+                total_matched: 0,
+                truncated: false,
+            })
+        })
+    }
+
     /// Verifies that `session_id` exists, is live, and supports terminal I/O
     /// before popping an interactive approval prompt, returning its display label.
     fn preflight_terminal_session(
         &self,
         session_id: String,
     ) -> BoxFuture<'_, Result<String, McpBackendError>>;
+
+    /// Verifies that `session_id` exists, is live, and supports terminal I/O,
+    /// returning both its display label and whether it is currently in
+    /// alternate-screen TUI mode (R8).
+    fn preflight_terminal_session_info(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<TerminalSessionPreflight, McpBackendError>> {
+        Box::pin(async move {
+            let label = self.preflight_terminal_session(session_id).await?;
+            Ok(TerminalSessionPreflight {
+                label,
+                is_alternate_screen: false,
+            })
+        })
+    }
 
     /// Verifies that the Runbook Notes module is enabled before popping an
     /// interactive approval prompt for `create_note`.
@@ -460,6 +807,15 @@ pub trait McpBackend: Send + Sync + 'static {
         &self,
         note_id: String,
     ) -> BoxFuture<'_, Result<String, McpBackendError>>;
+
+    /// Verifies that the Runbook Notes module is enabled and `note_id` exists
+    /// before popping an approval prompt for `update_note`, returning its current title.
+    fn preflight_update_note(
+        &self,
+        note_id: String,
+    ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+        self.preflight_append_note(note_id)
+    }
 
     /// Inserts draft text into a live terminal session without executing it.
     /// Called only AFTER interactive user approval succeeds.
@@ -477,12 +833,38 @@ pub trait McpBackend: Send + Sync + 'static {
         command: String,
     ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>>;
 
+    /// Submits a command to a live terminal session with optional wait-for-completion
+    /// observation (R7). Called only AFTER interactive user approval succeeds.
+    fn execute_terminal_command_with_options(
+        &self,
+        session_id: String,
+        command: String,
+        options: ExecuteCommandOptions,
+    ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
+        let _ = options;
+        self.execute_terminal_command(session_id, command)
+    }
+
     /// Creates and persists a new Runbook note.
     /// Called only AFTER interactive user approval succeeds.
     fn create_note(
         &self,
         input: CreateNoteInput,
     ) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>>;
+
+    /// Updates an existing Runbook note's title, tags, and body and persists it (R7).
+    /// Called only AFTER interactive user approval succeeds.
+    fn update_note(
+        &self,
+        input: UpdateNoteInput,
+    ) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>> {
+        let _ = input;
+        Box::pin(async move {
+            Err(McpBackendError::Internal {
+                reason: "update_note is not wired yet".to_owned(),
+            })
+        })
+    }
 
     /// Appends Markdown text to an existing Runbook note and persists it.
     /// Called only AFTER interactive user approval succeeds.
@@ -491,6 +873,166 @@ pub trait McpBackend: Send + Sync + 'static {
         note_id: String,
         addition: String,
     ) -> BoxFuture<'_, Result<AppendNoteResult, McpBackendError>>;
+
+    /// Verifies that `session_id` is a live SSH session capable of multiplexed
+    /// SFTP before popping an approval prompt, returning its display label (R7).
+    fn preflight_sftp_session(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Lists entries of a remote directory over multiplexed SFTP (read-only, R7).
+    fn sftp_list_dir(
+        &self,
+        session_id: String,
+        path: String,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpSftpListDirResult, McpBackendError>> {
+        let _ = (path, limit);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Reads a bounded UTF-8 text file over multiplexed SFTP, rejecting binary files (read-only, R7).
+    fn sftp_read_file(
+        &self,
+        session_id: String,
+        path: String,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, Result<McpSftpReadFileResult, McpBackendError>> {
+        let _ = (path, max_bytes);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Writes UTF-8 text to a remote file over multiplexed SFTP (R7).
+    /// Called only AFTER interactive user approval succeeds.
+    fn sftp_write_file(
+        &self,
+        session_id: String,
+        path: String,
+        content: String,
+    ) -> BoxFuture<'_, Result<McpSftpWriteFileResult, McpBackendError>> {
+        let _ = (path, content);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Uploads a local file to a remote path over multiplexed SFTP (R7).
+    /// Called only AFTER interactive user approval succeeds.
+    fn sftp_upload_file(
+        &self,
+        session_id: String,
+        local_path: String,
+        remote_path: String,
+    ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
+        let _ = (local_path, remote_path);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Downloads a remote file to a local path over multiplexed SFTP (R7).
+    /// Called only AFTER interactive user approval succeeds.
+    fn sftp_download_file(
+        &self,
+        session_id: String,
+        remote_path: String,
+        local_path: String,
+    ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
+        let _ = (remote_path, local_path);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Deletes a remote file or directory over multiplexed SFTP (R7).
+    /// Called only AFTER interactive user approval succeeds.
+    fn sftp_delete_path(
+        &self,
+        session_id: String,
+        path: String,
+        recursive: bool,
+    ) -> BoxFuture<'_, Result<McpSftpDeleteResult, McpBackendError>> {
+        let _ = (path, recursive);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Renames or moves a remote path over multiplexed SFTP (R7).
+    /// Called only AFTER interactive user approval succeeds.
+    fn sftp_rename_path(
+        &self,
+        session_id: String,
+        from_path: String,
+        to_path: String,
+    ) -> BoxFuture<'_, Result<McpSftpRenameResult, McpBackendError>> {
+        let _ = (from_path, to_path);
+        Box::pin(async move {
+            Err(McpBackendError::SftpUnavailable {
+                session_id,
+                reason: "SFTP backend is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Verifies that `host_id` exists and its protocol is supported before
+    /// popping an approval prompt for `connect_host`, returning its desensitized summary (R7, R11).
+    fn preflight_connect_host(
+        &self,
+        host_id: String,
+    ) -> BoxFuture<'_, Result<McpHostSummary, McpBackendError>> {
+        let _ = host_id;
+        Box::pin(async move {
+            Err(McpBackendError::Internal {
+                reason: "connect_host is not wired yet".to_owned(),
+            })
+        })
+    }
+
+    /// Connects to a saved host via Shellune's local Vault/auth UI and returns
+    /// only the desensitized [`McpSessionSummary`] (R7, R11).
+    /// Called only AFTER interactive user approval succeeds.
+    fn connect_host(
+        &self,
+        host_id: String,
+    ) -> BoxFuture<'_, Result<McpSessionSummary, McpBackendError>> {
+        let _ = host_id;
+        Box::pin(async move {
+            Err(McpBackendError::Internal {
+                reason: "connect_host is not wired yet".to_owned(),
+            })
+        })
+    }
 }
 
 /// Defense-in-depth bounded tail truncation on a [`BoundedTerminalText`] value.

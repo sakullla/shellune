@@ -1,7 +1,7 @@
-//! Interactive human-approval gate for all MCP write and command-execution tools (R8, R10).
+//! Interactive human-approval gate for all MCP write, SFTP mutation,
+//! host-connection, and command-execution tools (R3, R7, R8, R10).
 //!
-//! Every mutating tool call (`insert_terminal_text`, `execute_terminal_command`,
-//! `create_note`, `append_note`) constructs an [`ApprovalRequest`] carrying the
+//! Every mutating tool call constructs an [`ApprovalRequest`] carrying the
 //! caller identity, operation kind, target, and full payload, then awaits a
 //! human decision through [`ApprovalGate`]. There is no auto-approve bypass (R10).
 
@@ -17,6 +17,15 @@ use crate::error::ApprovalError;
 
 /// Boxed `Send` future alias used across object-safe async traits in this crate.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Additional target-pane context evaluated alongside an [`ApprovalOperation`] (R8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalContext {
+    /// Whether the target terminal pane is currently in alternate-screen TUI mode
+    /// (for example `vim`, `less`, `htop`, `top`, `tmux`).
+    #[serde(default)]
+    pub is_alternate_screen: bool,
+}
 
 /// Identifying metadata for the external MCP client making a request (R8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +55,7 @@ impl McpCallerInfo {
     }
 }
 
-/// Exact operation and full payload shown to the user before approval (R8).
+/// Exact operation and full payload shown to the user before approval (R7, R8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalOperation {
@@ -79,6 +88,19 @@ pub enum ApprovalOperation {
         /// Full Markdown body to be written.
         body: String,
     },
+    /// Update an existing Runbook note's title, tags, and Markdown body.
+    UpdateNote {
+        /// Target note identifier.
+        note_id: String,
+        /// Current title of the target note before updating.
+        note_title: String,
+        /// New title to write.
+        title: String,
+        /// New tags to write.
+        tags: Vec<String>,
+        /// Full Markdown body to write.
+        body: String,
+    },
     /// Append Markdown text to an existing Runbook note.
     AppendNote {
         /// Target note identifier.
@@ -87,6 +109,123 @@ pub enum ApprovalOperation {
         note_title: String,
         /// Full Markdown text that will be appended.
         addition: String,
+    },
+    /// Open a connection to a saved host using Shellune's local Vault/auth UI (R7, R11).
+    ConnectHost {
+        /// Target saved host identifier.
+        host_id: String,
+        /// Desensitized display name of the saved host.
+        host_name: String,
+        /// Wire protocol (`ssh`, `telnet`, `serial`, `rdp`, `vnc`).
+        protocol: String,
+        /// Optional desensitized hostname, IP, or device path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+        /// Optional numeric TCP port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        /// Optional group path label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+    },
+    /// Write UTF-8 text to a remote file over an existing multiplexed SSH SFTP session.
+    SftpWriteFile {
+        /// Target SSH session identifier.
+        session_id: String,
+        /// Human-readable session title or host label.
+        session_label: String,
+        /// Remote file path to write.
+        remote_path: String,
+        /// Full UTF-8 text content to write.
+        content: String,
+    },
+    /// Upload a local file to a remote path over an existing multiplexed SSH SFTP session.
+    SftpUploadFile {
+        /// Target SSH session identifier.
+        session_id: String,
+        /// Human-readable session title or host label.
+        session_label: String,
+        /// Source path on the local machine.
+        local_path: String,
+        /// Destination path on the remote host.
+        remote_path: String,
+    },
+    /// Download a remote file to a local path over an existing multiplexed SSH SFTP session.
+    SftpDownloadFile {
+        /// Target SSH session identifier.
+        session_id: String,
+        /// Human-readable session title or host label.
+        session_label: String,
+        /// Source path on the remote host.
+        remote_path: String,
+        /// Destination path on the local machine.
+        local_path: String,
+    },
+    /// Delete a remote file or directory over an existing multiplexed SSH SFTP session (high-risk).
+    SftpDeletePath {
+        /// Target SSH session identifier.
+        session_id: String,
+        /// Human-readable session title or host label.
+        session_label: String,
+        /// Remote path to delete.
+        remote_path: String,
+        /// Whether recursive deletion of non-empty directories was requested.
+        recursive: bool,
+    },
+    /// Rename or move a remote file/directory over an existing multiplexed SSH SFTP session.
+    SftpRenamePath {
+        /// Target SSH session identifier.
+        session_id: String,
+        /// Human-readable session title or host label.
+        session_label: String,
+        /// Existing remote path.
+        from_path: String,
+        /// New remote path.
+        to_path: String,
+    },
+}
+
+/// Edited payload supplied by the human reviewer before approving an operation (R8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EditedApprovalPayload {
+    /// Replaced single-line draft text for `insert_terminal_text`.
+    TerminalText {
+        /// Edited draft text.
+        text: String,
+    },
+    /// Replaced command text for `execute_terminal_command`.
+    TerminalCommand {
+        /// Edited command string.
+        command: String,
+    },
+    /// Replaced note fields for `create_note`.
+    CreateNote {
+        /// Edited note title.
+        title: String,
+        /// Edited note tags.
+        tags: Vec<String>,
+        /// Edited Markdown body.
+        body: String,
+    },
+    /// Replaced note fields for `update_note`.
+    UpdateNote {
+        /// Edited note title.
+        title: String,
+        /// Edited note tags.
+        tags: Vec<String>,
+        /// Edited Markdown body.
+        body: String,
+    },
+    /// Replaced appended Markdown text for `append_note`.
+    AppendNote {
+        /// Edited addition text.
+        addition: String,
+    },
+    /// Replaced remote file text for `sftp_write_file`.
+    SftpWriteFile {
+        /// Edited UTF-8 file content.
+        content: String,
     },
 }
 
@@ -98,11 +237,18 @@ impl ApprovalOperation {
             Self::InsertTerminalText { .. } => "insert_terminal_text",
             Self::ExecuteTerminalCommand { .. } => "execute_terminal_command",
             Self::CreateNote { .. } => "create_note",
+            Self::UpdateNote { .. } => "update_note",
             Self::AppendNote { .. } => "append_note",
+            Self::ConnectHost { .. } => "connect_host",
+            Self::SftpWriteFile { .. } => "sftp_write_file",
+            Self::SftpUploadFile { .. } => "sftp_upload_file",
+            Self::SftpDownloadFile { .. } => "sftp_download_file",
+            Self::SftpDeletePath { .. } => "sftp_delete_path",
+            Self::SftpRenamePath { .. } => "sftp_rename_path",
         }
     }
 
-    /// Short human-readable target summary (session label or note title).
+    /// Short human-readable target summary (session label, host, path, or note title).
     #[must_use]
     pub fn target_label(&self) -> String {
         match self {
@@ -123,7 +269,12 @@ impl ApprovalOperation {
                 }
             }
             Self::CreateNote { title, scope, .. } => format!("{title} [{scope}]"),
-            Self::AppendNote {
+            Self::UpdateNote {
+                note_id,
+                note_title,
+                ..
+            }
+            | Self::AppendNote {
                 note_id,
                 note_title,
                 ..
@@ -134,6 +285,61 @@ impl ApprovalOperation {
                     format!("{note_title} ({note_id})")
                 }
             }
+            Self::ConnectHost {
+                host_name,
+                protocol,
+                address,
+                port,
+                ..
+            } => match (address.as_deref(), port) {
+                (Some(addr), Some(p)) => format!("{host_name} ({protocol} {addr}:{p})"),
+                (Some(addr), None) => format!("{host_name} ({protocol} {addr})"),
+                (None, _) => format!("{host_name} ({protocol})"),
+            },
+            Self::SftpWriteFile {
+                session_id,
+                session_label,
+                remote_path,
+                ..
+            }
+            | Self::SftpUploadFile {
+                session_id,
+                session_label,
+                remote_path,
+                ..
+            }
+            | Self::SftpDownloadFile {
+                session_id,
+                session_label,
+                remote_path,
+                ..
+            }
+            | Self::SftpDeletePath {
+                session_id,
+                session_label,
+                remote_path,
+                ..
+            } => {
+                let host = if session_label.trim().is_empty() {
+                    session_id.as_str()
+                } else {
+                    session_label.as_str()
+                };
+                format!("{host}:{remote_path}")
+            }
+            Self::SftpRenamePath {
+                session_id,
+                session_label,
+                from_path,
+                to_path,
+            } => {
+                let host = if session_label.trim().is_empty() {
+                    session_id.as_str()
+                } else {
+                    session_label.as_str()
+                };
+                format!("{host}:{from_path} -> {to_path}")
+            }
         }
     }
 
@@ -143,8 +349,105 @@ impl ApprovalOperation {
         match self {
             Self::InsertTerminalText { text, .. } => text,
             Self::ExecuteTerminalCommand { command, .. } => command,
-            Self::CreateNote { body, .. } => body,
+            Self::CreateNote { body, .. } | Self::UpdateNote { body, .. } => body,
             Self::AppendNote { addition, .. } => addition,
+            Self::ConnectHost {
+                address, host_name, ..
+            } => address.as_deref().unwrap_or(host_name.as_str()),
+            Self::SftpWriteFile { content, .. } => content,
+            Self::SftpUploadFile { local_path, .. } | Self::SftpDownloadFile { local_path, .. } => {
+                local_path
+            }
+            Self::SftpDeletePath { remote_path, .. } => remote_path,
+            Self::SftpRenamePath { to_path, .. } => to_path,
+        }
+    }
+
+    /// Applies an [`EditedApprovalPayload`] to produce an updated [`ApprovalOperation`]
+    /// for live risk re-evaluation or post-approval execution (R8).
+    ///
+    /// # Errors
+    ///
+    /// Returns an explanation if `edit` does not match this operation's variant.
+    pub fn apply_edit(&self, edit: &EditedApprovalPayload) -> Result<Self, String> {
+        match (self, edit) {
+            (
+                Self::InsertTerminalText {
+                    session_id,
+                    session_label,
+                    ..
+                },
+                EditedApprovalPayload::TerminalText { text },
+            ) => Ok(Self::InsertTerminalText {
+                session_id: session_id.clone(),
+                session_label: session_label.clone(),
+                text: text.clone(),
+            }),
+            (
+                Self::ExecuteTerminalCommand {
+                    session_id,
+                    session_label,
+                    ..
+                },
+                EditedApprovalPayload::TerminalCommand { command },
+            ) => Ok(Self::ExecuteTerminalCommand {
+                session_id: session_id.clone(),
+                session_label: session_label.clone(),
+                command: command.clone(),
+            }),
+            (
+                Self::CreateNote { scope, .. },
+                EditedApprovalPayload::CreateNote { title, tags, body },
+            ) => Ok(Self::CreateNote {
+                title: title.clone(),
+                tags: tags.clone(),
+                scope: scope.clone(),
+                body: body.clone(),
+            }),
+            (
+                Self::UpdateNote {
+                    note_id,
+                    note_title,
+                    ..
+                },
+                EditedApprovalPayload::UpdateNote { title, tags, body },
+            ) => Ok(Self::UpdateNote {
+                note_id: note_id.clone(),
+                note_title: note_title.clone(),
+                title: title.clone(),
+                tags: tags.clone(),
+                body: body.clone(),
+            }),
+            (
+                Self::AppendNote {
+                    note_id,
+                    note_title,
+                    ..
+                },
+                EditedApprovalPayload::AppendNote { addition },
+            ) => Ok(Self::AppendNote {
+                note_id: note_id.clone(),
+                note_title: note_title.clone(),
+                addition: addition.clone(),
+            }),
+            (
+                Self::SftpWriteFile {
+                    session_id,
+                    session_label,
+                    remote_path,
+                    ..
+                },
+                EditedApprovalPayload::SftpWriteFile { content },
+            ) => Ok(Self::SftpWriteFile {
+                session_id: session_id.clone(),
+                session_label: session_label.clone(),
+                remote_path: remote_path.clone(),
+                content: content.clone(),
+            }),
+            _ => Err(format!(
+                "edited approval payload does not match operation '{}'",
+                self.tool_name()
+            )),
         }
     }
 }
@@ -165,8 +468,10 @@ pub struct ApprovalRequest {
 /// Decision made by the human user in the Shellune window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
-    /// The user explicitly approved this single call.
+    /// The user explicitly approved this single call unchanged.
     Approved,
+    /// The user edited the payload and explicitly approved this single call (R8).
+    ApprovedWithEdit(EditedApprovalPayload),
     /// The user explicitly rejected this call.
     Denied {
         /// Optional explanation supplied by the UI.
@@ -182,16 +487,27 @@ pub trait ApprovalGate: Send + Sync + 'static {
         &self,
         request: ApprovalRequest,
     ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>>;
+
+    /// Submits `request` along with additional target-pane [`ApprovalContext`]
+    /// (such as alternate-screen TUI mode) and awaits the user's decision.
+    fn request_approval_with_context(
+        &self,
+        request: ApprovalRequest,
+        _context: ApprovalContext,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
+        self.request_approval(request)
+    }
 }
 
 /// One live approval prompt waiting for a decision from the Shellune UI.
 ///
-/// Dropping a [`PendingApproval`] without calling [`Self::approve`] or
-/// [`Self::deny`] automatically rejects the waiting MCP request so no caller
-/// ever hangs indefinitely.
+/// Dropping a [`PendingApproval`] without calling [`Self::approve`],
+/// [`Self::approve_with_edit`], or [`Self::deny`] automatically rejects the
+/// waiting MCP request so no caller ever hangs indefinitely.
 #[derive(Debug)]
 pub struct PendingApproval {
     request: ApprovalRequest,
+    context: ApprovalContext,
     responder: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
@@ -202,6 +518,25 @@ impl PendingApproval {
         &self.request
     }
 
+    /// Additional target-pane context for this pending approval.
+    #[must_use]
+    pub const fn context(&self) -> ApprovalContext {
+        self.context
+    }
+
+    /// Whether the target terminal pane is currently in alternate-screen TUI mode.
+    #[must_use]
+    pub const fn is_alternate_screen(&self) -> bool {
+        self.context.is_alternate_screen
+    }
+
+    /// Evaluates deterministic risk warnings for this pending approval including
+    /// alternate-screen TUI context.
+    #[must_use]
+    pub fn assess_risk(&self) -> ApprovalRiskAssessment {
+        assess_approval_risk_with_context(&self.request.operation, self.context)
+    }
+
     /// Unique identifier of this pending approval.
     #[must_use]
     pub fn request_id(&self) -> Uuid {
@@ -209,7 +544,8 @@ impl PendingApproval {
     }
 
     /// Whether the waiting MCP call has already timed out or been cancelled
-    /// (for example because the MCP Server was turned off).
+    /// (for example because the MCP Server was turned off, the token rotated,
+    /// or the client sent `notifications/cancelled`).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.responder
@@ -217,12 +553,20 @@ impl PendingApproval {
             .is_none_or(oneshot::Sender::is_canceled)
     }
 
-    /// Approves this single operation. Returns `false` if the request already
-    /// timed out or was cancelled before the click arrived.
+    /// Approves this single operation unchanged. Returns `false` if the request
+    /// already timed out or was cancelled before the click arrived.
     pub fn approve(mut self) -> bool {
         self.responder
             .take()
             .is_some_and(|tx| tx.send(ApprovalDecision::Approved).is_ok())
+    }
+
+    /// Approves this single operation with a human-edited payload (R8). Returns
+    /// `false` if the request already timed out or was cancelled.
+    pub fn approve_with_edit(mut self, payload: EditedApprovalPayload) -> bool {
+        self.responder
+            .take()
+            .is_some_and(|tx| tx.send(ApprovalDecision::ApprovedWithEdit(payload)).is_ok())
     }
 
     /// Rejects this operation. Returns `false` if the request already timed out
@@ -272,11 +616,20 @@ impl ApprovalGate for ChannelApprovalGate {
         &self,
         request: ApprovalRequest,
     ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
+        self.request_approval_with_context(request, ApprovalContext::default())
+    }
+
+    fn request_approval_with_context(
+        &self,
+        request: ApprovalRequest,
+        context: ApprovalContext,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalError>> {
         let tx = self.tx.clone();
         Box::pin(async move {
             let (responder, rx) = oneshot::channel();
             let pending = PendingApproval {
                 request,
+                context,
                 responder: Some(responder),
             };
             tx.send(pending).map_err(|_| ApprovalError::Unavailable)?;
@@ -299,8 +652,9 @@ pub fn approval_channel() -> (ChannelApprovalGate, ApprovalReceiver) {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic high-risk command classifier (R8, R10).
-// Purely advisory for UI warning prominence — never bypasses human approval.
+// Deterministic high-risk command & TUI classifier (R3, R8, R10).
+// Purely advisory for UI warning prominence & assistant mandatory gate —
+// never bypasses human approval.
 // ---------------------------------------------------------------------------
 
 /// Advisory risk level shown alongside an interactive approval prompt (R8).
@@ -312,16 +666,17 @@ pub enum ApprovalRiskLevel {
     /// Standard interactive approval prompt.
     Standard,
     /// Elevated warning highlighting privileged, destructive, remote-script,
-    /// or multi-line command execution.
+    /// alternate-screen TUI, or multi-line command execution.
     High,
 }
 
-/// Specific deterministic risk pattern matched by [`assess_approval_risk`].
+/// Specific deterministic risk pattern matched by [`assess_approval_risk`] and
+/// [`assess_approval_risk_with_context`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ApprovalRiskReason {
     /// Privilege escalation (`sudo`, `su`, `doas`, `pkexec`).
     PrivilegeEscalation,
-    /// Destructive filesystem or block-device command (`rm -rf`, `mkfs`, `dd`, `shred`, `wipefs`).
+    /// Destructive filesystem or block-device command (`rm -rf`, `mkfs`, `dd`, `shred`, `wipefs`, `sftp_delete_path`).
     DestructiveFilesystem,
     /// Host reboot, shutdown, poweroff, or halt command.
     SystemPowerControl,
@@ -333,6 +688,20 @@ pub enum ApprovalRiskReason {
     DestructiveSql,
     /// Multi-line shell script containing embedded line breaks.
     MultilineScript,
+    /// Recursive permission or ownership changes on system paths (`chmod -R`, `chown -R`).
+    RecursivePermissionChange,
+    /// Firewall flushing/disabling or scheduled job removal (`iptables -F`, `nft flush`, `ufw disable`, `crontab -r`).
+    FirewallOrScheduleDisruption,
+    /// Destructive VCS or infrastructure commands (`git push --force`, `git reset --hard`, `kubectl delete`, `helm uninstall`, `terraform destroy`, `docker rm -f`).
+    DestructiveVcsOrInfra,
+    /// Unconditional SQL `DELETE FROM` without a `WHERE` clause.
+    UnconditionalSqlDelete,
+    /// Writing directly to raw devices (`/dev/*`) or system configuration (`/etc/*`).
+    RawDeviceOrEtcWrite,
+    /// Embedded non-newline control or escape characters (e.g. `ESC`, `Ctrl-C`, `NUL`).
+    ControlCharacters,
+    /// Target terminal pane is currently running a full-screen alternate-screen TUI program (`vim`, `less`, `htop`, etc.).
+    AlternateScreenTui,
 }
 
 /// Deterministic risk assessment returned by [`assess_approval_risk`].
@@ -354,31 +723,72 @@ impl ApprovalRiskAssessment {
 
 /// Deterministically classifies an [`ApprovalOperation`] for elevated UI risk
 /// warnings without introducing any auto-approve bypass (R8, R10).
-///
-/// Only [`ApprovalOperation::ExecuteTerminalCommand`] can be flagged as
-/// [`ApprovalRiskLevel::High`]; draft insertions and Runbook note writes always
-/// assess as [`ApprovalRiskLevel::Standard`] while still requiring explicit
-/// human approval.
 #[must_use]
 pub fn assess_approval_risk(operation: &ApprovalOperation) -> ApprovalRiskAssessment {
-    let ApprovalOperation::ExecuteTerminalCommand { command, .. } = operation else {
-        return ApprovalRiskAssessment {
-            level: ApprovalRiskLevel::Standard,
-            reasons: Vec::new(),
-        };
-    };
+    assess_approval_risk_with_context(operation, ApprovalContext::default())
+}
 
+/// Deterministically classifies an [`ApprovalOperation`] with target-pane
+/// [`ApprovalContext`] (including alternate-screen TUI protection) (R3, R8, R10).
+#[must_use]
+pub fn assess_approval_risk_with_context(
+    operation: &ApprovalOperation,
+    context: ApprovalContext,
+) -> ApprovalRiskAssessment {
     let mut flags = RiskFlags::default();
-    let trimmed = command.trim_end_matches(['\r', '\n']);
-    if trimmed.contains('\n') || trimmed.contains('\r') {
-        flags.multiline_script = true;
+
+    match operation {
+        ApprovalOperation::ExecuteTerminalCommand { command, .. } => {
+            if has_non_newline_control_chars(command) {
+                flags.control_characters = true;
+            }
+            let trimmed = command.trim_end_matches(['\r', '\n']);
+            if trimmed.contains('\n') || trimmed.contains('\r') {
+                flags.multiline_script = true;
+            }
+            if context.is_alternate_screen {
+                flags.alternate_screen_tui = true;
+            }
+            scan_command_risk(trimmed, 0, &mut flags);
+        }
+        ApprovalOperation::InsertTerminalText { text, .. } => {
+            if has_non_newline_control_chars(text) {
+                flags.control_characters = true;
+            }
+            if context.is_alternate_screen {
+                flags.alternate_screen_tui = true;
+            }
+        }
+        ApprovalOperation::SftpDeletePath { .. } => {
+            flags.destructive_filesystem = true;
+        }
+        ApprovalOperation::SftpWriteFile { remote_path, .. }
+        | ApprovalOperation::SftpUploadFile { remote_path, .. } => {
+            if is_sensitive_device_or_etc_target(remote_path) {
+                flags.raw_device_or_etc_write = true;
+            }
+        }
+        ApprovalOperation::SftpRenamePath {
+            from_path, to_path, ..
+        } => {
+            if is_sensitive_device_or_etc_target(from_path)
+                || is_sensitive_device_or_etc_target(to_path)
+            {
+                flags.raw_device_or_etc_write = true;
+            }
+        }
+        ApprovalOperation::CreateNote { .. }
+        | ApprovalOperation::UpdateNote { .. }
+        | ApprovalOperation::AppendNote { .. }
+        | ApprovalOperation::ConnectHost { .. }
+        | ApprovalOperation::SftpDownloadFile { .. } => {}
     }
 
-    scan_command_risk(trimmed, 0, &mut flags);
     flags.into_assessment()
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct RiskFlags {
     privilege_escalation: bool,
     destructive_filesystem: bool,
@@ -387,6 +797,13 @@ struct RiskFlags {
     remote_pipe_to_shell: bool,
     destructive_sql: bool,
     multiline_script: bool,
+    recursive_permission_change: bool,
+    firewall_or_schedule_disruption: bool,
+    destructive_vcs_or_infra: bool,
+    unconditional_sql_delete: bool,
+    raw_device_or_etc_write: bool,
+    control_characters: bool,
+    alternate_screen_tui: bool,
 }
 
 impl RiskFlags {
@@ -413,6 +830,27 @@ impl RiskFlags {
         if self.multiline_script {
             reasons.push(ApprovalRiskReason::MultilineScript);
         }
+        if self.recursive_permission_change {
+            reasons.push(ApprovalRiskReason::RecursivePermissionChange);
+        }
+        if self.firewall_or_schedule_disruption {
+            reasons.push(ApprovalRiskReason::FirewallOrScheduleDisruption);
+        }
+        if self.destructive_vcs_or_infra {
+            reasons.push(ApprovalRiskReason::DestructiveVcsOrInfra);
+        }
+        if self.unconditional_sql_delete {
+            reasons.push(ApprovalRiskReason::UnconditionalSqlDelete);
+        }
+        if self.raw_device_or_etc_write {
+            reasons.push(ApprovalRiskReason::RawDeviceOrEtcWrite);
+        }
+        if self.control_characters {
+            reasons.push(ApprovalRiskReason::ControlCharacters);
+        }
+        if self.alternate_screen_tui {
+            reasons.push(ApprovalRiskReason::AlternateScreenTui);
+        }
         let level = if reasons.is_empty() {
             ApprovalRiskLevel::Standard
         } else {
@@ -420,6 +858,11 @@ impl RiskFlags {
         };
         ApprovalRiskAssessment { level, reasons }
     }
+}
+
+fn has_non_newline_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
 }
 
 const MAX_RISK_SCAN_DEPTH: u8 = 4;
@@ -436,6 +879,12 @@ fn scan_command_risk(command: &str, depth: u8, flags: &mut RiskFlags) {
         let mut saw_remote_fetcher = false;
         for stage in pipeline {
             let effective_stage = unwrap_outer_parens(stage).unwrap_or(stage);
+            if stage_writes_to_raw_device_or_etc(effective_stage) {
+                flags.raw_device_or_etc_write = true;
+            }
+            if contains_unconditional_sql_delete(effective_stage) {
+                flags.unconditional_sql_delete = true;
+            }
             let tokens = tokenize_shell_words(effective_stage);
             if tokens.is_empty() {
                 continue;
@@ -792,6 +1241,68 @@ fn classify_effective_command(cmd: &str, args: &[String], depth: u8, flags: &mut
         "kill" | "killall" | "pkill" => {
             if has_sigkill_flag(args) {
                 flags.service_or_process_disruption = true;
+            }
+        }
+        "chmod" | "chown" => {
+            if is_recursive_system_permission_change(cmd, args) {
+                flags.recursive_permission_change = true;
+            }
+        }
+        "iptables" | "ip6tables" | "ebtables" | "arptables" => {
+            if is_destructive_iptables(args) {
+                flags.firewall_or_schedule_disruption = true;
+            }
+        }
+        "nft" => {
+            if is_destructive_nft(args) {
+                flags.firewall_or_schedule_disruption = true;
+            }
+        }
+        "ufw" => {
+            if first_positional(args)
+                .is_some_and(|sub| matches!(sub.to_ascii_lowercase().as_str(), "disable" | "reset"))
+            {
+                flags.firewall_or_schedule_disruption = true;
+            }
+        }
+        "firewall-cmd" => {
+            if args.iter().any(|arg| arg == "--panic-on") {
+                flags.firewall_or_schedule_disruption = true;
+            }
+        }
+        "crontab" => {
+            if is_destructive_crontab(args) {
+                flags.firewall_or_schedule_disruption = true;
+            }
+        }
+        "git" => {
+            if is_destructive_git(args) {
+                flags.destructive_vcs_or_infra = true;
+            }
+        }
+        "kubectl" => {
+            if first_kubectl_subcommand(args) == Some("delete") {
+                flags.destructive_vcs_or_infra = true;
+            }
+        }
+        "helm" => {
+            if first_positional(args).is_some_and(|sub| matches!(sub, "uninstall" | "delete")) {
+                flags.destructive_vcs_or_infra = true;
+            }
+        }
+        "terraform" | "tofu" => {
+            if is_destructive_terraform(args) {
+                flags.destructive_vcs_or_infra = true;
+            }
+        }
+        "docker" | "podman" => {
+            if is_destructive_container_cmd(args) {
+                flags.destructive_vcs_or_infra = true;
+            }
+        }
+        "tee" => {
+            if tee_targets_raw_device_or_etc(args) {
+                flags.raw_device_or_etc_write = true;
             }
         }
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
@@ -1293,6 +1804,374 @@ fn contains_destructive_sql(command: &str, has_sql_client: bool) -> bool {
                     .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
             if second_is_ident && (has_sql_client || first == "TRUNCATE") {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_system_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == "/" || trimmed == "/*" || trimmed == "~" || trimmed == "~/" || trimmed == "$HOME"
+    {
+        return true;
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    const SYSTEM_ROOTS: &[&str] = &[
+        "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/home", "/root",
+        "/opt", "/sys", "/proc", "/dev",
+    ];
+    SYSTEM_ROOTS.iter().any(|root| {
+        normalized == *root
+            || normalized
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn is_recursive_system_permission_change(cmd: &str, args: &[String]) -> bool {
+    let mut recursive = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg == "--recursive" {
+            recursive = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            if arg[1..].contains('R') {
+                recursive = true;
+            }
+            continue;
+        }
+        if !after_double_dash && arg.starts_with("--") {
+            continue;
+        }
+        positionals.push(arg.as_str());
+    }
+
+    if !recursive {
+        return false;
+    }
+
+    // First positional is MODE (for chmod) or OWNER[:GROUP] (for chown);
+    // remaining positionals are target paths.
+    if cmd == "chmod"
+        && let Some(&mode) = positionals.first()
+        && matches!(
+            mode,
+            "777" | "0777" | "a+rwx" | "a=rwx" | "ugo+rwx" | "ugo=rwx"
+        )
+    {
+        return true;
+    }
+
+    positionals.iter().skip(1).any(|path| is_system_path(path))
+}
+
+fn is_destructive_iptables(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(arg, "-F" | "--flush" | "-X" | "--delete-chain") {
+            return true;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && (arg[1..].contains('F') || arg[1..].contains('X'))
+        {
+            return true;
+        }
+        if matches!(arg, "-P" | "--policy") {
+            let policy = args.get(idx + 2).map(String::as_str);
+            if policy
+                .is_some_and(|p| p.eq_ignore_ascii_case("drop") || p.eq_ignore_ascii_case("reject"))
+            {
+                return true;
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn is_destructive_nft(args: &[String]) -> bool {
+    let mut iter = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = iter.next() {
+        if arg.eq_ignore_ascii_case("flush") {
+            return true;
+        }
+        if arg.eq_ignore_ascii_case("delete")
+            && iter.peek().is_some_and(|next| {
+                next.eq_ignore_ascii_case("table") || next.eq_ignore_ascii_case("chain")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_destructive_crontab(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-r"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg[1..].contains('r'))
+    })
+}
+
+fn first_positional(args: &[String]) -> Option<&str> {
+    args.iter()
+        .map(String::as_str)
+        .find(|arg| !arg.starts_with('-'))
+}
+
+fn is_destructive_git(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(
+            arg,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        let rest = &args[idx + 1..];
+        return match arg {
+            "push" => rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-f" | "--force" | "--force-with-lease" | "--force-if-includes" | "--mirror"
+                ) || a.starts_with("--force-with-lease=")
+            }),
+            "reset" => rest.iter().any(|a| a == "--hard"),
+            "clean" => rest.iter().any(|a| {
+                a == "--force"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() > 1
+                        && a[1..].contains('f'))
+            }),
+            _ => false,
+        };
+    }
+    false
+}
+
+fn first_kubectl_subcommand(args: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(
+            arg,
+            "-n" | "--namespace" | "--context" | "--kubeconfig" | "--cluster" | "--user"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn is_destructive_terraform(args: &[String]) -> bool {
+    let Some(sub) = first_positional(args) else {
+        return false;
+    };
+    if sub == "destroy" {
+        return true;
+    }
+    sub == "apply"
+        && args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-destroy" | "--destroy"))
+}
+
+fn is_destructive_container_cmd(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(arg, "-H" | "--host" | "--context" | "--config") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        let rest = &args[idx + 1..];
+        return match arg {
+            "rm" | "rmi" => rest.iter().any(|a| {
+                a == "--force"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() > 1
+                        && a[1..].contains('f'))
+            }),
+            "system" => first_positional(rest) == Some("prune"),
+            "volume" => matches!(first_positional(rest), Some("rm" | "prune")),
+            "compose" => {
+                first_positional(rest) == Some("down")
+                    && rest.iter().any(|a| {
+                        a == "--volumes"
+                            || (a.starts_with('-')
+                                && !a.starts_with("--")
+                                && a.len() > 1
+                                && a[1..].contains('v'))
+                    })
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+fn is_sensitive_device_or_etc_target(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches(|c| c == '\'' || c == '"');
+    if trimmed == "/etc" || trimmed.starts_with("/etc/") {
+        return true;
+    }
+    if let Some(dev_name) = trimmed.strip_prefix("/dev/") {
+        if matches!(
+            dev_name,
+            "null" | "stdout" | "stderr" | "stdin" | "zero" | "tty"
+        ) || dev_name.starts_with("fd/")
+        {
+            return false;
+        }
+        return !dev_name.is_empty();
+    }
+    false
+}
+
+fn tee_targets_raw_device_or_etc(args: &[String]) -> bool {
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            continue;
+        }
+        if is_sensitive_device_or_etc_target(arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stage_writes_to_raw_device_or_etc(stage: &str) -> bool {
+    let chars: Vec<char> = stage.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch == '>' {
+            let mut j = i + 1;
+            if j < chars.len() && matches!(chars[j], '>' | '|') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '&' {
+                // fd duplication like `2>&1`, not a file path target.
+                i = j + 1;
+                continue;
+            }
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let target_start = j;
+            let mut target = String::new();
+            let mut t_single = false;
+            let mut t_double = false;
+            while j < chars.len() {
+                let c = chars[j];
+                if !t_double && c == '\'' {
+                    t_single = !t_single;
+                    j += 1;
+                    continue;
+                }
+                if !t_single && c == '"' {
+                    t_double = !t_double;
+                    j += 1;
+                    continue;
+                }
+                if !t_single && !t_double && (c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
+                    break;
+                }
+                target.push(c);
+                j += 1;
+            }
+            if j > target_start && is_sensitive_device_or_etc_target(&target) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_unconditional_sql_delete(stage: &str) -> bool {
+    for stmt in stage.split([';', '\n', '\r']) {
+        let tokens: Vec<&str> = stmt
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for idx in 0..tokens.len() {
+            if tokens[idx].eq_ignore_ascii_case("delete")
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("from"))
+                && tokens.get(idx + 2).is_some()
+            {
+                let has_where = tokens[idx + 2..]
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("where"));
+                if !has_where {
+                    return true;
+                }
             }
         }
     }

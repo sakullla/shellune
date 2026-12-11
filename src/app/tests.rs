@@ -75778,6 +75778,7 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
                         outcome: shellune_mcp::McpAuditOutcome::ReadAllowed,
                         duration_ms: 2,
                         error_summary: None,
+                        high_risk: false,
                     },
                     cx,
                 );
@@ -76072,6 +76073,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
                     outcome: shellune_mcp::McpAuditOutcome::ReadAllowed,
                     duration_ms: 4,
                     error_summary: None,
+                    high_risk: false,
                 },
                 cx,
             );

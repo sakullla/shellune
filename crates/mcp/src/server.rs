@@ -11,20 +11,24 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use shellune_core::SecretString;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::approval::ApprovalGate;
 use crate::audit::McpAuditObserver;
 use crate::backend::McpBackend;
 use crate::error::McpServerError;
-use crate::protocol::{DispatchContext, PostOutcome, SessionStore, handle_post_jsonrpc};
+use crate::protocol::{
+    ActiveMcpSession, DispatchContext, PostOutcome, SessionStore, handle_post_jsonrpc,
+    is_supported_protocol_version,
+};
 use crate::security::{
     generate_token, is_allowed_host_header, is_allowed_origin, validate_loopback_bind,
     verify_bearer_header,
@@ -126,6 +130,7 @@ impl McpServerConfig {
 struct ServerState {
     token: Arc<RwLock<SecretString>>,
     token_epoch_tx: watch::Sender<u64>,
+    notify_tx: broadcast::Sender<Value>,
     dispatch: DispatchContext,
 }
 
@@ -149,9 +154,17 @@ impl ServerState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = new_token;
         }
+        self.dispatch.sessions.close_all();
         let next = self.token_epoch_tx.borrow().wrapping_add(1);
         let _ = self.token_epoch_tx.send(next);
         Ok(())
+    }
+
+    fn broadcast_notification(&self, method: &str) {
+        let _ = self.notify_tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": method
+        }));
     }
 }
 
@@ -208,17 +221,21 @@ impl McpServer {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (token_epoch_tx, _) = watch::channel(0u64);
+        let (notify_tx, _) = broadcast::channel(64);
         let active_token = Arc::new(RwLock::new(token));
         let state = Arc::new(ServerState {
             token: Arc::clone(&active_token),
-            token_epoch_tx,
+            token_epoch_tx: token_epoch_tx.clone(),
+            notify_tx,
             dispatch: DispatchContext {
                 sessions: Arc::new(SessionStore::default()),
+                in_flight: Arc::new(Mutex::new(HashMap::new())),
                 backend,
                 approval_gate,
-                approval_timeout: config.approval_timeout,
+                approval_timeout: Arc::new(RwLock::new(config.approval_timeout)),
                 audit_observer: config.audit_observer,
                 active_token,
+                token_epoch_tx,
             },
         });
 
@@ -267,7 +284,7 @@ impl McpServer {
     }
 
     /// Generates a new cryptographically random Bearer Token, activates it live,
-    /// and returns it so the caller can persist it in [`AppSecret::McpToken`].
+    /// closes all existing sessions, cancels pending approvals, and returns the new token.
     ///
     /// # Errors
     ///
@@ -276,6 +293,49 @@ impl McpServer {
         let token = generate_token()?;
         self.rotate_token(token.clone())?;
         Ok(token)
+    }
+
+    /// Returns a snapshot of all currently active connected MCP sessions sorted
+    /// by most recent activity first (R9).
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveMcpSession> {
+        self.state.dispatch.sessions.active_sessions()
+    }
+
+    /// Immediately revokes one active MCP session, closing its SSE stream and
+    /// cancelling any pending approvals associated with it (R9).
+    #[must_use]
+    pub fn revoke_session(&self, session_id: &str) -> bool {
+        self.state.dispatch.sessions.remove(session_id)
+    }
+
+    /// Updates the interactive approval timeout live without restarting the listener (R8).
+    pub fn set_approval_timeout(&self, timeout: Duration) {
+        let mut guard = self
+            .state
+            .dispatch
+            .approval_timeout
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = timeout;
+    }
+
+    /// Broadcasts `notifications/tools/list_changed` to all open SSE streams (R7).
+    pub fn notify_tools_list_changed(&self) {
+        self.state
+            .broadcast_notification("notifications/tools/list_changed");
+    }
+
+    /// Broadcasts `notifications/resources/list_changed` to all open SSE streams (R7).
+    pub fn notify_resources_list_changed(&self) {
+        self.state
+            .broadcast_notification("notifications/resources/list_changed");
+    }
+
+    /// Broadcasts `notifications/prompts/list_changed` to all open SSE streams (R7).
+    pub fn notify_prompts_list_changed(&self) {
+        self.state
+            .broadcast_notification("notifications/prompts/list_changed");
     }
 
     /// Signals immediate shutdown without awaiting the accept task.
@@ -394,6 +454,58 @@ impl McpServerHandle {
             .as_ref()
             .expect("server present while handle is alive")
             .rotate_random_token()
+    }
+
+    /// Returns a snapshot of all currently active connected MCP sessions sorted
+    /// by most recent activity first (R9).
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveMcpSession> {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .active_sessions()
+    }
+
+    /// Immediately revokes one active MCP session, closing its SSE stream and
+    /// cancelling any pending approvals associated with it (R9).
+    #[must_use]
+    pub fn revoke_session(&self, session_id: &str) -> bool {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .revoke_session(session_id)
+    }
+
+    /// Updates the interactive approval timeout live without restarting the listener (R8).
+    pub fn set_approval_timeout(&self, timeout: Duration) {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .set_approval_timeout(timeout);
+    }
+
+    /// Broadcasts `notifications/tools/list_changed` to all open SSE streams (R7).
+    pub fn notify_tools_list_changed(&self) {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .notify_tools_list_changed();
+    }
+
+    /// Broadcasts `notifications/resources/list_changed` to all open SSE streams (R7).
+    pub fn notify_resources_list_changed(&self) {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .notify_resources_list_changed();
+    }
+
+    /// Broadcasts `notifications/prompts/list_changed` to all open SSE streams (R7).
+    pub fn notify_prompts_list_changed(&self) {
+        self.server
+            .as_ref()
+            .expect("server present while handle is alive")
+            .notify_prompts_list_changed();
     }
 
     /// Stops listening immediately, cancels pending approvals, releases the
@@ -654,6 +766,25 @@ async fn handle_connection(
             break;
         }
 
+        // 4. Optional `MCP-Protocol-Version` header validation (MCP 2025-06-18).
+        let proto_header = req
+            .header("mcp-protocol-version")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(proto) = proto_header
+            && !is_supported_protocol_version(proto)
+        {
+            let _ = write_json_response(
+                reader.get_mut(),
+                400,
+                "Bad Request",
+                &[("Connection", "close")],
+                br#"{"error":"unsupported_protocol_version","message":"Unsupported MCP-Protocol-Version header."}"#,
+            )
+            .await;
+            break;
+        }
+
         let should_close = req.wants_close();
         let conn_header = if should_close { "close" } else { "keep-alive" };
 
@@ -688,15 +819,27 @@ async fn handle_connection(
                 };
 
                 let session_header = req.header("mcp-session-id");
-                let outcome =
-                    handle_post_jsonrpc(body, session_header, &state.dispatch, &mut shutdown_rx)
-                        .await;
+                let outcome = handle_post_jsonrpc(
+                    body,
+                    session_header,
+                    proto_header,
+                    &state.dispatch,
+                    &mut shutdown_rx,
+                )
+                .await;
 
                 let write_res = match outcome {
-                    PostOutcome::JsonResponse { body, session_id } => {
+                    PostOutcome::JsonResponse {
+                        body,
+                        session_id,
+                        protocol_version,
+                    } => {
                         let mut extra: Vec<(&str, &str)> = vec![("Connection", conn_header)];
                         if let Some(sid) = session_id.as_deref() {
                             extra.push(("Mcp-Session-Id", sid));
+                        }
+                        if let Some(proto) = protocol_version.as_deref() {
+                            extra.push(("MCP-Protocol-Version", proto));
                         }
                         if prefers_only_sse(req.header("accept")) {
                             let mut sse = b"event: message\ndata: ".to_vec();
@@ -723,10 +866,16 @@ async fn handle_connection(
                             .await
                         }
                     }
-                    PostOutcome::Accepted { session_id } => {
+                    PostOutcome::Accepted {
+                        session_id,
+                        protocol_version,
+                    } => {
                         let mut extra: Vec<(&str, &str)> = vec![("Connection", conn_header)];
                         if let Some(sid) = session_id.as_deref() {
                             extra.push(("Mcp-Session-Id", sid));
+                        }
+                        if let Some(proto) = protocol_version.as_deref() {
+                            extra.push(("MCP-Protocol-Version", proto));
                         }
                         write_empty_response(reader.get_mut(), 202, "Accepted", &extra).await
                     }
@@ -811,12 +960,14 @@ async fn handle_connection(
                 };
 
                 let mut token_epoch_rx = state.token_epoch_tx.subscribe();
+                let mut notify_rx = state.notify_tx.subscribe();
                 serve_sse_stream(
                     reader.get_mut(),
                     sid,
                     &mut shutdown_rx,
                     &mut session_closed_rx,
                     &mut token_epoch_rx,
+                    &mut notify_rx,
                 )
                 .await;
                 // SSE stream always terminates the HTTP/1.1 connection upon closing.
@@ -886,6 +1037,7 @@ async fn serve_sse_stream(
     shutdown_rx: &mut watch::Receiver<bool>,
     session_closed_rx: &mut watch::Receiver<bool>,
     token_epoch_rx: &mut watch::Receiver<u64>,
+    notify_rx: &mut broadcast::Receiver<Value>,
 ) {
     let head = format!(
         "HTTP/1.1 200 OK\r\n\
@@ -911,11 +1063,13 @@ async fn serve_sse_stream(
         enum SseEvent {
             Stop,
             Heartbeat,
+            Notify(Result<Value, broadcast::error::RecvError>),
         }
         let event = {
             let mut shutdown_fut = std::pin::pin!(shutdown_rx.changed());
             let mut closed_fut = std::pin::pin!(session_closed_rx.changed());
             let mut epoch_fut = std::pin::pin!(token_epoch_rx.changed());
+            let mut notify_fut = std::pin::pin!(notify_rx.recv());
             let mut tick_fut = std::pin::pin!(heartbeat.tick());
             std::future::poll_fn(|cx| {
                 if shutdown_fut.as_mut().poll(cx).is_ready()
@@ -923,6 +1077,9 @@ async fn serve_sse_stream(
                     || epoch_fut.as_mut().poll(cx).is_ready()
                 {
                     return Poll::Ready(SseEvent::Stop);
+                }
+                if let Poll::Ready(msg) = notify_fut.as_mut().poll(cx) {
+                    return Poll::Ready(SseEvent::Notify(msg));
                 }
                 if tick_fut.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(SseEvent::Heartbeat);
@@ -940,6 +1097,18 @@ async fn serve_sse_stream(
                     break;
                 }
             }
+            SseEvent::Notify(Ok(payload)) => {
+                let mut frame = b"event: message\ndata: ".to_vec();
+                if serde_json::to_writer(&mut frame, &payload).is_err() {
+                    continue;
+                }
+                frame.extend_from_slice(b"\n\n");
+                if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+                    break;
+                }
+            }
+            SseEvent::Notify(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            SseEvent::Notify(Err(broadcast::error::RecvError::Closed)) => break,
         }
     }
 }

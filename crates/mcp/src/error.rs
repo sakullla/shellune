@@ -109,6 +109,40 @@ pub enum McpBackendError {
         /// Requested note identifier.
         note_id: String,
     },
+    /// No saved host matches `host_id`.
+    #[error("saved host '{host_id}' was not found")]
+    HostNotFound {
+        /// Requested host identifier.
+        host_id: String,
+    },
+    /// The saved host's protocol is not supported by this MCP operation.
+    #[error("protocol '{protocol}' is not supported by this MCP operation")]
+    UnsupportedProtocol {
+        /// Wire protocol name.
+        protocol: String,
+    },
+    /// SFTP is unavailable on the target session (for example non-SSH or subsystem disabled).
+    #[error("SFTP is unavailable for session '{session_id}': {reason}")]
+    SftpUnavailable {
+        /// Target session identifier.
+        session_id: String,
+        /// Sanitized unavailability reason.
+        reason: String,
+    },
+    /// Remote file appears to be binary (for example contains NUL bytes or invalid UTF-8).
+    #[error("remote file '{path}' appears to be binary and cannot be read as UTF-8 text")]
+    BinaryFileRejected {
+        /// Remote path rejected.
+        path: String,
+    },
+    /// Connecting to a saved host failed or timed out.
+    #[error("failed to connect to host '{host_id}': {reason}")]
+    ConnectFailed {
+        /// Requested host identifier.
+        host_id: String,
+        /// Sanitized connection failure detail (never includes secrets).
+        reason: String,
+    },
     /// Domain validation failed (for example invalid title, tag, scope, or body limit).
     #[error("invalid input: {reason}")]
     InvalidInput {
@@ -133,6 +167,11 @@ impl McpBackendError {
             Self::SessionClosed { .. } => "session_closed",
             Self::SessionNotTerminal { .. } => "session_not_terminal",
             Self::NoteNotFound { .. } => "note_not_found",
+            Self::HostNotFound { .. } => "host_not_found",
+            Self::UnsupportedProtocol { .. } => "unsupported_protocol",
+            Self::SftpUnavailable { .. } => "sftp_unavailable",
+            Self::BinaryFileRejected { .. } => "binary_file_rejected",
+            Self::ConnectFailed { .. } => "connect_failed",
             Self::InvalidInput { .. } => "invalid_input",
             Self::Internal { .. } => "internal_error",
         }
