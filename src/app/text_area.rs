@@ -53,12 +53,18 @@ pub enum MarkdownFormat {
     H2,
     /// Wrap the selection in bold markers (`**...**`).
     Bold,
+    /// Wrap the selection in italic markers (`*...*`).
+    Italic,
     /// Wrap the selection in inline code backticks (`` `...` ``).
     InlineCode,
+    /// Wrap the selection in a Markdown link (`[text](url)`).
+    Link,
     /// Wrap the selection in a fenced shell code block.
     CodeBlock,
     /// Insert or prefix a GFM task-list item (`- [ ] `).
     Checklist,
+    /// Insert or prefix a blockquote (`> `).
+    Quote,
 }
 
 /// A multi-line text input.
@@ -79,6 +85,8 @@ pub struct TextArea {
     /// Whether the area omits its own outer frame/background so a parent card
     /// (such as the AI composer or Notes editor surface) can frame it cleanly.
     frameless: bool,
+    /// Whether pressing plain Enter automatically continues Markdown lists and checklists.
+    smart_markdown_enter: bool,
     /// Where the right-click context menu is open, in window coordinates.
     menu: Option<Point<Pixels>>,
     /// Whether the left button is down after a press in the area: dragging selects.
@@ -181,6 +189,7 @@ impl TextArea {
             invalid: false,
             monospace: false,
             frameless: false,
+            smart_markdown_enter: false,
             menu: None,
             selecting: false,
             goal_x: None,
@@ -220,6 +229,11 @@ impl TextArea {
     #[must_use]
     pub fn placeholder(&self) -> &str {
         &self.placeholder
+    }
+
+    /// Enables or disables automatic Markdown list/checklist continuation on Enter.
+    pub fn set_smart_markdown_enter(&mut self, enabled: bool) {
+        self.smart_markdown_enter = enabled;
     }
 
     /// Marks the area as invalid so its border and focus halo use the danger swatch.
@@ -453,6 +467,9 @@ impl TextArea {
             "escape" => {
                 let caret = self.model.caret();
                 self.edit(cx, |model| model.move_to(caret));
+            }
+            "enter" if self.smart_markdown_enter && !shift && !modifiers.alt => {
+                self.edit(cx, apply_smart_markdown_enter);
             }
             "enter" => self.edit(cx, |model| model.insert("\n")),
             "tab" if shift && !modifiers.control && !modifiers.alt && !modifiers.platform => {
@@ -722,6 +739,86 @@ impl TextArea {
     }
 }
 
+/// Continues Markdown bullet, numbered, and task list items on Enter; clears an
+/// empty list marker when Enter is pressed with nothing after the prefix.
+fn apply_smart_markdown_enter(model: &mut LineModel) {
+    if !model.selection().is_empty() {
+        model.insert("\n");
+        return;
+    }
+    let caret = model.caret();
+    let text = model.text();
+    let line_start = text[..caret].rfind('\n').map_or(0, |idx| idx + 1);
+    let before_caret = &text[line_start..caret];
+    let rest_of_line_end = text[caret..]
+        .find('\n')
+        .map_or(text.len(), |idx| caret + idx);
+    let after_caret = &text[caret..rest_of_line_end];
+
+    let indent_len = before_caret
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let indent = &before_caret[..indent_len];
+    let rest = &before_caret[indent_len..];
+
+    let next_prefix: Option<(usize, String)> = if let Some(after_task) = rest
+        .strip_prefix("- [ ] ")
+        .or_else(|| rest.strip_prefix("- [x] "))
+        .or_else(|| rest.strip_prefix("- [X] "))
+    {
+        let marker_len = indent_len + 6;
+        if after_task.trim().is_empty() && after_caret.trim().is_empty() {
+            Some((marker_len, String::new()))
+        } else {
+            Some((marker_len, format!("\n{indent}- [ ] ")))
+        }
+    } else if let Some(after_bullet) = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+    {
+        let bullet = rest.as_bytes()[0] as char;
+        let marker_len = indent_len + 2;
+        if after_bullet.trim().is_empty() && after_caret.trim().is_empty() {
+            Some((marker_len, String::new()))
+        } else {
+            Some((marker_len, format!("\n{indent}{bullet} ")))
+        }
+    } else if let Some(digits) = {
+        let count = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (count > 0 && count <= 9).then_some(count)
+    } && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+        && rest.as_bytes().get(digits + 1) == Some(&b' ')
+    {
+        let delim = rest.as_bytes()[digits] as char;
+        let num = rest[..digits].parse::<u64>().unwrap_or(1);
+        let marker_len = indent_len + digits + 2;
+        let after_num = &rest[digits + 2..];
+        if after_num.trim().is_empty() && after_caret.trim().is_empty() {
+            Some((marker_len, String::new()))
+        } else {
+            Some((marker_len, format!("\n{indent}{}{delim} ", num + 1)))
+        }
+    } else {
+        None
+    };
+
+    match next_prefix {
+        Some((marker_len, replacement)) if replacement.is_empty() => {
+            model.move_to(line_start);
+            model.select_to(line_start + marker_len);
+            model.insert("");
+        }
+        Some((_, continuation)) => {
+            model.insert(&continuation);
+        }
+        None => {
+            model.insert("\n");
+        }
+    }
+}
+
 /// Applies a Markdown formatting action to `model`, preserving selection semantics and
 /// placing the caret inside inserted delimiters when nothing is selected.
 fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat) {
@@ -741,6 +838,19 @@ fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat)
                 model.move_to(start + 2);
             }
         }
+        MarkdownFormat::Italic => {
+            if let Some(text) = selected {
+                let start = sel.start;
+                let wrapped = format!("*{text}*");
+                model.insert(&wrapped);
+                model.move_to(start + 1);
+                model.select_to(start + 1 + text.len());
+            } else {
+                let start = sel.start;
+                model.insert("**");
+                model.move_to(start + 1);
+            }
+        }
         MarkdownFormat::InlineCode => {
             if let Some(text) = selected {
                 let start = sel.start;
@@ -752,6 +862,46 @@ fn apply_markdown_format_to_model(model: &mut LineModel, format: MarkdownFormat)
                 let start = sel.start;
                 model.insert("``");
                 model.move_to(start + 1);
+            }
+        }
+        MarkdownFormat::Link => {
+            if let Some(text) = selected {
+                let start = sel.start;
+                let trimmed = text.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    let wrapped = format!("[link]({trimmed})");
+                    model.insert(&wrapped);
+                    model.move_to(start + 1);
+                    model.select_to(start + 5);
+                } else {
+                    let wrapped = format!("[{text}](https://)");
+                    model.insert(&wrapped);
+                    let url_start = start + 1 + text.len() + 2;
+                    model.move_to(url_start);
+                    model.select_to(url_start + "https://".len());
+                }
+            } else {
+                let start = sel.start;
+                model.insert("[text](https://)");
+                model.move_to(start + 1);
+                model.select_to(start + 5);
+            }
+        }
+        MarkdownFormat::Quote => {
+            if let Some(text) = selected {
+                let prefixed = text
+                    .split('\n')
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                model.insert(&prefixed);
+            } else {
+                let at_line_start = sel.start == 0 || model.text()[..sel.start].ends_with('\n');
+                if at_line_start {
+                    model.insert("> ");
+                } else {
+                    model.insert("\n> ");
+                }
             }
         }
         MarkdownFormat::CodeBlock => {
@@ -1483,5 +1633,45 @@ mod tests {
         heading.select_all();
         apply_markdown_format_to_model(&mut heading, MarkdownFormat::H2);
         assert_eq!(heading.text(), "## Checks");
+
+        let mut italic = LineModel::new("careful");
+        italic.set_keeps_line_breaks(true);
+        italic.select_all();
+        apply_markdown_format_to_model(&mut italic, MarkdownFormat::Italic);
+        assert_eq!(italic.text(), "*careful*");
+
+        let mut link = LineModel::new("https://example.com");
+        link.set_keeps_line_breaks(true);
+        link.select_all();
+        apply_markdown_format_to_model(&mut link, MarkdownFormat::Link);
+        assert_eq!(link.text(), "[link](https://example.com)");
+        assert_eq!(link.selected_text(), Some("link"));
+
+        let mut quote = LineModel::new("warning");
+        quote.set_keeps_line_breaks(true);
+        quote.select_all();
+        apply_markdown_format_to_model(&mut quote, MarkdownFormat::Quote);
+        assert_eq!(quote.text(), "> warning");
+    }
+
+    #[test]
+    fn smart_markdown_enter_continues_and_exits_lists() {
+        let mut checklist = LineModel::new("- [x] First step");
+        checklist.set_keeps_line_breaks(true);
+        apply_smart_markdown_enter(&mut checklist);
+        assert_eq!(checklist.text(), "- [x] First step\n- [ ] ");
+        // Pressing Enter again on the empty checkbox removes the marker.
+        apply_smart_markdown_enter(&mut checklist);
+        assert_eq!(checklist.text(), "- [x] First step\n");
+
+        let mut ordered = LineModel::new("  2. Check logs");
+        ordered.set_keeps_line_breaks(true);
+        apply_smart_markdown_enter(&mut ordered);
+        assert_eq!(ordered.text(), "  2. Check logs\n  3. ");
+
+        let mut bullet = LineModel::new("* item");
+        bullet.set_keeps_line_breaks(true);
+        apply_smart_markdown_enter(&mut bullet);
+        assert_eq!(bullet.text(), "* item\n* ");
     }
 }

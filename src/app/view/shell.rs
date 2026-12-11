@@ -4975,8 +4975,12 @@ impl ShelluneView {
                 let copy_key = SharedString::from(format!("{prefix}.code.copy.{}", block.index));
                 let _ = view.update(cx, |view, cx| match action {
                     CodeAction::Copy => view.copy_text_with_feedback(code, copy_key, cx),
-                    CodeAction::Insert => view.stage_terminal_command(&code, false, false, cx),
-                    CodeAction::Run => view.stage_terminal_command(&code, true, true, cx),
+                    CodeAction::Insert => {
+                        view.stage_terminal_command_or_template(&code, false, false, cx)
+                    }
+                    CodeAction::Run => {
+                        view.stage_terminal_command_or_template(&code, true, true, cx)
+                    }
                 });
             }),
         }

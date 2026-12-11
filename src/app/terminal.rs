@@ -1279,12 +1279,22 @@ pub enum PaneRequest {
     OpenSnippets,
     /// Send the current terminal selection to the built-in AI assistant (R1, R6).
     SendSelectionToAi(String),
-    /// Send one command block (command + retained output + exit status) to the
+    /// Send one command block (command + retained output + exit status + cwd) to the
     /// built-in AI assistant and open it (R5).
     SendCommandBlockToAi {
         command: String,
         output: String,
         exit_code: Option<i32>,
+        cwd: Option<String>,
+    },
+    /// Save the current terminal selection as a new Runbook note draft.
+    SaveSelectionToNote(String),
+    /// Save one command block (command + output + exit status + cwd) as a new Runbook note draft.
+    SaveCommandBlockToNote {
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        cwd: Option<String>,
     },
     /// Split this terminal's pane along `axis`.
     Split(shellune_core::SplitAxis),
@@ -1631,6 +1641,7 @@ pub struct TerminalPane {
     /// pane never writes into another session itself.
     broadcasting: bool,
     ai_enabled: bool,
+    notes_enabled: bool,
     search_open: bool,
     /// When set, typed text edits the search query instead of the shell.
     ///
@@ -1972,6 +1983,7 @@ enum ContextCommand {
     Clear,
     Snippets,
     AskAi,
+    SaveToNote,
     SplitRight,
     SplitDown,
     LogStop,
@@ -2163,6 +2175,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2309,6 +2322,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2455,6 +2469,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2598,6 +2613,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -2776,6 +2792,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3014,6 +3031,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3558,6 +3576,7 @@ impl TerminalPane {
             paste_waiting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             broadcasting: false,
             ai_enabled: true,
+            notes_enabled: true,
             search_open: false,
             session_slot: std::cell::RefCell::new(None),
             banner_slot: std::cell::RefCell::new(None),
@@ -3961,6 +3980,12 @@ impl TerminalPane {
         self.core.tail_text(max_lines, max_bytes)
     }
 
+    /// Last working directory reported by the shell via OSC 7, if any.
+    #[must_use]
+    pub fn directory(&self) -> Option<String> {
+        self.core.directory().map(str::to_owned)
+    }
+
     /// Whether the backing session is live and accepts terminal input (R3, R6, R8).
     #[must_use]
     pub fn is_live(&self) -> bool {
@@ -3971,6 +3996,15 @@ impl TerminalPane {
     pub fn set_ai_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.ai_enabled != enabled {
             self.ai_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    /// Controls whether the right-click context menu and command block drawer show
+    /// Runbook notes capture entries (R1).
+    pub fn set_notes_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.notes_enabled != enabled {
+            self.notes_enabled = enabled;
             cx.notify();
         }
     }
@@ -6585,6 +6619,9 @@ impl TerminalPane {
         if self.ai_enabled {
             rows.push(MenuRow::Context(ContextCommand::AskAi, can_copy));
         }
+        if self.notes_enabled {
+            rows.push(MenuRow::Context(ContextCommand::SaveToNote, can_copy));
+        }
         rows.push(MenuRow::Context(ContextCommand::SplitRight, true));
         rows.push(MenuRow::Context(ContextCommand::SplitDown, true));
         rows.push(MenuRow::Divider);
@@ -6765,6 +6802,13 @@ impl TerminalPane {
                 self.close_menus(cx);
                 if let Some(text) = selected.filter(|text| !text.trim().is_empty()) {
                     cx.emit(PaneRequest::SendSelectionToAi(text));
+                }
+            }
+            ContextCommand::SaveToNote => {
+                let selected = self.core.selection_text();
+                self.close_menus(cx);
+                if let Some(text) = selected.filter(|text| !text.trim().is_empty()) {
+                    cx.emit(PaneRequest::SaveSelectionToNote(text));
                 }
             }
             ContextCommand::SplitRight => {
@@ -7072,13 +7116,9 @@ impl TerminalPane {
     }
 
     /// Number of actions in the open command-block detail bar: Copy command, Copy output,
-    /// Copy both, Rerun, plus Ask AI when the AI assistant module is enabled.
+    /// Copy both, Rerun, plus Ask AI and Save to note when those modules are enabled.
     fn detail_action_count(&self) -> usize {
-        if self.ai_enabled {
-            BLOCK_DETAIL_ACTIONS + 1
-        } else {
-            BLOCK_DETAIL_ACTIONS
-        }
+        BLOCK_DETAIL_ACTIONS + usize::from(self.ai_enabled) + usize::from(self.notes_enabled)
     }
 
     /// Emits a request to open the Built-in AI Assistant with command block `id` attached.
@@ -7097,6 +7137,27 @@ impl TerminalPane {
             command: block.command,
             output: block.output,
             exit_code,
+            cwd: self.core.directory().map(str::to_owned),
+        });
+    }
+
+    /// Emits a request to save command block `id` into a new Runbook note draft.
+    fn save_block_to_note(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
+        if !self.notes_enabled {
+            return;
+        }
+        let Some(block) = self.core.command_block(id) else {
+            return;
+        };
+        let exit_code = match block.status {
+            BlockStatus::Exited(code) => Some(code),
+            BlockStatus::Running | BlockStatus::Unknown => None,
+        };
+        cx.emit(PaneRequest::SaveCommandBlockToNote {
+            command: block.command,
+            output: block.output,
+            exit_code,
+            cwd: self.core.directory().map(str::to_owned),
         });
     }
 
@@ -7108,7 +7169,9 @@ impl TerminalPane {
             1 => self.copy_block_part(id, CopyPart::Output, cx),
             2 => self.copy_block_part(id, CopyPart::Both, cx),
             3 => self.rerun_block(id, cx),
-            _ => self.ask_ai_for_block(id, cx),
+            4 if self.ai_enabled => self.ask_ai_for_block(id, cx),
+            _ if self.notes_enabled => self.save_block_to_note(id, cx),
+            _ => {}
         }
     }
 
@@ -8822,6 +8885,12 @@ impl TerminalPane {
                 Icon::Sparkle,
                 None,
                 "terminal.menu.ask_ai",
+            ),
+            ContextCommand::SaveToNote => (
+                crate::app::copy::notes_for(self.locale).terminal_save_selection,
+                Icon::File,
+                None,
+                "terminal.menu.save_note",
             ),
             ContextCommand::SplitRight => (
                 strings.pane_split_right,
@@ -11151,7 +11220,10 @@ impl TerminalPane {
                         strings.terminal_block_rerun,
                     ];
                     if self.ai_enabled {
-                        labels.push(crate::app::copy::ai_for(self.locale).terminal_ask_ai);
+                        labels.push(crate::app::copy::ai_for(self.locale).terminal_ask_block);
+                    }
+                    if self.notes_enabled {
+                        labels.push(crate::app::copy::notes_for(self.locale).terminal_save_block);
                     }
                     if self.detail_actions_stack() {
                         for (action, label) in labels.iter().copied().enumerate() {
@@ -11479,25 +11551,18 @@ impl TerminalPane {
         } else {
             components::compact_button("", components::Variant::Ghost, metrics)
         };
+        let selector = match action {
+            0 => "terminal.block.detail.copy_command",
+            1 => "terminal.block.detail.copy_output",
+            2 => "terminal.block.detail.copy_both",
+            3 => "terminal.block.detail.rerun",
+            4 if self.ai_enabled => "terminal.block.detail.ask_ai",
+            _ => "terminal.block.detail.save_note",
+        };
         let control = detail_action_button(button, label, metrics)
             .shadow(ring)
-            .id(match action {
-                0 => "terminal.block.detail.copy_command",
-                1 => "terminal.block.detail.copy_output",
-                2 => "terminal.block.detail.copy_both",
-                3 => "terminal.block.detail.rerun",
-                _ => "terminal.block.detail.ask_ai",
-            })
-            .debug_selector(|| {
-                match action {
-                    0 => "terminal.block.detail.copy_command",
-                    1 => "terminal.block.detail.copy_output",
-                    2 => "terminal.block.detail.copy_both",
-                    3 => "terminal.block.detail.rerun",
-                    _ => "terminal.block.detail.ask_ai",
-                }
-                .to_owned()
-            });
+            .id(selector)
+            .debug_selector(move || selector.to_owned());
         if rerun_reason.is_some() {
             control
         } else {

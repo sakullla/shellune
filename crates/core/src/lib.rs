@@ -94,14 +94,15 @@ pub use ids::{
     TransferId,
 };
 pub use markdown::{
-    MdBlock, MdInline, TableAlign, inline_plain_text, parse_inlines, parse_markdown,
+    CalloutKind, MdBlock, MdInline, TableAlign, inline_plain_text, parse_inlines, parse_markdown,
 };
 pub use note::{
     MAX_NOTE_BODY_CHARS, MAX_NOTE_TAG_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS,
-    NOTES_FORMAT_VERSION, Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope,
+    NOTES_FORMAT_VERSION, Note, NoteBook, NoteCodeBlock, NoteProblem, NoteScope, TemplateVarSpec,
     check_body as check_note_body, check_tag as check_note_tag, check_title as check_note_title,
-    extract_code_blocks, extract_template_vars, substitute_template_vars,
-    toggle_markdown_task_line,
+    count_markdown_tasks, extract_code_blocks, extract_template_var_specs, extract_template_vars,
+    is_risky_shell_command, parse_imported_markdown, reset_markdown_tasks,
+    substitute_template_vars, toggle_markdown_task_line,
 };
 pub use proxy::{ProxyConfig, ProxyKind, ProxyProblem};
 pub use session::{

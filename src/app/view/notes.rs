@@ -15,9 +15,9 @@ use gpui::{
 };
 
 use shellune_core::{
-    GroupPath, HostId, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS, MdBlock, MdInline, Note, NoteId,
-    NoteProblem, NoteScope, SessionKind, check_note_tag, extract_template_vars, parse_markdown,
-    substitute_template_vars,
+    GroupPath, HostId, MAX_NOTE_BODY_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS, MdBlock, MdInline,
+    Note, NoteId, NoteProblem, NoteScope, SessionKind, check_note_tag, count_markdown_tasks,
+    extract_template_var_specs, parse_imported_markdown, parse_markdown, substitute_template_vars,
 };
 
 use super::ShelluneView;
@@ -154,8 +154,115 @@ impl ShelluneView {
             }
             self.mcp_cancel_note_approvals();
         }
+        for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
+            pane.update(cx, |pane, cx| pane.set_notes_enabled(enabled, cx));
+        }
         let _ = self.persist_preferences();
         cx.notify();
+    }
+
+    /// Counts runbook notes explicitly scoped to the active session's host or group
+    /// (excluding Global notes), for the side panel tab badge.
+    pub(super) fn active_session_bound_notes_count(&self) -> usize {
+        let (session_host, session_group) = self.active_session_host_and_group();
+        if session_host.is_none() && session_group.is_none() {
+            return 0;
+        }
+        self.notes
+            .notes()
+            .iter()
+            .filter(|note| match note.scope() {
+                NoteScope::Host { host_id } => session_host == Some(*host_id),
+                NoteScope::Group { group_path } => session_group
+                    .as_ref()
+                    .is_some_and(|g| g.starts_with(group_path)),
+                NoteScope::Global => false,
+            })
+            .count()
+    }
+
+    /// Opens the Runbook note editor pre-filled with selected terminal text wrapped in
+    /// a fenced code block and scoped to the active session's host/group.
+    pub fn open_note_draft_from_terminal_selection(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.notes_enabled || !self.notes.can_write() || text.trim().is_empty() {
+            return;
+        }
+        let first_line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Terminal note");
+        let title: String = first_line
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let body = format!("```text\n{}\n```", text.trim_end());
+        let scope = self.default_scope_for_active_session();
+        let in_side = self.side_panel_context();
+        if in_side {
+            self.open_notes_side_tab(cx);
+        } else {
+            self.open_tool(Tool::Notes, cx);
+        }
+        self.start_note_editor(None, scope, title.trim(), "", &body, cx);
+    }
+
+    /// Opens the Runbook note editor pre-filled with a captured OSC 133/633 command block
+    /// (command, working directory, exit code, and retained output) in Markdown.
+    pub fn open_note_draft_from_command_block(
+        &mut self,
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.notes_enabled || !self.notes.can_write() {
+            return;
+        }
+        let first_cmd = command
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Command note");
+        let title: String = first_cmd
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let mut body = String::new();
+        if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body.push_str(&format!("- Working directory: `{dir}`\n"));
+        }
+        if let Some(code) = exit_code {
+            body.push_str(&format!("- Exit code: `{code}`\n"));
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        if !command.trim().is_empty() {
+            body.push_str("```sh\n");
+            body.push_str(command.trim_end());
+            body.push_str("\n```\n");
+        }
+        if !output.trim().is_empty() {
+            body.push_str("\n### Output\n\n```text\n");
+            body.push_str(output.trim_end());
+            body.push_str("\n```\n");
+        }
+        let scope = self.default_scope_for_active_session();
+        let in_side = self.side_panel_context();
+        if in_side {
+            self.open_notes_side_tab(cx);
+        } else {
+            self.open_tool(Tool::Notes, cx);
+        }
+        self.start_note_editor(None, scope, title.trim(), "terminal", body.trim_end(), cx);
     }
 
     /// Opens the Runbook notes: the Notes tab of the session side panel beside a
@@ -745,6 +852,7 @@ impl ShelluneView {
             });
             let tags_prev = tags_field.downgrade();
             body_area.update(cx, |area, _cx| {
+                area.set_smart_markdown_enter(true);
                 area.on_tab(move |shift, window, app| {
                     if shift && let Some(target) = tags_prev.upgrade() {
                         let handle = target.read(app).focus_handle().clone();
@@ -1335,6 +1443,85 @@ impl ShelluneView {
         self.copy_text_with_feedback(markdown, SharedString::from("notes.detail.copy_md"), cx);
     }
 
+    /// Resets every checked Markdown task checkbox in note `id` back to unchecked.
+    pub(super) fn reset_note_tasks(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        if !self.notes.can_write() {
+            return;
+        }
+        match self.notes.reset_tasks(id) {
+            Ok(true) => {
+                self.note_data_changed(cx);
+                self.toast(
+                    Tone::Positive,
+                    copy::notes_for(self.workspace.locale()).toast_checklist_reset,
+                    None,
+                    cx,
+                );
+                cx.notify();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.toast(Tone::Danger, error.text(self.workspace.locale()), None, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Prompts for a `.md` file and opens its parsed contents in the Note Editor.
+    pub(super) fn import_note_markdown(&mut self, cx: &mut Context<Self>) {
+        if !self.notes_enabled || !self.notes.can_write() {
+            return;
+        }
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let _ = view.import_note_from_path(&path, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reads a Markdown file at `path`, parses optional frontmatter/heading metadata,
+    /// and opens the Note Editor ready for review and saving.
+    pub(super) fn import_note_from_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let locale = self.workspace.locale();
+        let strings = copy::notes_for(locale);
+        let raw = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                let reason = error.to_string();
+                let msg = copy::fill(strings.import_failed, &[("reason", reason.as_str())]);
+                self.toast(Tone::Danger, msg.clone(), None, cx);
+                cx.notify();
+                return Err(msg);
+            }
+        };
+        let fallback_title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported note");
+        let (title, tags, body) = parse_imported_markdown(fallback_title, &raw);
+        let tags_text = format_tags_input(&tags);
+        let scope = self.default_scope_for_active_session();
+        self.start_note_editor(None, scope, &title, &tags_text, &body, cx);
+        Ok(())
+    }
+
     /// Prompts for a destination path and exports `id` as a `.md` file (R6).
     pub(super) fn export_note_markdown(&mut self, id: NoteId, cx: &mut Context<Self>) {
         let Some(note) = self.notes.get(id).cloned() else {
@@ -1410,11 +1597,49 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Handles a code-block Insert or Run click inside a Runbook note (R6).
+    /// Routes any code-block Insert or Run (from Notes OR AI replies) through the
+    /// `{{var}}` / `{{var:default}}` parameter-fill dialog when placeholders are present.
+    pub(crate) fn stage_terminal_command_or_template(
+        &mut self,
+        code: &str,
+        execute: bool,
+        always_confirm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_note_code_command(code.to_owned(), execute, always_confirm, cx);
+    }
+
+    /// Resolves built-in non-secret session/host variable values for runbook parameter prefill.
+    fn builtin_session_template_var(&self, name: &str, cx: &App) -> Option<String> {
+        let (host_id, _) = self.active_session_host_and_group();
+        let record = host_id.and_then(|id| self.book.connection(id));
+        match name.to_ascii_lowercase().as_str() {
+            "host" | "host_name" => record.map(|r| r.name().to_owned()),
+            "address" | "host_address" => record.map(|r| match r {
+                shellune_core::ConnectionRecord::Ssh(h) => h.address().to_owned(),
+                shellune_core::ConnectionRecord::Rdp(h) => h.address().to_owned(),
+                shellune_core::ConnectionRecord::Vnc(h) => h.address().to_owned(),
+                shellune_core::ConnectionRecord::Telnet(h) => h.address().to_owned(),
+                shellune_core::ConnectionRecord::Serial(h) => h.device().to_owned(),
+            }),
+            "port" | "host_port" => record.and_then(|r| match r {
+                shellune_core::ConnectionRecord::Ssh(h) => Some(h.port().get().to_string()),
+                shellune_core::ConnectionRecord::Rdp(h) => Some(h.port().get().to_string()),
+                shellune_core::ConnectionRecord::Vnc(h) => Some(h.port().get().to_string()),
+                shellune_core::ConnectionRecord::Telnet(h) => Some(h.port().get().to_string()),
+                shellune_core::ConnectionRecord::Serial(_) => None,
+            }),
+            "cwd" | "session_cwd" => self.active_pane().and_then(|p| p.read(cx).directory()),
+            _ => None,
+        }
+    }
+
+    /// Handles a code-block Insert or Run click inside a Runbook note or AI reply (R6).
     ///
-    /// When the code contains `{{var}}` placeholders, opens the parameter-fill dialog with
-    /// live substituted preview first; confirming hands the resolved command to
-    /// [`Self::stage_terminal_command`] (preserving multiline insert and run confirmations).
+    /// When the code contains `{{var}}` or `{{var:default}}` placeholders, opens the
+    /// parameter-fill dialog with live substituted preview first (pre-filling remembered
+    /// session values, built-in host/session vars, and inline defaults); confirming hands
+    /// the resolved command to [`Self::stage_terminal_command`].
     fn handle_note_code_command(
         &mut self,
         code: String,
@@ -1422,18 +1647,39 @@ impl ShelluneView {
         always_confirm: bool,
         cx: &mut Context<Self>,
     ) {
-        let vars = extract_template_vars(&code);
-        if vars.is_empty() {
+        let specs = extract_template_var_specs(&code);
+        if specs.is_empty() {
             self.stage_terminal_command(&code, execute, always_confirm, cx);
             return;
         }
+        let vars: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
         let locale = self.workspace.locale();
         let strings = copy::notes_for(locale);
-        let fields: Vec<gpui::Entity<TextField>> = vars
+        let mut prefilled_from_session = Vec::with_capacity(specs.len());
+        let fields: Vec<gpui::Entity<TextField>> = specs
             .iter()
-            .map(|var| {
-                let placeholder = copy::fill(strings.template_var_placeholder, &[("var", var)]);
-                cx.new(|cx| TextField::new(placeholder, cx))
+            .map(|spec| {
+                let placeholder =
+                    copy::fill(strings.template_var_placeholder, &[("var", &spec.name)]);
+                let initial = if let Some(remembered) =
+                    self.notes_panel.session_vars.get(&spec.name)
+                {
+                    prefilled_from_session.push(true);
+                    Some(remembered.clone())
+                } else if let Some(builtin) = self.builtin_session_template_var(&spec.name, cx) {
+                    prefilled_from_session.push(true);
+                    Some(builtin)
+                } else if let Some(default) = spec.default.clone().filter(|d| !d.is_empty()) {
+                    prefilled_from_session.push(false);
+                    Some(default)
+                } else {
+                    prefilled_from_session.push(false);
+                    None
+                };
+                match initial {
+                    Some(val) => cx.new(|cx| TextField::with_text(placeholder, val, cx)),
+                    None => cx.new(|cx| TextField::new(placeholder, cx)),
+                }
             })
             .collect();
         TextField::wire_tab_ring(&fields, cx);
@@ -1478,6 +1724,8 @@ impl ShelluneView {
         self.notes_panel.template_fill = Some(NoteTemplateFill {
             template: code,
             vars,
+            specs,
+            prefilled_from_session,
             fields,
             execute,
             always_confirm,
@@ -1520,6 +1768,10 @@ impl ShelluneView {
             cx.notify();
             return;
         };
+        // Remember confirmed variable values in this session for multi-step runbooks.
+        for (k, v) in &values {
+            self.notes_panel.session_vars.insert(k.clone(), v.clone());
+        }
         let resolved = substitute_template_vars(&template, &values);
         self.notes_panel.template_fill = None;
         self.stage_terminal_command(&resolved, execute, always_confirm, cx);
@@ -1610,13 +1862,39 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::TIGHT));
         for (idx, (var, field)) in dialog.vars.iter().zip(dialog.fields.iter()).enumerate() {
             let label = format!("{{{{{var}}}}}");
+            let hint: Option<String> = if dialog
+                .prefilled_from_session
+                .get(idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                Some(strings.template_prefilled_hint.to_owned())
+            } else {
+                dialog
+                    .specs
+                    .get(idx)
+                    .and_then(|s| s.default.as_deref())
+                    .filter(|d| !d.is_empty())
+                    .map(|d| copy::fill(strings.template_default_hint, &[("value", d)]))
+            };
             fields_col = fields_col.child(
                 components::field_row(label, metrics).child(
                     div()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .min_w_0()
+                        .gap(metrics.scale(spacing::HAIRLINE))
                         .debug_selector(move || format!("notes.template_fill.field.{idx}"))
-                        .child(field.clone()),
+                        .child(field.clone())
+                        .when_some(hint, |col, text| {
+                            col.child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(text)),
+                            )
+                        }),
                 ),
             );
         }
@@ -1857,10 +2135,38 @@ impl ShelluneView {
                 .collect(),
         };
         let query = self.notes_panel.query.as_str();
+        let query_lower = query.trim().to_lowercase();
         let tag = self.notes_panel.tag_filter.as_deref();
         let mut out: Vec<&Note> = base
             .into_iter()
-            .filter(|note| note.matches_query(query))
+            .filter(|note| {
+                note.matches_query(query)
+                    || (!query_lower.is_empty()
+                        && note
+                            .scope()
+                            .host_id()
+                            .and_then(|hid| self.book.connection(hid))
+                            .is_some_and(|rec| {
+                                rec.name().to_lowercase().contains(&query_lower)
+                                    || match rec {
+                                        shellune_core::ConnectionRecord::Ssh(h) => {
+                                            h.address().to_lowercase().contains(&query_lower)
+                                        }
+                                        shellune_core::ConnectionRecord::Rdp(h) => {
+                                            h.address().to_lowercase().contains(&query_lower)
+                                        }
+                                        shellune_core::ConnectionRecord::Vnc(h) => {
+                                            h.address().to_lowercase().contains(&query_lower)
+                                        }
+                                        shellune_core::ConnectionRecord::Telnet(h) => {
+                                            h.address().to_lowercase().contains(&query_lower)
+                                        }
+                                        shellune_core::ConnectionRecord::Serial(h) => {
+                                            h.device().to_lowercase().contains(&query_lower)
+                                        }
+                                    }
+                            }))
+            })
             .filter(|note| tag.is_none_or(|t| note.has_tag(t)))
             .collect();
         let sort = self.notes_panel.sort;
@@ -2168,11 +2474,12 @@ impl ShelluneView {
             return root.child(self.notes_editor_view(editor, editor_height, split_available, cx));
         }
 
-        // Up and Down walk the list whether the search or the list has the keyboard.
+        // Up and Down walk the list whether the search or the list has the keyboard;
+        // Enter opens the selected note in the side panel, and Cmd/Ctrl+F focuses search.
         if let Some(focus) = self.notes_panel.focus.as_ref() {
             root = root.track_focus(focus).on_key_down(cx.listener(
-                |this, event: &KeyDownEvent, _window, cx| {
-                    this.notes_list_key(event, cx);
+                move |this, event: &KeyDownEvent, window, cx| {
+                    this.notes_list_key(event, in_side_panel, window, cx);
                 },
             ));
         }
@@ -2333,13 +2640,37 @@ impl ShelluneView {
         self.start_note_editor(None, scope, "", "", "", cx);
     }
 
-    /// Up and Down move the selection through the visible notes and bring the
-    /// selected row into view.
-    fn notes_list_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.number_of_modifiers() != 0 {
+    /// Up and Down move the selection through the visible notes; Enter opens the
+    /// selected note in the side panel; Cmd/Ctrl+F focuses the search box.
+    fn notes_list_key(
+        &mut self,
+        event: &KeyDownEvent,
+        in_side_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if key == "f" && modifiers.number_of_modifiers() == 1 && modifiers.secondary() {
+            if let Some(search) = self.notes_panel.search.as_ref() {
+                window.focus(search.read(cx).focus_handle());
+                cx.stop_propagation();
+            }
             return;
         }
-        let down = match event.keystroke.key.as_str() {
+        if modifiers.number_of_modifiers() != 0 {
+            return;
+        }
+        if key == "enter" && in_side_panel {
+            if let Some(id) = self.notes_panel.selected
+                && self.notes.get(id).is_some()
+            {
+                self.notes_open_side_detail(id, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let down = match key {
             "down" => true,
             "up" => false,
             _ => return,
@@ -2359,6 +2690,7 @@ impl ShelluneView {
         };
         self.notes_panel.selected = Some(ids[next]);
         self.notes_panel.pending_delete = None;
+        self.notes_panel.outline_open = false;
         self.notes_panel.list_scroll.scroll_to_item(next);
         self.notes_panel
             .detail_scroll
@@ -2505,6 +2837,26 @@ impl ShelluneView {
             );
             picks.push(SideFilterPick::Group(path));
         }
+        // Include hosts that have bound runbook notes so users can filter by host directly.
+        let mut noted_hosts: Vec<(HostId, String)> = Vec::new();
+        for note in self.notes.notes() {
+            if let Some(hid) = note.scope().host_id()
+                && !noted_hosts.iter().any(|(existing, _)| *existing == hid)
+                && let Some(rec) = self.book.connection(hid)
+            {
+                noted_hosts.push((hid, rec.name().to_owned()));
+            }
+        }
+        noted_hosts.sort_by_key(|a| a.1.to_lowercase());
+        for (index, (hid, host_name)) in noted_hosts.into_iter().enumerate() {
+            items.push(
+                PickerItem::new(format!("notes.filter.host.{index}"), host_name)
+                    .icon(Icon::Server)
+                    .group(strings.filter_hosts_group)
+                    .chosen(filter == NotesFilter::Host(hid)),
+            );
+            picks.push(SideFilterPick::Host(hid));
+        }
         for (index, tag) in self.all_note_tags().into_iter().enumerate() {
             let chosen = active_tag
                 .as_deref()
@@ -2569,6 +2921,9 @@ impl ShelluneView {
                         Some(SideFilterPick::Group(path)) => {
                             this.notes_panel.scope_filter = NotesFilter::Group(path);
                         }
+                        Some(SideFilterPick::Host(host_id)) => {
+                            this.notes_panel.scope_filter = NotesFilter::Host(host_id);
+                        }
                         Some(SideFilterPick::Tag(tag)) => {
                             this.notes_panel.tag_filter = Some(tag);
                         }
@@ -2625,6 +2980,26 @@ impl ShelluneView {
             bar = bar.child(div().flex_1().min_w_0());
         }
         bar.child(
+            components::icon_only_button_with_state(
+                Icon::Import,
+                if self.notes.can_write() {
+                    ControlState::Resting
+                } else {
+                    ControlState::Disabled
+                },
+                metrics,
+            )
+            .flex_none()
+            .id("notes.import")
+            .debug_selector(|| "notes.import".to_owned())
+            .tooltip(components::tooltip(strings.import_markdown))
+            .when(self.notes.can_write(), |btn| {
+                btn.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.import_note_markdown(cx);
+                }))
+            }),
+        )
+        .child(
             div()
                 .relative()
                 .flex()
@@ -2868,7 +3243,26 @@ impl ShelluneView {
                 },
                 cx,
             ));
-        bar = bar.child(sort_control);
+        bar = bar.child(sort_control).child(
+            components::icon_only_button_with_state(
+                Icon::Import,
+                if self.notes.can_write() {
+                    ControlState::Resting
+                } else {
+                    ControlState::Disabled
+                },
+                metrics,
+            )
+            .flex_none()
+            .id("notes.import")
+            .debug_selector(|| "notes.import".to_owned())
+            .tooltip(components::tooltip(strings.import_markdown))
+            .when(self.notes.can_write(), |btn| {
+                btn.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.import_note_markdown(cx);
+                }))
+            }),
+        );
 
         // Each condition clears on its own; one button clears them all at once.
         if self.notes_narrowed() {
@@ -3082,6 +3476,26 @@ impl ShelluneView {
             .min_w_0()
             .overflow_hidden()
             .child(components::chip_within(scope_label, scope_tone, metrics));
+        let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
+        if tasks_total > 0 {
+            let progress = copy::fill(
+                strings.task_progress,
+                &[
+                    ("done", &tasks_done.to_string()),
+                    ("total", &tasks_total.to_string()),
+                ],
+            );
+            let tone = if tasks_done == tasks_total {
+                Tone::Positive
+            } else {
+                Tone::Neutral
+            };
+            marks = marks.child(
+                components::chip_within(format!("✓ {progress}"), tone, metrics)
+                    .flex_none()
+                    .debug_selector(move || format!("notes.row.{idx}.tasks")),
+            );
+        }
         // A long tag ends in an ellipsis at its own width, so the count of the rest
         // stays in the row.
         for tag in note.tags().iter().take(ROW_TAGS) {
@@ -3272,6 +3686,20 @@ impl ShelluneView {
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .debug_selector(|| "notes.detail.title".to_owned())
             .child(title_text);
+        let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
+        let blocks_for_detail = note_blocks_for_display(note.title(), note.body());
+        let outline_headings: Vec<(u8, String)> = blocks_for_detail
+            .iter()
+            .filter_map(|block| match block {
+                MdBlock::Heading { level, inlines } => {
+                    let text: String = inlines.iter().map(MdInline::plain_text).collect();
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then_some((*level, trimmed.to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        let has_outline = outline_headings.len() >= 2;
         let heading = div()
             .flex()
             .flex_wrap()
@@ -3280,6 +3708,46 @@ impl ShelluneView {
             .min_w(metrics.scale(NOTE_HEADING_MIN_WIDTH))
             .gap(metrics.scale(spacing::TIGHT))
             .child(components::chip_within(scope_label, scope_tone, metrics))
+            .when(tasks_total > 0, |row| {
+                let progress = copy::fill(
+                    strings.task_progress,
+                    &[
+                        ("done", &tasks_done.to_string()),
+                        ("total", &tasks_total.to_string()),
+                    ],
+                );
+                let tone = if tasks_done == tasks_total {
+                    Tone::Positive
+                } else {
+                    Tone::Neutral
+                };
+                row.child(
+                    components::chip_within(format!("✓ {progress}"), tone, metrics)
+                        .flex_none()
+                        .debug_selector(|| "notes.detail.tasks".to_owned()),
+                )
+            })
+            .when(has_outline, |row| {
+                let open = self.notes_panel.outline_open;
+                row.child(
+                    components::compact_button(
+                        strings.outline_button,
+                        if open {
+                            Variant::Secondary
+                        } else {
+                            Variant::Ghost
+                        },
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("notes.detail.outline.toggle")
+                    .debug_selector(|| "notes.detail.outline.toggle".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_panel.outline_open = !this.notes_panel.outline_open;
+                        cx.notify();
+                    })),
+                )
+            })
             .child(
                 div()
                     .flex_none()
@@ -3350,13 +3818,21 @@ impl ShelluneView {
                         })),
                 );
             }
-            let more_items = vec![
+            let mut more_items = vec![
                 PickerItem::new("notes.detail.duplicate", strings.duplicate)
                     .icon(Icon::Copy)
                     .enabled(self.notes.can_write()),
                 PickerItem::new("notes.detail.export", strings.export_markdown)
                     .icon(Icon::Download),
             ];
+            let has_reset = tasks_done > 0;
+            if has_reset {
+                more_items.push(
+                    PickerItem::new("notes.detail.reset_tasks", strings.reset_checklist)
+                        .icon(Icon::Refresh)
+                        .enabled(self.notes.can_write()),
+                );
+            }
             let more_count = more_items.len();
             actions = actions
                 .child(
@@ -3392,7 +3868,9 @@ impl ShelluneView {
                             more_items,
                             move |this, index, _window, cx| match index {
                                 0 => this.duplicate_note(id, cx),
-                                _ => this.export_note_markdown(id, cx),
+                                1 => this.export_note_markdown(id, cx),
+                                _ if has_reset => this.reset_note_tasks(id, cx),
+                                _ => {}
                             },
                             cx,
                         )),
@@ -3531,17 +4009,59 @@ impl ShelluneView {
             detail = detail.child(tag_pills);
         }
 
+        // Collapsible outline card showing document headings when toggled.
+        if has_outline && self.notes_panel.outline_open {
+            let mut toc = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .p(metrics.scale(spacing::TIGHT))
+                .rounded(px(radius::SMALL))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .bg(theme::swatch(palette::RAISED))
+                .debug_selector(|| "notes.detail.outline".to_owned())
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(strings.outline_title),
+                );
+            let min_level = outline_headings
+                .iter()
+                .map(|(lvl, _)| *lvl)
+                .min()
+                .unwrap_or(1);
+            for (hidx, (level, heading_text)) in outline_headings.iter().enumerate() {
+                let indent = f32::from(level.saturating_sub(min_level)) * 12.0;
+                toc = toc.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(metrics.scale(indent))
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(move || format!("notes.detail.outline.{hidx}"))
+                        .child(SharedString::from(heading_text.clone())),
+                );
+            }
+            detail = detail.child(toc);
+        }
+
         // The body as Markdown: duplicate leading `# H1` suppressed, interactive task
         // checkboxes wired, and `{{var}}` code blocks routed through parameter fill (R3, R6).
         if !note.body().trim().is_empty() {
-            let blocks = note_blocks_for_display(note.title(), note.body());
             let options = self.notes_reader_markdown_options(id, cx);
             detail = detail.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .debug_selector(|| "notes.detail.body".to_owned())
-                    .child(render_markdown(&blocks, &options, metrics)),
+                    .child(render_markdown(&blocks_for_detail, &options, metrics)),
             );
         }
 
@@ -3563,7 +4083,8 @@ impl ShelluneView {
         let strings = copy::notes_for(self.workspace.locale());
         let id = note.id();
         let pinned = note.pinned();
-        let menu = [
+        let (tasks_done, _) = count_markdown_tasks(note.body());
+        let mut menu = vec![
             (
                 PickerItem::new(
                     "notes.detail.pin",
@@ -3587,13 +4108,21 @@ impl ShelluneView {
                     .icon(Icon::Download),
                 SideDetailAction::Export,
             ),
-            (
-                PickerItem::new("notes.detail.delete", strings.delete)
-                    .icon(Icon::Trash)
-                    .tooltip(strings.delete_hint),
-                SideDetailAction::Delete,
-            ),
         ];
+        if tasks_done > 0 {
+            menu.push((
+                PickerItem::new("notes.detail.reset_tasks", strings.reset_checklist)
+                    .icon(Icon::Refresh)
+                    .enabled(self.notes.can_write()),
+                SideDetailAction::ResetTasks,
+            ));
+        }
+        menu.push((
+            PickerItem::new("notes.detail.delete", strings.delete)
+                .icon(Icon::Trash)
+                .tooltip(strings.delete_hint),
+            SideDetailAction::Delete,
+        ));
         let (items, actions): (Vec<PickerItem>, Vec<SideDetailAction>) = menu.into_iter().unzip();
         let count = items.len();
 
@@ -3645,6 +4174,7 @@ impl ShelluneView {
                         Some(SideDetailAction::CopyMarkdown) => this.copy_note_markdown(id, cx),
                         Some(SideDetailAction::Duplicate) => this.duplicate_note(id, cx),
                         Some(SideDetailAction::Export) => this.export_note_markdown(id, cx),
+                        Some(SideDetailAction::ResetTasks) => this.reset_note_tasks(id, cx),
                         Some(SideDetailAction::Delete) => {
                             this.notes_panel.pending_delete = Some(id);
                             cx.notify();
@@ -4258,6 +4788,13 @@ impl ShelluneView {
                     cx,
                 ))
                 .child(fmt_button(
+                    "notes.editor.fmt.italic",
+                    strings.toolbar_italic,
+                    strings.toolbar_italic_hint,
+                    MarkdownFormat::Italic,
+                    cx,
+                ))
+                .child(fmt_button(
                     "notes.editor.fmt.code",
                     strings.fmt_code,
                     strings.fmt_code_hint,
@@ -4276,6 +4813,20 @@ impl ShelluneView {
                     strings.fmt_checklist,
                     strings.fmt_checklist_hint,
                     MarkdownFormat::Checklist,
+                    cx,
+                ))
+                .child(fmt_button(
+                    "notes.editor.fmt.link",
+                    strings.toolbar_link,
+                    strings.toolbar_link_hint,
+                    MarkdownFormat::Link,
+                    cx,
+                ))
+                .child(fmt_button(
+                    "notes.editor.fmt.quote",
+                    strings.toolbar_quote,
+                    strings.toolbar_quote_hint,
+                    MarkdownFormat::Quote,
                     cx,
                 ))
         };
@@ -4427,6 +4978,85 @@ impl ShelluneView {
         // Unified rounded editor card: formatting toolbar seamlessly docked over the
         // frameless body editor or live Markdown preview.
         let body_invalid = editor.body_problem.is_some();
+        let show_starter_templates = editor.id.is_none()
+            && editor.title.read(cx).text().trim().is_empty()
+            && editor.body.read(cx).text().trim().is_empty()
+            && effective_mode != NoteEditorMode::Preview;
+        let starter_bar = show_starter_templates.then(|| {
+            let starter_chip = |id: &'static str,
+                                label: &'static str,
+                                tpl_title: &'static str,
+                                tpl_tag: &'static str,
+                                tpl_body: &'static str,
+                                cx: &mut Context<Self>| {
+                components::compact_button(label, Variant::Ghost, metrics)
+                    .flex_none()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        if let Some(editor) = this.notes_panel.editor.as_mut() {
+                            let title_f = editor.title.clone();
+                            let body_f = editor.body.clone();
+                            if !tpl_tag.is_empty()
+                                && !editor
+                                    .tag_chips
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case(tpl_tag))
+                            {
+                                editor.tag_chips.push(tpl_tag.to_owned());
+                            }
+                            title_f.update(cx, |f, cx| f.set_text(tpl_title, cx));
+                            body_f.update(cx, |a, cx| a.replace_all(tpl_body, cx));
+                            window.focus(body_f.read(cx).focus_handle());
+                            cx.notify();
+                        }
+                    }))
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::HAIRLINE))
+                .bg(theme::swatch(palette::RAISED))
+                .border_b_1()
+                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                .debug_selector(|| "notes.editor.templates".to_owned())
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .mr(metrics.scale(spacing::HAIRLINE))
+                        .child(strings.starter_templates),
+                )
+                .child(starter_chip(
+                    "notes.editor.tpl.incident",
+                    strings.template_incident,
+                    strings.template_incident,
+                    "incident",
+                    "## Symptoms\n\n- \n\n## Diagnostics\n\n```sh\nsystemctl status {{service:nginx}}\njournalctl -u {{service:nginx}} -n {{lines:100}} --no-pager\n```\n\n## Mitigation\n\n- [ ] Verify error rate\n- [ ] Apply fix\n- [ ] Confirm recovery\n",
+                    cx,
+                ))
+                .child(starter_chip(
+                    "notes.editor.tpl.deploy",
+                    strings.template_deploy,
+                    strings.template_deploy,
+                    "deploy",
+                    "> [!WARNING]\n> Confirm backups and rollback tag before deploying.\n\n## Pre-flight\n\n- [ ] Check disk & memory (`df -h && free -h`)\n- [ ] Verify target version `{{version:latest}}`\n\n## Deploy\n\n```sh\ngit fetch --tags && git checkout {{version:latest}}\n```\n\n## Post-flight\n\n- [ ] Health check passes\n- [ ] Monitor logs for 5 minutes\n",
+                    cx,
+                ))
+                .child(starter_chip(
+                    "notes.editor.tpl.service",
+                    strings.template_service,
+                    strings.template_service,
+                    "runbook",
+                    "## Health Check\n\n```sh\nsystemctl is-active {{service:nginx}}\nss -tulpn | grep {{port:80}}\n```\n\n## Safe Reload\n\n```sh\nsystemctl reload {{service:nginx}}\n```\n",
+                    cx,
+                ))
+        });
+
         let body_card = div()
             .flex()
             .flex_col()
@@ -4444,6 +5074,7 @@ impl ShelluneView {
             .bg(theme::swatch(palette::CANVAS))
             .overflow_hidden()
             .child(toolbar)
+            .children(starter_bar)
             .child(body_content);
 
         let body = div()
@@ -4499,12 +5130,12 @@ impl ShelluneView {
             })
     }
 
-    /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft. The editor and its footer both
-    /// listen, since in the dialog the footer is drawn outside the editor.
+    /// Cmd/Ctrl+S and Cmd/Ctrl+Enter save the draft; Cmd/Ctrl+B/I/E/K apply Markdown
+    /// formatting when the body editor is focused; Cmd/Ctrl+Shift+P toggles Edit/Preview.
     fn notes_save_shortcut(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let modifiers = &event.keystroke.modifiers;
@@ -4515,6 +5146,39 @@ impl ShelluneView {
         {
             cx.stop_propagation();
             self.save_note_editor(cx);
+            return;
+        }
+        if key == "p"
+            && modifiers.number_of_modifiers() == 2
+            && modifiers.secondary()
+            && modifiers.shift
+        {
+            if let Some(editor) = self.notes_panel.editor.as_mut() {
+                editor.mode = match editor.mode {
+                    NoteEditorMode::Edit => NoteEditorMode::Preview,
+                    NoteEditorMode::Preview | NoteEditorMode::Split => NoteEditorMode::Edit,
+                };
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if modifiers.number_of_modifiers() == 1 && modifiers.secondary() {
+            let fmt = match key {
+                "b" => Some(MarkdownFormat::Bold),
+                "i" => Some(MarkdownFormat::Italic),
+                "e" => Some(MarkdownFormat::InlineCode),
+                "k" => Some(MarkdownFormat::Link),
+                _ => None,
+            };
+            if let Some(fmt) = fmt
+                && let Some(body) = self.notes_panel.editor.as_ref().map(|e| e.body.clone())
+                && body.read(cx).focus_handle().is_focused(window)
+            {
+                body.update(cx, |area, cx| area.apply_markdown_format(fmt, cx));
+                cx.stop_propagation();
+                cx.notify();
+            }
         }
     }
 
@@ -4528,6 +5192,9 @@ impl ShelluneView {
         } else {
             "Ctrl+S"
         };
+        let body_chars = editor.body.read(cx).text().chars().count();
+        let near_limit = body_chars >= MAX_NOTE_BODY_CHARS.saturating_mul(85) / 100;
+        let over_limit = body_chars > MAX_NOTE_BODY_CHARS;
         let actions = div()
             .flex()
             .flex_wrap()
@@ -4547,6 +5214,29 @@ impl ShelluneView {
                     .child(components::kbd(save_keys, metrics))
                     .child(strings.save_hint),
             )
+            .when(body_chars > 0, |row| {
+                let count_text = copy::fill(
+                    strings.body_chars_count,
+                    &[
+                        ("count", &body_chars.to_string()),
+                        ("max", &MAX_NOTE_BODY_CHARS.to_string()),
+                    ],
+                );
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(if over_limit {
+                            palette::DANGER
+                        } else if near_limit {
+                            palette::WARNING
+                        } else {
+                            palette::TEXT_MUTED
+                        }))
+                        .debug_selector(|| "notes.editor.char_count".to_owned())
+                        .child(SharedString::from(count_text)),
+                )
+            })
             .child(div().flex_1())
             .child(
                 components::button(strings.cancel, Variant::Ghost, metrics)
@@ -5071,6 +5761,28 @@ impl ShelluneView {
         }
     }
 
+    /// Reads every parameter field value inside the open `{{var}}` dialog, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_template_var_values_for_test(&self, cx: &gpui::App) -> Vec<String> {
+        self.notes_panel
+            .template_fill
+            .as_ref()
+            .map(|dialog| {
+                dialog
+                    .fields
+                    .iter()
+                    .map(|f| f.read(cx).text().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Resets checked Markdown task items on `id`, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_reset_tasks_for_test(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        self.reset_note_tasks(id, cx);
+    }
+
     /// Exports a note directly to `path`, for a test.
     #[cfg(test)]
     pub(crate) fn notes_export_to_path_for_test(
@@ -5227,11 +5939,12 @@ pub(crate) type NotesEditorFieldsForTest = (
     gpui::Point<Pixels>,
 );
 
-/// What a row of the side panel's group and tag drop-down narrows the notes to.
+/// What a row of the side panel's group, host, and tag drop-down narrows the notes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SideFilterPick {
     Dangling,
     Group(GroupPath),
+    Host(HostId),
     Tag(String),
 }
 
@@ -5242,6 +5955,7 @@ enum SideDetailAction {
     CopyMarkdown,
     Duplicate,
     Export,
+    ResetTasks,
     Delete,
 }
 
@@ -5268,6 +5982,7 @@ fn note_excerpt(title: &str, body: &str) -> Option<String> {
                 MdBlock::Heading { inlines, .. }
                 | MdBlock::Paragraph(inlines)
                 | MdBlock::Quote(inlines)
+                | MdBlock::Callout { inlines, .. }
                 | MdBlock::ListItem { inlines, .. } => inlines,
                 _ => return None,
             };

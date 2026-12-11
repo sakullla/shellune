@@ -433,13 +433,92 @@ pub fn toggle_markdown_task_line(body: &str, line_index: usize) -> Option<String
     None
 }
 
+/// Counts `(completed, total)` GFM task list items in `body`, ignoring fenced code blocks.
+#[must_use]
+pub fn count_markdown_tasks(body: &str) -> (usize, usize) {
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut completed = 0usize;
+    let mut total = 0usize;
+
+    for raw_line in body.split('\n') {
+        let content = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let in_fence = if let Some((fence_char, fence_len)) = open_fence {
+            if is_closing_fence(content, fence_char, fence_len) {
+                open_fence = None;
+            }
+            true
+        } else if let Some((fence_char, fence_len, _)) = parse_opening_fence(content) {
+            open_fence = Some((fence_char, fence_len));
+            true
+        } else {
+            false
+        };
+        if !in_fence && let Some((_, checked)) = find_task_checkbox_byte_offset(content) {
+            total += 1;
+            if checked {
+                completed += 1;
+            }
+        }
+    }
+
+    (completed, total)
+}
+
+/// Unchecks every checked GFM task list item (`[x]` / `[X]` -> `[ ]`) in `body`,
+/// preserving all other text, indentation, markers, fenced code blocks, and line endings.
+///
+/// Returns `None` when `body` contains no checked task items.
+#[must_use]
+pub fn reset_markdown_tasks(body: &str) -> Option<String> {
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut out = String::with_capacity(body.len());
+    let mut changed = false;
+
+    for segment in body.split_inclusive('\n') {
+        let without_lf = segment.strip_suffix('\n').unwrap_or(segment);
+        let content = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+
+        let in_fence = if let Some((fence_char, fence_len)) = open_fence {
+            if is_closing_fence(content, fence_char, fence_len) {
+                open_fence = None;
+            }
+            true
+        } else if let Some((fence_char, fence_len, _)) = parse_opening_fence(content) {
+            open_fence = Some((fence_char, fence_len));
+            true
+        } else {
+            false
+        };
+
+        if !in_fence && let Some((rel_offset, true)) = find_task_checkbox_byte_offset(content) {
+            out.push_str(&segment[..rel_offset]);
+            out.push(' ');
+            out.push_str(&segment[rel_offset + 1..]);
+            changed = true;
+        } else {
+            out.push_str(segment);
+        }
+    }
+
+    changed.then_some(out)
+}
+
+/// One parsed `{{name}}` or `{{name:default}}` template placeholder in a code block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateVarSpec {
+    /// Variable identifier matching `[A-Za-z0-9_-]+`.
+    pub name: String,
+    /// Optional default value after `:`, when specified (`{{name:default}}`).
+    pub default: Option<String>,
+}
+
 fn is_template_var_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-/// Parses a `{{name}}` placeholder starting at `start` (`&code[start..]` starts with `{{`),
-/// returning `(name, end_offset)` when `name` matches `[A-Za-z0-9_-]+`.
-fn parse_template_var(code: &str, start: usize) -> Option<(&str, usize)> {
+/// Parses a `{{name}}` or `{{name:default}}` placeholder starting at `start`
+/// (`&code[start..]` starts with `{{`), returning `(name, default, end_offset)`.
+fn parse_template_var_spec(code: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
     let bytes = code.as_bytes();
     if bytes.get(start) != Some(&b'{') || bytes.get(start + 1) != Some(&b'{') {
         return None;
@@ -452,39 +531,81 @@ fn parse_template_var(code: &str, start: usize) -> Option<(&str, usize)> {
     if cursor == name_start {
         return None;
     }
+    let name = &code[name_start..cursor];
     if bytes.get(cursor) == Some(&b'}') && bytes.get(cursor + 1) == Some(&b'}') {
-        Some((&code[name_start..cursor], cursor + 2))
-    } else {
-        None
+        return Some((name, None, cursor + 2));
     }
+    if bytes.get(cursor) == Some(&b':') {
+        let default_start = cursor + 1;
+        let mut end = default_start;
+        while end + 1 < bytes.len() {
+            if bytes[end] == b'\n' || bytes[end] == b'\r' {
+                return None;
+            }
+            if bytes[end] == b'}' && bytes[end + 1] == b'}' {
+                return Some((name, Some(&code[default_start..end]), end + 2));
+            }
+            end += 1;
+        }
+    }
+    None
 }
 
-/// Extracts unique `{{var}}` placeholder names from `code` in first-appearance order.
+/// Extracts unique `{{var}}` and `{{var:default}}` placeholders from `code` in
+/// first-appearance order.
 ///
-/// Variable names match `[A-Za-z0-9_-]+`.
+/// Variable names match `[A-Za-z0-9_-]+`. When the same variable appears multiple
+/// times, the first non-empty default value is kept.
 #[must_use]
-pub fn extract_template_vars(code: &str) -> Vec<String> {
-    let mut vars = Vec::new();
-    let mut seen = HashSet::new();
+pub fn extract_template_var_specs(code: &str) -> Vec<TemplateVarSpec> {
+    let mut specs: Vec<TemplateVarSpec> = Vec::new();
+    let mut indices: HashMap<&str, usize> = HashMap::new();
     let bytes = code.as_bytes();
     let mut i = 0;
     while i + 4 < bytes.len() {
         if bytes[i] == b'{'
             && bytes[i + 1] == b'{'
-            && let Some((name, end)) = parse_template_var(code, i)
+            && let Some((name, default, end)) = parse_template_var_spec(code, i)
         {
-            if seen.insert(name) {
-                vars.push(name.to_owned());
+            let default_owned = default.map(str::to_owned);
+            if let Some(&existing_idx) = indices.get(name) {
+                if specs[existing_idx]
+                    .default
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                    && default_owned.as_deref().is_some_and(|d| !d.is_empty())
+                {
+                    specs[existing_idx].default = default_owned;
+                }
+            } else {
+                indices.insert(name, specs.len());
+                specs.push(TemplateVarSpec {
+                    name: name.to_owned(),
+                    default: default_owned,
+                });
             }
             i = end;
             continue;
         }
         i += 1;
     }
-    vars
+    specs
 }
 
-/// Performs single-pass literal substitution of `{{var}}` placeholders in `code`.
+/// Extracts unique `{{var}}` / `{{var:default}}` placeholder names from `code` in
+/// first-appearance order.
+///
+/// Variable names match `[A-Za-z0-9_-]+`.
+#[must_use]
+pub fn extract_template_vars(code: &str) -> Vec<String> {
+    extract_template_var_specs(code)
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Performs single-pass literal substitution of `{{var}}` and `{{var:default}}`
+/// placeholders in `code`.
 ///
 /// Placeholders present in `values` are replaced with their literal value without
 /// re-scanning the substituted text; placeholders absent from `values` are left intact.
@@ -497,7 +618,7 @@ pub fn substitute_template_vars(code: &str, values: &HashMap<String, String>) ->
     while i + 4 < bytes.len() {
         if bytes[i] == b'{'
             && bytes[i + 1] == b'{'
-            && let Some((name, end)) = parse_template_var(code, i)
+            && let Some((name, _default, end)) = parse_template_var_spec(code, i)
         {
             if let Some(value) = values.get(name) {
                 out.push_str(&code[last..i]);
@@ -511,6 +632,199 @@ pub fn substitute_template_vars(code: &str, values: &HashMap<String, String>) ->
     }
     out.push_str(&code[last..]);
     out
+}
+
+/// Heuristic check for destructive or high-impact shell/SQL commands so runbook
+/// and AI code cards can surface a subtle caution badge before confirmation.
+#[must_use]
+pub fn is_risky_shell_command(code: &str) -> bool {
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        // Check `rm` with recursive + force flags (`-rf`, `-fr`, `-r -f`, `--recursive`).
+        if tokens.contains(&"rm")
+            && (tokens
+                .iter()
+                .any(|t| t.starts_with('-') && t.contains('r') && t.contains('f'))
+                || (tokens.iter().any(|t| *t == "-r" || *t == "--recursive")
+                    && tokens.iter().any(|t| *t == "-f" || *t == "--force")))
+        {
+            return true;
+        }
+        // Destructive disk / system / firewall / permission / database operations.
+        const PATTERNS: &[&str] = &[
+            "mkfs",
+            "dd if=",
+            "wipefs",
+            "fdisk ",
+            "parted ",
+            "> /dev/sd",
+            "> /dev/nvme",
+            "> /dev/disk",
+            "chmod -r 777",
+            "chmod -r 000",
+            ":(){",
+            "iptables -f",
+            "nft flush ruleset",
+            "drop database",
+            "drop table",
+            "truncate table",
+            "kubectl delete ",
+            "helm uninstall ",
+            "terraform destroy",
+        ];
+        if PATTERNS.iter().any(|pat| lower.contains(pat)) {
+            return true;
+        }
+        if tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "reboot" | "shutdown" | "poweroff" | "halt" | "init" | "telinit"
+            )
+        }) && (tokens.contains(&"reboot")
+            || tokens.contains(&"shutdown")
+            || tokens.contains(&"poweroff")
+            || tokens.contains(&"halt")
+            || lower.contains("init 0")
+            || lower.contains("init 6")
+            || lower.contains("telinit 0")
+            || lower.contains("telinit 6"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses an imported Markdown document into `(title, tags, body)`, recognising
+/// optional simple YAML frontmatter (`title:` and `tags:`) or a leading `# H1`
+/// heading, and falling back to `fallback_title`.
+#[must_use]
+pub fn parse_imported_markdown(fallback_title: &str, raw: &str) -> (String, Vec<String>, String) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut fm_title: Option<String> = None;
+    let mut fm_tags: Vec<String> = Vec::new();
+    let mut body = normalized.as_str();
+
+    if let Some(after_open) = normalized
+        .strip_prefix("---\n")
+        .or_else(|| normalized.strip_prefix("--- \n"))
+        && let Some(close_idx) = after_open.find("\n---")
+    {
+        let fm_block = &after_open[..close_idx];
+        let rest_after = &after_open[close_idx + 4..];
+        let valid_close = rest_after.is_empty()
+            || rest_after.starts_with('\n')
+            || rest_after.trim_start_matches(' ').starts_with('\n');
+        if valid_close {
+            let mut in_tags_list = false;
+            for line in fm_block.lines() {
+                let trimmed = line.trim();
+                if in_tags_list {
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        let tag = item.trim().trim_matches(['"', '\'']).trim();
+                        if !tag.is_empty() {
+                            fm_tags.push(tag.to_owned());
+                        }
+                        continue;
+                    }
+                    in_tags_list = false;
+                }
+                if let Some((key, val)) = trimmed.split_once(':') {
+                    let key_lower = key.trim().to_ascii_lowercase();
+                    let val_trim = val.trim();
+                    if key_lower == "title" && !val_trim.is_empty() {
+                        let cleaned = val_trim.trim_matches(['"', '\'']).trim();
+                        if !cleaned.is_empty() {
+                            fm_title = Some(cleaned.to_owned());
+                        }
+                    } else if key_lower == "tags" {
+                        if val_trim.is_empty() {
+                            in_tags_list = true;
+                        } else {
+                            let inner = val_trim
+                                .strip_prefix('[')
+                                .and_then(|s| s.strip_suffix(']'))
+                                .unwrap_or(val_trim);
+                            for part in inner.split(',') {
+                                let tag = part.trim().trim_matches(['"', '\'']).trim();
+                                if !tag.is_empty() {
+                                    fm_tags.push(tag.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            body = rest_after
+                .strip_prefix('\n')
+                .unwrap_or(rest_after)
+                .trim_start_matches('\n');
+        }
+    }
+
+    // If no frontmatter title, extract a leading `# Heading` line.
+    if fm_title.is_none() {
+        let trimmed_body = body.trim_start_matches('\n');
+        if let Some(first_line) = trimmed_body.lines().next()
+            && let Some(heading) = first_line.trim_start().strip_prefix("# ")
+        {
+            let cleaned = heading.trim().trim_end_matches('#').trim();
+            if !cleaned.is_empty() {
+                fm_title = Some(cleaned.to_owned());
+                if let Some(newline_pos) = trimmed_body.find('\n') {
+                    body = trimmed_body[newline_pos + 1..].trim_start_matches('\n');
+                } else {
+                    body = "";
+                }
+            }
+        }
+    }
+
+    let raw_title = fm_title
+        .as_deref()
+        .unwrap_or(fallback_title)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let title_trimmed = raw_title.trim();
+    let title: String = if title_trimmed.is_empty() {
+        "Imported note".to_owned()
+    } else {
+        title_trimmed.chars().take(MAX_NOTE_TITLE_CHARS).collect()
+    };
+
+    let mut clean_tags = Vec::new();
+    let mut seen = HashSet::new();
+    for tag in fm_tags {
+        let cleaned: String = tag.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clamped: String = trimmed.chars().take(MAX_NOTE_TAG_CHARS).collect();
+        if seen.insert(clamped.to_ascii_lowercase()) {
+            clean_tags.push(clamped);
+            if clean_tags.len() >= MAX_NOTE_TAGS {
+                break;
+            }
+        }
+    }
+
+    let body_clamped: String = if body.chars().count() > MAX_NOTE_BODY_CHARS {
+        body.chars().take(MAX_NOTE_BODY_CHARS).collect()
+    } else {
+        body.to_owned()
+    };
+
+    (title, clean_tags, body_clamped)
 }
 
 /// One saved Runbook note (R2, R3).
@@ -870,6 +1184,24 @@ impl NoteBook {
             return Ok(false);
         };
         check_body(&updated)?;
+        note.body = updated;
+        note.updated_unix = updated_unix;
+        Ok(true)
+    }
+
+    /// Resets every checked GFM task list item inside note `id` back to unchecked,
+    /// returning `Ok(true)` when at least one checkbox changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoteProblem::Unknown`] when `id` is missing.
+    pub fn reset_tasks(&mut self, id: NoteId, updated_unix: u64) -> Result<bool, NoteProblem> {
+        let Some(note) = self.notes.iter_mut().find(|note| note.id == id) else {
+            return Err(NoteProblem::Unknown { id });
+        };
+        let Some(updated) = reset_markdown_tasks(&note.body) else {
+            return Ok(false);
+        };
         note.body = updated;
         note.updated_unix = updated_unix;
         Ok(true)
@@ -1410,5 +1742,82 @@ SELECT 1;
         let mut svc_map = HashMap::new();
         svc_map.insert("svc".to_owned(), "nginx".to_owned());
         assert_eq!(substitute_template_vars("{{{svc}}}", &svc_map), "{nginx}");
+
+        // Defaults `{{var:default}}` are extracted and substituted cleanly.
+        let with_defaults = "kubectl logs {{pod}} -n {{namespace:default}} --tail={{lines:200}}";
+        let specs = extract_template_var_specs(with_defaults);
+        assert_eq!(
+            specs,
+            vec![
+                TemplateVarSpec {
+                    name: "pod".to_owned(),
+                    default: None
+                },
+                TemplateVarSpec {
+                    name: "namespace".to_owned(),
+                    default: Some("default".to_owned())
+                },
+                TemplateVarSpec {
+                    name: "lines".to_owned(),
+                    default: Some("200".to_owned())
+                },
+            ]
+        );
+        let mut vals = HashMap::new();
+        vals.insert("pod".to_owned(), "api-0".to_owned());
+        vals.insert("namespace".to_owned(), "prod".to_owned());
+        vals.insert("lines".to_owned(), "50".to_owned());
+        assert_eq!(
+            substitute_template_vars(with_defaults, &vals),
+            "kubectl logs api-0 -n prod --tail=50"
+        );
+    }
+
+    #[test]
+    fn count_and_reset_markdown_tasks_skip_fenced_blocks() {
+        let body = "# Deploy\r\n- [x] Build\r\n- [ ] Verify\r\n  * [X] Tag\r\n```md\r\n- [x] Inside code\r\n```";
+        assert_eq!(count_markdown_tasks(body), (2, 3));
+        let reset = reset_markdown_tasks(body).expect("reset changes checked tasks");
+        assert_eq!(count_markdown_tasks(&reset), (0, 3));
+        assert!(reset.contains("- [ ] Build\r\n"));
+        assert!(reset.contains("  * [ ] Tag\r\n"));
+        assert!(reset.contains("- [x] Inside code\r\n"));
+        assert_eq!(reset_markdown_tasks(&reset), None);
+
+        let mut book = NoteBook::new();
+        let id = book
+            .create("Deploy", [], NoteScope::Global, body, 10)
+            .expect("created");
+        assert!(book.reset_tasks(id, 25).expect("reset"));
+        assert_eq!(
+            count_markdown_tasks(book.get(id).expect("exists").body()),
+            (0, 3)
+        );
+        assert_eq!(book.get(id).expect("exists").updated_unix(), 25);
+        assert!(!book.reset_tasks(id, 30).expect("already clean"));
+        assert_eq!(book.get(id).expect("exists").updated_unix(), 25);
+    }
+
+    #[test]
+    fn risky_shell_command_detection_and_imported_markdown_parsing() {
+        assert!(is_risky_shell_command("sudo rm -rf /var/data"));
+        assert!(is_risky_shell_command("kubectl delete pod api-0"));
+        assert!(is_risky_shell_command("DROP TABLE users;"));
+        assert!(!is_risky_shell_command(
+            "# rm -rf /tmp/old\nls -la /var/log"
+        ));
+        assert!(!is_risky_shell_command("systemctl status nginx"));
+
+        let raw = "---\ntitle: \"Restart Nginx\"\ntags: [ops, nginx]\n---\n\nCheck config:\n```sh\nnginx -t\n```";
+        let (title, tags, body) = parse_imported_markdown("fallback", raw);
+        assert_eq!(title, "Restart Nginx");
+        assert_eq!(tags, vec!["ops", "nginx"]);
+        assert!(body.starts_with("Check config:"));
+
+        let h1_raw = "# Disk Cleanup\n\n- [ ] Check `df -h`";
+        let (title2, tags2, body2) = parse_imported_markdown("disk", h1_raw);
+        assert_eq!(title2, "Disk Cleanup");
+        assert!(tags2.is_empty());
+        assert_eq!(body2, "- [ ] Check `df -h`");
     }
 }

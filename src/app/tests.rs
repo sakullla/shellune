@@ -90970,3 +90970,146 @@ fn notes_open_in_the_dialog_while_a_connection_is_set_up_in_its_tab(cx: &mut Tes
     );
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
 }
+
+#[gpui::test]
+fn notes_terminal_capture_checklist_reset_outline_and_template_defaults_work(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let live = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, live);
+
+    // 1. Capture a command block directly into a Runbook note draft in the side panel.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_note_draft_from_command_block(
+                "systemctl status nginx".to_owned(),
+                "active (running)".to_owned(),
+                Some(0),
+                Some("/etc/nginx".to_owned()),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).notes_side_panel_drawn_for_test()));
+    assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+
+    // Save the drafted command block note.
+    click(cx, "notes.editor.save");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+
+    // 2. Create a note with checklist items, headings, callout, and {{var:default}} code block.
+    let note_id = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test(
+                    "Deploy Runbook",
+                    vec!["ops".to_owned()],
+                    shellune_core::NoteScope::Global,
+                    "## Pre-flight\n\n> [!WARNING]\n> Confirm backups.\n\n- [x] Check disk\n- [ ] Check memory\n\n## Restart\n\n```sh\nkubectl rollout restart deploy/{{app}} -n {{ns:staging}}\n```",
+                    cx,
+                )
+                .expect("create runbook");
+            view.notes_select_for_test(id, cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("notes.detail.tasks").is_some(),
+        "checklist progress badge renders in detail header"
+    );
+    assert!(
+        cx.debug_bounds("notes.detail.outline.toggle").is_some(),
+        "outline button renders for multi-heading notes"
+    );
+    click(cx, "notes.detail.outline.toggle");
+    assert!(
+        cx.debug_bounds("notes.detail.outline").is_some(),
+        "clicking outline opens section list"
+    );
+
+    // 3. Reset checklist checkboxes cleanly.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.notes_reset_tasks_for_test(note_id, cx));
+    });
+    cx.run_until_parked();
+    let (done, total) = cx.update(|_window, app| {
+        let body = view
+            .read(app)
+            .notes_book_for_test()
+            .get(note_id)
+            .expect("note")
+            .body();
+        shellune_core::count_markdown_tasks(body)
+    });
+    assert_eq!((done, total), (0, 2));
+
+    // 4. Parameter fill pre-fills `{{ns:staging}}` default and remembers `app` across invocations.
+    click(cx, "notes.code.insert.0");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("notes.template_fill.field.0").is_some());
+    let values = cx.update(|_window, app| view.read(app).notes_template_var_values_for_test(app));
+    assert_eq!(values, vec!["".to_owned(), "staging".to_owned()]);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_template_var_for_test(0, "payments-api", cx);
+        });
+    });
+    click(cx, "notes.template_fill.confirm");
+    cx.run_until_parked();
+    assert!(!cx.update(|_window, app| view.read(app).notes_template_fill_open_for_test()));
+
+    // Opening another block sharing `{{app}}` pre-fills `payments-api` from session memory.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.stage_terminal_command_or_template(
+                "kubectl logs deploy/{{app}}",
+                false,
+                false,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let remembered =
+        cx.update(|_window, app| view.read(app).notes_template_var_values_for_test(app));
+    assert_eq!(remembered, vec!["payments-api".to_owned()]);
+}
+
+#[gpui::test]
+fn ai_recent_terminal_output_attach_and_thinking_stream_work(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let live = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, live);
+
+    // Feed terminal output so recent output attach has content.
+    cx.update(|_window, app| {
+        let pane = view.read(app).pane().cloned().expect("active pane");
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"nginx: [emerg] bind() to 0.0.0.0:80 failed\r\n", cx);
+        });
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.ai_attach_recent_terminal_output(cx);
+        });
+    });
+    cx.run_until_parked();
+    let has_recent_chip = cx.update(|_window, app| {
+        view.read(app)
+            .ai_context_for_test()
+            .chips()
+            .iter()
+            .any(|chip| matches!(chip, shellune_ai::ContextChip::RecentTerminalOutput { .. }))
+    });
+    assert!(has_recent_chip, "recent terminal output chip was attached");
+    assert!(
+        cx.debug_bounds("ai.chip.0").is_some(),
+        "recent terminal output chip is visible in composer"
+    );
+}

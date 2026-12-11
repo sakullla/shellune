@@ -4402,7 +4402,11 @@ impl ShelluneView {
         }
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
             let ai_enabled = self.ai_enabled;
-            pane.update(cx, |pane, cx| pane.set_ai_enabled(ai_enabled, cx));
+            let notes_enabled = self.notes_enabled;
+            pane.update(cx, |pane, cx| {
+                pane.set_ai_enabled(ai_enabled, cx);
+                pane.set_notes_enabled(notes_enabled, cx);
+            });
         }
         self.repaint_terminals(cx);
         self.saved_preferences = Some(saved.clone());
@@ -6906,6 +6910,7 @@ impl ShelluneView {
         let highlight = self.highlight_output;
         let focus_mode = self.focus_mode;
         let ai_enabled = self.ai_enabled;
+        let notes_enabled = self.notes_enabled;
         let style_config = self.terminal_style_config();
         let window_appearance = self.window_appearance_now(cx);
         pane.update(cx, |pane, cx| {
@@ -6913,6 +6918,7 @@ impl ShelluneView {
             pane.set_highlight(highlight, cx);
             pane.set_focus_mode(focus_mode);
             pane.set_ai_enabled(ai_enabled, cx);
+            pane.set_notes_enabled(notes_enabled, cx);
             pane.apply_style_config(style_config, window_appearance, cx);
         });
         let pane_focus = pane.read(cx).focus_handle().clone();
@@ -7931,6 +7937,7 @@ impl ShelluneView {
                 command,
                 output,
                 exit_code,
+                cwd,
             } => {
                 if self.workspace.layout_mut().focus_session(id) {
                     self.active = Some(id);
@@ -7941,11 +7948,34 @@ impl ShelluneView {
                             command,
                             output,
                             exit_code,
-                            cwd: None,
+                            cwd,
                         },
                         cx,
                     );
                     self.open_ai_panel(cx);
+                }
+                return;
+            }
+            terminal::PaneRequest::SaveSelectionToNote(text) => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                if self.notes_enabled {
+                    self.open_note_draft_from_terminal_selection(text, cx);
+                }
+                return;
+            }
+            terminal::PaneRequest::SaveCommandBlockToNote {
+                command,
+                output,
+                exit_code,
+                cwd,
+            } => {
+                if self.workspace.layout_mut().focus_session(id) {
+                    self.active = Some(id);
+                }
+                if self.notes_enabled {
+                    self.open_note_draft_from_command_block(command, output, exit_code, cwd, cx);
                 }
                 return;
             }
@@ -22314,6 +22344,20 @@ impl ShelluneView {
                     )
                     .tooltip(components::tooltip(notes_strings.title))
                     .child(div().min_w_0().truncate().child(shared.side_tab_notes));
+                let session_notes_count = self.active_session_bound_notes_count();
+                if session_notes_count > 0 {
+                    seg = seg.child(
+                        div()
+                            .flex_none()
+                            .px(metrics.scale(spacing::HAIRLINE))
+                            .rounded(px(radius::SMALL))
+                            .bg(theme::swatch(palette::ACCENT_TINT))
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                            .child(SharedString::from(session_notes_count.to_string())),
+                    );
+                }
                 if notes_active {
                     seg = seg
                         .bg(theme::swatch(palette::SEGMENT_THUMB))

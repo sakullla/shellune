@@ -25,7 +25,8 @@ use gpui::{
 };
 use indexmap::{Equivalent, IndexMap};
 use shellune_core::{
-    MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code, parse_markdown,
+    CalloutKind, MdBlock, MdInline, NoteCodeBlock, SyntaxKind, TableAlign, highlight_code,
+    is_risky_shell_command, parse_markdown,
 };
 
 use crate::app::components::{self, ControlState};
@@ -423,6 +424,16 @@ pub fn is_safe_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Draws a plain text block with partial drag-selection and double-click word selection.
+pub fn selectable_plain_text(
+    id: impl Into<SharedString>,
+    text: &str,
+    options: &MarkdownOptions,
+) -> SelectableTextElement {
+    let inlines = [MdInline::Text(text.to_owned())];
+    selectable_inlines(id.into(), &inlines, options)
+}
+
 /// Draws a document's blocks in a column as wide as its parent.
 pub fn render_markdown(blocks: &[MdBlock], options: &MarkdownOptions, metrics: Metrics) -> Div {
     let mut column = div()
@@ -523,6 +534,71 @@ fn text_block(
             .border_color(theme::swatch(palette::BORDER_STRONG))
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .child(selectable_inlines(block_id, inlines, options)),
+        MdBlock::Callout { kind, inlines } => {
+            let strings = copy::shared_for(options.locale);
+            let (icon, label, accent, surface) = match kind {
+                CalloutKind::Note => (
+                    Icon::Info,
+                    strings.callout_note,
+                    theme::swatch(palette::ACCENT),
+                    theme::swatch(palette::ACCENT_TINT),
+                ),
+                CalloutKind::Tip => (
+                    Icon::Sparkle,
+                    strings.callout_tip,
+                    theme::swatch(palette::POSITIVE),
+                    theme::swatch(palette::POSITIVE_TINT),
+                ),
+                CalloutKind::Important => (
+                    Icon::Info,
+                    strings.callout_important,
+                    theme::swatch(palette::ACCENT),
+                    theme::swatch(palette::ACCENT_TINT),
+                ),
+                CalloutKind::Warning => (
+                    Icon::AlertTriangle,
+                    strings.callout_warning,
+                    theme::swatch(palette::WARNING),
+                    theme::swatch(palette::WARNING_TINT),
+                ),
+                CalloutKind::Caution => (
+                    Icon::AlertCircle,
+                    strings.callout_caution,
+                    theme::swatch(palette::DANGER),
+                    theme::swatch(palette::DANGER_TINT),
+                ),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HALF))
+                .px(metrics.scale(spacing::TIGHT))
+                .py(metrics.scale(spacing::NARROW))
+                .rounded(px(radius::MEDIUM))
+                .border_l_2()
+                .border_color(accent)
+                .bg(surface)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.scale(spacing::HALF))
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child(icons::icon(icon, metrics.caption_size(), accent))
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(selectable_inlines(block_id, inlines, options)),
+                )
+        }
         MdBlock::Table {
             headers,
             alignments,
@@ -1388,6 +1464,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 strings.code_no_terminal
             }
         };
+        let risky = is_risky_shell_command(&block.code);
         header = header
             .child(code_button(
                 CodeAction::Copy,
@@ -1397,6 +1474,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                     strings.code_copy_hint
                 },
                 copied,
+                false,
                 true,
                 &action_block,
                 &prefix,
@@ -1407,6 +1485,7 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
                 CodeAction::Insert,
                 terminal_hint(strings.code_insert_hint),
                 false,
+                false,
                 actions.live_terminal,
                 &action_block,
                 &prefix,
@@ -1415,8 +1494,13 @@ fn code_card(block: &NoteCodeBlock, options: &MarkdownOptions, metrics: Metrics)
             ))
             .child(code_button(
                 CodeAction::Run,
-                terminal_hint(strings.code_run_hint),
+                terminal_hint(if risky {
+                    strings.code_run_risky_hint
+                } else {
+                    strings.code_run_hint
+                }),
                 false,
+                risky && actions.live_terminal,
                 actions.live_terminal,
                 &action_block,
                 &prefix,
@@ -1488,6 +1572,7 @@ fn code_button(
     action: CodeAction,
     hint: &'static str,
     show_check: bool,
+    caution: bool,
     enabled: bool,
     block: &Rc<NoteCodeBlock>,
     prefix: &SharedString,
@@ -1507,6 +1592,22 @@ fn code_button(
     };
     let button = if show_check {
         components::done_icon_button(metrics)
+    } else if caution {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(metrics.compact_control_height())
+            .rounded(px(radius::SMALL))
+            .bg(theme::swatch(palette::DANGER_TINT))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::swatch(palette::DANGER_TINT)))
+            .child(icons::icon(
+                icon,
+                metrics.icon_size(),
+                theme::swatch(palette::DANGER),
+            ))
     } else {
         components::icon_only_button_with_state(icon, state, metrics)
     };

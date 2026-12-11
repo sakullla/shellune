@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use shellune_core::{
-    AiProtocol, AiProviderConfig, AiProviderProblem, SecretString, is_ai_loopback_host,
+    AiProtocol, AiProviderConfig, AiProviderProblem, SecretString, check_ai_base_url,
+    is_ai_loopback_host,
 };
 use ureq::http;
 use ureq::unversioned::resolver::DefaultResolver;
@@ -103,6 +104,50 @@ pub fn resolve_endpoint_url(provider: &AiProviderConfig) -> Result<String, AiErr
                 format!("{base}/messages")
             } else {
                 format!("{base}/v1/messages")
+            }
+        }
+    };
+    Ok(url)
+}
+
+/// Validates `base_url` (including the non-loopback `http://` risk guard) and
+/// resolves the models listing endpoint URL (`GET .../models`) for `protocol`.
+///
+/// Unlike [`resolve_endpoint_url`], this does not require a model id to be filled
+/// in yet, so the settings form can discover models before selecting one.
+///
+/// # Errors
+///
+/// Returns [`AiError::InsecureHttpNotConfirmed`] when `base_url` targets a
+/// non-loopback `http://` host without explicit confirmation, or
+/// [`AiError::InvalidConfig`] when `base_url` is malformed.
+pub fn resolve_models_url(
+    protocol: AiProtocol,
+    base_url: &str,
+    allow_insecure_http: bool,
+) -> Result<String, AiError> {
+    check_ai_base_url(base_url, allow_insecure_http).map_err(|problem| match problem {
+        AiProviderProblem::InsecureHttpNotConfirmed { host } => {
+            AiError::InsecureHttpNotConfirmed { host }
+        }
+        other => AiError::InvalidConfig {
+            reason: other.to_string(),
+        },
+    })?;
+    let mut base = base_url.trim().trim_end_matches('/');
+    for suffix in ["/chat/completions", "/responses", "/messages", "/models"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/');
+            break;
+        }
+    }
+    let url = match protocol {
+        AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => format!("{base}/models"),
+        AiProtocol::Anthropic => {
+            if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
             }
         }
     };

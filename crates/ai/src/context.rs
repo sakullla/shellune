@@ -198,6 +198,16 @@ pub enum ContextChip {
         /// Exact selected terminal text.
         text: String,
     },
+    /// Recent terminal scrollback lines explicitly attached by the user.
+    RecentTerminalOutput {
+        /// Optional short display label (e.g. session name).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Line count captured from the terminal buffer.
+        lines: usize,
+        /// Captured terminal output text.
+        text: String,
+    },
     /// One explicitly attached OSC 133/633 command block.
     CommandBlock(CommandBlockContext),
     /// Desensitized metadata for the active host.
@@ -217,6 +227,14 @@ impl ContextChip {
                 }
                 let lines = text.lines().count().max(1);
                 format!("Selection ({lines} lines)")
+            }
+            Self::RecentTerminalOutput { label, lines, text } => {
+                let count = (*lines).max(text.lines().count().max(1));
+                if let Some(label) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("{label} ({count} lines)")
+                } else {
+                    format!("Recent output ({count} lines)")
+                }
             }
             Self::CommandBlock(block) => {
                 let first = block.command.lines().next().unwrap_or("").trim();
@@ -239,6 +257,14 @@ impl ContextChip {
                 let heading = match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(label) => format!("### Selected Terminal Text ({label})"),
                     None => "### Selected Terminal Text".to_owned(),
+                };
+                let bounded = truncate_block(text, MAX_CONTEXT_CHIP_CHARS);
+                format!("{heading}\n```text\n{bounded}\n```")
+            }
+            Self::RecentTerminalOutput { label, text, .. } => {
+                let heading = match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(label) => format!("### Recent Terminal Output ({label})"),
+                    None => "### Recent Terminal Output".to_owned(),
                 };
                 let bounded = truncate_block(text, MAX_CONTEXT_CHIP_CHARS);
                 format!("{heading}\n```text\n{bounded}\n```")

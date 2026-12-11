@@ -392,6 +392,12 @@ pub const DEEPSEEK_DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 /// Default loopback base URL for local Ollama OpenAI-compatible API.
 pub const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
+/// Default base URL for OpenRouter OpenAI-compatible API.
+pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// Default base URL for Google Gemini OpenAI-compatible API.
+pub const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
 /// Protocol-linked default base URL used when switching protocol on an uncustomized URL (R5).
 #[must_use]
 pub const fn default_base_url_for_protocol(protocol: AiProtocol) -> &'static str {
@@ -416,16 +422,20 @@ pub enum AiProviderPreset {
     OpenAi,
     Anthropic,
     DeepSeek,
+    OpenRouter,
+    Gemini,
     Ollama,
     Custom,
 }
 
 impl AiProviderPreset {
     /// All presets in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::DeepSeek,
+        Self::OpenRouter,
+        Self::Gemini,
         Self::Ollama,
         Self::Custom,
     ];
@@ -435,9 +445,12 @@ impl AiProviderPreset {
     pub const fn protocol(self) -> AiProtocol {
         match self {
             Self::Anthropic => AiProtocol::Anthropic,
-            Self::OpenAi | Self::DeepSeek | Self::Ollama | Self::Custom => {
-                AiProtocol::OpenAiCompatible
-            }
+            Self::OpenAi
+            | Self::DeepSeek
+            | Self::OpenRouter
+            | Self::Gemini
+            | Self::Ollama
+            | Self::Custom => AiProtocol::OpenAiCompatible,
         }
     }
 
@@ -448,6 +461,8 @@ impl AiProviderPreset {
             Self::OpenAi => Some(OPENAI_DEFAULT_BASE_URL),
             Self::Anthropic => Some(ANTHROPIC_DEFAULT_BASE_URL),
             Self::DeepSeek => Some(DEEPSEEK_DEFAULT_BASE_URL),
+            Self::OpenRouter => Some(OPENROUTER_DEFAULT_BASE_URL),
+            Self::Gemini => Some(GEMINI_DEFAULT_BASE_URL),
             Self::Ollama => Some(OLLAMA_DEFAULT_BASE_URL),
             Self::Custom => None,
         }
@@ -460,6 +475,8 @@ impl AiProviderPreset {
             Self::OpenAi => Some("OpenAI"),
             Self::Anthropic => Some("Anthropic"),
             Self::DeepSeek => Some("DeepSeek"),
+            Self::OpenRouter => Some("OpenRouter"),
+            Self::Gemini => Some("Gemini"),
             Self::Ollama => Some("Ollama"),
             Self::Custom => None,
         }
@@ -472,6 +489,8 @@ impl AiProviderPreset {
             Self::OpenAi => Some("gpt-4.1"),
             Self::Anthropic => Some("claude-sonnet-4-20250514"),
             Self::DeepSeek => Some("deepseek-chat"),
+            Self::OpenRouter => Some("openai/gpt-4.1-mini"),
+            Self::Gemini => Some("gemini-2.5-flash"),
             Self::Ollama => Some("qwen2.5-coder:7b"),
             Self::Custom => None,
         }
@@ -495,6 +514,8 @@ impl AiProviderPreset {
             Self::OpenAi => "settings.ai.preset.openai",
             Self::Anthropic => "settings.ai.preset.anthropic",
             Self::DeepSeek => "settings.ai.preset.deepseek",
+            Self::OpenRouter => "settings.ai.preset.openrouter",
+            Self::Gemini => "settings.ai.preset.gemini",
             Self::Ollama => "settings.ai.preset.ollama",
             Self::Custom => "settings.ai.preset.custom",
         }
@@ -508,6 +529,11 @@ impl AiProviderPreset {
             Self::Anthropic
         } else if trimmed == DEEPSEEK_DEFAULT_BASE_URL && protocol == AiProtocol::OpenAiCompatible {
             Self::DeepSeek
+        } else if trimmed == OPENROUTER_DEFAULT_BASE_URL && protocol == AiProtocol::OpenAiCompatible
+        {
+            Self::OpenRouter
+        } else if trimmed == GEMINI_DEFAULT_BASE_URL && protocol == AiProtocol::OpenAiCompatible {
+            Self::Gemini
         } else if trimmed == OLLAMA_DEFAULT_BASE_URL && protocol == AiProtocol::OpenAiCompatible {
             Self::Ollama
         } else if trimmed == OPENAI_DEFAULT_BASE_URL
@@ -521,6 +547,22 @@ impl AiProviderPreset {
             Self::Custom
         }
     }
+}
+
+/// Transient model-discovery state inside the AI provider editor.
+#[derive(Clone, Debug)]
+pub enum AiModelsFetchState {
+    /// Querying `GET .../models` in a background thread.
+    Running {
+        request_id: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Discovery succeeded with a sorted list of model ids.
+    Loaded { models: Vec<String> },
+    /// Discovery failed with a secret-redacted diagnostic message.
+    Failed { message: String },
+    /// Fetching with this provider's stored API key requires unlocking the Vault first.
+    VaultLocked,
 }
 
 /// Transient connection-probe state inside the AI provider editor (R5).
@@ -585,6 +627,8 @@ pub struct AiProviderEditor {
     pub problem: Option<String>,
     /// Transient connection test result or running probe handle (never affects `is_dirty`).
     pub test_state: Option<AiConnectionTestState>,
+    /// Transient model-discovery result or running fetch handle (never affects `is_dirty`).
+    pub models_state: Option<AiModelsFetchState>,
 }
 
 impl AiProviderEditor {
@@ -599,9 +643,12 @@ impl AiProviderEditor {
             || !self.api_key.read(cx).text().is_empty()
     }
 
-    /// Cancels any running connection test probe immediately.
+    /// Cancels any running connection test probe or model discovery request immediately.
     pub fn cancel_test(&mut self) {
         if let Some(AiConnectionTestState::Running { cancel, .. }) = self.test_state.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(AiModelsFetchState::Running { cancel, .. }) = self.models_state.take() {
             cancel.store(true, Ordering::Release);
         }
     }
@@ -623,6 +670,10 @@ pub struct AiStreamState {
     pub provider_id: AiProviderId,
     /// Accumulated assistant text received so far.
     pub partial: String,
+    /// Accumulated reasoning/thinking text received so far, if the model emits it.
+    pub thinking: String,
+    /// Whether the live streaming thought process disclosure is expanded.
+    pub thinking_expanded: bool,
     /// Cached parsed Markdown AST for `partial`, invalidated only when `partial.len()` grows.
     cached_markdown: RefCell<(usize, Rc<Vec<MdBlock>>)>,
     /// Last time a streaming delta triggered a full UI repaint (for frame pacing).
@@ -650,6 +701,8 @@ impl AiStreamState {
             session_id,
             provider_id,
             partial: String::new(),
+            thinking: String::new(),
+            thinking_expanded: false,
             cached_markdown: RefCell::new((0, Rc::new(Vec::new()))),
             last_paint: None,
             paint_scheduled: false,
@@ -764,6 +817,16 @@ pub struct AiPanelState {
     /// Whether the transcript had the keyboard when the window was last drawn, so
     /// the reply the keys are on is marked only while they really are there.
     pub transcript_has_keys: bool,
+    /// In-memory attached context chips per `(conversation_id, user_message_index)`
+    /// so follow-up turns, Regenerate, and Edit & Resend preserve attached context
+    /// without bloating `ai_history.json` on disk.
+    pub turn_contexts: HashMap<(String, usize), ExplicitContext>,
+    /// In-memory reasoning/thinking text per `(conversation_id, assistant_message_index)`
+    /// so completed replies keep a collapsible "Thought process" disclosure without
+    /// polluting saved history, copied answers, or saved notes.
+    pub turn_thinking: HashMap<(String, usize), String>,
+    /// Expanded state of completed replies' thought process disclosures.
+    pub thinking_expanded: HashMap<(String, usize), bool>,
 }
 
 impl Default for AiPanelState {
@@ -805,7 +868,21 @@ impl AiPanelState {
             last_scroll_offset: px(0.0),
             keyboard_reply: None,
             transcript_has_keys: false,
+            turn_contexts: HashMap::new(),
+            turn_thinking: HashMap::new(),
+            thinking_expanded: HashMap::new(),
         }
+    }
+
+    /// Removes cached per-turn contexts and thinking disclosures for `conversation_id`
+    /// starting at `from_index` (inclusive).
+    pub fn prune_turn_metadata(&mut self, conversation_id: &str, from_index: usize) {
+        self.turn_contexts
+            .retain(|(conv, idx), _| conv != conversation_id || *idx < from_index);
+        self.turn_thinking
+            .retain(|(conv, idx), _| conv != conversation_id || *idx < from_index);
+        self.thinking_expanded
+            .retain(|(conv, idx), _| conv != conversation_id || *idx < from_index);
     }
 
     /// Attaches `chip` only if no semantically identical chip is already attached (R5).
@@ -918,6 +995,10 @@ impl AiPanelState {
         if let Some(last) = self.last_request.as_mut() {
             strip_notes(&mut last.chips);
         }
+        for ctx in self.turn_contexts.values_mut() {
+            strip_notes(ctx);
+        }
+        self.turn_contexts.retain(|_, ctx| !ctx.is_empty());
     }
 
     /// Whether the end of the transcript is within `slack` of where the reader is,
@@ -1043,6 +1124,10 @@ fn chips_same_identity(a: &ContextChip, b: &ContextChip) -> bool {
         (
             ContextChip::SelectedTerminalText { text: x, .. },
             ContextChip::SelectedTerminalText { text: y, .. },
+        ) => x == y,
+        (
+            ContextChip::RecentTerminalOutput { text: x, .. },
+            ContextChip::RecentTerminalOutput { text: y, .. },
         ) => x == y,
         _ => false,
     }

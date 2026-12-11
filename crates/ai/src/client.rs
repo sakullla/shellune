@@ -17,7 +17,7 @@ use crate::context::{ChatMessage, ChatRole, ExplicitContext, assemble_user_promp
 use crate::error::{AiError, redact_secret};
 use crate::http::{
     ANTHROPIC_API_VERSION, AiTimeouts, DEFAULT_TEST_CONNECTION_TIMEOUT, agent_for,
-    classify_transport_error, resolve_endpoint_url,
+    classify_transport_error, resolve_endpoint_url, resolve_models_url,
 };
 use crate::sse::SseReader;
 
@@ -88,6 +88,8 @@ impl FinishReason {
 /// Incremental event delivered while streaming a response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
+    /// One incremental reasoning/thinking delta from a reasoning-capable model.
+    ThinkingDelta(String),
     /// One incremental text delta from the assistant.
     TextDelta(String),
     /// The stream finished cleanly.
@@ -102,6 +104,8 @@ pub enum StreamEvent {
 pub struct StreamResponse {
     /// Full concatenated assistant reply text.
     pub content: String,
+    /// Full concatenated reasoning/thinking text emitted by the model, if any.
+    pub thinking: String,
     /// Finish reason reported by the provider, if any.
     pub finish_reason: Option<FinishReason>,
     /// Model identifier echoed by the provider, if any.
@@ -472,6 +476,187 @@ impl AiClient {
             }
         }
     }
+
+    /// Queries the provider's models listing endpoint (`GET .../models`) and
+    /// returns sorted, deduplicated model identifiers.
+    ///
+    /// Honors the non-loopback plaintext `http://` guard, 10s probe timeout cap,
+    /// and real-time `cancel` flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns a secret-safe [`AiError`] on validation failure, unconfirmed
+    /// non-loopback `http://`, cancellation, authentication/rate-limit/provider
+    /// error, timeout, network error, or malformed response.
+    pub fn list_models(
+        &self,
+        protocol: AiProtocol,
+        base_url: &str,
+        allow_insecure_http: bool,
+        api_key: Option<&SecretString>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<String>, AiError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AiError::Cancelled);
+        }
+        let url = resolve_models_url(protocol, base_url, allow_insecure_http)
+            .map_err(|err| scrub_error(err, api_key))?;
+        let probe_timeouts = AiTimeouts {
+            connect: self.timeouts.connect.min(DEFAULT_TEST_CONNECTION_TIMEOUT),
+            response_headers: self
+                .timeouts
+                .response_headers
+                .min(DEFAULT_TEST_CONNECTION_TIMEOUT),
+            idle_read: self.timeouts.idle_read.min(DEFAULT_TEST_CONNECTION_TIMEOUT),
+        };
+        let internal_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Acquire)));
+        let agent = agent_for(&url, probe_timeouts, Arc::clone(&internal_cancel))
+            .map_err(|err| scrub_error(err, api_key))?;
+
+        let done = (Mutex::new(false), Condvar::new());
+        let result = std::thread::scope(|scope| {
+            let agent_cancel = agent.clone();
+            let internal_cancel_bg = Arc::clone(&internal_cancel);
+            let done_ref = &done;
+            scope.spawn(move || {
+                let (lock, cvar) = done_ref;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*finished {
+                    if cancel.load(Ordering::Acquire) {
+                        internal_cancel_bg.store(true, Ordering::Release);
+                        drop(finished);
+                        agent_cancel.shutdown();
+                        return;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(finished, CANCEL_POLL_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = next;
+                }
+            });
+            let _finish_guard = ScopeNotifyGuard(&done);
+
+            let mut req = agent.get(&url).header("Accept", "application/json");
+            let non_empty_key = api_key
+                .map(|secret| secret.expose().trim())
+                .filter(|value| !value.is_empty());
+            match protocol {
+                AiProtocol::OpenAiCompatible | AiProtocol::OpenAiResponses => {
+                    if let Some(key) = non_empty_key {
+                        req = req.header("Authorization", &format!("Bearer {key}"));
+                    }
+                }
+                AiProtocol::Anthropic => {
+                    req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
+                    if let Some(key) = non_empty_key {
+                        req = req.header("x-api-key", key);
+                    }
+                }
+            }
+            let mut response = req.call().map_err(|error| {
+                if cancel.load(Ordering::Acquire) {
+                    AiError::Cancelled
+                } else {
+                    classify_transport_error(error, api_key)
+                }
+            })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(AiError::Cancelled);
+            }
+            let status = response.status().as_u16();
+            let retry_after_secs = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.trim().parse::<u64>().ok());
+            if !(200..300).contains(&status) {
+                return Err(read_http_error(
+                    status,
+                    retry_after_secs,
+                    response,
+                    api_key,
+                    cancel,
+                ));
+            }
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_JSON_BODY_BYTES)
+                .read_to_vec()
+                .map_err(|error| {
+                    if cancel.load(Ordering::Acquire) {
+                        AiError::Cancelled
+                    } else {
+                        classify_transport_error(error, api_key)
+                    }
+                })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(AiError::Cancelled);
+            }
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|error| AiError::InvalidResponse {
+                    reason: redact_secret(&format!("invalid models JSON: {error}"), api_key),
+                })?;
+            if let Some(error_obj) = value.get("error").filter(|v| !v.is_null()) {
+                return Err(classify_inline_error(error_obj, api_key));
+            }
+            parse_model_ids(&value).ok_or_else(|| AiError::InvalidResponse {
+                reason: "models response did not contain a data or models list".to_owned(),
+            })
+        });
+
+        match result {
+            Ok(models) => {
+                if cancel.load(Ordering::Acquire) {
+                    Err(AiError::Cancelled)
+                } else {
+                    Ok(models)
+                }
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    Err(AiError::Cancelled)
+                } else {
+                    Err(scrub_error(err, api_key))
+                }
+            }
+        }
+    }
+}
+
+fn parse_model_ids(value: &Value) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    if let Some(items) = value.get("data").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    } else {
+        let items = value.get("models").and_then(Value::as_array)?;
+        for item in items {
+            if let Some(id) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Some(ids)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -575,6 +760,7 @@ where
     let reader = BufReader::new(response.into_body().into_reader());
     let mut sse = SseReader::new(reader);
     let mut full_content = String::new();
+    let mut full_thinking = String::new();
     let mut finish_reason: Option<FinishReason> = None;
     let mut model: Option<String> = None;
     let mut seen_protocol_event = false;
@@ -597,6 +783,7 @@ where
                 data,
                 api_key,
                 &mut full_content,
+                &mut full_thinking,
                 &mut finish_reason,
                 &mut model,
                 &mut seen_protocol_event,
@@ -608,6 +795,7 @@ where
                 api_key,
                 mode,
                 &mut full_content,
+                &mut full_thinking,
                 &mut finish_reason,
                 &mut model,
                 &mut seen_protocol_event,
@@ -619,6 +807,7 @@ where
                 data,
                 api_key,
                 &mut full_content,
+                &mut full_thinking,
                 &mut finish_reason,
                 &mut model,
                 &mut seen_protocol_event,
@@ -660,15 +849,18 @@ where
 
     Ok(StreamResponse {
         content: full_content,
+        thinking: full_thinking,
         finish_reason,
         model,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_openai_event<F>(
     data: &str,
     api_key: Option<&SecretString>,
     full_content: &mut String,
+    full_thinking: &mut String,
     finish_reason: &mut Option<FinishReason>,
     model: &mut Option<String>,
     seen_protocol_event: &mut bool,
@@ -699,14 +891,22 @@ where
     if let Some(choices) = value.get("choices").and_then(Value::as_array) {
         *seen_protocol_event = true;
         if let Some(choice) = choices.first() {
-            if let Some(delta_text) = choice
-                .get("delta")
-                .and_then(|delta| delta.get("content"))
-                .and_then(Value::as_str)
-                && !delta_text.is_empty()
-            {
-                full_content.push_str(delta_text);
-                on_event(StreamEvent::TextDelta(delta_text.to_owned()));
+            if let Some(delta) = choice.get("delta") {
+                if let Some(thinking_text) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                    && !thinking_text.is_empty()
+                {
+                    full_thinking.push_str(thinking_text);
+                    on_event(StreamEvent::ThinkingDelta(thinking_text.to_owned()));
+                }
+                if let Some(delta_text) = delta.get("content").and_then(Value::as_str)
+                    && !delta_text.is_empty()
+                {
+                    full_content.push_str(delta_text);
+                    on_event(StreamEvent::TextDelta(delta_text.to_owned()));
+                }
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 *finish_reason = Some(FinishReason::parse(reason));
@@ -724,6 +924,7 @@ fn handle_responses_event<F>(
     api_key: Option<&SecretString>,
     mode: ResponseMode,
     full_content: &mut String,
+    full_thinking: &mut String,
     finish_reason: &mut Option<FinishReason>,
     model: &mut Option<String>,
     seen_protocol_event: &mut bool,
@@ -746,6 +947,15 @@ where
         .unwrap_or("");
 
     match kind {
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            *seen_protocol_event = true;
+            if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                full_thinking.push_str(delta);
+                on_event(StreamEvent::ThinkingDelta(delta.to_owned()));
+            }
+        }
         "response.output_text.delta" => {
             *seen_protocol_event = true;
             let delta = value.get("delta").and_then(Value::as_str).ok_or_else(|| {
@@ -902,6 +1112,7 @@ fn handle_anthropic_event<F>(
     data: &str,
     api_key: Option<&SecretString>,
     full_content: &mut String,
+    full_thinking: &mut String,
     finish_reason: &mut Option<FinishReason>,
     model: &mut Option<String>,
     seen_protocol_event: &mut bool,
@@ -934,24 +1145,50 @@ where
         }
         "content_block_start" => {
             *seen_protocol_event = true;
-            if let Some(block) = value.get("content_block")
-                && block.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(text) = block.get("text").and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                full_content.push_str(text);
-                on_event(StreamEvent::TextDelta(text.to_owned()));
+            if let Some(block) = value.get("content_block") {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            full_content.push_str(text);
+                            on_event(StreamEvent::TextDelta(text.to_owned()));
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(thinking) = block.get("thinking").and_then(Value::as_str)
+                            && !thinking.is_empty()
+                        {
+                            full_thinking.push_str(thinking);
+                            on_event(StreamEvent::ThinkingDelta(thinking.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         "content_block_delta" => {
             *seen_protocol_event = true;
-            if let Some(delta) = value.get("delta")
-                && delta.get("type").and_then(Value::as_str) == Some("text_delta")
-                && let Some(text) = delta.get("text").and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                full_content.push_str(text);
-                on_event(StreamEvent::TextDelta(text.to_owned()));
+            if let Some(delta) = value.get("delta") {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            full_content.push_str(text);
+                            on_event(StreamEvent::TextDelta(text.to_owned()));
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
+                            && !thinking.is_empty()
+                        {
+                            full_thinking.push_str(thinking);
+                            on_event(StreamEvent::ThinkingDelta(thinking.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         "content_block_stop" => {
@@ -1027,7 +1264,7 @@ where
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let (content, finish_reason) = match protocol {
+    let (content, thinking, finish_reason) = match protocol {
         AiProtocol::OpenAiCompatible => {
             let choice = value
                 .get("choices")
@@ -1047,11 +1284,17 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let thinking = message
+                .get("reasoning_content")
+                .or_else(|| message.get("reasoning"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let reason = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
                 .map(FinishReason::parse);
-            (text, reason)
+            (text, thinking, reason)
         }
         AiProtocol::OpenAiResponses => {
             let status = value.get("status").and_then(Value::as_str);
@@ -1059,7 +1302,7 @@ where
                 && mode == ResponseMode::ConnectionProbe
                 && responses_incomplete_reason(&value) == Some("max_output_tokens")
             {
-                (String::new(), Some(FinishReason::Length))
+                (String::new(), String::new(), Some(FinishReason::Length))
             } else {
                 if let Some(status) = status
                     && status != "completed"
@@ -1067,7 +1310,7 @@ where
                     return Err(classify_responses_status(&value, status, api_key));
                 }
                 let text = responses_json_text(&value)?;
-                (text, Some(FinishReason::Stop))
+                (text, String::new(), Some(FinishReason::Stop))
             }
         }
         AiProtocol::Anthropic => {
@@ -1078,18 +1321,27 @@ where
                     reason: "Anthropic response did not contain a content array".to_owned(),
                 })?;
             let mut text = String::new();
+            let mut thinking = String::new();
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(piece) = block.get("text").and_then(Value::as_str)
-                {
-                    text.push_str(piece);
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(piece) = block.get("text").and_then(Value::as_str) {
+                            text.push_str(piece);
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(piece) = block.get("thinking").and_then(Value::as_str) {
+                            thinking.push_str(piece);
+                        }
+                    }
+                    _ => {}
                 }
             }
             let reason = value
                 .get("stop_reason")
                 .and_then(Value::as_str)
                 .map(FinishReason::parse);
-            (text, reason)
+            (text, thinking, reason)
         }
     };
 
@@ -1102,6 +1354,9 @@ where
         });
     }
 
+    if !thinking.is_empty() {
+        on_event(StreamEvent::ThinkingDelta(thinking.clone()));
+    }
     if !content.is_empty() {
         on_event(StreamEvent::TextDelta(content.clone()));
     }
@@ -1111,6 +1366,7 @@ where
 
     Ok(StreamResponse {
         content,
+        thinking,
         finish_reason,
         model,
     })

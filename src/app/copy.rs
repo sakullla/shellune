@@ -9085,6 +9085,54 @@ notes_strings! {
     template_confirm_insert: "Insert command", "插入命令";
     /// Confirm button for parameterized Run
     template_confirm_run: "Continue to run…", "继续运行…";
+    /// Default value hint in parameter fill dialog
+    template_default_hint: "Default: {value}", "默认：{value}";
+    /// Auto-filled from session/memory hint in parameter fill dialog
+    template_prefilled_hint: "Pre-filled from session", "已从当前会话预填";
+    /// Reset all checked checkboxes in a checklist runbook
+    reset_checklist: "Reset checklist", "重置复选框";
+    /// Toast after resetting checklist checkboxes
+    toast_checklist_reset: "Checklist reset", "复选框已重置";
+    /// Compact task progress badge in list/detail
+    task_progress: "{done}/{total} done", "已完成 {done}/{total}";
+    /// Import Markdown file button/menu action
+    import_markdown: "Import .md…", "导入 .md…";
+    /// Toast when importing a Markdown file fails
+    import_failed: "Could not import Markdown: {reason}", "导入 Markdown 失败：{reason}";
+    /// Outline / TOC button tooltip in note detail
+    outline_button: "Outline", "目录";
+    /// Outline popover heading
+    outline_title: "Sections", "章节目录";
+    /// Starter template button label in blank new note editor
+    starter_templates: "Templates", "模板";
+    /// Starter template: Incident Triage
+    template_incident: "Incident triage", "故障排查";
+    /// Starter template: Deployment Checklist
+    template_deploy: "Deploy checklist", "发布清单";
+    /// Starter template: Service Runbook
+    template_service: "Service runbook", "服务运维";
+    /// Terminal right-click menu: save selection to note
+    terminal_save_selection: "Save selection to note", "保存选中内容到笔记";
+    /// Command block drawer: save block to note
+    terminal_save_block: "Save block to note", "保存命令块到笔记";
+    /// Toolbar button: italic
+    toolbar_italic: "Italic", "斜体";
+    /// Toolbar button tooltip: italic
+    toolbar_italic_hint: "Italic (*text*)", "斜体（*文本*）";
+    /// Toolbar button: link
+    toolbar_link: "Link", "链接";
+    /// Toolbar button tooltip: link
+    toolbar_link_hint: "Insert link ([text](url))", "插入链接（[文本](url)）";
+    /// Toolbar button: quote
+    toolbar_quote: "Quote", "引用";
+    /// Toolbar button tooltip: quote
+    toolbar_quote_hint: "Blockquote or callout (> )", "引用或提示块（> ）";
+    /// Filter bar group header: hosts with notes
+    filter_hosts_group: "Hosts", "主机";
+    /// Filter chip: host filter
+    filter_host_prefix: "Host: {name}", "主机：{name}";
+    /// Editor character counter label
+    body_chars_count: "{count} / {max} chars", "{count} / {max} 字";
 }
 
 /// The notes strings of one language.
@@ -9400,7 +9448,27 @@ ai_strings! {
     /// Detail of the attach menu's selection entry
     attach_menu_selection_detail: "From the active terminal", "来自当前终端";
     /// Detail of the attach menu's host entry
-    attach_menu_host_detail: "Name, address and user, no secrets", "名称、地址与用户，不含密钥";
+    attach_menu_host_detail: "Name, protocol, address, port and group — no secrets", "名称、协议、地址、端口与分组，不含密钥";
+    /// Attach menu entry: recent terminal output (last lines)
+    attach_menu_recent_output: "Recent terminal output", "最近终端输出";
+    /// Detail of the attach menu's recent output entry
+    attach_menu_recent_output_detail: "Last 100 lines from the active terminal", "当前终端最近 100 行输出";
+    /// Command block drawer button: send command block to AI
+    terminal_ask_block: "Send command block to AI", "发送命令块到 AI";
+    /// Empty-state quick card for diagnosing the latest failed command block
+    diagnose_failed_title: "Diagnose last failed command (exit {code})", "诊断最近失败的命令（退出码 {code}）";
+    /// Prompt sent when clicking the failed-command diagnose card
+    diagnose_failed_prompt: "This command failed. Explain the root cause and give the safest fix.", "这条命令执行失败了。请分析根因并给出最安全的修复命令。";
+    /// Thinking indicator while a reasoning model thinks before answering
+    thinking_progress: "Thinking…", "正在思考…";
+    /// Toggle label for a reasoning model's thought process
+    thinking_label: "Thought process", "思考过程";
+    /// Slash command: attach recent terminal output
+    slash_attach_desc: "Attach recent terminal output (last 100 lines)", "附带当前终端最近 100 行输出";
+    /// Slash command: start a new chat thread
+    slash_new_desc: "Start a new conversation thread", "开启新的对话线程";
+    /// Slash command: clear current conversation
+    slash_clear_desc: "Clear the current conversation", "清空当前对话";
     /// Status of a command block still running
     block_running: "Running", "运行中";
     /// Status of a command block that ended with an exit code
@@ -9532,8 +9600,20 @@ ai_strings! {
     preset_deepseek: "DeepSeek", "DeepSeek 深度求索";
     /// Provider preset: Ollama
     preset_ollama: "Ollama (local)", "Ollama（本地）";
+    /// Provider preset: OpenRouter
+    preset_openrouter: "OpenRouter", "OpenRouter 聚合";
+    /// Provider preset: Gemini (OpenAI-compatible)
+    preset_gemini: "Gemini", "Google Gemini";
     /// Provider preset: Custom
     preset_custom: "Custom", "自定义";
+    /// Fetch models button in provider editor
+    fetch_models: "Fetch models", "获取模型列表";
+    /// Fetching models in progress label
+    fetching_models: "Fetching…", "获取中…";
+    /// Fetched models count summary
+    models_fetched_count: "{count} models available — pick one below", "发现 {count} 个可用模型，点击选用";
+    /// Empty models response notice
+    models_empty: "Provider returned no models.", "提供商未返回可用模型列表。";
     /// Test connection button in provider editor (R5)
     test_connection: "Test connection", "测试连接";
     /// Testing connection status label
@@ -9967,6 +10047,19 @@ shared_strings! {
     code_run: "Run…", "运行…";
     /// Tooltip of a code block's run button
     code_run_hint: "Run… (runs after you confirm)", "运行…（确认后执行）";
+    /// Tooltip of a risky code block's run button
+    code_run_risky_hint: "Caution: destructive command — review carefully before confirming",
+        "注意：包含高风险操作 — 确认执行前请仔细核对";
+    /// Callout heading: Note
+    callout_note: "Note", "说明";
+    /// Callout heading: Tip
+    callout_tip: "Tip", "提示";
+    /// Callout heading: Important
+    callout_important: "Important", "重要";
+    /// Callout heading: Warning
+    callout_warning: "Warning", "警告";
+    /// Callout heading: Caution
+    callout_caution: "Caution", "危险";
     /// Tooltip of insert/run while no terminal can take the code
     code_no_terminal: "Open a live terminal session to insert or run code",
         "打开一个已连接的终端会话后才能插入或运行";

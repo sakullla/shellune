@@ -9,9 +9,13 @@
 //!   and never overwritten while `read_problem` is set;
 //! * writes can be held during backup import / WebDAV sync and rebased cleanly.
 
+use std::collections::HashMap;
+
 use gpui::{App, Entity, FocusHandle, ScrollHandle};
 
-use shellune_core::{GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope, SessionId};
+use shellune_core::{
+    GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope, SessionId, TemplateVarSpec,
+};
 use shellune_storage::NoteStore;
 
 use crate::app::copy::{self, Locale};
@@ -243,6 +247,18 @@ impl NoteLibrary {
         Ok(changed)
     }
 
+    /// Resets every checked GFM task checkbox inside note `id` back to unchecked.
+    pub fn reset_tasks(&mut self, id: NoteId) -> Result<bool, NoteSaveError> {
+        let mut next = self.book.clone();
+        let changed = next
+            .reset_tasks(id, now_unix())
+            .map_err(NoteSaveError::Problem)?;
+        if changed {
+            self.commit(next)?;
+        }
+        Ok(changed)
+    }
+
     /// Updates group-scoped notes when a group is renamed or moved (R2).
     pub fn rename_group(
         &mut self,
@@ -338,12 +354,16 @@ pub enum NoteEditorMode {
     Split,
 }
 
-/// Interactive parameter-fill dialog for Runbook command blocks containing `{{var}}` (R6).
+/// Interactive parameter-fill dialog for Runbook or AI command blocks containing `{{var}}` or `{{var:default}}` (R6).
 pub struct NoteTemplateFill {
     /// Original code block template before literal substitution.
     pub template: String,
     /// Unique variable names extracted in first-appearance order.
     pub vars: Vec<String>,
+    /// Full variable specs including optional `:default` values.
+    pub specs: Vec<TemplateVarSpec>,
+    /// Whether each variable was pre-filled from session memory or host/session context.
+    pub prefilled_from_session: Vec<bool>,
     /// One input field per variable (same order as `vars`).
     pub fields: Vec<Entity<TextField>>,
     /// Whether confirming stages execution (`Run…`) or input insertion (`Insert`).
@@ -556,6 +576,13 @@ pub struct NotesPanelState {
     pub list_scroll: ScrollHandle,
     /// Reader scroll handle.
     pub detail_scroll: ScrollHandle,
+    /// Whether the heading outline popover is open in note detail.
+    pub outline_open: bool,
+    /// Whether the starter templates picker is open in a blank new note editor.
+    pub templates_open: bool,
+    /// Per-session remembered values for `{{var}}` runbook parameters so multi-step
+    /// runbooks automatically pre-fill shared variables across code blocks.
+    pub session_vars: HashMap<String, String>,
     /// The reader title's text as last drawn, for a test to read its wrapped lines.
     #[cfg(test)]
     pub detail_title_layout: std::cell::RefCell<Option<gpui::TextLayout>>,
@@ -573,5 +600,7 @@ impl NotesPanelState {
         self.editor = None;
         self.pending_delete = None;
         self.template_fill = None;
+        self.outline_open = false;
+        self.templates_open = false;
     }
 }

@@ -84,6 +84,46 @@ impl MdInline {
     }
 }
 
+/// Semantic kind of a GitHub-style Markdown callout (`> [!NOTE]`, `> [!WARNING]`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalloutKind {
+    /// Informational note (`[!NOTE]`).
+    Note,
+    /// Helpful suggestion (`[!TIP]`).
+    Tip,
+    /// Key requirement or takeaway (`[!IMPORTANT]`).
+    Important,
+    /// Caution or potential pitfall (`[!WARNING]`).
+    Warning,
+    /// Dangerous or irreversible action (`[!CAUTION]`).
+    Caution,
+}
+
+impl CalloutKind {
+    /// Parses a GitHub-style callout tag (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`,
+    /// `[!WARNING]`, `[!CAUTION]`) at the start of a quote line, returning the
+    /// kind and any remaining text on that line.
+    fn parse_tag(line: &str) -> Option<(Self, &str)> {
+        let trimmed = line.trim_start();
+        let after_open = trimmed.strip_prefix("[!")?;
+        let close = after_open.find(']')?;
+        let tag = &after_open[..close];
+        let rest = &after_open[close + 1..];
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        let kind = match tag.to_ascii_uppercase().as_str() {
+            "NOTE" => Self::Note,
+            "TIP" => Self::Tip,
+            "IMPORTANT" => Self::Important,
+            "WARNING" => Self::Warning,
+            "CAUTION" => Self::Caution,
+            _ => return None,
+        };
+        Some((kind, rest.trim()))
+    }
+}
+
 /// One block of a Markdown document, in reading order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MdBlock {
@@ -113,6 +153,13 @@ pub enum MdBlock {
     },
     /// Consecutive `>` lines.
     Quote(Vec<MdInline>),
+    /// A GitHub-style callout block (`> [!WARNING]\n> ...`).
+    Callout {
+        /// Semantic kind of callout.
+        kind: CalloutKind,
+        /// The callout's body text.
+        inlines: Vec<MdInline>,
+    },
     /// A GFM pipe table.
     Table {
         /// Parsed header cells, one per column.
@@ -137,7 +184,8 @@ impl MdBlock {
             Self::Heading { inlines, .. }
             | Self::Paragraph(inlines)
             | Self::ListItem { inlines, .. }
-            | Self::Quote(inlines) => inline_plain_text(inlines),
+            | Self::Quote(inlines)
+            | Self::Callout { inlines, .. } => inline_plain_text(inlines),
             Self::Table { headers, rows, .. } => {
                 let mut lines = Vec::with_capacity(1 + rows.len());
                 lines.push(
@@ -360,7 +408,27 @@ impl Parser {
         };
         self.blocks.push(match open {
             Open::Paragraph(lines) => MdBlock::Paragraph(parse_inlines(&lines.join("\n"))),
-            Open::Quote(lines) => MdBlock::Quote(parse_inlines(&lines.join("\n"))),
+            Open::Quote(lines) => {
+                if let Some(first) = lines.first()
+                    && let Some((kind, inline_rest)) = CalloutKind::parse_tag(first)
+                {
+                    let mut body_lines = Vec::new();
+                    if !inline_rest.is_empty() {
+                        body_lines.push(inline_rest.to_owned());
+                    }
+                    body_lines.extend(lines.iter().skip(1).cloned());
+                    if !body_lines.is_empty() {
+                        MdBlock::Callout {
+                            kind,
+                            inlines: parse_inlines(&body_lines.join("\n")),
+                        }
+                    } else {
+                        MdBlock::Quote(parse_inlines(&lines.join("\n")))
+                    }
+                } else {
+                    MdBlock::Quote(parse_inlines(&lines.join("\n")))
+                }
+            }
             Open::Item {
                 ordered,
                 number,
@@ -778,6 +846,25 @@ fn parse_inlines_inner(text: &str, depth: usize, in_link: bool) -> Vec<MdInline>
                     i += 1;
                 }
             }
+            'h' if !in_link
+                && (rest.starts_with("https://") || rest.starts_with("http://"))
+                && bare_url_boundary_before(text, i) =>
+            {
+                if let Some((url, end)) = bare_url(text, i) {
+                    push_inline(
+                        &mut out,
+                        &mut buf,
+                        MdInline::Link {
+                            inlines: vec![MdInline::Text(url.clone())],
+                            url,
+                        },
+                    );
+                    i = end;
+                } else {
+                    buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
             _ => {
                 buf.push(ch);
                 i += ch.len_utf8();
@@ -1044,6 +1131,75 @@ fn link(text: &str, start: usize, depth: usize) -> Option<(MdInline, usize)> {
     ))
 }
 
+/// Bare autolinks only begin at the start of text or after non-alphanumeric delimiters.
+fn bare_url_boundary_before(text: &str, start: usize) -> bool {
+    text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|prev| !prev.is_alphanumeric() && prev != '_' && prev != '-')
+}
+
+/// Parses a bare `http://...` or `https://...` autolink starting at `start`.
+fn bare_url(text: &str, start: usize) -> Option<(String, usize)> {
+    let rest = &text[start..];
+    let scheme_len = if rest.starts_with("https://") {
+        "https://".len()
+    } else if rest.starts_with("http://") {
+        "http://".len()
+    } else {
+        return None;
+    };
+    let mut end = start + scheme_len;
+    while end < text.len() {
+        let Some(ch) = text[end..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    // Trim trailing sentence punctuation and unmatched closing brackets/parens.
+    while end > start + scheme_len {
+        let Some(last) = text[start..end].chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+            end -= last.len_utf8();
+            continue;
+        }
+        if last == ')' {
+            let slice = &text[start..end];
+            let opens = slice.bytes().filter(|&b| b == b'(').count();
+            let closes = slice.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                end -= 1;
+                continue;
+            }
+        }
+        if last == ']' {
+            let slice = &text[start..end];
+            let opens = slice.bytes().filter(|&b| b == b'[').count();
+            let closes = slice.bytes().filter(|&b| b == b']').count();
+            if closes > opens {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let host_part = &text[start + scheme_len..end];
+    if host_part.is_empty()
+        || !host_part
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '[')
+    {
+        return None;
+    }
+    Some((text[start..end].to_owned(), end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,7 +1233,8 @@ mod tests {
             match block {
                 MdBlock::Heading { inlines, .. }
                 | MdBlock::Paragraph(inlines)
-                | MdBlock::Quote(inlines) => collect_inline_kept(inlines, &mut kept),
+                | MdBlock::Quote(inlines)
+                | MdBlock::Callout { inlines, .. } => collect_inline_kept(inlines, &mut kept),
                 MdBlock::ListItem {
                     number,
                     task,
@@ -1483,6 +1640,60 @@ After table";
                 "# Head\r\n\r\n- [ ] item\r\n\r\n| A | B |\r\n| - | - |\r\n| 1 | 2 |\r\n"
             ),
             parse_markdown("# Head\n\n- [ ] item\n\n| A | B |\n| - | - |\n| 1 | 2 |\n")
+        );
+    }
+
+    #[test]
+    fn github_callouts_parse_and_preserve_body() {
+        let blocks = parse_markdown("> [!WARNING]\n> Restarting drops **active** sessions.");
+        assert_eq!(
+            blocks,
+            vec![MdBlock::Callout {
+                kind: CalloutKind::Warning,
+                inlines: vec![
+                    text("Restarting drops "),
+                    MdInline::Strong(vec![text("active")]),
+                    text(" sessions."),
+                ],
+            }]
+        );
+
+        let inline_tip = parse_markdown("> [!tip] Check logs first");
+        assert_eq!(
+            inline_tip,
+            vec![MdBlock::Callout {
+                kind: CalloutKind::Tip,
+                inlines: vec![text("Check logs first")],
+            }]
+        );
+
+        // Bare tag without body stays a normal quote so nothing is lost.
+        let bare = parse_markdown("> [!NOTE]");
+        assert_eq!(bare, vec![MdBlock::Quote(vec![text("[!NOTE]")])]);
+    }
+
+    #[test]
+    fn bare_http_and_https_urls_become_autolinks() {
+        let inlines = parse_inlines(
+            "See https://example.com/docs_(v2). Also (http://127.0.0.1:8080/health) and `https://literal.test`.",
+        );
+        assert_eq!(
+            inlines,
+            vec![
+                text("See "),
+                MdInline::Link {
+                    inlines: vec![text("https://example.com/docs_(v2)")],
+                    url: "https://example.com/docs_(v2)".to_owned(),
+                },
+                text(". Also ("),
+                MdInline::Link {
+                    inlines: vec![text("http://127.0.0.1:8080/health")],
+                    url: "http://127.0.0.1:8080/health".to_owned(),
+                },
+                text(") and "),
+                MdInline::Code("https://literal.test".to_owned()),
+                text("."),
+            ]
         );
     }
 }

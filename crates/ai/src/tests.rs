@@ -1820,3 +1820,130 @@ fn test_connection_redacts_api_key_across_auth_provider_invalid_timeout_and_unre
     assert!(matches!(err, AiError::Network { .. }), "{err:?}");
     assert_no_leak("unreachable endpoint", &err);
 }
+
+#[test]
+fn recent_terminal_output_chip_renders_and_summarizes() {
+    let chip = ContextChip::RecentTerminalOutput {
+        label: Some("prod-web".to_owned()),
+        lines: 42,
+        text: "nginx: [emerg] bind() to 0.0.0.0:80 failed".to_owned(),
+    };
+    assert_eq!(chip.summary_label(), "prod-web (42 lines)");
+    let block = chip.render_block();
+    assert!(block.starts_with("### Recent Terminal Output (prod-web)\n```text\n"));
+    assert!(block.contains("bind() to 0.0.0.0:80 failed"));
+}
+
+#[test]
+fn thinking_deltas_stream_across_openai_responses_and_anthropic() {
+    let server = MockAiServer::start();
+    let client = AiClient::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // OpenAI-compatible reasoning_content (DeepSeek / OpenRouter / vLLM)
+    let openai = openai_provider(server.base_url("v1"));
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Check port 80.\"}}]}\n\n",
+            ),
+            SseFrame::immediate(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Run `ss -tulpn`.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ),
+            SseFrame::immediate("data: [DONE]\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+    let mut events = Vec::new();
+    let resp = client
+        .stream_chat(
+            &openai,
+            None,
+            &ChatRequest::new("why?"),
+            Arc::clone(&cancel),
+            |ev| events.push(ev),
+        )
+        .expect("openai thinking stream");
+    assert_eq!(resp.thinking, "Check port 80.");
+    assert_eq!(resp.content, "Run `ss -tulpn`.");
+    assert!(events.contains(&StreamEvent::ThinkingDelta("Check port 80.".to_owned())));
+
+    // Anthropic thinking_delta + text_delta
+    let anthropic = anthropic_provider(server.base_url(""));
+    server.enqueue(MockResponse::SseStream {
+        header_delay: Duration::ZERO,
+        frames: vec![
+            SseFrame::immediate("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet\"}}\n\n"),
+            SseFrame::immediate("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting logs\"}}\n\n"),
+            SseFrame::immediate("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Check nginx.\"}}\n\n"),
+            SseFrame::immediate("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
+        ],
+        tail_delay: Duration::ZERO,
+    });
+    let mut anthro_events = Vec::new();
+    let resp2 = client
+        .stream_chat(
+            &anthropic,
+            None,
+            &ChatRequest::new("why?"),
+            Arc::clone(&cancel),
+            |ev| anthro_events.push(ev),
+        )
+        .expect("anthropic thinking stream");
+    assert_eq!(resp2.thinking, "Inspecting logs");
+    assert_eq!(resp2.content, "Check nginx.");
+    assert!(anthro_events.contains(&StreamEvent::ThinkingDelta("Inspecting logs".to_owned())));
+}
+
+#[test]
+fn list_models_discovers_and_sorts_models_and_enforces_http_guard() {
+    assert!(matches!(
+        crate::resolve_models_url(
+            AiProtocol::OpenAiCompatible,
+            "http://api.example.com/v1",
+            false
+        ),
+        Err(AiError::InsecureHttpNotConfirmed { .. })
+    ));
+    assert_eq!(
+        crate::resolve_models_url(
+            AiProtocol::OpenAiCompatible,
+            "https://api.openai.com/v1/chat/completions",
+            false
+        )
+        .expect("openai models url"),
+        "https://api.openai.com/v1/models"
+    );
+    assert_eq!(
+        crate::resolve_models_url(AiProtocol::Anthropic, "https://api.anthropic.com", false)
+            .expect("anthropic models url"),
+        "https://api.anthropic.com/v1/models"
+    );
+
+    let server = MockAiServer::start();
+    let client = AiClient::new();
+    let cancel = AtomicBool::new(false);
+    server.enqueue(MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: json!({
+            "data": [
+                { "id": "gpt-4.1" },
+                { "id": "gpt-4.1-mini" },
+                { "id": "gpt-4.1" }
+            ]
+        })
+        .to_string(),
+    });
+    let models = client
+        .list_models(
+            AiProtocol::OpenAiCompatible,
+            &server.base_url("v1"),
+            false,
+            None,
+            &cancel,
+        )
+        .expect("list models");
+    assert_eq!(models, vec!["gpt-4.1", "gpt-4.1-mini"]);
+}

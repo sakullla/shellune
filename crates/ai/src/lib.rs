@@ -37,4 +37,5 @@ pub use error::AiError;
 pub use http::{
     ANTHROPIC_API_VERSION, AiTimeouts, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT,
     DEFAULT_RESPONSE_TIMEOUT, DEFAULT_TEST_CONNECTION_TIMEOUT, resolve_endpoint_url,
+    resolve_models_url,
 };
