@@ -1,6 +1,7 @@
 //! Local MCP Server controller wiring, `McpBackend` dispatch onto `ShelluneView`,
 //! non-blocking window approval banner, and MCP Settings page (R1, R7, R8, R10, R11).
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,17 +12,29 @@ use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, SharedString,
     Stateful, Window, div, relative,
 };
-use shellune_core::{NoteId, SecretString, SessionId, SessionKind, SessionState};
+use shellune_core::{HostId, NoteId, SecretString, SessionId, SessionKind, SessionState};
 use shellune_mcp::{
-    APPROVAL_GATED_TOOL_NAMES, AppendNoteResult, ApprovalOperation, ApprovalRiskReason,
-    CreateNoteInput, EXPOSED_TOOL_NAMES, ExecuteCommandResult, InsertTerminalResult, McpAuditEvent,
+    APPROVAL_GATED_TOOL_NAMES, ActiveMcpSession, AppendNoteResult, ApprovalOperation,
+    ApprovalRiskReason, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
+    DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES,
+    EXPOSED_TOOL_NAMES, EditedApprovalPayload, ExecuteCommandOptions, ExecuteCommandResult,
+    InsertTerminalResult, MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT, McpAuditEvent,
     McpAuditObserver, McpAuditOutcome, McpBackendError, McpClientPreset, McpCommandBlock,
     McpCommandBlocksResponse, McpHostSummary, McpNoteDetail, McpNoteSearchResponse, McpNoteSummary,
-    McpProbeError, McpServer, McpServerConfig, McpServerError, McpSessionSummary, SearchNotesQuery,
-    approval_channel, assess_approval_risk, enforce_bounded_terminal_text, generate_token,
-    probe_local_mcp_endpoint,
+    McpProbeError, McpServer, McpServerConfig, McpServerError, McpSessionSummary,
+    McpSftpDeleteResult, McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult,
+    McpSftpTransferResult, McpSftpWriteFileResult, McpSnippetListResponse, McpSnippetSummary,
+    McpTerminalOutput, ReadableTerminalOutput, SearchNotesQuery, TerminalSessionPreflight,
+    TokenEmbedMode, UpdateNoteInput, approval_channel, assess_approval_risk_with_context,
+    enforce_bounded_terminal_text, generate_token, probe_local_mcp_endpoint,
+    redact_sensitive_text_with_secret, truncate_tail_utf8,
 };
-use shellune_storage::{AppSecret, McpSettings};
+use shellune_ssh::SharedSshTransport;
+use shellune_storage::{
+    AppSecret, DEFAULT_MCP_APPROVAL_TIMEOUT_SECS, MAX_MCP_APPROVAL_TIMEOUT_SECS,
+    MIN_MCP_APPROVAL_TIMEOUT_SECS, McpSettings,
+};
+use shellune_terminal::BlockStatus;
 use uuid::Uuid;
 
 use super::ShelluneView;
@@ -32,19 +45,30 @@ use crate::app::hub::{AppHub, HubBroadcast};
 use crate::app::icons::{self, Icon};
 use crate::app::layout::{Leaf, Node};
 use crate::app::mcp::{
-    GpuiMcpBackend, McpAsyncQueue, McpBackendCall, McpProbeState, McpStop, masked_token_preview,
+    GpuiMcpBackend, McpAsyncQueue, McpAuditFilter, McpBackendCall, McpProbeState, McpStop,
+    audit_event_to_record, exec_sftp_delete_path, exec_sftp_download_file, exec_sftp_list_dir,
+    exec_sftp_read_file, exec_sftp_rename_path, exec_sftp_upload_file, exec_sftp_write_file,
+    format_audit_events_csv, format_audit_events_json, masked_token_preview,
+    resolve_stdio_binary_path, spawn_sftp_operation,
 };
 use crate::app::notes::NoteSaveError;
+use crate::app::notify::SystemNotice;
 use crate::app::theme::{self, Elevation, Tone, palette, radius, spacing};
 
 /// Width of the loopback port input field on the MCP Settings page, before zoom.
 const MCP_PORT_FIELD_WIDTH: f32 = 124.0;
 
-/// Maximum height of the scrollable full-content preview in the approval banner, before zoom.
-const MCP_APPROVAL_CONTENT_MAX_HEIGHT: f32 = 160.0;
+/// Maximum height of the scrollable full-content preview and inline editor in the approval banner, before zoom.
+pub(super) const MCP_APPROVAL_CONTENT_MAX_HEIGHT: f32 = 160.0;
 
 /// Maximum height of the inline read-only note preview inside the approval banner, before zoom.
 const MCP_NOTE_PREVIEW_MAX_HEIGHT: f32 = 120.0;
+
+/// Minimum width of the optional rejection reason input in the approval banner, before zoom.
+const MCP_DENY_REASON_MIN_WIDTH: f32 = 180.0;
+
+/// Minimum width of the Recent Activity search input in MCP Settings, before zoom.
+const MCP_AUDIT_FILTER_MIN_WIDTH: f32 = 180.0;
 
 /// Share of the window column the approval banner may take; its details scroll inside
 /// it so the decision footer always stays on screen.
@@ -64,6 +88,9 @@ const MCP_PREVIEW_MAX_HEIGHT: f32 = 200.0;
 /// Maximum height of the Recent Activity audit log list, before zoom.
 const MCP_AUDIT_MAX_HEIGHT: f32 = 220.0;
 
+/// Maximum height of the connected clients list in MCP Settings, before zoom.
+const MCP_CLIENTS_MAX_HEIGHT: f32 = 180.0;
+
 /// Width of the ambient topbar MCP quick-status popover card, before zoom.
 const MCP_POPOVER_WIDTH: f32 = 340.0;
 
@@ -76,8 +103,25 @@ const MCP_TOKEN_REVEAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Proper-noun client brand labels for the MCP Client Configuration preset tabs.
 const PRESET_CLAUDE_CODE: &str = "Claude Code";
 const PRESET_CURSOR: &str = "Cursor";
+const PRESET_VS_CODE: &str = "VS Code";
+const PRESET_WINDSURF: &str = "Windsurf";
+const PRESET_ZED: &str = "Zed";
+const PRESET_GEMINI_CLI: &str = "Gemini CLI";
 const PRESET_CLAUDE_DESKTOP: &str = "Claude Desktop";
 const PRESET_CODEX: &str = "Codex";
+
+/// Poll step for `execute_terminal_command(wait_for_completion = true)`.
+const EXEC_WAIT_POLL_STEP: Duration = Duration::from_millis(50);
+
+/// Quiet window after output stops before returning `completion_source = "output_idle"`
+/// on terminals without OSC 133/633 shell integration.
+const EXEC_WAIT_IDLE_SETTLE: Duration = Duration::from_millis(800);
+
+/// Maximum wait window for `connect_host` after approval before timing out.
+const CONNECT_HOST_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Poll step while waiting for an approved `connect_host` session to become connected.
+const CONNECT_HOST_POLL_STEP: Duration = Duration::from_millis(100);
 
 /// Grace padding added to the UI cleanup timer after the server approval timeout elapses.
 const APPROVAL_PRUNE_GRACE: Duration = Duration::from_millis(60);
@@ -121,11 +165,97 @@ fn mcp_tool_description(strings: &copy::McpStrings, name: &str) -> &'static str 
         "read_command_blocks" => strings.tool_read_command_blocks,
         "search_notes" => strings.tool_search_notes,
         "get_note" => strings.tool_get_note,
+        "list_snippets" => strings.tool_list_snippets,
+        "sftp_list_dir" => strings.tool_sftp_list_dir,
+        "sftp_read_file" => strings.tool_sftp_read_file,
         "insert_terminal_text" => strings.tool_insert_terminal_text,
         "execute_terminal_command" => strings.tool_execute_terminal_command,
         "create_note" => strings.tool_create_note,
+        "update_note" => strings.tool_update_note,
         "append_note" => strings.tool_append_note,
+        "connect_host" => strings.tool_connect_host,
+        "sftp_write_file" => strings.tool_sftp_write_file,
+        "sftp_upload_file" => strings.tool_sftp_upload_file,
+        "sftp_download_file" => strings.tool_sftp_download_file,
+        "sftp_delete_path" => strings.tool_sftp_delete_path,
+        "sftp_rename_path" => strings.tool_sftp_rename_path,
         _ => "",
+    }
+}
+
+/// Localized label for one [`ApprovalOperation`] shown in banners and notifications.
+fn mcp_operation_label(strings: &copy::McpStrings, op: &ApprovalOperation) -> &'static str {
+    match op {
+        ApprovalOperation::InsertTerminalText { .. } => strings.op_insert_terminal,
+        ApprovalOperation::ExecuteTerminalCommand { .. } => strings.op_execute_terminal,
+        ApprovalOperation::CreateNote { .. } => strings.op_create_note,
+        ApprovalOperation::UpdateNote { .. } => strings.op_update_note,
+        ApprovalOperation::AppendNote { .. } => strings.op_append_note,
+        ApprovalOperation::ConnectHost { .. } => strings.op_connect_host,
+        ApprovalOperation::SftpWriteFile { .. } => strings.op_sftp_write_file,
+        ApprovalOperation::SftpUploadFile { .. } => strings.op_sftp_upload_file,
+        ApprovalOperation::SftpDownloadFile { .. } => strings.op_sftp_download_file,
+        ApprovalOperation::SftpDeletePath { .. } => strings.op_sftp_delete_path,
+        ApprovalOperation::SftpRenamePath { .. } => strings.op_sftp_rename_path,
+    }
+}
+
+/// Whether an [`ApprovalOperation`] supports inline payload editing before approval (R8).
+const fn approval_operation_is_editable(op: &ApprovalOperation) -> bool {
+    matches!(
+        op,
+        ApprovalOperation::InsertTerminalText { .. }
+            | ApprovalOperation::ExecuteTerminalCommand { .. }
+            | ApprovalOperation::CreateNote { .. }
+            | ApprovalOperation::UpdateNote { .. }
+            | ApprovalOperation::AppendNote { .. }
+            | ApprovalOperation::SftpWriteFile { .. }
+    )
+}
+
+/// Builds an [`EditedApprovalPayload`] from inline editor text when the text differs
+/// from `op.full_content()`.
+fn build_edited_payload(
+    op: &ApprovalOperation,
+    edited_text: &str,
+) -> Option<EditedApprovalPayload> {
+    if edited_text == op.full_content() {
+        return None;
+    }
+    match op {
+        ApprovalOperation::InsertTerminalText { .. } => Some(EditedApprovalPayload::TerminalText {
+            text: edited_text.to_owned(),
+        }),
+        ApprovalOperation::ExecuteTerminalCommand { .. } => {
+            Some(EditedApprovalPayload::TerminalCommand {
+                command: edited_text.to_owned(),
+            })
+        }
+        ApprovalOperation::CreateNote { title, tags, .. } => {
+            Some(EditedApprovalPayload::CreateNote {
+                title: title.clone(),
+                tags: tags.clone(),
+                body: edited_text.to_owned(),
+            })
+        }
+        ApprovalOperation::UpdateNote { title, tags, .. } => {
+            Some(EditedApprovalPayload::UpdateNote {
+                title: title.clone(),
+                tags: tags.clone(),
+                body: edited_text.to_owned(),
+            })
+        }
+        ApprovalOperation::AppendNote { .. } => Some(EditedApprovalPayload::AppendNote {
+            addition: edited_text.to_owned(),
+        }),
+        ApprovalOperation::SftpWriteFile { .. } => Some(EditedApprovalPayload::SftpWriteFile {
+            content: edited_text.to_owned(),
+        }),
+        ApprovalOperation::ConnectHost { .. }
+        | ApprovalOperation::SftpUploadFile { .. }
+        | ApprovalOperation::SftpDownloadFile { .. }
+        | ApprovalOperation::SftpDeletePath { .. }
+        | ApprovalOperation::SftpRenamePath { .. } => None,
     }
 }
 
@@ -133,20 +263,23 @@ fn mcp_tool_description(strings: &copy::McpStrings, name: &str) -> &'static str 
 fn mcp_risk_reason_label(strings: &copy::McpStrings, reason: ApprovalRiskReason) -> &'static str {
     match reason {
         ApprovalRiskReason::PrivilegeEscalation => strings.risk_privilege_escalation,
-        ApprovalRiskReason::DestructiveFilesystem
-        | ApprovalRiskReason::RecursivePermissionChange
-        | ApprovalRiskReason::RawDeviceOrEtcWrite => strings.risk_destructive_filesystem,
+        ApprovalRiskReason::DestructiveFilesystem => strings.risk_destructive_filesystem,
         ApprovalRiskReason::SystemPowerControl => strings.risk_system_power_control,
-        ApprovalRiskReason::ServiceOrProcessDisruption
-        | ApprovalRiskReason::FirewallOrScheduleDisruption
-        | ApprovalRiskReason::DestructiveVcsOrInfra => strings.risk_service_or_process_disruption,
-        ApprovalRiskReason::RemotePipeToShell => strings.risk_remote_pipe_to_shell,
-        ApprovalRiskReason::DestructiveSql | ApprovalRiskReason::UnconditionalSqlDelete => {
-            strings.risk_destructive_sql
+        ApprovalRiskReason::ServiceOrProcessDisruption => {
+            strings.risk_service_or_process_disruption
         }
-        ApprovalRiskReason::MultilineScript
-        | ApprovalRiskReason::ControlCharacters
-        | ApprovalRiskReason::AlternateScreenTui => strings.risk_multiline_script,
+        ApprovalRiskReason::RemotePipeToShell => strings.risk_remote_pipe_to_shell,
+        ApprovalRiskReason::DestructiveSql => strings.risk_destructive_sql,
+        ApprovalRiskReason::MultilineScript => strings.risk_multiline_script,
+        ApprovalRiskReason::RecursivePermissionChange => strings.risk_recursive_permission_change,
+        ApprovalRiskReason::FirewallOrScheduleDisruption => {
+            strings.risk_firewall_or_schedule_disruption
+        }
+        ApprovalRiskReason::DestructiveVcsOrInfra => strings.risk_destructive_vcs_or_infra,
+        ApprovalRiskReason::UnconditionalSqlDelete => strings.risk_unconditional_sql_delete,
+        ApprovalRiskReason::RawDeviceOrEtcWrite => strings.risk_raw_device_or_etc_write,
+        ApprovalRiskReason::ControlCharacters => strings.risk_control_characters,
+        ApprovalRiskReason::AlternateScreenTui => strings.risk_alternate_screen_tui,
     }
 }
 
@@ -158,9 +291,8 @@ fn mcp_audit_outcome_style(
     match outcome {
         McpAuditOutcome::ReadAllowed => (strings.audit_outcome_read, Tone::Neutral),
         McpAuditOutcome::Approved => (strings.audit_outcome_approved, Tone::Positive),
-        McpAuditOutcome::Denied | McpAuditOutcome::Cancelled => {
-            (strings.audit_outcome_denied, Tone::Warning)
-        }
+        McpAuditOutcome::Denied => (strings.audit_outcome_denied, Tone::Warning),
+        McpAuditOutcome::Cancelled => (strings.audit_outcome_cancelled, Tone::Warning),
         McpAuditOutcome::TimedOut => (strings.audit_outcome_timed_out, Tone::Warning),
         McpAuditOutcome::Failed => (strings.audit_outcome_failed, Tone::Danger),
     }
@@ -203,29 +335,69 @@ fn parse_note_id(raw: &str) -> Option<NoteId> {
     Uuid::parse_str(raw.trim()).ok().map(NoteId::from_uuid)
 }
 
+/// Parses a UUID-formatted [`HostId`].
+fn parse_host_id(raw: &str) -> Option<HostId> {
+    Uuid::parse_str(raw.trim()).ok().map(HostId::from_uuid)
+}
+
+/// Extracts incremental terminal output added after `before` (falling back to the
+/// bounded tail when scrollback wrapped past `before`).
+fn extract_incremental_tail(before: &str, after: &str, max_bytes: usize) -> (String, bool) {
+    let delta = if let Some(suffix) = after.strip_prefix(before) {
+        suffix.trim_start_matches(['\r', '\n'])
+    } else {
+        let before_lines: Vec<&str> = before.lines().collect();
+        let after_lines: Vec<&str> = after.lines().collect();
+        let max_overlap = before_lines.len().min(after_lines.len());
+        let mut overlap = 0usize;
+        for len in (1..=max_overlap).rev() {
+            if before_lines[before_lines.len() - len..] == after_lines[..len] {
+                overlap = len;
+                break;
+            }
+        }
+        if overlap > 0 && overlap < after_lines.len() {
+            let joined = after_lines[overlap..].join("\n");
+            let (slice, clipped) = truncate_tail_utf8(&joined, max_bytes);
+            return (slice.to_owned(), clipped);
+        }
+        after
+    };
+    let (slice, clipped) = truncate_tail_utf8(delta, max_bytes);
+    (slice.to_owned(), clipped)
+}
+
 /// Whether what the clipboard reads back is exactly what was written. Line endings are
 /// compared loosely, because some platforms store text with CRLF.
 fn clipboard_holds(expected: &str, read_back: Option<&str>) -> bool {
     read_back.is_some_and(|read| read.replace("\r\n", "\n") == expected.replace("\r\n", "\n"))
 }
 
+/// Returns `(binary_path, is_ephemeral_appimage_mount)` for `shellune mcp-stdio` snippets.
+///
+/// Prefers `$APPIMAGE` on Linux when set so AppImage users receive their stable
+/// `.AppImage` path instead of a temporary `/tmp/.mount_*` FUSE mount (R9).
+fn current_binary_info() -> (&'static str, bool) {
+    static BINARY_INFO: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
+    let (path, is_ephemeral) = BINARY_INFO.get_or_init(|| {
+        let appimage = std::env::var("APPIMAGE").ok();
+        let current_exe = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned));
+        resolve_stdio_binary_path(appimage.as_deref(), current_exe.as_deref())
+    });
+    (path.as_str(), *is_ephemeral)
+}
+
 /// Returns the best-effort executable path for `shellune mcp-stdio` client config snippets.
 fn current_binary_path() -> &'static str {
-    static BINARY_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    BINARY_PATH
-        .get_or_init(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|path| path.to_str().map(str::to_owned))
-                .filter(|path| !path.trim().is_empty())
-                .unwrap_or_else(|| "shellune".to_owned())
-        })
-        .as_str()
+    current_binary_info().0
 }
 
 /// Enqueues a pending MCP approval into the process-singleton [`SharedMcpState`],
-/// starts the App-level countdown ticker, schedules timeout cleanup, and notifies all
-/// open windows for `data_root` so the active window displays the approval banner (R5).
+/// sends an OS desktop notification when Shellune is unfocused, starts the App-level
+/// countdown ticker, schedules timeout cleanup, and notifies all open windows for
+/// `data_root` so the active window displays the approval banner (R5, R8).
 fn enqueue_shared_approval(
     shared: &Rc<std::cell::RefCell<crate::app::hub::SharedMcpState>>,
     data_root: &std::path::Path,
@@ -235,6 +407,9 @@ fn enqueue_shared_approval(
     fallback: &gpui::WeakEntity<ShelluneView>,
     cx: &mut gpui::App,
 ) {
+    let notify_caller = pending.request().caller.display_label();
+    let notify_op = pending.request().operation.clone();
+    let notify_target = pending.request().operation.target_label();
     {
         let mut state = shared.borrow_mut();
         state.prune_cancelled_approvals();
@@ -278,6 +453,39 @@ fn enqueue_shared_approval(
             }));
         }
     }
+    // Send an OS desktop notification when no Shellune window for this data root is focused (R8).
+    // Defer so we never call `WindowHandle::read_with` while a window is already on the GPUI stack.
+    let notify_root = data_root.to_path_buf();
+    let notify_fallback = fallback.clone();
+    cx.defer(move |cx| {
+        let windows = AppHub::windows_for_root(&notify_root, cx);
+        let any_active = windows.iter().any(|(_, handle, _)| {
+            handle
+                .read_with(cx, |view, _| view.window_active)
+                .unwrap_or(false)
+        });
+        if any_active {
+            return;
+        }
+        if let Some(target_id) = AppHub::approval_target_window(&notify_root, cx)
+            && let Some(handle) = AppHub::handle_of(target_id, cx)
+        {
+            let _ = handle.update(cx, |view, _window, cx| {
+                view.mcp_notify_pending_approval(&notify_caller, &notify_op, &notify_target, cx);
+            });
+        } else {
+            let _ = notify_fallback.update(cx, |view, cx| {
+                if !view.window_active {
+                    view.mcp_notify_pending_approval(
+                        &notify_caller,
+                        &notify_op,
+                        &notify_target,
+                        cx,
+                    );
+                }
+            });
+        }
+    });
     if AppHub::window_count_for_root(data_root, cx) > 0 {
         AppHub::notify_all_for_root(data_root, cx);
     } else {
@@ -404,23 +612,25 @@ impl ShelluneView {
     /// Toggles the local MCP Server module on or off (R1, R5, R7).
     ///
     /// Turning it off ALWAYS stops loopback listening immediately, disconnects active
-    /// clients, cancels every pending approval prompt, and preserves `port` and
-    /// `AppSecret::McpToken` — even if persisting `mcp.json` fails.
+    /// clients, cancels every pending approval prompt, and preserves `port`,
+    /// `approval_timeout_secs`, and `AppSecret::McpToken` — even if persisting
+    /// `mcp.json` fails.
     pub fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if !enabled {
             // Unconditionally stop listening and cancel pending approvals first (R1).
             self.mcp.stop_server();
             self.mcp.token_revealed = false;
             self.mcp.token_reveal_timer = None;
-            let current_port = self.mcp.settings().port;
-            self.mcp.set_settings(McpSettings::new(false, current_port));
+            let current = self.mcp.settings();
+            let next = McpSettings::new(false, current.port)
+                .with_approval_timeout_secs(current.approval_timeout_secs);
+            self.mcp.set_settings(next.clone());
             if let Some(msg) = self.mcp_read_problem_message() {
                 self.toast(Tone::Danger, msg, None, cx);
                 self.broadcast_hub(HubBroadcast::McpUpdated, cx);
                 cx.notify();
                 return;
             }
-            let next = McpSettings::new(false, current_port);
             if let Err(error) = self.mcp.store.save(&next) {
                 let strings = copy::mcp_for(self.workspace.locale());
                 let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
@@ -446,7 +656,8 @@ impl ShelluneView {
         if current.enabled && self.mcp.is_running() {
             return;
         }
-        let next = McpSettings::new(true, current.port);
+        let next = McpSettings::new(true, current.port)
+            .with_approval_timeout_secs(current.approval_timeout_secs);
         if let Err(error) = self.mcp.store.save(&next) {
             let strings = copy::mcp_for(self.workspace.locale());
             let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
@@ -461,6 +672,80 @@ impl ShelluneView {
         self.mcp_start_server(cx);
         self.broadcast_hub(HubBroadcast::McpUpdated, cx);
         cx.notify();
+    }
+
+    /// Broadcasts MCP `notifications/*/list_changed` SSE notifications to all active
+    /// connected clients when the exposed tool, resource, or prompt catalog changes (R7).
+    pub(super) fn mcp_notify_catalog_changed(&self, tools: bool, resources: bool, prompts: bool) {
+        let shared = self.mcp.shared.borrow();
+        let Some(handle) = shared.handle.as_ref() else {
+            return;
+        };
+        if tools {
+            handle.notify_tools_list_changed();
+        }
+        if resources {
+            handle.notify_resources_list_changed();
+        }
+        if prompts {
+            handle.notify_prompts_list_changed();
+        }
+    }
+
+    /// Sends an OS desktop notification for a pending MCP approval when Shellune is
+    /// unfocused; clicking the notification activates the window and focuses the
+    /// approval banner (R8). Never includes secrets or raw multi-line payloads.
+    fn mcp_notify_pending_approval(
+        &self,
+        caller: &str,
+        operation: &ApprovalOperation,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = copy::mcp_for(self.workspace.locale());
+        let op_label = mcp_operation_label(strings, operation);
+        let notice = SystemNotice {
+            title: strings.approval_desktop_notify_title.to_owned(),
+            body: copy::fill(
+                strings.approval_desktop_notify_body,
+                &[
+                    ("caller", caller),
+                    ("operation", op_label),
+                    ("target", target),
+                ],
+            ),
+        };
+        let notifier = self.notifier.clone();
+        let (clicked_tx, clicked_rx) = oneshot::channel::<()>();
+        let on_click: crate::app::notify::OnClick = Box::new(move || {
+            let _ = clicked_tx.send(());
+        });
+        let shown = cx
+            .background_executor()
+            .spawn(async move { notifier.show(&notice, on_click) });
+        let window_handle = self.window_handle;
+        let window_id = self.window_id;
+        cx.spawn(async move |this, cx| {
+            if shown.await.is_err() {
+                return;
+            }
+            if clicked_rx.await.is_err() {
+                return;
+            }
+            if let Some(handle) = window_handle {
+                let _ = cx.update_window(handle, |_view, window, app| {
+                    window.deminiaturize_window();
+                    window.activate_window();
+                    if let Some(wid) = window_id {
+                        AppHub::note_window_active(wid, app);
+                    }
+                    let _ = this.update(app, |view, cx| {
+                        view.mcp_focus_banner(window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     /// Cancels any queued `create_note` / `append_note` approval prompts when the
@@ -617,19 +902,30 @@ impl ShelluneView {
                 let audit_rx = Arc::clone(&audit_queue);
                 let audit_root = data_root;
                 let audit_shared = Rc::clone(&self.mcp.shared);
+                let audit_store = self.mcp.audit_store.clone();
                 let audit_fallback = cx.entity().downgrade();
                 let audit_task = cx.spawn(async move |_this, cx| {
                     while let Some(event) = audit_rx.next().await {
+                        let record = audit_event_to_record(&event);
+                        let store_for_write = audit_store.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                // Best-effort persistent append to device-local `mcp_audit.json`;
+                                // disk failures never block or interrupt MCP server operation (R9).
+                                let _ = store_for_write.append(record);
+                            })
+                            .detach();
                         let _ = cx.update(|app| {
                             audit_shared.borrow_mut().push_audit_event(event);
                             let windows = AppHub::windows_for_root(&audit_root, app);
                             if !windows.is_empty() {
                                 for (_, handle, _) in windows {
                                     let _ = handle.update(app, |view, _window, cx| {
-                                        if view.workspace.destination()
-                                            == crate::app::nav::Destination::Settings
-                                            && view.settings_nav.current()
-                                                == super::settings::Item::McpServer
+                                        if view.mcp.status_popover_open
+                                            || (view.workspace.destination()
+                                                == crate::app::nav::Destination::Settings
+                                                && view.settings_nav.current()
+                                                    == super::settings::Item::McpServer)
                                         {
                                             cx.notify();
                                         }
@@ -637,10 +933,11 @@ impl ShelluneView {
                                 }
                             } else {
                                 let _ = audit_fallback.update(app, |view, cx| {
-                                    if view.workspace.destination()
-                                        == crate::app::nav::Destination::Settings
-                                        && view.settings_nav.current()
-                                            == super::settings::Item::McpServer
+                                    if view.mcp.status_popover_open
+                                        || (view.workspace.destination()
+                                            == crate::app::nav::Destination::Settings
+                                            && view.settings_nav.current()
+                                                == super::settings::Item::McpServer)
                                     {
                                         cx.notify();
                                     }
@@ -749,12 +1046,21 @@ impl ShelluneView {
     // Port, Token Rotation & One-Click Client Config Copy (R7)
     // -----------------------------------------------------------------------
 
-    /// Relabels the MCP port input placeholder on locale change.
+    /// Relabels the MCP input field placeholders on locale change.
     pub(super) fn relabel_mcp_fields(&self, cx: &mut Context<Self>) {
         let strings = copy::mcp_for(self.workspace.locale());
         self.mcp
             .port_field
             .update(cx, |f, cx| f.set_placeholder(strings.port_placeholder, cx));
+        self.mcp.timeout_field.update(cx, |f, cx| {
+            f.set_placeholder(strings.timeout_placeholder, cx)
+        });
+        self.mcp.audit_filter_field.update(cx, |f, cx| {
+            f.set_placeholder(strings.audit_filter_placeholder, cx)
+        });
+        self.mcp.approval_deny_reason_field.update(cx, |f, cx| {
+            f.set_placeholder(strings.approval_deny_reason_placeholder, cx)
+        });
     }
 
     /// Applies the port typed into the MCP Settings port field.
@@ -794,8 +1100,9 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        let enabled = self.mcp.settings().enabled;
-        let next = McpSettings::new(enabled, port);
+        let current = self.mcp.settings();
+        let next = McpSettings::new(current.enabled, port)
+            .with_approval_timeout_secs(current.approval_timeout_secs);
         if let Err(error) = self.mcp.store.save(&next) {
             let strings = copy::mcp_for(self.workspace.locale());
             let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
@@ -804,6 +1111,7 @@ impl ShelluneView {
             cx.notify();
             return;
         }
+        let enabled = next.enabled;
         self.mcp.set_settings(next);
         self.mcp.set_status_error(None);
         let text = port.to_string();
@@ -818,8 +1126,105 @@ impl ShelluneView {
         self.broadcast_hub(HubBroadcast::McpUpdated, cx);
     }
 
+    /// Parses the approval timeout field (`15..=600` seconds; empty means default 120s).
+    fn mcp_timeout_field_value(&self, cx: &gpui::App) -> Option<u64> {
+        let raw = self.mcp.timeout_field.read(cx).text().trim().to_owned();
+        if raw.is_empty() {
+            return Some(DEFAULT_MCP_APPROVAL_TIMEOUT_SECS);
+        }
+        let parsed = raw.parse::<u64>().ok()?;
+        (MIN_MCP_APPROVAL_TIMEOUT_SECS..=MAX_MCP_APPROVAL_TIMEOUT_SECS)
+            .contains(&parsed)
+            .then_some(parsed)
+    }
+
+    /// Marks the approval timeout field invalid when outside `15..=600`.
+    pub(super) fn mcp_timeout_field_changed(&mut self, cx: &mut Context<Self>) {
+        let invalid = self.mcp_timeout_field_value(cx).is_none();
+        self.mcp
+            .timeout_field
+            .update(cx, |field, cx| field.set_invalid(invalid, cx));
+        cx.notify();
+    }
+
+    /// Whether "Apply timeout" can be pressed (valid and differs from current saved value).
+    fn mcp_timeout_apply_enabled(&self, cx: &gpui::App) -> bool {
+        self.mcp_timeout_field_value(cx)
+            .is_some_and(|secs| secs != self.mcp.settings().effective_approval_timeout_secs())
+    }
+
+    /// Applies the typed approval timeout (`15..=600` seconds) live and persists `mcp.json` (R8, R9).
+    pub fn mcp_apply_timeout(&mut self, cx: &mut Context<Self>) {
+        if let Some(msg) = self.mcp_read_problem_message() {
+            self.toast(Tone::Danger, msg, None, cx);
+            cx.notify();
+            return;
+        }
+        let Some(secs) = self.mcp_timeout_field_value(cx) else {
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(Tone::Danger, strings.timeout_invalid, None, cx);
+            cx.notify();
+            return;
+        };
+        let persisted = (secs != DEFAULT_MCP_APPROVAL_TIMEOUT_SECS).then_some(secs);
+        self.mcp_set_approval_timeout(persisted, cx);
+    }
+
+    /// Resets the approval timeout to the 120-second default.
+    pub fn mcp_reset_timeout(&mut self, cx: &mut Context<Self>) {
+        self.mcp_set_approval_timeout(None, cx);
+    }
+
+    /// Persists `approval_timeout_secs` to `mcp.json` and updates the live MCP server
+    /// timeout without restarting the listener (R8, R9).
+    pub fn mcp_set_approval_timeout(&mut self, secs: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(msg) = self.mcp_read_problem_message() {
+            self.toast(Tone::Danger, msg, None, cx);
+            cx.notify();
+            return;
+        }
+        let current = self.mcp.settings();
+        let next = McpSettings::new(current.enabled, current.port).with_approval_timeout_secs(secs);
+        if let Err(error) = self.mcp.store.save(&next) {
+            let strings = copy::mcp_for(self.workspace.locale());
+            let msg = copy::fill(strings.error_save_failed, &[("reason", &error.to_string())]);
+            self.mcp.set_status_error(Some(msg.clone()));
+            self.toast(Tone::Danger, msg, None, cx);
+            cx.notify();
+            return;
+        }
+        let effective = next.effective_approval_timeout_secs();
+        let duration = Duration::from_secs(effective);
+        self.mcp.approval_timeout = duration;
+        self.mcp.set_settings(next);
+        self.mcp.set_status_error(None);
+        {
+            let shared = self.mcp.shared.borrow();
+            if let Some(handle) = shared.handle.as_ref() {
+                handle.set_approval_timeout(duration);
+            }
+        }
+        let text = effective.to_string();
+        self.mcp
+            .timeout_field
+            .update(cx, |f, cx| f.set_text(&text, cx));
+        let strings = copy::mcp_for(self.workspace.locale());
+        self.toast(
+            Tone::Positive,
+            copy::fill(
+                strings.toast_timeout_updated,
+                &[("seconds", &effective.to_string())],
+            ),
+            None,
+            cx,
+        );
+        self.broadcast_hub(HubBroadcast::McpUpdated, cx);
+        cx.notify();
+    }
+
     /// Generates a fresh random Bearer Token, activates it live on the running server
-    /// (immediately invalidating the old token), and persists it in `AppSecret::McpToken` (R7).
+    /// (immediately invalidating the old token, closing active sessions, and cancelling
+    /// all pending approvals), and persists it in `AppSecret::McpToken` (R7, R8).
     pub fn mcp_rotate_token(&mut self, cx: &mut Context<Self>) {
         self.mcp.token_rotate_confirm = false;
         let fresh = match generate_token() {
@@ -849,6 +1254,14 @@ impl ShelluneView {
             cx.notify();
             return;
         }
+
+        // Immediately cancel every queued pending approval prompt across all windows so no
+        // stale banner can be approved after token rotation (R8).
+        {
+            let mut shared = self.mcp.shared.borrow_mut();
+            shared.cancel_all_pending_approvals("MCP Bearer Token was rotated in Shellune");
+        }
+        self.mcp.sync_local_approval_selection();
 
         let strings = copy::mcp_for(self.workspace.locale());
         let saved = match self.secrets.save_app(AppSecret::McpToken, &fresh) {
@@ -995,14 +1408,22 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Selects the active client configuration preset tab in MCP Settings (R7).
+    /// Selects the active client configuration preset tab in MCP Settings (R7, R9).
+    /// Resets the token embed mode override so project-local presets default to `EnvVar`.
     pub fn mcp_select_client_preset(&mut self, preset: McpClientPreset, cx: &mut Context<Self>) {
         self.mcp.client_preset = preset;
+        self.mcp.token_embed_override = None;
         match preset {
             McpClientPreset::GenericHttp => self.mcp.generic_stdio = false,
             McpClientPreset::GenericStdio => self.mcp.generic_stdio = true,
             _ => {}
         }
+        cx.notify();
+    }
+
+    /// Sets an explicit [`TokenEmbedMode`] (`EnvVar` vs `Inline`) for the current preset (R9).
+    pub fn mcp_set_token_embed_mode(&mut self, mode: TokenEmbedMode, cx: &mut Context<Self>) {
+        self.mcp.token_embed_override = Some(mode);
         cx.notify();
     }
 
@@ -1017,8 +1438,8 @@ impl ShelluneView {
         }
     }
 
-    /// Copies a ready-to-paste client configuration snippet for `preset` WITHOUT echoing
-    /// the Bearer Token into any toast (R7).
+    /// Copies a ready-to-paste client configuration snippet for `preset` honoring the active
+    /// [`TokenEmbedMode`] WITHOUT echoing the Bearer Token into any toast (R7, R9).
     pub fn mcp_copy_preset_config(&mut self, preset: McpClientPreset, cx: &mut Context<Self>) {
         let Some(endpoint_url) = self.mcp.endpoint_url() else {
             return;
@@ -1026,18 +1447,44 @@ impl ShelluneView {
         let Ok(token) = self.mcp_ensure_token() else {
             return;
         };
+        let mode = if preset == self.mcp.client_preset {
+            self.mcp.effective_token_embed_mode()
+        } else {
+            preset.default_token_embed_mode()
+        };
         let binary_path = current_binary_path();
-        let snippet = preset.build_snippet(binary_path, &endpoint_url, token.expose());
+        let snippet =
+            preset.build_snippet_with_mode(binary_path, &endpoint_url, token.expose(), mode);
         let strings = copy::mcp_for(self.workspace.locale());
         let toast_title = match preset {
             McpClientPreset::GenericHttp => strings.toast_http_config_copied,
-            McpClientPreset::ClaudeDesktop | McpClientPreset::GenericStdio => {
-                strings.toast_stdio_config_copied
-            }
+            McpClientPreset::ClaudeDesktop
+            | McpClientPreset::Zed
+            | McpClientPreset::GenericStdio => strings.toast_stdio_config_copied,
             _ => strings.toast_preset_config_copied,
         };
         if self.mcp_copy_verified(snippet, toast_title, None, cx) {
             self.mark_copied_feedback("settings.mcp.preset.copy", cx);
+        }
+    }
+
+    /// Revokes one connected MCP client session immediately and cancels its pending approvals (R9).
+    pub fn mcp_revoke_client_session(
+        &mut self,
+        session_id: String,
+        client_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp.revoke_session(&session_id) {
+            let strings = copy::mcp_for(self.workspace.locale());
+            self.toast(
+                Tone::Neutral,
+                copy::fill(strings.toast_client_revoked, &[("client", &client_label)]),
+                None,
+                cx,
+            );
+            self.broadcast_hub(HubBroadcast::McpUpdated, cx);
+            cx.notify();
         }
     }
 
@@ -1084,10 +1531,93 @@ impl ShelluneView {
         .detach();
     }
 
-    /// Clears the in-memory device-local Recent Activity audit log (R7).
+    /// Clears the device-local Recent Activity audit log in memory and on disk (R7, R9).
     pub fn mcp_clear_audit_events(&mut self, cx: &mut Context<Self>) {
         self.mcp.clear_audit_events();
+        self.broadcast_hub(HubBroadcast::McpUpdated, cx);
         cx.notify();
+    }
+
+    /// Returns the active audit filter built from the Recent Activity filter controls (R9).
+    fn mcp_audit_filter(&self, cx: &gpui::App) -> McpAuditFilter {
+        McpAuditFilter {
+            query: self.mcp.audit_filter_field.read(cx).text().to_owned(),
+            outcome: self.mcp.audit_outcome_filter,
+            high_risk_only: self.mcp.audit_high_risk_only,
+        }
+    }
+
+    /// Returns filtered audit events in chronological order (oldest first).
+    fn mcp_filtered_audit_events(&self, cx: &gpui::App) -> Vec<McpAuditEvent> {
+        let filter = self.mcp_audit_filter(cx);
+        self.mcp
+            .audit_events_snapshot()
+            .into_iter()
+            .filter(|ev| filter.matches(ev))
+            .collect()
+    }
+
+    /// Prompts for a destination path and exports the filtered redacted MCP audit log
+    /// as JSON (`csv == false`) or CSV (`csv == true`) (R9).
+    pub fn mcp_export_audit_events(&mut self, csv: bool, cx: &mut Context<Self>) {
+        let events = self.mcp_filtered_audit_events(cx);
+        if events.is_empty() {
+            return;
+        }
+        let count = events.len();
+        let content = if csv {
+            format_audit_events_csv(&events)
+        } else {
+            format_audit_events_json(&events)
+        };
+        let suggested = if csv {
+            "shellune-mcp-audit.csv"
+        } else {
+            "shellune-mcp-audit.json"
+        };
+        let directory = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.store.root().to_path_buf());
+        let answer = cx.prompt_for_new_path(&directory, Some(suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = answer.await else {
+                return;
+            };
+            let write_result = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&path, content.as_bytes()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let strings = copy::mcp_for(view.workspace.locale());
+                match write_result {
+                    Ok(()) => {
+                        view.toast(
+                            Tone::Positive,
+                            copy::fill(
+                                strings.toast_audit_exported,
+                                &[("count", &count.to_string())],
+                            ),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        view.toast(
+                            Tone::Danger,
+                            copy::fill(
+                                strings.toast_audit_export_failed,
+                                &[("reason", &error.to_string())],
+                            ),
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Unfolds Advanced settings and focuses the loopback port field from the ephemeral-port warning.
@@ -1175,6 +1705,10 @@ impl ShelluneView {
     /// Answers exactly `request_id`, once. Returns whether the answer reached a live
     /// request.
     ///
+    /// When `approve` is true and the user edited the payload inline in the approval
+    /// banner, delivers [`shellune_mcp::ApprovalDecision::ApprovedWithEdit`]. When
+    /// `approve` is false, delivers the user's optional rejection reason if entered.
+    ///
     /// The ID is remembered whatever happens, so a double press, a stale closure from an
     /// earlier frame, or a press after the request ended is answered by at most one
     /// toast in all; it never moves on to the next queued request.
@@ -1200,11 +1734,36 @@ impl ShelluneView {
             cx.notify();
             return false;
         };
-        let delivered = if approve {
-            pending.approve()
+        let edited_payload = if approve && self.mcp.approval_edited_for == Some(request_id) {
+            let text = self.mcp.approval_edit_area.read(cx).text().to_owned();
+            build_edited_payload(&pending.request().operation, &text)
         } else {
-            pending.deny(Some("rejected by user in Shellune window".to_owned()))
+            None
         };
+        let custom_deny_reason = if !approve {
+            let raw = self
+                .mcp
+                .approval_deny_reason_field
+                .read(cx)
+                .text()
+                .trim()
+                .to_owned();
+            (!raw.is_empty()).then_some(raw)
+        } else {
+            None
+        };
+        let delivered = if approve {
+            match edited_payload {
+                Some(payload) => pending.approve_with_edit(payload),
+                None => pending.approve(),
+            }
+        } else {
+            pending
+                .deny(Some(custom_deny_reason.unwrap_or_else(|| {
+                    "rejected by user in Shellune window".to_owned()
+                })))
+        };
+        self.mcp_reset_approval_draft_fields(request_id, cx);
         match (delivered, approve) {
             (true, true) => {
                 self.toast(Tone::Positive, strings.toast_approved, None, cx);
@@ -1220,6 +1779,64 @@ impl ShelluneView {
         self.broadcast_hub(HubBroadcast::McpUpdated, cx);
         cx.notify();
         delivered
+    }
+
+    /// Clears transient edit and deny-reason inputs after a request is decided or switched.
+    fn mcp_reset_approval_draft_fields(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+        if self.mcp.approval_edit_request == Some(request_id) {
+            self.mcp.approval_edit_request = None;
+        }
+        if self.mcp.approval_edited_for == Some(request_id) {
+            self.mcp.approval_edited_for = None;
+            self.mcp
+                .approval_edit_area
+                .update(cx, |area, cx| area.replace_all("", cx));
+        }
+        self.mcp
+            .approval_deny_reason_field
+            .update(cx, |field, cx| field.set_text("", cx));
+    }
+
+    /// Toggles inline payload edit mode for `request_id` in the approval banner (R8).
+    fn mcp_toggle_approval_edit(
+        &mut self,
+        request_id: Uuid,
+        original_content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp.approval_edit_request == Some(request_id) {
+            self.mcp.approval_edit_request = None;
+        } else {
+            if self.mcp.approval_edited_for != Some(request_id) {
+                self.mcp
+                    .approval_edit_area
+                    .update(cx, |area, cx| area.replace_all(&original_content, cx));
+                self.mcp.approval_edited_for = Some(request_id);
+            }
+            self.mcp.approval_edit_request = Some(request_id);
+            let handle = self.mcp.approval_edit_area.read(cx).focus_handle().clone();
+            window.focus(&handle);
+        }
+        cx.notify();
+    }
+
+    /// Resets any inline payload edits for `request_id` back to the original content (R8).
+    fn mcp_reset_approval_edit(
+        &mut self,
+        request_id: Uuid,
+        original_content: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp
+            .approval_edit_area
+            .update(cx, |area, cx| area.replace_all(&original_content, cx));
+        // Keep tracking subsequent edits when the inline editor remains open; since
+        // `build_edited_payload` compares against original content, identical text
+        // immediately clears the edited badge while preserving live re-editing.
+        self.mcp.approval_edited_for =
+            (self.mcp.approval_edit_request == Some(request_id)).then_some(request_id);
+        cx.notify();
     }
 
     /// Approves the front-most pending MCP approval without pruning first, so an
@@ -1269,14 +1886,14 @@ impl ShelluneView {
         sessions
     }
 
-    pub(crate) fn mcp_read_terminal_output_for_hub(
+    pub(crate) fn mcp_read_terminal_output_with_state_for_hub(
         &self,
         session_id: &str,
         max_lines: usize,
         max_bytes: usize,
         cx: &Context<Self>,
-    ) -> Result<shellune_terminal::BoundedTerminalText, McpBackendError> {
-        self.mcp_read_terminal_output(session_id, max_lines, max_bytes, cx)
+    ) -> Result<ReadableTerminalOutput, McpBackendError> {
+        self.mcp_read_terminal_output_with_state(session_id, max_lines, max_bytes, cx)
     }
 
     pub(crate) fn mcp_read_command_blocks_for_hub(
@@ -1289,12 +1906,12 @@ impl ShelluneView {
         self.mcp_read_command_blocks(session_id, limit, max_output_bytes, cx)
     }
 
-    pub(crate) fn mcp_preflight_terminal_session_for_hub(
+    pub(crate) fn mcp_preflight_terminal_session_info_for_hub(
         &self,
         session_id: &str,
         cx: &Context<Self>,
-    ) -> Result<String, McpBackendError> {
-        self.mcp_preflight_terminal_session(session_id, cx)
+    ) -> Result<TerminalSessionPreflight, McpBackendError> {
+        self.mcp_preflight_terminal_session_info(session_id, cx)
     }
 
     pub(crate) fn mcp_insert_terminal_text_for_hub(
@@ -1310,9 +1927,19 @@ impl ShelluneView {
         &mut self,
         session_id: &str,
         command: &str,
+        options: ExecuteCommandOptions,
+        reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
         cx: &mut Context<Self>,
-    ) -> Result<ExecuteCommandResult, McpBackendError> {
-        self.mcp_execute_terminal_command(session_id, command, cx)
+    ) {
+        self.mcp_execute_terminal_command_async(session_id, command, options, reply, cx);
+    }
+
+    pub(crate) fn mcp_resolve_sftp_transport_for_hub(
+        &self,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> Result<(SharedSshTransport, String), McpBackendError> {
+        self.mcp_resolve_sftp_transport(session_id, cx)
     }
 
     pub(crate) fn handle_mcp_backend_call_for_hub(
@@ -1324,7 +1951,7 @@ impl ShelluneView {
     }
 
     // -----------------------------------------------------------------------
-    // McpBackend Dispatch onto Live ShelluneView State (R8, R10)
+    // McpBackend Dispatch onto Live ShelluneView State (R7, R8, R10, R11)
     // -----------------------------------------------------------------------
 
     fn handle_mcp_backend_call(&mut self, call: McpBackendCall, cx: &mut Context<Self>) {
@@ -1339,13 +1966,13 @@ impl ShelluneView {
             McpBackendCall::ListSessions { reply } => {
                 let _ = reply.send(Ok(self.mcp_list_sessions(cx)));
             }
-            McpBackendCall::ReadTerminalOutput {
+            McpBackendCall::ReadTerminalOutputWithState {
                 session_id,
                 max_lines,
                 max_bytes,
                 reply,
             } => {
-                let _ = reply.send(self.mcp_read_terminal_output(
+                let _ = reply.send(self.mcp_read_terminal_output_with_state(
                     &session_id,
                     max_lines,
                     max_bytes,
@@ -1371,14 +1998,29 @@ impl ShelluneView {
             McpBackendCall::GetNote { note_id, reply } => {
                 let _ = reply.send(self.mcp_get_note(&note_id));
             }
-            McpBackendCall::PreflightTerminalSession { session_id, reply } => {
-                let _ = reply.send(self.mcp_preflight_terminal_session(&session_id, cx));
+            McpBackendCall::IsNotesEnabled { reply } => {
+                let _ = reply.send(self.notes_enabled);
+            }
+            McpBackendCall::ListSnippets {
+                query,
+                tag,
+                folder,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(self.mcp_list_snippets(query, tag, folder, limit));
+            }
+            McpBackendCall::PreflightTerminalSessionInfo { session_id, reply } => {
+                let _ = reply.send(self.mcp_preflight_terminal_session_info(&session_id, cx));
             }
             McpBackendCall::PreflightNotesEnabled { reply } => {
                 let _ = reply.send(self.mcp_preflight_notes_enabled());
             }
             McpBackendCall::PreflightAppendNote { note_id, reply } => {
                 let _ = reply.send(self.mcp_preflight_append_note(&note_id));
+            }
+            McpBackendCall::PreflightUpdateNote { note_id, reply } => {
+                let _ = reply.send(self.mcp_preflight_update_note(&note_id));
             }
             McpBackendCall::InsertTerminalText {
                 session_id,
@@ -1390,12 +2032,16 @@ impl ShelluneView {
             McpBackendCall::ExecuteTerminalCommand {
                 session_id,
                 command,
+                options,
                 reply,
             } => {
-                let _ = reply.send(self.mcp_execute_terminal_command(&session_id, &command, cx));
+                self.mcp_execute_terminal_command_async(&session_id, &command, options, reply, cx);
             }
             McpBackendCall::CreateNote { input, reply } => {
                 let _ = reply.send(self.mcp_create_note(input, cx));
+            }
+            McpBackendCall::UpdateNote { input, reply } => {
+                let _ = reply.send(self.mcp_update_note(input, cx));
             }
             McpBackendCall::AppendNote {
                 note_id,
@@ -1403,6 +2049,15 @@ impl ShelluneView {
                 reply,
             } => {
                 let _ = reply.send(self.mcp_append_note(&note_id, &addition, cx));
+            }
+            McpBackendCall::ResolveSftpTransport { session_id, reply } => {
+                let _ = reply.send(self.mcp_resolve_sftp_transport(&session_id, cx));
+            }
+            McpBackendCall::PreflightConnectHost { host_id, reply } => {
+                let _ = reply.send(self.mcp_preflight_connect_host(&host_id));
+            }
+            McpBackendCall::ConnectHost { host_id, reply } => {
+                self.mcp_connect_host_async(&host_id, reply, cx);
             }
         }
     }
@@ -1476,10 +2131,15 @@ impl ShelluneView {
                     .map(|record| record.name().to_owned());
                 let terminal = self.pane_for(session_id);
                 let supports_terminal_io = terminal.is_some();
-                let is_live = if let Some(pane) = terminal {
-                    pane.read(cx).is_live()
+                let (is_live, cwd, is_alternate_screen) = if let Some(pane) = terminal {
+                    let read = pane.read(cx);
+                    (read.is_live(), read.directory(), read.is_alternate_screen())
                 } else {
-                    matches!(session.state(), SessionState::Connected)
+                    (
+                        matches!(session.state(), SessionState::Connected),
+                        None,
+                        false,
+                    )
                 };
                 let title = session.title().to_owned();
                 let tab_title = custom_tab_title.clone().unwrap_or_else(|| title.clone());
@@ -1496,15 +2156,17 @@ impl ShelluneView {
                     is_active: self.active == Some(session_id),
                     split_pane_count,
                     supports_terminal_io,
-                    cwd: None,
-                    is_alternate_screen: false,
+                    cwd,
+                    is_alternate_screen,
                 });
             }
         }
         sessions
     }
 
-    fn resolve_live_terminal(
+    /// Resolves any terminal pane (live, exited, or disconnected/lost) whose scrollback
+    /// buffer and command blocks remain readable (R7).
+    fn resolve_readable_terminal(
         &self,
         session_id: &str,
         cx: &Context<Self>,
@@ -1513,6 +2175,7 @@ impl ShelluneView {
             SessionId,
             gpui::Entity<crate::app::terminal::TerminalPane>,
             String,
+            bool,
         ),
         McpBackendError,
     > {
@@ -1536,29 +2199,50 @@ impl ShelluneView {
                 session_id: session_id.to_owned(),
             });
         };
-        if !pane.read(cx).is_live() {
-            return Err(McpBackendError::SessionClosed {
-                session_id: session_id.to_owned(),
-            });
-        }
+        let is_live = pane.read(cx).is_live();
         let label = self
             .workspace
             .session(id)
             .map(|session| session.title().to_owned())
             .unwrap_or_else(|| session_id.to_owned());
+        Ok((id, pane, label, is_live))
+    }
+
+    /// Resolves a strictly live terminal pane that accepts text or command input (R7, R8).
+    fn resolve_live_terminal(
+        &self,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> Result<
+        (
+            SessionId,
+            gpui::Entity<crate::app::terminal::TerminalPane>,
+            String,
+        ),
+        McpBackendError,
+    > {
+        let (id, pane, label, is_live) = self.resolve_readable_terminal(session_id, cx)?;
+        if !is_live {
+            return Err(McpBackendError::SessionClosed {
+                session_id: session_id.to_owned(),
+            });
+        }
         Ok((id, pane, label))
     }
 
-    fn mcp_read_terminal_output(
+    fn mcp_read_terminal_output_with_state(
         &self,
         session_id: &str,
         max_lines: usize,
         max_bytes: usize,
         cx: &Context<Self>,
-    ) -> Result<shellune_terminal::BoundedTerminalText, McpBackendError> {
-        let (_, pane, _) = self.resolve_live_terminal(session_id, cx)?;
+    ) -> Result<ReadableTerminalOutput, McpBackendError> {
+        let (_, pane, _, is_live) = self.resolve_readable_terminal(session_id, cx)?;
         let raw = pane.read(cx).tail_text(max_lines, max_bytes);
-        Ok(enforce_bounded_terminal_text(raw, max_lines, max_bytes))
+        Ok(ReadableTerminalOutput {
+            output: enforce_bounded_terminal_text(raw, max_lines, max_bytes),
+            is_live,
+        })
     }
 
     fn mcp_read_command_blocks(
@@ -1568,7 +2252,7 @@ impl ShelluneView {
         max_output_bytes: usize,
         cx: &Context<Self>,
     ) -> Result<McpCommandBlocksResponse, McpBackendError> {
-        let (_, pane, _) = self.resolve_live_terminal(session_id, cx)?;
+        let (_, pane, _, is_live) = self.resolve_readable_terminal(session_id, cx)?;
         let (total_blocks, recent) = pane.read(cx).recent_command_blocks(limit);
         let truncated = total_blocks > limit;
         let blocks = recent
@@ -1580,7 +2264,80 @@ impl ShelluneView {
             total_blocks,
             truncated,
             redacted: false,
-            is_live: Some(true),
+            is_live: Some(is_live),
+        })
+    }
+
+    fn mcp_list_snippets(
+        &self,
+        query: Option<String>,
+        tag: Option<String>,
+        folder: Option<String>,
+        limit: usize,
+    ) -> Result<McpSnippetListResponse, McpBackendError> {
+        if let Some(problem) = self.snippets.read_problem() {
+            return Err(McpBackendError::Internal {
+                reason: format!("Saved command snippets storage is unreadable: {problem}"),
+            });
+        }
+        let q = query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let t = tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let f = folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let matched: Vec<McpSnippetSummary> = self
+            .snippets
+            .book()
+            .snippets()
+            .iter()
+            .map(McpSnippetSummary::from_snippet)
+            .filter(|snip| {
+                t.as_ref().is_none_or(|needle| {
+                    snip.tags.iter().any(|item| item.to_lowercase() == *needle)
+                })
+            })
+            .filter(|snip| {
+                f.as_ref().is_none_or(|needle| {
+                    snip.folder
+                        .as_deref()
+                        .is_some_and(|dir| dir.to_lowercase().starts_with(needle))
+                })
+            })
+            .filter(|snip| {
+                q.as_ref().is_none_or(|needle| {
+                    snip.name.to_lowercase().contains(needle)
+                        || snip.body.to_lowercase().contains(needle)
+                        || snip
+                            .tags
+                            .iter()
+                            .any(|item| item.to_lowercase().contains(needle))
+                        || snip
+                            .folder
+                            .as_deref()
+                            .is_some_and(|dir| dir.to_lowercase().contains(needle))
+                })
+            })
+            .collect();
+
+        let cap = limit.clamp(1, MAX_LIST_SNIPPETS_LIMIT);
+        let total_matched = matched.len();
+        let truncated = total_matched > cap;
+        let snippets = matched.into_iter().take(cap).collect();
+        Ok(McpSnippetListResponse {
+            snippets,
+            total_matched,
+            truncated,
         })
     }
 
@@ -1637,13 +2394,17 @@ impl ShelluneView {
         Ok(McpNoteDetail::from_note(note))
     }
 
-    fn mcp_preflight_terminal_session(
+    fn mcp_preflight_terminal_session_info(
         &self,
         session_id: &str,
         cx: &Context<Self>,
-    ) -> Result<String, McpBackendError> {
-        let (_, _, label) = self.resolve_live_terminal(session_id, cx)?;
-        Ok(label)
+    ) -> Result<TerminalSessionPreflight, McpBackendError> {
+        let (_, pane, label) = self.resolve_live_terminal(session_id, cx)?;
+        let is_alternate_screen = pane.read(cx).is_alternate_screen();
+        Ok(TerminalSessionPreflight {
+            label,
+            is_alternate_screen,
+        })
     }
 
     fn mcp_preflight_notes_enabled(&self) -> Result<(), McpBackendError> {
@@ -1673,6 +2434,10 @@ impl ShelluneView {
         Ok(note.title().to_owned())
     }
 
+    fn mcp_preflight_update_note(&self, note_id: &str) -> Result<String, McpBackendError> {
+        self.mcp_preflight_append_note(note_id)
+    }
+
     fn mcp_insert_terminal_text(
         &mut self,
         session_id: &str,
@@ -1693,24 +2458,259 @@ impl ShelluneView {
         })
     }
 
-    fn mcp_execute_terminal_command(
+    fn mcp_execute_terminal_command_async(
         &mut self,
         session_id: &str,
         command: &str,
+        options: ExecuteCommandOptions,
+        reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
         cx: &mut Context<Self>,
-    ) -> Result<ExecuteCommandResult, McpBackendError> {
-        let (_, pane, _) = self.resolve_live_terminal(session_id, cx)?;
+    ) {
+        let (_, pane, _) = match self.resolve_live_terminal(session_id, cx) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+
+        let prev_progress = pane.read(cx).terminal_progress();
+        let before_tail = if options.wait_for_completion {
+            pane.read(cx)
+                .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
+                .text
+        } else {
+            String::new()
+        };
+
         let written = pane.update(cx, |pane, cx| pane.write_mcp_approved(command, true, cx));
         if !written {
-            return Err(McpBackendError::SessionClosed {
+            let _ = reply.send(Err(McpBackendError::SessionClosed {
                 session_id: session_id.to_owned(),
-            });
+            }));
+            return;
         }
-        Ok(ExecuteCommandResult::submitted(
-            session_id,
-            command,
-            "Command submitted to the live terminal. Call read_terminal_output or read_command_blocks to inspect asynchronous output.",
-        ))
+
+        if !options.wait_for_completion {
+            let _ = reply.send(Ok(ExecuteCommandResult::submitted(
+                session_id,
+                command,
+                "Command submitted to the live terminal. Call read_terminal_output or read_command_blocks to inspect asynchronous output.",
+            )));
+            return;
+        }
+
+        let wait_secs = options
+            .wait_timeout_secs
+            .unwrap_or(DEFAULT_EXECUTE_WAIT_TIMEOUT_SECS)
+            .clamp(1, MAX_EXECUTE_WAIT_TIMEOUT_SECS);
+        let wait_budget = Duration::from_secs(wait_secs);
+        let started = cx.background_executor().now();
+        let session_id_owned = session_id.to_owned();
+        let command_owned = command.to_owned();
+        let active_token = self.mcp.token();
+
+        cx.spawn(async move |_this, cx| {
+            let mut last_output_gen = prev_progress.output_generation;
+            let mut saw_new_output = false;
+            let mut last_output_change = started;
+
+            loop {
+                if reply.is_canceled() {
+                    return;
+                }
+                cx.background_executor().timer(EXEC_WAIT_POLL_STEP).await;
+                if reply.is_canceled() {
+                    return;
+                }
+                let now = cx.background_executor().now();
+                let elapsed = now.saturating_duration_since(started);
+
+                enum PollOutcome {
+                    CompletedBlock(shellune_terminal::CommandBlock),
+                    OutputSettled(String),
+                    TimedOut(String),
+                    KeepWaiting {
+                        output_gen: u64,
+                        block_gen: u64,
+                        is_live: bool,
+                    },
+                }
+
+                let state = cx.update(|app| {
+                    let read = pane.read(app);
+                    if let Some(block) =
+                        read.latest_completed_block_since(prev_progress.completed_blocks)
+                    {
+                        return PollOutcome::CompletedBlock(block);
+                    }
+                    let progress = read.terminal_progress();
+                    let is_live = read.is_live();
+                    if elapsed >= wait_budget {
+                        let tail = read
+                            .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
+                            .text;
+                        return PollOutcome::TimedOut(tail);
+                    }
+                    if !is_live {
+                        let tail = read
+                            .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
+                            .text;
+                        return PollOutcome::OutputSettled(tail);
+                    }
+                    PollOutcome::KeepWaiting {
+                        output_gen: progress.output_generation,
+                        block_gen: progress.block_generation,
+                        is_live,
+                    }
+                });
+
+                match state {
+                    Ok(PollOutcome::CompletedBlock(block)) => {
+                        let exit_code = match block.status {
+                            BlockStatus::Exited(code) => Some(code),
+                            BlockStatus::Running | BlockStatus::Unknown => None,
+                        };
+                        let (sliced, clipped) =
+                            truncate_tail_utf8(&block.output, DEFAULT_BLOCK_MAX_OUTPUT_BYTES);
+                        let scrubbed =
+                            redact_sensitive_text_with_secret(sliced, active_token.as_ref());
+                        let duration_ms = block
+                            .duration
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                            .or_else(|| {
+                                Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                            });
+                        let _ = reply.send(Ok(ExecuteCommandResult {
+                            session_id: session_id_owned,
+                            submitted: true,
+                            command: command_owned,
+                            hint: "Command finished (captured from shell command block).".to_owned(),
+                            completed: Some(true),
+                            exit_code,
+                            output: Some(scrubbed.text),
+                            output_truncated: Some(block.output_omitted || clipped),
+                            completion_source: Some("command_block".to_owned()),
+                            timed_out: Some(false),
+                            duration_ms,
+                            redacted: scrubbed.redacted,
+                        }));
+                        return;
+                    }
+                    Ok(PollOutcome::OutputSettled(after_tail)) => {
+                        let (delta, clipped) = extract_incremental_tail(
+                            &before_tail,
+                            &after_tail,
+                            DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
+                        );
+                        let scrubbed =
+                            redact_sensitive_text_with_secret(&delta, active_token.as_ref());
+                        let _ = reply.send(Ok(ExecuteCommandResult {
+                            session_id: session_id_owned,
+                            submitted: true,
+                            command: command_owned,
+                            hint: "Command output settled (no OSC 133/633 shell block markers detected).".to_owned(),
+                            completed: Some(true),
+                            exit_code: None,
+                            output: Some(scrubbed.text),
+                            output_truncated: Some(clipped),
+                            completion_source: Some("output_idle".to_owned()),
+                            timed_out: Some(false),
+                            duration_ms: Some(
+                                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                            ),
+                            redacted: scrubbed.redacted,
+                        }));
+                        return;
+                    }
+                    Ok(PollOutcome::TimedOut(after_tail)) => {
+                        let (delta, clipped) = extract_incremental_tail(
+                            &before_tail,
+                            &after_tail,
+                            DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
+                        );
+                        let scrubbed =
+                            redact_sensitive_text_with_secret(&delta, active_token.as_ref());
+                        let _ = reply.send(Ok(ExecuteCommandResult {
+                            session_id: session_id_owned,
+                            submitted: true,
+                            command: command_owned,
+                            hint: "Command is still running after wait_timeout_secs. Call read_terminal_output or read_command_blocks to inspect further output.".to_owned(),
+                            completed: Some(false),
+                            exit_code: None,
+                            output: Some(scrubbed.text),
+                            output_truncated: Some(clipped),
+                            completion_source: Some("timed_out".to_owned()),
+                            timed_out: Some(true),
+                            duration_ms: Some(
+                                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                            ),
+                            redacted: scrubbed.redacted,
+                        }));
+                        return;
+                    }
+                    Ok(PollOutcome::KeepWaiting {
+                        output_gen,
+                        block_gen,
+                        is_live,
+                    }) => {
+                        if output_gen != last_output_gen {
+                            last_output_gen = output_gen;
+                            saw_new_output = true;
+                            last_output_change = now;
+                        }
+                        // Only apply idle-output fallback when no OSC 133/633 block started.
+                        let no_osc_block_active = block_gen == prev_progress.block_generation;
+                        if is_live
+                            && saw_new_output
+                            && no_osc_block_active
+                            && now.saturating_duration_since(last_output_change)
+                                >= EXEC_WAIT_IDLE_SETTLE
+                        {
+                            let after_tail = cx
+                                .update(|app| {
+                                    pane.read(app)
+                                        .tail_text(DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES)
+                                        .text
+                                })
+                                .unwrap_or_default();
+                            let (delta, clipped) = extract_incremental_tail(
+                                &before_tail,
+                                &after_tail,
+                                DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
+                            );
+                            let scrubbed =
+                                redact_sensitive_text_with_secret(&delta, active_token.as_ref());
+                            let _ = reply.send(Ok(ExecuteCommandResult {
+                                session_id: session_id_owned,
+                                submitted: true,
+                                command: command_owned,
+                                hint: "Command output became idle (shell integration exit code unavailable).".to_owned(),
+                                completed: Some(true),
+                                exit_code: None,
+                                output: Some(scrubbed.text),
+                                output_truncated: Some(clipped),
+                                completion_source: Some("output_idle".to_owned()),
+                                timed_out: Some(false),
+                                duration_ms: Some(
+                                    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                                ),
+                                redacted: scrubbed.redacted,
+                            }));
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = reply.send(Err(McpBackendError::Internal {
+                            reason: "Shellune window closed while waiting for command completion"
+                                .to_owned(),
+                        }));
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn mcp_create_note(
@@ -1729,6 +2729,7 @@ impl ShelluneView {
                 NoteSaveError::Write(reason) => McpBackendError::Internal { reason },
             })?;
         self.note_data_changed(cx);
+        self.mcp_notify_catalog_changed(false, true, true);
         self.ensure_selected_note();
         cx.notify();
         let note = self
@@ -1736,6 +2737,42 @@ impl ShelluneView {
             .get(id)
             .ok_or_else(|| McpBackendError::Internal {
                 reason: "created note could not be read back".to_owned(),
+            })?;
+        Ok(McpNoteDetail::from_note(note))
+    }
+
+    fn mcp_update_note(
+        &mut self,
+        input: UpdateNoteInput,
+        cx: &mut Context<Self>,
+    ) -> Result<McpNoteDetail, McpBackendError> {
+        self.mcp_preflight_notes_enabled()?;
+        let Some(id) = parse_note_id(&input.note_id) else {
+            return Err(McpBackendError::NoteNotFound {
+                note_id: input.note_id,
+            });
+        };
+        let Some(existing_scope) = self.notes.get(id).map(|note| note.scope().clone()) else {
+            return Err(McpBackendError::NoteNotFound {
+                note_id: input.note_id,
+            });
+        };
+        self.notes
+            .update(id, input.title, input.tags, existing_scope, input.body)
+            .map_err(|error| match error {
+                NoteSaveError::Problem(problem) => McpBackendError::InvalidInput {
+                    reason: problem.to_string(),
+                },
+                NoteSaveError::Write(reason) => McpBackendError::Internal { reason },
+            })?;
+        self.note_data_changed(cx);
+        self.mcp_notify_catalog_changed(false, true, true);
+        cx.notify();
+        let note = self
+            .notes
+            .get(id)
+            .ok_or_else(|| McpBackendError::Internal {
+                reason: "updated note could not be read back".to_owned(),
             })?;
         Ok(McpNoteDetail::from_note(note))
     }
@@ -1766,6 +2803,7 @@ impl ShelluneView {
                 NoteSaveError::Write(reason) => McpBackendError::Internal { reason },
             })?;
         self.note_data_changed(cx);
+        self.mcp_notify_catalog_changed(false, true, true);
         cx.notify();
         let title = self
             .notes
@@ -1777,6 +2815,607 @@ impl ShelluneView {
             title,
             appended_bytes: addition.len(),
         })
+    }
+
+    /// Resolves the live [`SharedSshTransport`] backing `session_id` without touching
+    /// Vault credentials or `FileViews` UI state (R7, R11).
+    fn mcp_resolve_sftp_transport(
+        &self,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> Result<(SharedSshTransport, String), McpBackendError> {
+        let (_, pane, label) = self.resolve_live_terminal(session_id, cx)?;
+        let Some(transport) = pane.read(cx).shared_ssh_transport() else {
+            return Err(McpBackendError::SftpUnavailable {
+                session_id: session_id.to_owned(),
+                reason: "target session is not backed by an authenticated SSH transport".to_owned(),
+            });
+        };
+        if !transport.is_alive() {
+            return Err(McpBackendError::SftpUnavailable {
+                session_id: session_id.to_owned(),
+                reason: "SSH transport is no longer connected".to_owned(),
+            });
+        }
+        Ok((transport, label))
+    }
+
+    /// Preflights a saved host for `connect_host`, returning only desensitized metadata (R7, R11).
+    fn mcp_preflight_connect_host(&self, host_id: &str) -> Result<McpHostSummary, McpBackendError> {
+        let Some(id) = parse_host_id(host_id) else {
+            return Err(McpBackendError::HostNotFound {
+                host_id: host_id.to_owned(),
+            });
+        };
+        let Some(record) = self.book.connection(id) else {
+            return Err(McpBackendError::HostNotFound {
+                host_id: host_id.to_owned(),
+            });
+        };
+        Ok(McpHostSummary::from_connection(&record))
+    }
+
+    /// Opens a saved host connection via Shellune's native local Vault/auth UI
+    /// (`connect_saved_connection`), awaiting connection establishment and returning
+    /// ONLY a desensitized [`McpSessionSummary`] with zero Vault credential exposure (R7, R11).
+    fn mcp_connect_host_async(
+        &mut self,
+        host_id: &str,
+        reply: oneshot::Sender<Result<McpSessionSummary, McpBackendError>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = parse_host_id(host_id) else {
+            let _ = reply.send(Err(McpBackendError::HostNotFound {
+                host_id: host_id.to_owned(),
+            }));
+            return;
+        };
+        if self.book.connection(id).is_none() {
+            let _ = reply.send(Err(McpBackendError::HostNotFound {
+                host_id: host_id.to_owned(),
+            }));
+            return;
+        }
+
+        let before_ids: HashSet<SessionId> = self
+            .workspace
+            .sessions()
+            .items()
+            .iter()
+            .map(|session| session.id())
+            .collect();
+
+        // Launch strictly through Shellune's native local UI dialer so Vault unlock,
+        // biometrics, host-key trust prompts, and interactive auth stay local (R11).
+        self.connect_saved_connection(id, cx);
+        cx.notify();
+
+        let host_id_owned = host_id.to_owned();
+        let active_token = self.mcp.token();
+        let started = cx.background_executor().now();
+
+        cx.spawn(async move |this, cx| {
+            let mut tracked_session: Option<SessionId> = None;
+
+            loop {
+                if reply.is_canceled() {
+                    return;
+                }
+                cx.background_executor().timer(CONNECT_HOST_POLL_STEP).await;
+                if reply.is_canceled() {
+                    return;
+                }
+                let elapsed = cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(started);
+
+                enum ConnectPoll {
+                    Connected(Box<McpSessionSummary>),
+                    Failed(String),
+                    Waiting,
+                }
+
+                let poll = this.update(cx, |view, cx| {
+                    // Locate the newly created session for `id` if not yet latched.
+                    if tracked_session.is_none() {
+                        for session in view.workspace.sessions().items() {
+                            if before_ids.contains(&session.id()) {
+                                continue;
+                            }
+                            let matches_host = match session.kind() {
+                                SessionKind::Remote { host }
+                                | SessionKind::Serial { host }
+                                | SessionKind::Telnet { host }
+                                | SessionKind::Rdp { host }
+                                | SessionKind::Vnc { host } => *host == id,
+                                SessionKind::Local { .. } => false,
+                            };
+                            if matches_host {
+                                tracked_session = Some(session.id());
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(sid) = tracked_session {
+                        let sid_str = sid.to_string();
+                        if let Some(summary) = view
+                            .mcp_list_sessions(cx)
+                            .into_iter()
+                            .find(|item| item.session_id == sid_str)
+                            && summary.is_live
+                        {
+                            return ConnectPoll::Connected(Box::new(summary));
+                        }
+                        if let Some(session) = view.workspace.session(sid) {
+                            match session.state() {
+                                SessionState::Connected => {
+                                    if let Some(summary) = view
+                                        .mcp_list_sessions(cx)
+                                        .into_iter()
+                                        .find(|item| item.session_id == sid_str)
+                                    {
+                                        return ConnectPoll::Connected(Box::new(summary));
+                                    }
+                                }
+                                SessionState::Failed(reason) => {
+                                    let text = reason.to_string();
+                                    let scrubbed = redact_sensitive_text_with_secret(
+                                        &text,
+                                        active_token.as_ref(),
+                                    );
+                                    return ConnectPoll::Failed(scrubbed.text);
+                                }
+                                SessionState::Disconnected(reason) => {
+                                    let text = reason.to_string();
+                                    let scrubbed = redact_sensitive_text_with_secret(
+                                        &text,
+                                        active_token.as_ref(),
+                                    );
+                                    return ConnectPoll::Failed(scrubbed.text);
+                                }
+                                SessionState::Closed => {
+                                    return ConnectPoll::Failed(
+                                        "session closed before becoming live".to_owned(),
+                                    );
+                                }
+                                SessionState::Idle
+                                | SessionState::Connecting
+                                | SessionState::VerifyingHost
+                                | SessionState::Authenticating => {}
+                            }
+                        } else {
+                            return ConnectPoll::Failed(
+                                "connection tab was closed before connecting".to_owned(),
+                            );
+                        }
+                    } else if let Some(panel) = view.remote.as_ref()
+                        && panel.host().id() == id
+                    {
+                        if let crate::app::remote::RemoteStatus::Failed(reason) = panel.status() {
+                            let scrubbed = redact_sensitive_text_with_secret(
+                                reason.reason(),
+                                active_token.as_ref(),
+                            );
+                            return ConnectPoll::Failed(scrubbed.text);
+                        }
+                    } else if !view.showing_connection_form
+                        && !view.has_blocking_modal(cx)
+                        && elapsed >= Duration::from_secs(2)
+                    {
+                        return ConnectPoll::Failed(
+                            "connection flow was dismissed before opening a session".to_owned(),
+                        );
+                    }
+
+                    if elapsed >= CONNECT_HOST_WAIT_TIMEOUT {
+                        return ConnectPoll::Failed(
+                            "timed out waiting for host connection (complete any local Vault unlock or interactive authentication in Shellune)".to_owned(),
+                        );
+                    }
+                    ConnectPoll::Waiting
+                });
+
+                match poll {
+                    Ok(ConnectPoll::Connected(summary)) => {
+                        let _ = reply.send(Ok(*summary));
+                        return;
+                    }
+                    Ok(ConnectPoll::Failed(reason)) => {
+                        let _ = reply.send(Err(McpBackendError::ConnectFailed {
+                            host_id: host_id_owned,
+                            reason,
+                        }));
+                        return;
+                    }
+                    Ok(ConnectPoll::Waiting) => {}
+                    Err(_) => {
+                        let _ = reply.send(Err(McpBackendError::Internal {
+                            reason: "Shellune window closed while connecting to host".to_owned(),
+                        }));
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared Internal Tool Helpers for Built-in Troubleshooting Assistant (T8, R3)
+    //
+    // Exposes the exact same secret-redacted, bounded, Vault-isolated execution
+    // backend used by `GpuiMcpBackend` so T8's built-in AI assistant reuses one
+    // canonical security and implementation core.
+    // -----------------------------------------------------------------------
+
+    /// Lists desensitized saved hosts for the built-in AI assistant (R3, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_list_hosts(
+        &self,
+        query: Option<String>,
+        group: Option<String>,
+    ) -> Vec<McpHostSummary> {
+        self.mcp_list_hosts(query, group)
+    }
+
+    /// Lists open sessions (with real CWD and alternate-screen flags) across the workspace (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_list_sessions(&self, cx: &Context<Self>) -> Vec<McpSessionSummary> {
+        self.mcp_list_sessions(cx)
+    }
+
+    /// Reads bounded, secret-redacted terminal output from a live or disconnected pane (R3, R8).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_read_terminal_output(
+        &self,
+        session_id: &str,
+        max_lines: usize,
+        max_bytes: usize,
+        cx: &Context<Self>,
+    ) -> Result<McpTerminalOutput, McpBackendError> {
+        let max_lines = max_lines.clamp(1, shellune_mcp::MAX_READ_MAX_LINES);
+        let max_bytes = max_bytes.clamp(1, shellune_mcp::MAX_READ_MAX_BYTES);
+        let readable =
+            self.mcp_read_terminal_output_with_state(session_id, max_lines, max_bytes, cx)?;
+        let token = self.mcp.token();
+        let scrubbed = redact_sensitive_text_with_secret(&readable.output.text, token.as_ref());
+        Ok(McpTerminalOutput {
+            session_id: session_id.to_owned(),
+            text: scrubbed.text,
+            lines_returned: readable.output.lines_returned,
+            total_lines: readable.output.total_lines,
+            truncated: readable.output.truncated,
+            max_lines_applied: max_lines,
+            max_bytes_applied: max_bytes,
+            is_live: readable.is_live,
+            redacted: scrubbed.redacted,
+        })
+    }
+
+    /// Reads bounded, secret-redacted OSC 133/633 command blocks from a live or disconnected pane (R3, R8).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_read_command_blocks(
+        &self,
+        session_id: &str,
+        limit: usize,
+        max_output_bytes: usize,
+        cx: &Context<Self>,
+    ) -> Result<McpCommandBlocksResponse, McpBackendError> {
+        let limit = limit.clamp(1, shellune_mcp::MAX_COMMAND_BLOCKS_LIMIT);
+        let max_output_bytes = max_output_bytes.clamp(1, shellune_mcp::MAX_BLOCK_MAX_OUTPUT_BYTES);
+        let mut resp = self.mcp_read_command_blocks(session_id, limit, max_output_bytes, cx)?;
+        let token = self.mcp.token();
+        let mut any_redacted = false;
+        for block in &mut resp.blocks {
+            let cmd = redact_sensitive_text_with_secret(&block.command, token.as_ref());
+            block.command = cmd.text;
+            let out = redact_sensitive_text_with_secret(&block.output, token.as_ref());
+            block.output = out.text;
+            any_redacted |= cmd.redacted || out.redacted;
+        }
+        resp.redacted = any_redacted;
+        Ok(resp)
+    }
+
+    /// Searches Runbook notes when the Notes module is enabled (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_search_notes(
+        &self,
+        query: SearchNotesQuery,
+    ) -> Result<McpNoteSearchResponse, McpBackendError> {
+        self.mcp_search_notes(query)
+    }
+
+    /// Reads one Runbook note by ID when the Notes module is enabled (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_get_note(
+        &self,
+        note_id: &str,
+    ) -> Result<McpNoteDetail, McpBackendError> {
+        self.mcp_get_note(note_id)
+    }
+
+    /// Lists read-only saved shortcut command snippets (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_list_snippets(
+        &self,
+        query: Option<String>,
+        tag: Option<String>,
+        folder: Option<String>,
+        limit: usize,
+    ) -> Result<McpSnippetListResponse, McpBackendError> {
+        self.mcp_list_snippets(query, tag, folder, limit)
+    }
+
+    /// Preflights a live terminal pane (including alternate-screen TUI status) for AI approval cards (R3, R8).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_preflight_terminal(
+        &self,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> Result<TerminalSessionPreflight, McpBackendError> {
+        self.mcp_preflight_terminal_session_info(session_id, cx)
+    }
+
+    /// Preflights a live SSH SFTP session for AI approval cards (R3, R7).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_preflight_sftp(
+        &self,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> Result<String, McpBackendError> {
+        self.mcp_resolve_sftp_transport(session_id, cx)
+            .map(|(_, label)| label)
+    }
+
+    /// Preflights a saved host for AI `connect_host` approval cards (R3, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_preflight_connect_host(
+        &self,
+        host_id: &str,
+    ) -> Result<McpHostSummary, McpBackendError> {
+        self.mcp_preflight_connect_host(host_id)
+    }
+
+    /// Inserts approved draft text into a live terminal without submitting Enter (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_insert_terminal_text(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<InsertTerminalResult, McpBackendError> {
+        self.mcp_insert_terminal_text(session_id, text, cx)
+    }
+
+    /// Executes an approved command in a live terminal with optional wait-for-completion and redaction (R3, R7).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_execute_terminal_command(
+        &mut self,
+        session_id: &str,
+        command: &str,
+        options: ExecuteCommandOptions,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<ExecuteCommandResult, McpBackendError>> {
+        let (tx, rx) = oneshot::channel();
+        self.mcp_execute_terminal_command_async(session_id, command, options, tx, cx);
+        rx
+    }
+
+    /// Creates an approved Runbook note (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_create_note(
+        &mut self,
+        input: CreateNoteInput,
+        cx: &mut Context<Self>,
+    ) -> Result<McpNoteDetail, McpBackendError> {
+        self.mcp_create_note(input, cx)
+    }
+
+    /// Updates an approved Runbook note (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_update_note(
+        &mut self,
+        input: UpdateNoteInput,
+        cx: &mut Context<Self>,
+    ) -> Result<McpNoteDetail, McpBackendError> {
+        self.mcp_update_note(input, cx)
+    }
+
+    /// Appends approved Markdown text to an existing Runbook note (R3).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_append_note(
+        &mut self,
+        note_id: &str,
+        addition: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<AppendNoteResult, McpBackendError> {
+        self.mcp_append_note(note_id, addition, cx)
+    }
+
+    /// Opens an approved saved host via Shellune's native local Vault/auth UI (R3, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_connect_host(
+        &mut self,
+        host_id: &str,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSessionSummary, McpBackendError>> {
+        let (tx, rx) = oneshot::channel();
+        self.mcp_connect_host_async(host_id, tx, cx);
+        rx
+    }
+
+    /// Lists a remote directory via multiplexed SFTP over `SharedSshTransport` (R3, R7, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_list_dir(
+        &self,
+        session_id: &str,
+        path: String,
+        limit: usize,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpListDirResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_list_dir(
+                transport,
+                session_id.to_owned(),
+                path,
+                limit,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
+    /// Reads a bounded, secret-redacted UTF-8 text file via multiplexed SFTP (R3, R7, R8, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_read_file(
+        &self,
+        session_id: &str,
+        path: String,
+        max_bytes: usize,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpReadFileResult, McpBackendError>> {
+        let active_token = self.mcp.token();
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_read_file(
+                transport,
+                session_id.to_owned(),
+                path,
+                max_bytes,
+                active_token,
+                true,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
+    /// Writes approved UTF-8 text to a remote file via multiplexed SFTP (R3, R7, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_write_file(
+        &self,
+        session_id: &str,
+        path: String,
+        content: String,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpWriteFileResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_write_file(
+                transport,
+                session_id.to_owned(),
+                path,
+                content,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
+    /// Uploads an approved local file via multiplexed SFTP (R3, R7, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_upload_file(
+        &self,
+        session_id: &str,
+        local_path: String,
+        remote_path: String,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpTransferResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_upload_file(
+                transport,
+                session_id.to_owned(),
+                local_path,
+                remote_path,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
+    /// Downloads an approved remote file via multiplexed SFTP (R3, R7, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_download_file(
+        &self,
+        session_id: &str,
+        remote_path: String,
+        local_path: String,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpTransferResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_download_file(
+                transport,
+                session_id.to_owned(),
+                remote_path,
+                local_path,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
+    /// Deletes an approved remote file or directory via multiplexed SFTP (R3, R7, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_delete_path(
+        &self,
+        session_id: &str,
+        path: String,
+        recursive: bool,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpDeleteResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_delete_path(
+                transport,
+                session_id.to_owned(),
+                path,
+                recursive,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
+    }
+
+    /// Renames or moves an approved remote path via multiplexed SFTP (R3, R7, R11).
+    #[allow(dead_code)]
+    pub(super) fn internal_tool_sftp_rename_path(
+        &self,
+        session_id: &str,
+        from_path: String,
+        to_path: String,
+        cx: &Context<Self>,
+    ) -> oneshot::Receiver<Result<McpSftpRenameResult, McpBackendError>> {
+        match self.mcp_resolve_sftp_transport(session_id, cx) {
+            Ok((transport, _)) => spawn_sftp_operation(exec_sftp_rename_path(
+                transport,
+                session_id.to_owned(),
+                from_path,
+                to_path,
+            )),
+            Err(err) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(err));
+                rx
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2009,6 +3648,81 @@ impl ShelluneView {
             );
         }
 
+        let active_clients = if running {
+            self.mcp.active_sessions()
+        } else {
+            Vec::new()
+        };
+        if !active_clients.is_empty() {
+            let count_label = copy::fill(
+                strings.clients_count,
+                &[("count", &active_clients.len().to_string())],
+            );
+            let mut clients_box = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .pt(metrics.scale(spacing::HAIRLINE))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .debug_selector(|| "mcp.popover.clients".to_owned())
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(SharedString::from(count_label)),
+                );
+            for (idx, session) in active_clients.iter().take(4).enumerate() {
+                let label = session.display_label();
+                let revoke_sid = session.session_id.clone();
+                let revoke_label = label.clone();
+                clients_box = clients_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .debug_selector(move || format!("mcp.popover.client.{idx}"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            components::compact_button(
+                                strings.clients_revoke,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!(
+                                "mcp.popover.client.revoke.{idx}"
+                            )))
+                            .debug_selector(move || format!("mcp.popover.client.revoke.{idx}"))
+                            .flex_none()
+                            .on_click(cx.listener(
+                                move |view, _event, _window, cx| {
+                                    view.mcp_revoke_client_session(
+                                        revoke_sid.clone(),
+                                        revoke_label.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+            }
+            card = card.child(clients_box);
+        }
+
         if pending > 0 {
             let pending_label = copy::fill(
                 strings.popover_pending_count,
@@ -2148,6 +3862,14 @@ impl ShelluneView {
             shared.pending_approvals.get(next).map(|p| p.request_id())
         };
         if let Some(next_id) = next_id {
+            if self.mcp.approval_edit_request != Some(next_id) {
+                self.mcp.approval_edit_request = None;
+            }
+            if self.mcp.selected_approval != Some(next_id) {
+                self.mcp
+                    .approval_deny_reason_field
+                    .update(cx, |field, cx| field.set_text("", cx));
+            }
             self.mcp.selected_approval = Some(next_id);
             if self.mcp.approval_key_front.is_some() {
                 self.mcp.approval_key_front = Some(next_id);
@@ -2170,7 +3892,7 @@ impl ShelluneView {
         if count == 0 {
             return;
         }
-        let was_focused = self.mcp_focused_banner_stop(window).is_some();
+        let was_focused = self.mcp_focused_banner_stop_with_cx(window, cx).is_some();
         let mut rejected = 0usize;
         for pending in drained {
             if pending.deny(Some("rejected all by user in Shellune window".to_owned())) {
@@ -2199,8 +3921,10 @@ impl ShelluneView {
         }
     }
 
-    /// Jumps to the target terminal session referenced by an approval prompt, closing
-    /// non-dirty modals when needed so the user can inspect the live terminal before deciding (R8).
+    /// Jumps to the target terminal session referenced by an approval prompt, activating
+    /// the owning sibling window when the session lives in another Shellune window, and
+    /// closing non-dirty modals when needed so the user can inspect the live terminal
+    /// before deciding (R5, R8).
     ///
     /// Never moves focus into a hidden terminal behind an open blocking modal or dirty draft:
     /// a dirty Runbook Note editor triggers its discard prompt instead, and any other blocking
@@ -2214,6 +3938,35 @@ impl ShelluneView {
         let Some(session_id) = parse_session_id(raw_session_id) else {
             return;
         };
+        if self.workspace.tab_of_session(session_id).is_some() {
+            self.mcp_jump_to_local_session(session_id, window, cx);
+            return;
+        }
+        // Session lives in a sibling window: raise and activate that window cleanly (R8).
+        if let Some((target_wid, target_handle)) = AppHub::find_session_owner_for_root(
+            self.window_id,
+            self.store.root(),
+            raw_session_id,
+            cx,
+        ) {
+            self.mcp.status_popover_open = false;
+            cx.defer(move |cx| {
+                let _ = target_handle.update(cx, |view, window, cx| {
+                    window.deminiaturize_window();
+                    window.activate_window();
+                    view.mcp_jump_to_local_session(session_id, window, cx);
+                });
+                AppHub::note_window_active(target_wid, cx);
+            });
+        }
+    }
+
+    fn mcp_jump_to_local_session(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.workspace.tab_of_session(session_id).is_none() {
             return;
         }
@@ -2265,16 +4018,32 @@ impl ShelluneView {
     // Keyboard Stops: Visible Focus, Tab Order, Enter/Space (R4, R5)
     // -----------------------------------------------------------------------
 
-    /// The focus handle of one stop. The switch uses the handle a settings search made
-    /// for it while there is one, and the port stop is the port field's own handle.
+    /// The focus handle of one stop. Input-field stops delegate to their field's own
+    /// focus handle; the switch uses the settings search target handle while one exists.
     fn mcp_focus_handle(&self, stop: McpStop, cx: &mut Context<Self>) -> FocusHandle {
-        if stop == McpStop::Port {
-            return self.mcp.port_field.read(cx).focus_handle().clone();
-        }
-        if stop == McpStop::Enabled
-            && let Some(handle) = self.settings_target_focus("settings.mcp.enabled")
-        {
-            return handle;
+        match stop {
+            McpStop::Port => return self.mcp.port_field.read(cx).focus_handle().clone(),
+            McpStop::Timeout => return self.mcp.timeout_field.read(cx).focus_handle().clone(),
+            McpStop::AuditFilter => {
+                return self.mcp.audit_filter_field.read(cx).focus_handle().clone();
+            }
+            McpStop::ApprovalEditInput => {
+                return self.mcp.approval_edit_area.read(cx).focus_handle().clone();
+            }
+            McpStop::ApprovalDenyReason => {
+                return self
+                    .mcp
+                    .approval_deny_reason_field
+                    .read(cx)
+                    .focus_handle()
+                    .clone();
+            }
+            McpStop::Enabled => {
+                if let Some(handle) = self.settings_target_focus("settings.mcp.enabled") {
+                    return handle;
+                }
+            }
+            _ => {}
         }
         self.mcp
             .focus
@@ -2282,8 +4051,8 @@ impl ShelluneView {
         .clone()
     }
 
-    /// Whether the advanced port and token section is drawn unfolded: on request, and
-    /// always while something in it needs an answer or reports a problem.
+    /// Whether the advanced port, timeout, and token section is drawn unfolded: on request,
+    /// and always while something in it needs an answer or reports a problem.
     fn mcp_advanced_shown(&self, cx: &gpui::App) -> bool {
         self.mcp.advanced_open || self.mcp_advanced_held(cx)
     }
@@ -2295,15 +4064,42 @@ impl ShelluneView {
         self.mcp.token_rotate_confirm
             || self.mcp.token_warning().is_some()
             || self.mcp_port_field_value(cx).is_none()
+            || self.mcp_timeout_field_value(cx).is_none()
     }
 
     /// The settings page's stops in Tab order, as they are drawn right now; a disabled
-    /// control is not a stop. The order is the page's visual order: the switch and the
-    /// address's copy button in the head, then the client actions, advanced section, and audit clear.
+    /// control is not a stop. Covers status switch, endpoint copy, ephemeral-port quick
+    /// fix, preset tabs, protocol/token-mode switches, client actions, advanced section
+    /// (port, timeout, token), and audit filter/export/clear (R4, R8, R9).
     fn mcp_settings_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
+        let running = self.mcp_running();
         let mut stops = vec![McpStop::Enabled];
-        if self.mcp_running() {
-            stops.extend([McpStop::CopyUrl, McpStop::CopyPreset]);
+        if running {
+            stops.push(McpStop::CopyUrl);
+            if self.mcp.settings().port == 0 {
+                stops.push(McpStop::PortEphemeralFix);
+            }
+        }
+        stops.extend([
+            McpStop::PresetClaudeCode,
+            McpStop::PresetCursor,
+            McpStop::PresetVsCode,
+            McpStop::PresetWindsurf,
+            McpStop::PresetZed,
+            McpStop::PresetGeminiCli,
+            McpStop::PresetClaudeDesktop,
+            McpStop::PresetCodex,
+            McpStop::PresetGeneric,
+        ]);
+        if matches!(
+            self.mcp.client_preset,
+            McpClientPreset::GenericHttp | McpClientPreset::GenericStdio
+        ) {
+            stops.extend([McpStop::PresetGenericHttp, McpStop::PresetGenericStdio]);
+        }
+        stops.extend([McpStop::PresetTokenModeEnv, McpStop::PresetTokenModeInline]);
+        if running {
+            stops.push(McpStop::CopyPreset);
             if !matches!(self.mcp.probe_state, McpProbeState::Testing) {
                 stops.push(McpStop::TestEndpoint);
             }
@@ -2317,6 +4113,11 @@ impl ShelluneView {
                 stops.push(McpStop::PortApply);
             }
             stops.push(McpStop::PortAuto);
+            stops.push(McpStop::Timeout);
+            if self.mcp_timeout_apply_enabled(cx) {
+                stops.push(McpStop::TimeoutApply);
+            }
+            stops.push(McpStop::TimeoutDefault);
             if self.mcp.token().is_some() {
                 stops.extend([McpStop::TokenReveal, McpStop::TokenCopy]);
             }
@@ -2326,29 +4127,67 @@ impl ShelluneView {
             }
         }
         if !self.mcp.shared.borrow().audit_events.is_empty() {
+            stops.push(McpStop::AuditFilter);
+            if !self.mcp_filtered_audit_events(cx).is_empty() {
+                stops.extend([McpStop::AuditExportJson, McpStop::AuditExportCsv]);
+            }
             stops.push(McpStop::AuditClear);
         }
         stops
     }
 
-    /// The approval banner's stops in Tab order: unfold (long content only), Reject all
-    /// (multi-item queue only), Reject, then Approve - so landing on Reject puts Approve
-    /// one Tab away and leaves past Approve.
+    /// The approval banner's stops in Tab order: queue prev/next, clickable target,
+    /// edit/copy/expand, inline editor (when open), optional deny reason input, Reject all
+    /// (multi-item queue only), Reject, then Approve — so F6 landing on Reject puts Approve
+    /// one Tab away and leaves past Approve (R8).
     fn mcp_banner_stops(&self) -> Vec<McpStop> {
-        let Some((long_content, total)) =
+        let Some((request_id, has_clickable_target, editable, long_content, total)) =
             self.mcp.with_displayed_approval(|_, displayed, total| {
+                let req = displayed.request();
+                let clickable_target = matches!(
+                    req.operation,
+                    ApprovalOperation::InsertTerminalText { .. }
+                        | ApprovalOperation::ExecuteTerminalCommand { .. }
+                        | ApprovalOperation::AppendNote { .. }
+                        | ApprovalOperation::UpdateNote { .. }
+                        | ApprovalOperation::SftpWriteFile { .. }
+                        | ApprovalOperation::SftpUploadFile { .. }
+                        | ApprovalOperation::SftpDownloadFile { .. }
+                        | ApprovalOperation::SftpDeletePath { .. }
+                        | ApprovalOperation::SftpRenamePath { .. }
+                );
+                let editable = approval_operation_is_editable(&req.operation);
+                let long_content = approval_content_is_long(req.operation.full_content());
                 (
-                    approval_content_is_long(displayed.request().operation.full_content()),
+                    req.request_id,
+                    clickable_target,
+                    editable,
+                    long_content,
                     total,
                 )
             })
         else {
             return Vec::new();
         };
+        let editing = self.mcp.approval_edit_request == Some(request_id);
         let mut stops = Vec::new();
-        if long_content {
+        if total > 1 {
+            stops.extend([McpStop::ApprovalPrev, McpStop::ApprovalNext]);
+        }
+        if has_clickable_target {
+            stops.push(McpStop::ApprovalTarget);
+        }
+        if editable {
+            stops.push(McpStop::ApprovalEdit);
+        }
+        stops.push(McpStop::ApprovalCopy);
+        if long_content && !editing {
             stops.push(McpStop::ApprovalExpand);
         }
+        if editing {
+            stops.push(McpStop::ApprovalEditInput);
+        }
+        stops.push(McpStop::ApprovalDenyReason);
         if total > 1 {
             stops.push(McpStop::ApprovalRejectAll);
         }
@@ -2401,15 +4240,41 @@ impl ShelluneView {
 
     /// The banner stop that holds the keyboard, if one does.
     pub(super) fn mcp_focused_banner_stop(&self, window: &Window) -> Option<McpStop> {
-        let handles = self.mcp.focus.get()?;
-        [
-            McpStop::ApprovalExpand,
-            McpStop::ApprovalRejectAll,
-            McpStop::ApprovalDeny,
-            McpStop::ApprovalApprove,
-        ]
-        .into_iter()
-        .find(|stop| handles[stop.slot()].is_focused(window))
+        if let Some(handles) = self.mcp.focus.get() {
+            for &stop in McpStop::BANNER_STOPS {
+                if !matches!(
+                    stop,
+                    McpStop::ApprovalEditInput | McpStop::ApprovalDenyReason
+                ) && handles[stop.slot()].is_focused(window)
+                {
+                    return Some(stop);
+                }
+            }
+        }
+        None
+    }
+
+    /// Banner stop check including input-field stops (`ApprovalEditInput`, `ApprovalDenyReason`).
+    fn mcp_focused_banner_stop_with_cx(&self, window: &Window, cx: &gpui::App) -> Option<McpStop> {
+        if self
+            .mcp
+            .approval_edit_area
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+        {
+            return Some(McpStop::ApprovalEditInput);
+        }
+        if self
+            .mcp
+            .approval_deny_reason_field
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+        {
+            return Some(McpStop::ApprovalDenyReason);
+        }
+        self.mcp_focused_banner_stop(window)
     }
 
     /// Gives the banner the keyboard on its safe answer, Reject, and notes which
@@ -2419,7 +4284,7 @@ impl ShelluneView {
         let Some(request_id) = self.mcp.displayed_approval_id() else {
             return;
         };
-        if self.mcp_focused_banner_stop(window).is_none() {
+        if self.mcp_focused_banner_stop_with_cx(window, cx).is_none() {
             self.mcp.banner_return = window.focused(cx);
         }
         self.mcp.approval_key_front = Some(request_id);
@@ -2452,7 +4317,7 @@ impl ShelluneView {
         {
             return false;
         }
-        if self.mcp_focused_banner_stop(window).is_some() {
+        if self.mcp_focused_banner_stop_with_cx(window, cx).is_some() {
             self.mcp_leave_banner(window, cx);
         } else {
             self.mcp_focus_banner(window, cx);
@@ -2466,7 +4331,7 @@ impl ShelluneView {
     /// keyboard goes back to the work; when the banner now shows a request that has no
     /// such control, it lands on that request's Reject without counting it as read.
     pub(super) fn mcp_settle_banner_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(stop) = self.mcp_focused_banner_stop(window) else {
+        let Some(stop) = self.mcp_focused_banner_stop_with_cx(window, cx) else {
             return;
         };
         if self.mcp_owns_approval_banner(cx) && self.mcp_banner_stops().contains(&stop) {
@@ -2574,44 +4439,117 @@ impl ShelluneView {
             }))
     }
 
-    /// Wires Tab and Enter submit in the port field, once (R2, R7).
-    fn mcp_wire_port_tab(&self, cx: &mut Context<Self>) {
-        if self.mcp.port_tab_wired.replace(true) {
+    /// Wires Tab and Enter submit in the port, timeout, and audit filter fields, once (R2, R7, R8, R9).
+    fn mcp_wire_settings_inputs(&self, cx: &mut Context<Self>) {
+        if !self.mcp.port_tab_wired.replace(true) {
+            let view_tab = cx.weak_entity();
+            let view_submit = cx.weak_entity();
+            self.mcp.port_field.update(cx, |field, _cx| {
+                field.on_tab(move |back, window, app| {
+                    let view = view_tab.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            view.mcp_step_focus(McpStop::Port, back, window, cx);
+                        });
+                    });
+                    true
+                });
+                field.on_submit(move |_value, window, app| {
+                    let view = view_submit.clone();
+                    window.defer(app, move |_window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            if view.mcp_port_apply_enabled(cx)
+                                || view.mcp_port_field_value(cx).is_none()
+                            {
+                                view.mcp_apply_port(cx);
+                            }
+                        });
+                    });
+                    true
+                });
+            });
+        }
+        if !self.mcp.timeout_tab_wired.replace(true) {
+            let view_tab = cx.weak_entity();
+            let view_submit = cx.weak_entity();
+            self.mcp.timeout_field.update(cx, |field, _cx| {
+                field.on_tab(move |back, window, app| {
+                    let view = view_tab.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            view.mcp_step_focus(McpStop::Timeout, back, window, cx);
+                        });
+                    });
+                    true
+                });
+                field.on_submit(move |_value, window, app| {
+                    let view = view_submit.clone();
+                    window.defer(app, move |_window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            if view.mcp_timeout_apply_enabled(cx)
+                                || view.mcp_timeout_field_value(cx).is_none()
+                            {
+                                view.mcp_apply_timeout(cx);
+                            }
+                        });
+                    });
+                    true
+                });
+            });
+        }
+        if !self.mcp.audit_filter_tab_wired.replace(true) {
+            let view_tab = cx.weak_entity();
+            self.mcp.audit_filter_field.update(cx, |field, _cx| {
+                field.on_tab(move |back, window, app| {
+                    let view = view_tab.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            view.mcp_step_focus(McpStop::AuditFilter, back, window, cx);
+                        });
+                    });
+                    true
+                });
+            });
+        }
+    }
+
+    /// Wires Tab navigation on the approval banner's inline editor and deny-reason inputs, once.
+    fn mcp_wire_banner_inputs(&self, cx: &mut Context<Self>) {
+        if self.mcp.banner_inputs_tab_wired.replace(true) {
             return;
         }
-        let view_tab = cx.weak_entity();
-        let view_submit = cx.weak_entity();
-        self.mcp.port_field.update(cx, |field, _cx| {
-            field.on_tab(move |back, window, app| {
-                // The field is still being updated here, and the walk reads it, so the
-                // step runs right after this key.
-                let view = view_tab.clone();
+        let view_edit = cx.weak_entity();
+        self.mcp.approval_edit_area.update(cx, |area, _cx| {
+            area.on_tab(move |back, window, app| {
+                let view = view_edit.clone();
                 window.defer(app, move |window, app| {
                     let _ = view.update(app, |view, cx| {
-                        view.mcp_step_focus(McpStop::Port, back, window, cx);
-                    });
-                });
-                true
-            });
-            field.on_submit(move |_value, window, app| {
-                let view = view_submit.clone();
-                window.defer(app, move |_window, app| {
-                    let _ = view.update(app, |view, cx| {
-                        if view.mcp_port_apply_enabled(cx)
-                            || view.mcp_port_field_value(cx).is_none()
-                        {
-                            view.mcp_apply_port(cx);
-                        }
+                        view.mcp_step_focus(McpStop::ApprovalEditInput, back, window, cx);
                     });
                 });
                 true
             });
         });
+        let view_reason = cx.weak_entity();
+        self.mcp
+            .approval_deny_reason_field
+            .update(cx, |field, _cx| {
+                field.on_tab(move |back, window, app| {
+                    let view = view_reason.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = view.update(app, |view, cx| {
+                            view.mcp_step_focus(McpStop::ApprovalDenyReason, back, window, cx);
+                        });
+                    });
+                    true
+                });
+            });
     }
 
     /// Non-blocking approval banner drawn in-flow when no modal is open, or in a
     /// non-blocking top-anchored floating overlay layer painted above `modal.scrim` and
     /// modal dialogs whenever `floating == true` (R5, R8, R10).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn mcp_approval_banner(
         &self,
         floating: bool,
@@ -2620,25 +4558,44 @@ impl ShelluneView {
         if !self.mcp_owns_approval_banner(cx) {
             return None;
         }
-        let (index, request, total) = self.mcp.with_displayed_approval(|idx, pending, total| {
-            (idx, pending.request().clone(), total)
-        })?;
+        let (index, request, context, total) =
+            self.mcp.with_displayed_approval(|idx, pending, total| {
+                (idx, pending.request().clone(), pending.context(), total)
+            })?;
+        self.mcp_wire_banner_inputs(cx);
         let request_id = request.request_id;
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
         let metrics = self.metrics();
 
+        let editable = approval_operation_is_editable(&request.operation);
+        let editing = editable && self.mcp.approval_edit_request == Some(request_id);
+        let edited_text_opt = if editable && self.mcp.approval_edited_for == Some(request_id) {
+            Some(self.mcp.approval_edit_area.read(cx).text().to_owned())
+        } else {
+            None
+        };
+        let edited_payload = edited_text_opt
+            .as_deref()
+            .and_then(|txt| build_edited_payload(&request.operation, txt));
+        let is_edited = edited_payload.is_some();
+        let effective_operation = edited_payload
+            .as_ref()
+            .and_then(|edit| request.operation.apply_edit(edit).ok())
+            .unwrap_or_else(|| request.operation.clone());
+
         let is_exec = matches!(
-            request.operation,
+            effective_operation,
             ApprovalOperation::ExecuteTerminalCommand { .. }
+                | ApprovalOperation::SftpDeletePath { .. }
         );
-        let risk = assess_approval_risk(&request.operation);
+        let risk = assess_approval_risk_with_context(&effective_operation, context);
         let tone = if is_exec || risk.is_high() {
             Tone::Danger
         } else {
             Tone::Warning
         };
-        let op_icon = match request.operation {
+        let op_icon = match effective_operation {
             ApprovalOperation::InsertTerminalText { .. }
             | ApprovalOperation::ExecuteTerminalCommand { .. }
             | ApprovalOperation::ConnectHost { .. } => Icon::Terminal,
@@ -2651,27 +4608,20 @@ impl ShelluneView {
             | ApprovalOperation::SftpDeletePath { .. }
             | ApprovalOperation::SftpRenamePath { .. } => Icon::File,
         };
-        let op_label = match request.operation {
-            ApprovalOperation::InsertTerminalText { .. } => strings.op_insert_terminal,
-            ApprovalOperation::ExecuteTerminalCommand { .. }
-            | ApprovalOperation::ConnectHost { .. }
-            | ApprovalOperation::SftpWriteFile { .. }
-            | ApprovalOperation::SftpUploadFile { .. }
-            | ApprovalOperation::SftpDownloadFile { .. }
-            | ApprovalOperation::SftpDeletePath { .. }
-            | ApprovalOperation::SftpRenamePath { .. } => strings.op_execute_terminal,
-            ApprovalOperation::CreateNote { .. } => strings.op_create_note,
-            ApprovalOperation::UpdateNote { .. } | ApprovalOperation::AppendNote { .. } => {
-                strings.op_append_note
-            }
-        };
+        let op_label = mcp_operation_label(strings, &effective_operation);
         let caller_label = request.caller.display_label();
-        let target_label = request.operation.target_label();
-        let tags_label = match &request.operation {
-            ApprovalOperation::CreateNote { tags, .. } if !tags.is_empty() => Some(tags.join(", ")),
+        let target_label = effective_operation.target_label();
+        let tags_label = match &effective_operation {
+            ApprovalOperation::CreateNote { tags, .. }
+            | ApprovalOperation::UpdateNote { tags, .. }
+                if !tags.is_empty() =>
+            {
+                Some(tags.join(", "))
+            }
             _ => None,
         };
-        let full_content = request.operation.full_content();
+        let original_content = request.operation.full_content().to_owned();
+        let full_content = effective_operation.full_content();
         let full_content_copy = full_content.to_owned();
         let long_content = approval_content_is_long(full_content);
         let expanded = !long_content || self.mcp.approval_expanded == Some(request_id);
@@ -2692,12 +4642,14 @@ impl ShelluneView {
             None => strings.approval_keyboard_hint.to_owned(),
         };
 
-        let approve_label = if is_exec {
+        let approve_label = if is_edited && !is_exec {
+            strings.approval_approve_edited
+        } else if is_exec {
             strings.approval_approve_exec
         } else {
             strings.approval_approve
         };
-        let approve_variant = if is_exec {
+        let approve_variant = if is_exec || risk.is_high() {
             Variant::Danger
         } else {
             Variant::Primary
@@ -2765,6 +4717,12 @@ impl ShelluneView {
                     .debug_selector(|| "mcp.approval.high_risk".to_owned()),
             );
         }
+        if is_edited {
+            head = head.child(
+                components::chip(strings.approval_edited_badge, Tone::Info, metrics)
+                    .debug_selector(|| "mcp.approval.edited".to_owned()),
+            );
+        }
         head = head.child(meta_row(
             strings.approval_caller,
             caller_label,
@@ -2785,40 +4743,34 @@ impl ShelluneView {
                     .items_center()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .child(
-                        components::icon_only_button(Icon::ChevronLeft, metrics)
-                            .id("mcp.approval.prev")
-                            .debug_selector(|| "mcp.approval.prev".to_owned())
-                            .tooltip(components::tooltip(strings.approval_prev_tip))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _event, window, _cx| {
-                                    window.prevent_default();
-                                    view.mcp.banner_button_down = true;
-                                }),
-                            )
-                            .on_click(cx.listener(|view, _event, _window, cx| {
+                        self.mcp_control(
+                            McpStop::ApprovalPrev,
+                            components::icon_only_button(Icon::ChevronLeft, metrics)
+                                .id("mcp.approval.prev")
+                                .debug_selector(|| "mcp.approval.prev".to_owned())
+                                .tooltip(components::tooltip(strings.approval_prev_tip)),
+                            |view, _by_key, _window, cx| {
                                 view.mcp_select_approval_delta(-1, cx);
-                            })),
+                            },
+                            cx,
+                        ),
                     )
                     .child(
                         components::chip(queue_label, tone, metrics)
                             .debug_selector(|| "mcp.approval.queue".to_owned()),
                     )
                     .child(
-                        components::icon_only_button(Icon::ChevronRight, metrics)
-                            .id("mcp.approval.next")
-                            .debug_selector(|| "mcp.approval.next".to_owned())
-                            .tooltip(components::tooltip(strings.approval_next_tip))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _event, window, _cx| {
-                                    window.prevent_default();
-                                    view.mcp.banner_button_down = true;
-                                }),
-                            )
-                            .on_click(cx.listener(|view, _event, _window, cx| {
+                        self.mcp_control(
+                            McpStop::ApprovalNext,
+                            components::icon_only_button(Icon::ChevronRight, metrics)
+                                .id("mcp.approval.next")
+                                .debug_selector(|| "mcp.approval.next".to_owned())
+                                .tooltip(components::tooltip(strings.approval_next_tip)),
+                            |view, _by_key, _window, cx| {
                                 view.mcp_select_approval_delta(1, cx);
-                            })),
+                            },
+                            cx,
+                        ),
                     ),
             );
         }
@@ -2832,10 +4784,15 @@ impl ShelluneView {
             }),
         );
 
-        // 2. Clickable target (jump to live terminal session, or inline preview for AppendNote).
-        let target_control: Div = match &request.operation {
+        // 2. Clickable target (jump to live terminal/SSH session across windows, or inline preview for AppendNote/UpdateNote).
+        let target_control: Div = match &effective_operation {
             ApprovalOperation::InsertTerminalText { session_id, .. }
-            | ApprovalOperation::ExecuteTerminalCommand { session_id, .. } => {
+            | ApprovalOperation::ExecuteTerminalCommand { session_id, .. }
+            | ApprovalOperation::SftpWriteFile { session_id, .. }
+            | ApprovalOperation::SftpUploadFile { session_id, .. }
+            | ApprovalOperation::SftpDownloadFile { session_id, .. }
+            | ApprovalOperation::SftpDeletePath { session_id, .. }
+            | ApprovalOperation::SftpRenamePath { session_id, .. } => {
                 let jump_session = session_id.clone();
                 let target_color = if is_exec {
                     Tone::Danger.text()
@@ -2855,39 +4812,36 @@ impl ShelluneView {
                             .child(SharedString::from(format!("{}:", strings.approval_target))),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "mcp.approval.target.{request_id}"
-                            )))
-                            .debug_selector(|| "mcp.approval.target".to_owned())
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .min_w_0()
-                            .cursor_pointer()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(target_color)
-                            .hover(|style| style.underline())
-                            .tooltip(components::tooltip(strings.approval_jump_session_tip))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _event, window, _cx| {
-                                    window.prevent_default();
-                                    view.mcp.banner_button_down = true;
-                                }),
-                            )
-                            .on_click(cx.listener(move |view, _event, window, cx| {
+                        self.mcp_control(
+                            McpStop::ApprovalTarget,
+                            div()
+                                .id(SharedString::from(format!(
+                                    "mcp.approval.target.{request_id}"
+                                )))
+                                .debug_selector(|| "mcp.approval.target".to_owned())
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .min_w_0()
+                                .cursor_pointer()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(target_color)
+                                .hover(|style| style.underline())
+                                .tooltip(components::tooltip(strings.approval_jump_session_tip))
+                                .child(SharedString::from(target_label))
+                                .child(icons::icon(
+                                    Icon::ArrowRight,
+                                    metrics.small_icon_size(),
+                                    target_color,
+                                )),
+                            move |view, _by_key, window, cx| {
                                 view.mcp_jump_to_session(&jump_session, window, cx);
-                            }))
-                            .child(SharedString::from(target_label))
-                            .child(icons::icon(
-                                Icon::ArrowRight,
-                                metrics.small_icon_size(),
-                                target_color,
-                            )),
+                            },
+                            cx,
+                        ),
                     )
             }
-            ApprovalOperation::AppendNote { .. } => {
+            ApprovalOperation::AppendNote { .. } | ApprovalOperation::UpdateNote { .. } => {
                 let preview_open = self.mcp.approval_note_preview == Some(request_id);
                 let target_color = theme::swatch(palette::ACCENT);
                 div()
@@ -2903,55 +4857,47 @@ impl ShelluneView {
                             .child(SharedString::from(format!("{}:", strings.approval_target))),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "mcp.approval.target.{request_id}"
-                            )))
-                            .debug_selector(|| "mcp.approval.target".to_owned())
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .min_w_0()
-                            .cursor_pointer()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(target_color)
-                            .hover(|style| style.underline())
-                            .tooltip(components::tooltip(strings.approval_preview_note_tip))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _event, window, _cx| {
-                                    window.prevent_default();
-                                    view.mcp.banner_button_down = true;
-                                }),
-                            )
-                            .on_click(cx.listener(move |view, _event, _window, cx| {
+                        self.mcp_control(
+                            McpStop::ApprovalTarget,
+                            div()
+                                .id(SharedString::from(format!(
+                                    "mcp.approval.target.{request_id}"
+                                )))
+                                .debug_selector(|| "mcp.approval.target".to_owned())
+                                .flex()
+                                .items_center()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .min_w_0()
+                                .cursor_pointer()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(target_color)
+                                .hover(|style| style.underline())
+                                .tooltip(components::tooltip(strings.approval_preview_note_tip))
+                                .child(SharedString::from(target_label))
+                                .child(icons::icon(
+                                    if preview_open {
+                                        Icon::ChevronUp
+                                    } else {
+                                        Icon::File
+                                    },
+                                    metrics.small_icon_size(),
+                                    target_color,
+                                )),
+                            move |view, _by_key, _window, cx| {
                                 view.mcp_toggle_approval_note_preview(request_id, cx);
-                            }))
-                            .child(SharedString::from(target_label))
-                            .child(icons::icon(
-                                if preview_open {
-                                    Icon::ChevronUp
-                                } else {
-                                    Icon::File
-                                },
-                                metrics.small_icon_size(),
-                                target_color,
-                            )),
+                            },
+                            cx,
+                        ),
                     )
             }
-            ApprovalOperation::CreateNote { .. }
-            | ApprovalOperation::UpdateNote { .. }
-            | ApprovalOperation::ConnectHost { .. }
-            | ApprovalOperation::SftpWriteFile { .. }
-            | ApprovalOperation::SftpUploadFile { .. }
-            | ApprovalOperation::SftpDownloadFile { .. }
-            | ApprovalOperation::SftpDeletePath { .. }
-            | ApprovalOperation::SftpRenamePath { .. } => meta_row(
-                strings.approval_target,
-                target_label,
-                "mcp.approval.target",
-                None,
-            ),
+            ApprovalOperation::CreateNote { .. } | ApprovalOperation::ConnectHost { .. } => {
+                meta_row(
+                    strings.approval_target,
+                    target_label,
+                    "mcp.approval.target",
+                    None,
+                )
+            }
         };
 
         let mut target = div()
@@ -2971,9 +4917,10 @@ impl ShelluneView {
             ));
         }
 
-        // Optional inline read-only note preview for AppendNote when toggled open.
-        let note_preview = match &request.operation {
+        // Optional inline read-only note preview for AppendNote / UpdateNote when toggled open.
+        let note_preview = match &effective_operation {
             ApprovalOperation::AppendNote { note_id, .. }
+            | ApprovalOperation::UpdateNote { note_id, .. }
                 if self.mcp.approval_note_preview == Some(request_id) =>
             {
                 let note_text = parse_note_id(note_id)
@@ -3018,7 +4965,7 @@ impl ShelluneView {
             _ => None,
         };
 
-        // Optional HighRisk warning callout explaining why a command was flagged (R8).
+        // Optional HighRisk warning callout explaining why a command or TUI target was flagged (R8).
         let risk_callout = if risk.is_high() {
             let reason_text = risk
                 .reasons
@@ -3060,7 +5007,7 @@ impl ShelluneView {
             None
         };
 
-        // 3. The exact content, with Copy (checkmark feedback) and Show all / Collapse.
+        // 3. The exact content, with inline Edit, Reset (when edited), Copy, and Show all / Collapse.
         let content_copied = self.is_copied_feedback("mcp.approval.copy");
         let copy_btn = if content_copied {
             components::compact_button("", Variant::Ghost, metrics)
@@ -3079,13 +5026,45 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .child(
-                copy_btn
+            .gap(metrics.scale(spacing::HAIRLINE));
+        if editable {
+            let orig_for_toggle = original_content.clone();
+            let edit_label = if editing {
+                strings.approval_edit_done
+            } else {
+                strings.approval_edit
+            };
+            content_actions = content_actions.child(
+                self.mcp_control(
+                    McpStop::ApprovalEdit,
+                    components::compact_button(edit_label, Variant::Ghost, metrics)
+                        .id(SharedString::from(format!(
+                            "mcp.approval.edit.{request_id}"
+                        )))
+                        .debug_selector(|| "mcp.approval.edit".to_owned()),
+                    move |view, _by_key, window, cx| {
+                        view.mcp_toggle_approval_edit(
+                            request_id,
+                            orig_for_toggle.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            );
+            if is_edited {
+                let orig_for_reset = original_content;
+                content_actions = content_actions.child(
+                    components::compact_button(
+                        strings.approval_edit_reset,
+                        Variant::Ghost,
+                        metrics,
+                    )
                     .id(SharedString::from(format!(
-                        "mcp.approval.copy.{request_id}"
+                        "mcp.approval.edit_reset.{request_id}"
                     )))
-                    .debug_selector(|| "mcp.approval.copy".to_owned())
+                    .debug_selector(|| "mcp.approval.edit_reset".to_owned())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, _event, window, _cx| {
@@ -3094,10 +5073,26 @@ impl ShelluneView {
                         }),
                     )
                     .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.mcp_copy_approval_content(full_content_copy.clone(), cx);
+                        view.mcp_reset_approval_edit(request_id, orig_for_reset.clone(), cx);
                     })),
-            );
-        if long_content {
+                );
+            }
+        }
+        content_actions = content_actions.child(
+            self.mcp_control(
+                McpStop::ApprovalCopy,
+                copy_btn
+                    .id(SharedString::from(format!(
+                        "mcp.approval.copy.{request_id}"
+                    )))
+                    .debug_selector(|| "mcp.approval.copy".to_owned()),
+                move |view, _by_key, _window, cx| {
+                    view.mcp_copy_approval_content(full_content_copy.clone(), cx);
+                },
+                cx,
+            ),
+        );
+        if long_content && !editing {
             let toggle_label = if expanded {
                 strings.approval_collapse
             } else {
@@ -3120,7 +5115,9 @@ impl ShelluneView {
         }
         let content_head = div()
             .debug_selector(move || {
-                if !long_content {
+                if editing {
+                    "mcp.approval.content.editing".to_owned()
+                } else if !long_content {
                     "mcp.approval.content.head".to_owned()
                 } else if expanded {
                     "mcp.approval.content.expanded".to_owned()
@@ -3140,23 +5137,76 @@ impl ShelluneView {
             )
             .child(content_actions);
 
-        let content_box = div()
-            .id("mcp.approval.content")
-            .debug_selector(|| "mcp.approval.content".to_owned())
-            .track_scroll(&self.mcp.approval_scroll)
+        let content_box = if editing {
+            div()
+                .w_full()
+                .flex_none()
+                .debug_selector(|| "mcp.approval.edit_input".to_owned())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _event, _window, _cx| {
+                        view.mcp.banner_button_down = true;
+                    }),
+                )
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    let m = &event.keystroke.modifiers;
+                    if event.keystroke.key == "escape"
+                        && !m.control
+                        && !m.alt
+                        && !m.platform
+                        && !m.shift
+                    {
+                        cx.stop_propagation();
+                        view.mcp_leave_banner(window, cx);
+                    }
+                }))
+                .child(self.mcp.approval_edit_area.clone())
+                .into_any_element()
+        } else {
+            div()
+                .id("mcp.approval.content")
+                .debug_selector(|| "mcp.approval.content".to_owned())
+                .track_scroll(&self.mcp.approval_scroll)
+                .w_full()
+                .flex_none()
+                .max_h(metrics.scale(MCP_APPROVAL_CONTENT_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .rounded(metrics.scale(radius::SMALL))
+                .bg(theme::swatch(palette::SURFACE))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .p(metrics.scale(spacing::TIGHT))
+                .font_family(crate::app::terminal::monospace_family())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .child(SharedString::from(shown_content))
+                .into_any_element()
+        };
+
+        let deny_reason_row = div()
             .w_full()
-            .flex_none()
-            .max_h(metrics.scale(MCP_APPROVAL_CONTENT_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .rounded(metrics.scale(radius::SMALL))
-            .bg(theme::swatch(palette::SURFACE))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .p(metrics.scale(spacing::TIGHT))
-            .font_family(crate::app::terminal::monospace_family())
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .child(SharedString::from(shown_content));
+            .min_w(metrics.scale(MCP_DENY_REASON_MIN_WIDTH))
+            .debug_selector(|| "mcp.approval.deny_reason".to_owned())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _event, _window, _cx| {
+                    view.mcp.banner_button_down = true;
+                }),
+            )
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let m = &event.keystroke.modifiers;
+                if event.keystroke.key == "escape"
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && !m.shift
+                {
+                    cx.stop_propagation();
+                    view.mcp_leave_banner(window, cx);
+                }
+            }))
+            .child(self.mcp.approval_deny_reason_field.clone());
+
         let body = div()
             .id("mcp.approval.body")
             .debug_selector(|| "mcp.approval.body".to_owned())
@@ -3172,7 +5222,8 @@ impl ShelluneView {
             .children(note_preview)
             .children(risk_callout)
             .child(content_head)
-            .child(content_box);
+            .child(content_box)
+            .child(deny_reason_row);
 
         // 4. The decision footer, outside the scrolling part so it is always reachable.
         // Strictly NO "Approve all" button (R10); only "Reject all" when queue > 1.
@@ -3364,15 +5415,20 @@ impl ShelluneView {
     }
 
     /// A client config snippet as the settings page previews it: the live endpoint
-    /// with the token masked, never the real token.
+    /// with the token masked (or `${SHELLUNE_MCP_TOKEN}` in `EnvVar` mode), never the real token.
     fn mcp_preset_preview(&self, preset: McpClientPreset) -> Option<String> {
         let endpoint = self.mcp.endpoint_url()?;
+        let mode = if preset == self.mcp.client_preset {
+            self.mcp.effective_token_embed_mode()
+        } else {
+            preset.default_token_embed_mode()
+        };
         let masked = self
             .mcp
             .token()
             .as_ref()
             .map_or_else(|| "••••••••".to_owned(), masked_token_preview);
-        Some(preset.build_snippet(current_binary_path(), &endpoint, &masked))
+        Some(preset.build_snippet_with_mode(current_binary_path(), &endpoint, &masked, mode))
     }
 
     /// One inline notice in the settings card.
@@ -3404,7 +5460,7 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
         let metrics = self.metrics();
-        self.mcp_wire_port_tab(cx);
+        self.mcp_wire_settings_inputs(cx);
 
         let running = self.mcp_running();
         let has_error = self.mcp.read_problem.is_some() || self.mcp.status_error().is_some();
@@ -3444,6 +5500,9 @@ impl ShelluneView {
         }
 
         card = card.child(self.mcp_client_section(running, cx));
+        if running {
+            card = card.child(self.mcp_clients_section(cx));
+        }
         card = card.child(self.mcp_advanced_section(cx));
         card = card.child(self.mcp_tools_section(cx));
         card.child(self.mcp_audit_section(cx))
@@ -3582,17 +5641,22 @@ impl ShelluneView {
     }
 
     /// The second part of the page, what a client needs: preset tabs (Claude Code,
-    /// Cursor, Claude Desktop, Codex, Generic), live masked preview, Copy, loopback
-    /// Test endpoint self-test, and ephemeral port 0 warning (R7).
+    /// Cursor, VS Code, Windsurf, Zed, Gemini CLI, Claude Desktop, Codex, Generic),
+    /// EnvVar vs Inline token mode toggle with Git leak guidance, Linux AppImage warning,
+    /// live masked preview, Copy, loopback Test endpoint self-test, and ephemeral port 0
+    /// warning (R7, R9).
+    #[allow(clippy::too_many_lines)]
     fn mcp_client_section(&self, running: bool, cx: &mut Context<Self>) -> Div {
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
         let metrics = self.metrics();
         let active_preset = self.mcp.client_preset;
+        let active_token_mode = self.mcp.effective_token_embed_mode();
         let is_generic = matches!(
             active_preset,
             McpClientPreset::GenericHttp | McpClientPreset::GenericStdio
         );
+        let (_binary_path, is_ephemeral_appimage) = current_binary_info();
 
         // Preset tabs row (wrapping cleanly in 720px narrow windows).
         let generic_target = if self.mcp.generic_stdio {
@@ -3600,35 +5664,68 @@ impl ShelluneView {
         } else {
             McpClientPreset::GenericHttp
         };
-        let preset_tabs_spec: [(&str, &'static str, McpClientPreset, bool); 5] = [
+        let preset_tabs_spec: [(&str, &'static str, McpClientPreset, McpStop, bool); 9] = [
             (
                 PRESET_CLAUDE_CODE,
                 "settings.mcp.preset.claude_code",
                 McpClientPreset::ClaudeCode,
+                McpStop::PresetClaudeCode,
                 active_preset == McpClientPreset::ClaudeCode,
             ),
             (
                 PRESET_CURSOR,
                 "settings.mcp.preset.cursor",
                 McpClientPreset::Cursor,
+                McpStop::PresetCursor,
                 active_preset == McpClientPreset::Cursor,
+            ),
+            (
+                PRESET_VS_CODE,
+                "settings.mcp.preset.vscode",
+                McpClientPreset::VsCode,
+                McpStop::PresetVsCode,
+                active_preset == McpClientPreset::VsCode,
+            ),
+            (
+                PRESET_WINDSURF,
+                "settings.mcp.preset.windsurf",
+                McpClientPreset::Windsurf,
+                McpStop::PresetWindsurf,
+                active_preset == McpClientPreset::Windsurf,
+            ),
+            (
+                PRESET_ZED,
+                "settings.mcp.preset.zed",
+                McpClientPreset::Zed,
+                McpStop::PresetZed,
+                active_preset == McpClientPreset::Zed,
+            ),
+            (
+                PRESET_GEMINI_CLI,
+                "settings.mcp.preset.gemini_cli",
+                McpClientPreset::GeminiCli,
+                McpStop::PresetGeminiCli,
+                active_preset == McpClientPreset::GeminiCli,
             ),
             (
                 PRESET_CLAUDE_DESKTOP,
                 "settings.mcp.preset.claude_desktop",
                 McpClientPreset::ClaudeDesktop,
+                McpStop::PresetClaudeDesktop,
                 active_preset == McpClientPreset::ClaudeDesktop,
             ),
             (
                 PRESET_CODEX,
                 "settings.mcp.preset.codex",
                 McpClientPreset::Codex,
+                McpStop::PresetCodex,
                 active_preset == McpClientPreset::Codex,
             ),
             (
                 strings.preset_generic,
                 "settings.mcp.preset.generic",
                 generic_target,
+                McpStop::PresetGeneric,
                 is_generic,
             ),
         ];
@@ -3639,14 +5736,18 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(|| "settings.mcp.preset.tabs".to_owned());
-        for (label, selector, preset, selected) in preset_tabs_spec {
+        for (label, selector, preset, stop, selected) in preset_tabs_spec {
             preset_tabs = preset_tabs.child(
-                components::segment(label, selected, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                self.mcp_control(
+                    stop,
+                    components::segment(label, selected, metrics)
+                        .id(selector)
+                        .debug_selector(move || selector.to_owned()),
+                    move |view, _by_key, _window, cx| {
                         view.mcp_select_client_preset(preset, cx);
-                    })),
+                    },
+                    cx,
+                ),
             );
         }
 
@@ -3655,30 +5756,102 @@ impl ShelluneView {
             components::segmented(metrics)
                 .debug_selector(|| "settings.mcp.preset.generic.transport".to_owned())
                 .child(
-                    components::segment(
-                        strings.preset_transport_http,
-                        active_preset == McpClientPreset::GenericHttp,
-                        metrics,
-                    )
-                    .id("settings.mcp.preset.generic.http")
-                    .debug_selector(|| "settings.mcp.preset.generic.http".to_owned())
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.mcp_select_client_preset(McpClientPreset::GenericHttp, cx);
-                    })),
+                    self.mcp_control(
+                        McpStop::PresetGenericHttp,
+                        components::segment(
+                            strings.preset_transport_http,
+                            active_preset == McpClientPreset::GenericHttp,
+                            metrics,
+                        )
+                        .id("settings.mcp.preset.generic.http")
+                        .debug_selector(|| "settings.mcp.preset.generic.http".to_owned()),
+                        |view, _by_key, _window, cx| {
+                            view.mcp_select_client_preset(McpClientPreset::GenericHttp, cx);
+                        },
+                        cx,
+                    ),
                 )
                 .child(
-                    components::segment(
-                        strings.preset_transport_stdio,
-                        active_preset == McpClientPreset::GenericStdio,
-                        metrics,
-                    )
-                    .id("settings.mcp.preset.generic.stdio")
-                    .debug_selector(|| "settings.mcp.preset.generic.stdio".to_owned())
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.mcp_select_client_preset(McpClientPreset::GenericStdio, cx);
-                    })),
+                    self.mcp_control(
+                        McpStop::PresetGenericStdio,
+                        components::segment(
+                            strings.preset_transport_stdio,
+                            active_preset == McpClientPreset::GenericStdio,
+                            metrics,
+                        )
+                        .id("settings.mcp.preset.generic.stdio")
+                        .debug_selector(|| "settings.mcp.preset.generic.stdio".to_owned()),
+                        |view, _by_key, _window, cx| {
+                            view.mcp_select_client_preset(McpClientPreset::GenericStdio, cx);
+                        },
+                        cx,
+                    ),
                 )
         });
+
+        // Token embed mode toggle (`EnvVar` default for project-local configs vs `Inline`).
+        let token_mode_switch = components::segmented(metrics)
+            .debug_selector(|| "settings.mcp.preset.token_mode".to_owned())
+            .child(
+                self.mcp_control(
+                    McpStop::PresetTokenModeEnv,
+                    components::segment(
+                        strings.token_mode_env,
+                        active_token_mode == TokenEmbedMode::EnvVar,
+                        metrics,
+                    )
+                    .id("settings.mcp.preset.token_mode.env")
+                    .debug_selector(|| "settings.mcp.preset.token_mode.env".to_owned()),
+                    |view, _by_key, _window, cx| {
+                        view.mcp_set_token_embed_mode(TokenEmbedMode::EnvVar, cx);
+                    },
+                    cx,
+                ),
+            )
+            .child(
+                self.mcp_control(
+                    McpStop::PresetTokenModeInline,
+                    components::segment(
+                        strings.token_mode_inline,
+                        active_token_mode == TokenEmbedMode::Inline,
+                        metrics,
+                    )
+                    .id("settings.mcp.preset.token_mode.inline")
+                    .debug_selector(|| "settings.mcp.preset.token_mode.inline".to_owned()),
+                    |view, _by_key, _window, cx| {
+                        view.mcp_set_token_embed_mode(TokenEmbedMode::Inline, cx);
+                    },
+                    cx,
+                ),
+            );
+
+        let project_git_notice = active_preset.is_project_local_config().then(|| {
+            if active_token_mode == TokenEmbedMode::Inline {
+                Self::mcp_notice(
+                    Tone::Warning,
+                    strings.preset_git_inline_warning.to_owned(),
+                    "settings.mcp.preset.git_warning",
+                    metrics,
+                )
+            } else {
+                Self::mcp_notice(
+                    Tone::Info,
+                    strings.preset_git_env_hint.to_owned(),
+                    "settings.mcp.preset.git_hint",
+                    metrics,
+                )
+            }
+        });
+
+        let appimage_warning =
+            (active_preset.uses_stdio_bridge() && is_ephemeral_appimage).then(|| {
+                Self::mcp_notice(
+                    Tone::Warning,
+                    strings.preset_appimage_warning.to_owned(),
+                    "settings.mcp.preset.appimage_warning",
+                    metrics,
+                )
+            });
 
         // Copy active preset config button (primary when running; disabled with tooltip when stopped).
         let copy_button = if running {
@@ -3821,25 +5994,37 @@ impl ShelluneView {
                             .child(SharedString::from(strings.port_ephemeral_warning)),
                     )
                     .child(
-                        components::compact_button(
-                            strings.port_ephemeral_fix,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("settings.mcp.port_ephemeral.fix")
-                        .debug_selector(|| "settings.mcp.port_ephemeral.fix".to_owned())
-                        .on_click(cx.listener(
-                            |view, _event, window, cx| {
+                        self.mcp_control(
+                            McpStop::PortEphemeralFix,
+                            components::compact_button(
+                                strings.port_ephemeral_fix,
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id("settings.mcp.port_ephemeral.fix")
+                            .debug_selector(|| "settings.mcp.port_ephemeral.fix".to_owned()),
+                            |view, _by_key, window, cx| {
                                 view.mcp_open_fixed_port_editor(window, cx);
                             },
-                        )),
+                            cx,
+                        ),
                     ),
             );
         }
 
         section = section
             .child(preset_tabs)
-            .children(generic_switch)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .children(generic_switch)
+                    .child(token_mode_switch),
+            )
+            .children(project_git_notice)
+            .children(appimage_warning)
             .child(
                 div()
                     .flex()
@@ -3917,6 +6102,141 @@ impl ShelluneView {
                 );
         }
         section
+    }
+
+    /// Active connected MCP clients section with per-client session revocation (R9).
+    fn mcp_clients_section(&self, cx: &mut Context<Self>) -> Div {
+        let locale = self.workspace.locale();
+        let strings = copy::mcp_for(locale);
+        let metrics = self.metrics();
+        let sessions: Vec<ActiveMcpSession> = self.mcp.active_sessions();
+        let count = sessions.len();
+
+        let body = if count == 0 {
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .debug_selector(|| "settings.mcp.clients.empty".to_owned())
+                .child(SharedString::from(strings.clients_empty))
+                .into_any_element()
+        } else {
+            let now = crate::app::remote::now_unix();
+            let mut list = div()
+                .id("settings.mcp.clients.list")
+                .debug_selector(|| "settings.mcp.clients.list".to_owned())
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .max_h(metrics.scale(MCP_CLIENTS_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .rounded(metrics.scale(radius::SMALL))
+                .bg(theme::swatch(palette::SURFACE))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .p(metrics.scale(spacing::TIGHT));
+            for (idx, session) in sessions.into_iter().enumerate() {
+                let label = session.display_label();
+                let proto = session.protocol_version.clone();
+                let when_label = copy::relative_time(session.last_active_unix, now, locale);
+                let revoke_sid = session.session_id;
+                let revoke_label = label.clone();
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.scale(spacing::TIGHT))
+                        .py(metrics.scale(spacing::HAIRLINE))
+                        .when(idx > 0, |row| {
+                            row.border_t_1()
+                                .border_color(theme::swatch(palette::BORDER))
+                        })
+                        .debug_selector(move || format!("settings.mcp.clients.row.{idx}"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(metrics.scale(spacing::TIGHT))
+                                .child(
+                                    div()
+                                        .text_size(metrics.caption_size())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(label)),
+                                )
+                                .child(components::chip(proto, Tone::Neutral, metrics))
+                                .child(
+                                    div()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                                        .child(SharedString::from(when_label)),
+                                ),
+                        )
+                        .child(
+                            components::compact_button(
+                                strings.clients_revoke,
+                                Variant::Danger,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!(
+                                "settings.mcp.clients.revoke.{idx}"
+                            )))
+                            .debug_selector(move || format!("settings.mcp.clients.revoke.{idx}"))
+                            .flex_none()
+                            .on_click(cx.listener(
+                                move |view, _event, _window, cx| {
+                                    view.mcp_revoke_client_session(
+                                        revoke_sid.clone(),
+                                        revoke_label.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+            }
+            list.into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .px(metrics.scale(spacing::BASE))
+            .debug_selector(|| "settings.mcp.clients".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .child(components::section_label(strings.clients_label, metrics))
+                    .when(count > 0, |row| {
+                        row.child(components::chip(count.to_string(), Tone::Positive, metrics))
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(SharedString::from(strings.clients_hint)),
+            )
+            .child(body)
     }
 
     /// The third part of the page, the port and the token, folded under one
@@ -4060,6 +6380,80 @@ impl ShelluneView {
             strings.port_label,
             strings.port_hint,
             port_control,
+        ));
+
+        // Configurable approval wait timeout (15..=600s, default 120s, R8/R9).
+        let timeout_valid = self.mcp_timeout_field_value(cx).is_some();
+        let timeout_apply_enabled = self.mcp_timeout_apply_enabled(cx);
+        let timeout_apply_button = if timeout_apply_enabled {
+            self.mcp_control(
+                McpStop::TimeoutApply,
+                components::compact_button(strings.timeout_apply, Variant::Secondary, metrics)
+                    .id("settings.mcp.timeout.apply")
+                    .debug_selector(|| "settings.mcp.timeout.apply".to_owned()),
+                |view, _by_key, _window, cx| view.mcp_apply_timeout(cx),
+                cx,
+            )
+        } else {
+            components::compact_button_with_state(
+                strings.timeout_apply,
+                Variant::Secondary,
+                ControlState::Disabled,
+                metrics,
+            )
+            .id("settings.mcp.timeout.apply")
+            .debug_selector(|| "settings.mcp.timeout.apply.disabled".to_owned())
+        };
+        let timeout_control = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics.scale(spacing::TIGHT))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(metrics.scale(MCP_PORT_FIELD_WIDTH))
+                            .debug_selector(|| "settings.mcp.timeout".to_owned())
+                            .child(self.mcp.timeout_field.clone()),
+                    )
+                    .child(timeout_apply_button)
+                    .child(
+                        self.mcp_control(
+                            McpStop::TimeoutDefault,
+                            components::compact_button(
+                                strings.timeout_default,
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id("settings.mcp.timeout.default")
+                            .debug_selector(|| "settings.mcp.timeout.default".to_owned()),
+                            |view, _by_key, _window, cx| view.mcp_reset_timeout(cx),
+                            cx,
+                        ),
+                    ),
+            )
+            .when(!timeout_valid, |control| {
+                control.child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(Tone::Danger.text())
+                        .debug_selector(|| "settings.mcp.timeout.invalid".to_owned())
+                        .child(SharedString::from(strings.timeout_invalid)),
+                )
+            });
+        section = section.child(self.settings_row(
+            "mcp-timeout",
+            strings.timeout_label,
+            strings.timeout_hint,
+            timeout_control,
         ));
 
         // Bearer Token (masked by default) + Show/Hide + Copy + Rotate (confirmed inline).
@@ -4325,16 +6719,78 @@ impl ShelluneView {
             .child(list)
     }
 
-    /// Bounded, secret-free, device-local Recent Activity audit log (up to 100 entries)
-    /// showing every MCP tool call in this session with a Clear button (R7, R9).
+    /// Bounded, secret-free, device-local Recent Activity audit log (persisted in
+    /// `mcp_audit.json`, up to 500 entries) with tool/caller/outcome/high-risk filter
+    /// controls, JSON/CSV export, and a Clear button (R7, R9).
+    #[allow(clippy::too_many_lines)]
     fn mcp_audit_section(&self, cx: &mut Context<Self>) -> Div {
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
         let metrics = self.metrics();
-        let audit_events = self.mcp.audit_events_snapshot();
-        let count = audit_events.len();
+        let total_events = self.mcp.audit_events_snapshot();
+        let total_count = total_events.len();
+        let filter = self.mcp_audit_filter(cx);
+        let filtered_events: Vec<McpAuditEvent> = total_events
+            .into_iter()
+            .filter(|ev| filter.matches(ev))
+            .collect();
+        let filtered_count = filtered_events.len();
 
-        let mut header = div()
+        let mut header_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE));
+        if filtered_count > 0 {
+            header_actions = header_actions
+                .child(
+                    self.mcp_control(
+                        McpStop::AuditExportJson,
+                        components::compact_button(
+                            strings.audit_export_json,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("settings.mcp.audit.export_json")
+                        .debug_selector(|| "settings.mcp.audit.export_json".to_owned()),
+                        |view, _by_key, _window, cx| view.mcp_export_audit_events(false, cx),
+                        cx,
+                    ),
+                )
+                .child(
+                    self.mcp_control(
+                        McpStop::AuditExportCsv,
+                        components::compact_button(
+                            strings.audit_export_csv,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("settings.mcp.audit.export_csv")
+                        .debug_selector(|| "settings.mcp.audit.export_csv".to_owned()),
+                        |view, _by_key, _window, cx| view.mcp_export_audit_events(true, cx),
+                        cx,
+                    ),
+                );
+        }
+        if total_count > 0 {
+            header_actions = header_actions.child(
+                self.mcp_control(
+                    McpStop::AuditClear,
+                    components::compact_button(strings.audit_clear, Variant::Ghost, metrics)
+                        .id("settings.mcp.audit.clear")
+                        .debug_selector(|| "settings.mcp.audit.clear".to_owned()),
+                    |view, _by_key, _window, cx| view.mcp_clear_audit_events(cx),
+                    cx,
+                ),
+            );
+        }
+
+        let count_badge = if total_count > 0 && filtered_count != total_count {
+            format!("{filtered_count}/{total_count}")
+        } else {
+            total_count.to_string()
+        };
+        let header = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -4348,24 +6804,97 @@ impl ShelluneView {
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(components::section_label(strings.audit_label, metrics))
-                    .when(count > 0, |row| {
-                        row.child(components::chip(count.to_string(), Tone::Neutral, metrics))
+                    .when(total_count > 0, |row| {
+                        row.child(components::chip(count_badge, Tone::Neutral, metrics))
                     }),
-            );
-        if count > 0 {
-            header = header.child(
-                self.mcp_control(
-                    McpStop::AuditClear,
-                    components::compact_button(strings.audit_clear, Variant::Ghost, metrics)
-                        .id("settings.mcp.audit.clear")
-                        .debug_selector(|| "settings.mcp.audit.clear".to_owned()),
-                    |view, _by_key, _window, cx| view.mcp_clear_audit_events(cx),
-                    cx,
-                ),
-            );
-        }
+            )
+            .child(header_actions);
 
-        let body = if count == 0 {
+        // Filter bar (search by tool/caller/target + outcome chips + high-risk toggle).
+        let filter_bar = (total_count > 0).then(|| {
+            let outcomes: [(Option<McpAuditOutcome>, &'static str, &'static str); 7] = [
+                (None, strings.audit_filter_all, "all"),
+                (
+                    Some(McpAuditOutcome::ReadAllowed),
+                    strings.audit_outcome_read,
+                    "read",
+                ),
+                (
+                    Some(McpAuditOutcome::Approved),
+                    strings.audit_outcome_approved,
+                    "approved",
+                ),
+                (
+                    Some(McpAuditOutcome::Denied),
+                    strings.audit_outcome_denied,
+                    "denied",
+                ),
+                (
+                    Some(McpAuditOutcome::Cancelled),
+                    strings.audit_outcome_cancelled,
+                    "cancelled",
+                ),
+                (
+                    Some(McpAuditOutcome::TimedOut),
+                    strings.audit_outcome_timed_out,
+                    "timed_out",
+                ),
+                (
+                    Some(McpAuditOutcome::Failed),
+                    strings.audit_outcome_failed,
+                    "failed",
+                ),
+            ];
+            let mut pills = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE));
+            for (outcome, label, slug) in outcomes {
+                let selected = self.mcp.audit_outcome_filter == outcome;
+                pills = pills.child(
+                    components::segment(label, selected, metrics)
+                        .id(SharedString::from(format!(
+                            "settings.mcp.audit.filter.{slug}"
+                        )))
+                        .debug_selector(move || format!("settings.mcp.audit.filter.{slug}"))
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.mcp.audit_outcome_filter = outcome;
+                            cx.notify();
+                        })),
+                );
+            }
+            pills = pills.child(
+                components::segment(
+                    strings.audit_high_risk_only,
+                    self.mcp.audit_high_risk_only,
+                    metrics,
+                )
+                .id("settings.mcp.audit.filter.high_risk")
+                .debug_selector(|| "settings.mcp.audit.filter.high_risk".to_owned())
+                .on_click(cx.listener(|view, _event, _window, cx| {
+                    view.mcp.audit_high_risk_only = !view.mcp.audit_high_risk_only;
+                    cx.notify();
+                })),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .debug_selector(|| "settings.mcp.audit.filters".to_owned())
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(metrics.scale(MCP_AUDIT_FILTER_MIN_WIDTH))
+                        .debug_selector(|| "settings.mcp.audit.filter.query".to_owned())
+                        .child(self.mcp.audit_filter_field.clone()),
+                )
+                .child(pills)
+        });
+
+        let body = if total_count == 0 {
             div()
                 .w_full()
                 .min_w_0()
@@ -4374,6 +6903,16 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .debug_selector(|| "settings.mcp.audit.empty".to_owned())
                 .child(SharedString::from(strings.audit_empty))
+                .into_any_element()
+        } else if filtered_count == 0 {
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .debug_selector(|| "settings.mcp.audit.no_matches".to_owned())
+                .child(SharedString::from(strings.audit_no_matches))
                 .into_any_element()
         } else {
             let now = crate::app::remote::now_unix();
@@ -4394,7 +6933,7 @@ impl ShelluneView {
                 .border_color(theme::swatch(palette::BORDER))
                 .p(metrics.scale(spacing::TIGHT));
 
-            for (idx, event) in audit_events.iter().rev().enumerate() {
+            for (idx, event) in filtered_events.iter().rev().enumerate() {
                 let (outcome_label, outcome_tone) = mcp_audit_outcome_style(strings, event.outcome);
                 let duration_label = copy::fill(
                     strings.audit_duration_ms,
@@ -4440,6 +6979,13 @@ impl ShelluneView {
                                         .child(SharedString::from(event.tool_name.clone())),
                                 )
                                 .child(components::chip(outcome_label, outcome_tone, metrics))
+                                .when(event.high_risk, |row| {
+                                    row.child(components::chip(
+                                        strings.approval_high_risk,
+                                        Tone::Danger,
+                                        metrics,
+                                    ))
+                                })
                                 .child(
                                     div()
                                         .text_size(metrics.caption_size())
@@ -4493,6 +7039,7 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(SharedString::from(strings.audit_hint)),
             )
+            .children(filter_bar)
             .child(body)
     }
 
@@ -4620,28 +7167,10 @@ impl ShelluneView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<McpStop> {
-        [
-            McpStop::Enabled,
-            McpStop::CopyUrl,
-            McpStop::CopyPreset,
-            McpStop::TestEndpoint,
-            McpStop::Advanced,
-            McpStop::Port,
-            McpStop::PortApply,
-            McpStop::PortAuto,
-            McpStop::TokenReveal,
-            McpStop::TokenCopy,
-            McpStop::TokenRotate,
-            McpStop::RotateConfirm,
-            McpStop::RotateCancel,
-            McpStop::AuditClear,
-            McpStop::ApprovalExpand,
-            McpStop::ApprovalRejectAll,
-            McpStop::ApprovalDeny,
-            McpStop::ApprovalApprove,
-        ]
-        .into_iter()
-        .find(|stop| self.mcp_focus_handle(*stop, cx).is_focused(window))
+        McpStop::ALL
+            .iter()
+            .copied()
+            .find(|stop| self.mcp_focus_handle(*stop, cx).is_focused(window))
     }
 
     /// Makes the next copies read back `readback` instead of what the clipboard holds
@@ -4825,5 +7354,70 @@ impl ShelluneView {
         id: SessionId,
     ) -> Option<&gpui::Entity<crate::app::terminal::TerminalPane>> {
         self.pane_for(id)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn extract_incremental_tail_handles_prefix_overlap_and_utf8_cap() {
+        let (delta, clipped) =
+            extract_incremental_tail("line1\nline2", "line1\nline2\nline3\nline4", 64);
+        assert_eq!(delta, "line3\nline4");
+        assert!(!clipped);
+
+        let (overlap_delta, overlap_clipped) =
+            extract_incremental_tail("old\nline2\nline3", "line2\nline3\nline4", 64);
+        assert_eq!(overlap_delta, "line4");
+        assert!(!overlap_clipped);
+
+        let (utf8_delta, utf8_clipped) = extract_incremental_tail("a", "a\n你好世界", 6);
+        assert!(utf8_clipped);
+        assert!(utf8_delta.len() <= 6);
+        assert!(utf8_delta.is_char_boundary(0));
+    }
+
+    #[test]
+    fn build_edited_payload_tracks_changes_and_rejects_non_editable_ops() {
+        let exec_op = ApprovalOperation::ExecuteTerminalCommand {
+            session_id: "s1".to_owned(),
+            session_label: "web".to_owned(),
+            command: "ls -la".to_owned(),
+        };
+        assert!(approval_operation_is_editable(&exec_op));
+        assert_eq!(build_edited_payload(&exec_op, "ls -la"), None);
+        assert_eq!(
+            build_edited_payload(&exec_op, "ls -lh /var/log"),
+            Some(EditedApprovalPayload::TerminalCommand {
+                command: "ls -lh /var/log".to_owned(),
+            })
+        );
+
+        let sftp_write = ApprovalOperation::SftpWriteFile {
+            session_id: "s1".to_owned(),
+            session_label: "web".to_owned(),
+            remote_path: "/etc/demo.conf".to_owned(),
+            content: "a=1".to_owned(),
+        };
+        assert!(approval_operation_is_editable(&sftp_write));
+        assert_eq!(
+            build_edited_payload(&sftp_write, "a=2"),
+            Some(EditedApprovalPayload::SftpWriteFile {
+                content: "a=2".to_owned(),
+            })
+        );
+
+        let connect = ApprovalOperation::ConnectHost {
+            host_id: "h1".to_owned(),
+            host_name: "prod".to_owned(),
+            protocol: "ssh".to_owned(),
+            address: Some("10.0.0.1".to_owned()),
+            port: Some(22),
+            group: None,
+        };
+        assert!(!approval_operation_is_editable(&connect));
+        assert_eq!(build_edited_payload(&connect, "10.0.0.2"), None);
     }
 }

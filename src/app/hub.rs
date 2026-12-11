@@ -18,9 +18,11 @@ use gpui::{
     size,
 };
 use shellune_core::{SavedWindowBounds, SecretString, WindowWorkspace, WorkspaceSnapshot};
-use shellune_mcp::{McpAuditEvent, McpBackendError, McpServerHandle, PendingApproval};
+use shellune_mcp::{
+    ActiveMcpSession, McpAuditEvent, McpBackendError, McpServerHandle, PendingApproval,
+};
 use shellune_storage::{
-    LockPolicy, McpSettings, Preferences, SecretStore, VaultContent, WorkspaceStore,
+    LockPolicy, McpAuditStore, McpSettings, Preferences, SecretStore, VaultContent, WorkspaceStore,
 };
 use shellune_sync::{ConflictReport, SyncConfig, SyncState};
 use uuid::Uuid;
@@ -64,7 +66,9 @@ pub struct SharedMcpState {
     pub audit_queue: Option<Arc<McpAsyncQueue<McpAuditEvent>>>,
     /// App-level GPUI task receiving [`McpAuditEvent`] records into [`Self::audit_events`].
     pub audit_task: Option<gpui::Task<()>>,
-    /// Bounded in-memory device-local Recent Activity audit ring buffer (at most 100 entries).
+    /// Device-local `mcp_audit.json` store for persistent audit logging (R9).
+    pub audit_store: Option<McpAuditStore>,
+    /// Bounded in-memory device-local Recent Activity audit ring buffer (at most 500 entries).
     pub audit_events: VecDeque<McpAuditEvent>,
     /// FIFO queue of live interactive approval prompts awaiting human decision in the active window.
     pub pending_approvals: VecDeque<PendingApproval>,
@@ -89,6 +93,50 @@ impl SharedMcpState {
     #[must_use]
     pub fn endpoint_url(&self) -> Option<String> {
         self.handle.as_ref().map(McpServerHandle::endpoint_url)
+    }
+
+    /// Snapshot of currently connected MCP client sessions sorted by most recent activity (R9).
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveMcpSession> {
+        self.handle
+            .as_ref()
+            .map(McpServerHandle::active_sessions)
+            .unwrap_or_default()
+    }
+
+    /// Revokes one active MCP client session and cancels any pending approvals for it (R9).
+    pub fn revoke_session(&mut self, session_id: &str) -> bool {
+        let revoked = self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.revoke_session(session_id));
+        let mut remaining = VecDeque::with_capacity(self.pending_approvals.len());
+        while let Some(pending) = self.pending_approvals.pop_front() {
+            if pending.request().caller.session_id == session_id {
+                let request_id = pending.request_id();
+                let _ = pending.deny(Some(
+                    "MCP client session was revoked in Shellune".to_owned(),
+                ));
+                self.remember_settled(request_id);
+            } else {
+                remaining.push_back(pending);
+            }
+        }
+        self.pending_approvals = remaining;
+        self.forget_settled_approvals();
+        revoked
+    }
+
+    /// Immediately cancels every queued pending approval prompt (for example on Bearer Token
+    /// rotation so stale banners vanish immediately across all windows, R8).
+    pub fn cancel_all_pending_approvals(&mut self, reason: &str) {
+        let drained: Vec<PendingApproval> = self.pending_approvals.drain(..).collect();
+        for pending in drained {
+            let request_id = pending.request_id();
+            let _ = pending.deny(Some(reason.to_owned()));
+            self.remember_settled(request_id);
+        }
+        self.forget_settled_approvals();
     }
 
     /// Bound loopback port, when running.
@@ -1029,11 +1077,38 @@ impl AppHub {
         });
     }
 
+    /// Locates an open window sharing `data_root` (optionally excluding `exclude`)
+    /// that owns `session_id`, if any (R8).
+    ///
+    /// Pass `self.window_id` as `exclude` when calling from inside a window update
+    /// so GPUI never attempts a re-entrant `read_with` on a window already on the stack.
+    #[must_use]
+    pub fn find_session_owner_for_root(
+        exclude: Option<WindowId>,
+        data_root: &Path,
+        session_id: &str,
+        cx: &App,
+    ) -> Option<(WindowId, WindowHandle<ShelluneView>)> {
+        let windows = Self::windows_for_root(data_root, cx);
+        for (wid, handle, _) in windows {
+            if exclude == Some(wid) {
+                continue;
+            }
+            let owns = handle
+                .read_with(cx, |view, _| view.owns_session_id_str(session_id))
+                .unwrap_or(false);
+            if owns {
+                return Some((wid, handle));
+            }
+        }
+        None
+    }
+
     /// Dispatches one incoming [`McpBackendCall`] across all open windows sharing `data_root` (R5).
     ///
     /// * `ListSessions` aggregates open sessions and split panes from every window;
     /// * session-targeted calls search every window to find the owning session;
-    /// * host and note calls dispatch to the active (or first surviving) window.
+    /// * host, snippet, and note calls dispatch to the active (or first surviving) window.
     pub fn dispatch_mcp_backend_call(data_root: &Path, call: McpBackendCall, cx: &mut App) {
         let windows = Self::windows_for_root(data_root, cx);
         if windows.is_empty() {
@@ -1064,7 +1139,7 @@ impl AppHub {
                 }
                 let _ = reply.send(Ok(combined));
             }
-            McpBackendCall::ReadTerminalOutput {
+            McpBackendCall::ReadTerminalOutputWithState {
                 session_id,
                 max_lines,
                 max_bytes,
@@ -1073,7 +1148,12 @@ impl AppHub {
                 let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
                 let result = owner
                     .update(cx, |view, _window, cx| {
-                        view.mcp_read_terminal_output_for_hub(&session_id, max_lines, max_bytes, cx)
+                        view.mcp_read_terminal_output_with_state_for_hub(
+                            &session_id,
+                            max_lines,
+                            max_bytes,
+                            cx,
+                        )
                     })
                     .unwrap_or_else(|_| Err(mcp_window_closed_error()));
                 let _ = reply.send(result);
@@ -1097,11 +1177,11 @@ impl AppHub {
                     .unwrap_or_else(|_| Err(mcp_window_closed_error()));
                 let _ = reply.send(result);
             }
-            McpBackendCall::PreflightTerminalSession { session_id, reply } => {
+            McpBackendCall::PreflightTerminalSessionInfo { session_id, reply } => {
                 let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
                 let result = owner
                     .update(cx, |view, _window, cx| {
-                        view.mcp_preflight_terminal_session_for_hub(&session_id, cx)
+                        view.mcp_preflight_terminal_session_info_for_hub(&session_id, cx)
                     })
                     .unwrap_or_else(|_| Err(mcp_window_closed_error()));
                 let _ = reply.send(result);
@@ -1122,12 +1202,28 @@ impl AppHub {
             McpBackendCall::ExecuteTerminalCommand {
                 session_id,
                 command,
+                options,
                 reply,
             } => {
                 let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
+                let dispatched = owner.update(cx, |view, _window, cx| {
+                    view.mcp_execute_terminal_command_for_hub(
+                        &session_id,
+                        &command,
+                        options,
+                        reply,
+                        cx,
+                    );
+                });
+                if dispatched.is_err() {
+                    // `reply` was moved into closure; dropping it reports window-closed error.
+                }
+            }
+            McpBackendCall::ResolveSftpTransport { session_id, reply } => {
+                let owner = find_session_owner(&windows, &session_id, cx).unwrap_or(primary);
                 let result = owner
                     .update(cx, |view, _window, cx| {
-                        view.mcp_execute_terminal_command_for_hub(&session_id, &command, cx)
+                        view.mcp_resolve_sftp_transport_for_hub(&session_id, cx)
                     })
                     .unwrap_or_else(|_| Err(mcp_window_closed_error()));
                 let _ = reply.send(result);
@@ -1176,7 +1272,7 @@ fn reply_mcp_stopped(call: McpBackendCall) {
         McpBackendCall::ListSessions { reply } => {
             let _ = reply.send(Err(err));
         }
-        McpBackendCall::ReadTerminalOutput { reply, .. } => {
+        McpBackendCall::ReadTerminalOutputWithState { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         McpBackendCall::ReadCommandBlocks { reply, .. } => {
@@ -1188,13 +1284,22 @@ fn reply_mcp_stopped(call: McpBackendCall) {
         McpBackendCall::GetNote { reply, .. } => {
             let _ = reply.send(Err(err));
         }
-        McpBackendCall::PreflightTerminalSession { reply, .. } => {
+        McpBackendCall::IsNotesEnabled { reply } => {
+            let _ = reply.send(false);
+        }
+        McpBackendCall::ListSnippets { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::PreflightTerminalSessionInfo { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         McpBackendCall::PreflightNotesEnabled { reply } => {
             let _ = reply.send(Err(err));
         }
         McpBackendCall::PreflightAppendNote { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::PreflightUpdateNote { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         McpBackendCall::InsertTerminalText { reply, .. } => {
@@ -1206,7 +1311,19 @@ fn reply_mcp_stopped(call: McpBackendCall) {
         McpBackendCall::CreateNote { reply, .. } => {
             let _ = reply.send(Err(err));
         }
+        McpBackendCall::UpdateNote { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
         McpBackendCall::AppendNote { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::ResolveSftpTransport { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::PreflightConnectHost { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        McpBackendCall::ConnectHost { reply, .. } => {
             let _ = reply.send(Err(err));
         }
     }

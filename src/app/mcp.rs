@@ -1,12 +1,17 @@
-//! Device-local MCP Server controller state and GPUI `McpBackend` async bridge
-//! (R1, R7, R8, R10, R11).
+//! Device-local MCP Server controller state, GPUI `McpBackend` async bridge,
+//! Vault-isolated multiplexed SFTP executors, persistent audit helpers, and
+//! keyboard stop definitions (R1, R3, R7, R8, R9, R10, R11).
 //!
 //! This module owns the non-rendering lifecycle of Shellune's local loopback
 //! MCP Server:
 //! * device-local `mcp.json` persistence (`enabled` defaults to `false`,
-//!   `port` defaults to `0` for automatic loopback port selection);
+//!   `port` defaults to `0`, `approval_timeout_secs` defaults to `120`);
+//! * device-local `mcp_audit.json` persistence via [`McpAuditStore`] (0o600,
+//!   up to 500 redacted records, strictly excluded from sync/backup);
 //! * executor-agnostic request queue bridging the Tokio `McpServerHandle` to
 //!   GPUI's main thread without blocking either runtime;
+//! * shared multiplexed SFTP executors over [`SharedSshTransport::open_sftp`]
+//!   with zero Vault credential access and zero `FileViews` UI mutation;
 //! * non-blocking queue of live [`PendingApproval`] prompts awaiting human
 //!   decision in the Shellune window;
 //! * deterministic teardown on disable or controller drop so the `127.0.0.1`
@@ -14,24 +19,34 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::future::Future;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_channel::oneshot;
 use gpui::{Entity, FocusHandle, ScrollHandle};
-use shellune_core::SecretString;
+use shellune_core::{BrowseFailure, FileKind, SecretString, join_path};
 use shellune_mcp::{
-    AppendNoteResult, BoxFuture, CreateNoteInput, DEFAULT_APPROVAL_TIMEOUT, ExecuteCommandResult,
-    InsertTerminalResult, McpAuditEvent, McpBackend, McpBackendError, McpClientPreset,
+    ActiveMcpSession, AppendNoteResult, BoxFuture, CreateNoteInput, ExecuteCommandOptions,
+    ExecuteCommandResult, InsertTerminalResult, MAX_SFTP_LIST_LIMIT, MAX_SFTP_READ_MAX_BYTES,
+    McpAuditEvent, McpAuditOutcome, McpBackend, McpBackendError, McpClientPreset,
     McpCommandBlocksResponse, McpHostSummary, McpNoteDetail, McpNoteSearchResponse,
-    McpSessionSummary, PendingApproval, SearchNotesQuery,
+    McpSessionSummary, McpSftpDeleteResult, McpSftpEntry, McpSftpListDirResult,
+    McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult,
+    McpSnippetListResponse, PendingApproval, ReadableTerminalOutput, SearchNotesQuery,
+    TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput, redact_sensitive_text_with_secret,
 };
-use shellune_storage::{McpSettings, McpSettingsStore};
+use shellune_ssh::SharedSshTransport;
+use shellune_storage::{
+    McpAuditRecord, McpAuditRecordOutcome, McpAuditStore, McpSettings, McpSettingsStore,
+};
 use shellune_terminal::BoundedTerminalText;
 use uuid::Uuid;
 
 use crate::app::hub::SharedMcpState;
+use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 
 /// Executor-agnostic async MPSC queue backed by `std::sync::Mutex` and
@@ -133,11 +148,11 @@ pub enum McpBackendCall {
     ListSessions {
         reply: oneshot::Sender<Result<Vec<McpSessionSummary>, McpBackendError>>,
     },
-    ReadTerminalOutput {
+    ReadTerminalOutputWithState {
         session_id: String,
         max_lines: usize,
         max_bytes: usize,
-        reply: oneshot::Sender<Result<BoundedTerminalText, McpBackendError>>,
+        reply: oneshot::Sender<Result<ReadableTerminalOutput, McpBackendError>>,
     },
     ReadCommandBlocks {
         session_id: String,
@@ -153,14 +168,28 @@ pub enum McpBackendCall {
         note_id: String,
         reply: oneshot::Sender<Result<McpNoteDetail, McpBackendError>>,
     },
-    PreflightTerminalSession {
+    IsNotesEnabled {
+        reply: oneshot::Sender<bool>,
+    },
+    ListSnippets {
+        query: Option<String>,
+        tag: Option<String>,
+        folder: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<Result<McpSnippetListResponse, McpBackendError>>,
+    },
+    PreflightTerminalSessionInfo {
         session_id: String,
-        reply: oneshot::Sender<Result<String, McpBackendError>>,
+        reply: oneshot::Sender<Result<TerminalSessionPreflight, McpBackendError>>,
     },
     PreflightNotesEnabled {
         reply: oneshot::Sender<Result<(), McpBackendError>>,
     },
     PreflightAppendNote {
+        note_id: String,
+        reply: oneshot::Sender<Result<String, McpBackendError>>,
+    },
+    PreflightUpdateNote {
         note_id: String,
         reply: oneshot::Sender<Result<String, McpBackendError>>,
     },
@@ -172,10 +201,15 @@ pub enum McpBackendCall {
     ExecuteTerminalCommand {
         session_id: String,
         command: String,
+        options: ExecuteCommandOptions,
         reply: oneshot::Sender<Result<ExecuteCommandResult, McpBackendError>>,
     },
     CreateNote {
         input: CreateNoteInput,
+        reply: oneshot::Sender<Result<McpNoteDetail, McpBackendError>>,
+    },
+    UpdateNote {
+        input: UpdateNoteInput,
         reply: oneshot::Sender<Result<McpNoteDetail, McpBackendError>>,
     },
     AppendNote {
@@ -183,13 +217,314 @@ pub enum McpBackendCall {
         addition: String,
         reply: oneshot::Sender<Result<AppendNoteResult, McpBackendError>>,
     },
+    ResolveSftpTransport {
+        session_id: String,
+        reply: oneshot::Sender<Result<(SharedSshTransport, String), McpBackendError>>,
+    },
+    PreflightConnectHost {
+        host_id: String,
+        reply: oneshot::Sender<Result<McpHostSummary, McpBackendError>>,
+    },
+    ConnectHost {
+        host_id: String,
+        reply: oneshot::Sender<Result<McpSessionSummary, McpBackendError>>,
+    },
 }
 
-/// [`McpBackend`] implementation that forwards every tool request across
-/// [`McpAsyncQueue`] to the live `ShelluneView` on the GPUI main thread.
-///
-/// Structurally mirrors [`McpBackend`]: exposes zero auto-connect, SFTP file
-/// mutation, or Vault/credential read operations (R10).
+// ---------------------------------------------------------------------------
+// Shared Vault-Isolated Multiplexed SFTP Executors (R3, R7, R11)
+// Used by both `GpuiMcpBackend` and `ShelluneView::internal_tool_sftp_*`.
+// ---------------------------------------------------------------------------
+
+fn sftp_kind_wire(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::File => "file",
+        FileKind::Directory => "dir",
+        FileKind::Symlink => "symlink",
+        FileKind::Other => "other",
+    }
+}
+
+fn map_sftp_failure(
+    session_id: &str,
+    path_hint: Option<&str>,
+    failure: BrowseFailure,
+) -> McpBackendError {
+    match failure {
+        BrowseFailure::Unavailable { reason } | BrowseFailure::ConnectionLost { reason } => {
+            McpBackendError::SftpUnavailable {
+                session_id: session_id.to_owned(),
+                reason,
+            }
+        }
+        BrowseFailure::Refused { reason } => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("binary file") || lower.contains("not valid utf-8") {
+                McpBackendError::BinaryFileRejected {
+                    path: path_hint.unwrap_or("").to_owned(),
+                }
+            } else {
+                McpBackendError::InvalidInput { reason }
+            }
+        }
+        BrowseFailure::NotFound { path } => McpBackendError::InvalidInput {
+            reason: format!("remote or local path '{path}' was not found"),
+        },
+        BrowseFailure::NotADirectory { path } => McpBackendError::InvalidInput {
+            reason: format!("'{path}' is not a directory"),
+        },
+        BrowseFailure::AlreadyExists { path } => McpBackendError::InvalidInput {
+            reason: format!("destination '{path}' already exists"),
+        },
+        BrowseFailure::PermissionDenied { path } => McpBackendError::Internal {
+            reason: format!("permission denied accessing '{path}'"),
+        },
+    }
+}
+
+fn sftp_fallback_runtime() -> Result<&'static tokio::runtime::Runtime, McpBackendError> {
+    static SFTP_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match SFTP_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("shellune-internal-sftp")
+            .enable_all()
+            .build()
+            .map_err(|error| format!("could not initialize internal SFTP runtime: {error}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(reason) => Err(McpBackendError::Internal {
+            reason: reason.clone(),
+        }),
+    }
+}
+
+/// Spawns an async SFTP operation on the ambient Tokio runtime (when called
+/// from Tokio) or on the shared internal SFTP Tokio runtime (when called from
+/// GPUI's executor for the built-in troubleshooting assistant) and delivers its
+/// result via a `futures_channel::oneshot::Receiver`.
+pub fn spawn_sftp_operation<T, Fut>(future: Fut) -> oneshot::Receiver<Result<T, McpBackendError>>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, McpBackendError>> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tx.send(future.await);
+        });
+    } else {
+        match sftp_fallback_runtime() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    let _ = tx.send(future.await);
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err));
+            }
+        }
+    }
+    rx
+}
+
+/// Lists remote directory entries directly over `transport.open_sftp()` (R7, R11).
+pub async fn exec_sftp_list_dir(
+    transport: SharedSshTransport,
+    session_id: String,
+    path: String,
+    limit: usize,
+) -> Result<McpSftpListDirResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    let bounded_limit = limit.clamp(1, MAX_SFTP_LIST_LIMIT);
+    let listing = client
+        .list_dir(&path, bounded_limit)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    let entries = listing
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let full_path = join_path(&listing.path, entry.name());
+            McpSftpEntry {
+                name: entry.name().to_owned(),
+                path: full_path,
+                kind: sftp_kind_wire(entry.kind()).to_owned(),
+                size: entry.size().unwrap_or(0),
+                permissions: entry.permissions(),
+                modified_unix: entry.modified(),
+            }
+        })
+        .collect();
+    Ok(McpSftpListDirResult {
+        session_id,
+        path: listing.path,
+        entries,
+        total_entries: listing.total_entries,
+        truncated: listing.truncated,
+    })
+}
+
+/// Reads a bounded UTF-8 text file over `transport.open_sftp()`, rejecting binary
+/// files and applying [`redact_sensitive_text_with_secret`] when `redact` is true (R7, R8, R11).
+pub async fn exec_sftp_read_file(
+    transport: SharedSshTransport,
+    session_id: String,
+    path: String,
+    max_bytes: usize,
+    active_token: Option<SecretString>,
+    apply_redaction: bool,
+) -> Result<McpSftpReadFileResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    let bounded_bytes = max_bytes.clamp(1, MAX_SFTP_READ_MAX_BYTES);
+    let read = client
+        .read_text_file(&path, bounded_bytes)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    let (content, redacted) = if apply_redaction {
+        let scrubbed = redact_sensitive_text_with_secret(&read.content, active_token.as_ref());
+        (scrubbed.text, scrubbed.redacted)
+    } else {
+        (read.content, false)
+    };
+    Ok(McpSftpReadFileResult {
+        session_id,
+        path: read.path,
+        content,
+        bytes_read: read.bytes_read,
+        total_bytes: read.total_bytes,
+        truncated: read.truncated,
+        redacted,
+    })
+}
+
+/// Writes UTF-8 text to a remote file over `transport.open_sftp()` (R7, R11).
+pub async fn exec_sftp_write_file(
+    transport: SharedSshTransport,
+    session_id: String,
+    path: String,
+    content: String,
+) -> Result<McpSftpWriteFileResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    let written = client
+        .write_text_file(&path, &content)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    Ok(McpSftpWriteFileResult {
+        session_id,
+        path: written.path,
+        bytes_written: written.bytes_written,
+        existed_before: written.existed_before,
+    })
+}
+
+/// Uploads a local file to a remote path over `transport.open_sftp()` (R7, R11).
+pub async fn exec_sftp_upload_file(
+    transport: SharedSshTransport,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+) -> Result<McpSftpTransferResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&remote_path), err))?;
+    let local = PathBuf::from(&local_path);
+    let transferred = client
+        .upload_file(&local, &remote_path, true)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&remote_path), err))?;
+    Ok(McpSftpTransferResult {
+        session_id,
+        local_path: transferred.local_path.to_string_lossy().into_owned(),
+        remote_path: transferred.remote_path,
+        bytes_transferred: transferred.bytes_transferred,
+    })
+}
+
+/// Downloads a remote file to a local path over `transport.open_sftp()` (R7, R11).
+pub async fn exec_sftp_download_file(
+    transport: SharedSshTransport,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+) -> Result<McpSftpTransferResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&remote_path), err))?;
+    let local = PathBuf::from(&local_path);
+    let transferred = client
+        .download_file(&remote_path, &local, true)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&remote_path), err))?;
+    Ok(McpSftpTransferResult {
+        session_id,
+        local_path: transferred.local_path.to_string_lossy().into_owned(),
+        remote_path: transferred.remote_path,
+        bytes_transferred: transferred.bytes_transferred,
+    })
+}
+
+/// Deletes a remote file or directory over `transport.open_sftp()` (R7, R11).
+pub async fn exec_sftp_delete_path(
+    transport: SharedSshTransport,
+    session_id: String,
+    path: String,
+    recursive: bool,
+) -> Result<McpSftpDeleteResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    let deleted = client
+        .delete_path(&path, recursive)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&path), err))?;
+    Ok(McpSftpDeleteResult {
+        session_id,
+        path: deleted.path,
+        kind: sftp_kind_wire(deleted.kind).to_owned(),
+        removed_paths: deleted.removed_paths,
+    })
+}
+
+/// Renames or moves a remote path over `transport.open_sftp()` (R7, R11).
+pub async fn exec_sftp_rename_path(
+    transport: SharedSshTransport,
+    session_id: String,
+    from_path: String,
+    to_path: String,
+) -> Result<McpSftpRenameResult, McpBackendError> {
+    let client = transport
+        .open_sftp()
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&from_path), err))?;
+    let renamed = client
+        .rename_path(&from_path, &to_path, true)
+        .await
+        .map_err(|err| map_sftp_failure(&session_id, Some(&from_path), err))?;
+    Ok(McpSftpRenameResult {
+        session_id,
+        from_path: renamed.from,
+        to_path: renamed.to,
+    })
+}
+
+/// [`McpBackend`] implementation that forwards every tool, resource, and prompt
+/// request across [`McpAsyncQueue`] to the live `ShelluneView` on the GPUI main
+/// thread, and runs multiplexed SFTP operations directly over
+/// [`SharedSshTransport::open_sftp`] without ever accessing Vault credentials
+/// or touching `FileViews` UI state (R7, R8, R11).
 pub struct GpuiMcpBackend {
     queue: Arc<McpAsyncQueue<McpBackendCall>>,
 }
@@ -216,6 +551,17 @@ impl GpuiMcpBackend {
                 reason: "Shellune window closed before answering the MCP request".to_owned(),
             })
         })
+    }
+
+    async fn resolve_sftp_transport(
+        queue: Arc<McpAsyncQueue<McpBackendCall>>,
+        session_id: String,
+    ) -> Result<(SharedSshTransport, String), McpBackendError> {
+        Self::call(queue, |reply| McpBackendCall::ResolveSftpTransport {
+            session_id,
+            reply,
+        })
+        .await
     }
 }
 
@@ -247,8 +593,29 @@ impl McpBackend for GpuiMcpBackend {
         max_bytes: usize,
     ) -> BoxFuture<'_, Result<BoundedTerminalText, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let res = Self::call(queue, move |reply| {
+                McpBackendCall::ReadTerminalOutputWithState {
+                    session_id,
+                    max_lines,
+                    max_bytes,
+                    reply,
+                }
+            })
+            .await?;
+            Ok(res.output)
+        })
+    }
+
+    fn read_terminal_output_with_state(
+        &self,
+        session_id: String,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, Result<ReadableTerminalOutput, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, move |reply| {
-            McpBackendCall::ReadTerminalOutput {
+            McpBackendCall::ReadTerminalOutputWithState {
                 session_id,
                 max_lines,
                 max_bytes,
@@ -293,13 +660,57 @@ impl McpBackend for GpuiMcpBackend {
         }))
     }
 
+    fn is_notes_enabled(&self) -> BoxFuture<'_, bool> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            if !queue.push(McpBackendCall::IsNotesEnabled { reply }) {
+                return false;
+            }
+            rx.await.unwrap_or(false)
+        })
+    }
+
+    fn list_snippets(
+        &self,
+        query: Option<String>,
+        tag: Option<String>,
+        folder: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpSnippetListResponse, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, move |reply| {
+            McpBackendCall::ListSnippets {
+                query,
+                tag,
+                folder,
+                limit,
+                reply,
+            }
+        }))
+    }
+
     fn preflight_terminal_session(
         &self,
         session_id: String,
     ) -> BoxFuture<'_, Result<String, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let info = Self::call(queue, |reply| {
+                McpBackendCall::PreflightTerminalSessionInfo { session_id, reply }
+            })
+            .await?;
+            Ok(info.label)
+        })
+    }
+
+    fn preflight_terminal_session_info(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<TerminalSessionPreflight, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, |reply| {
-            McpBackendCall::PreflightTerminalSession { session_id, reply }
+            McpBackendCall::PreflightTerminalSessionInfo { session_id, reply }
         }))
     }
 
@@ -317,6 +728,16 @@ impl McpBackend for GpuiMcpBackend {
         let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, |reply| {
             McpBackendCall::PreflightAppendNote { note_id, reply }
+        }))
+    }
+
+    fn preflight_update_note(
+        &self,
+        note_id: String,
+    ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, |reply| {
+            McpBackendCall::PreflightUpdateNote { note_id, reply }
         }))
     }
 
@@ -340,11 +761,25 @@ impl McpBackend for GpuiMcpBackend {
         session_id: String,
         command: String,
     ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
+        self.execute_terminal_command_with_options(
+            session_id,
+            command,
+            ExecuteCommandOptions::default(),
+        )
+    }
+
+    fn execute_terminal_command_with_options(
+        &self,
+        session_id: String,
+        command: String,
+        options: ExecuteCommandOptions,
+    ) -> BoxFuture<'_, Result<ExecuteCommandResult, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
-        Box::pin(Self::call(queue, |reply| {
+        Box::pin(Self::call(queue, move |reply| {
             McpBackendCall::ExecuteTerminalCommand {
                 session_id,
                 command,
+                options,
                 reply,
             }
         }))
@@ -356,6 +791,17 @@ impl McpBackend for GpuiMcpBackend {
     ) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>> {
         let queue = Arc::clone(&self.queue);
         Box::pin(Self::call(queue, |reply| McpBackendCall::CreateNote {
+            input,
+            reply,
+        }))
+    }
+
+    fn update_note(
+        &self,
+        input: UpdateNoteInput,
+    ) -> BoxFuture<'_, Result<McpNoteDetail, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, |reply| McpBackendCall::UpdateNote {
             input,
             reply,
         }))
@@ -373,6 +819,130 @@ impl McpBackend for GpuiMcpBackend {
             reply,
         }))
     }
+
+    fn preflight_sftp_session(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<String, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (_transport, label) = Self::resolve_sftp_transport(queue, session_id).await?;
+            Ok(label)
+        })
+    }
+
+    fn sftp_list_dir(
+        &self,
+        session_id: String,
+        path: String,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<McpSftpListDirResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            exec_sftp_list_dir(transport, session_id, path, limit).await
+        })
+    }
+
+    fn sftp_read_file(
+        &self,
+        session_id: String,
+        path: String,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, Result<McpSftpReadFileResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            // `crates/mcp/src/tools.rs` applies shared redaction with the live server token.
+            exec_sftp_read_file(transport, session_id, path, max_bytes, None, false).await
+        })
+    }
+
+    fn sftp_write_file(
+        &self,
+        session_id: String,
+        path: String,
+        content: String,
+    ) -> BoxFuture<'_, Result<McpSftpWriteFileResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            exec_sftp_write_file(transport, session_id, path, content).await
+        })
+    }
+
+    fn sftp_upload_file(
+        &self,
+        session_id: String,
+        local_path: String,
+        remote_path: String,
+    ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            exec_sftp_upload_file(transport, session_id, local_path, remote_path).await
+        })
+    }
+
+    fn sftp_download_file(
+        &self,
+        session_id: String,
+        remote_path: String,
+        local_path: String,
+    ) -> BoxFuture<'_, Result<McpSftpTransferResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            exec_sftp_download_file(transport, session_id, remote_path, local_path).await
+        })
+    }
+
+    fn sftp_delete_path(
+        &self,
+        session_id: String,
+        path: String,
+        recursive: bool,
+    ) -> BoxFuture<'_, Result<McpSftpDeleteResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            exec_sftp_delete_path(transport, session_id, path, recursive).await
+        })
+    }
+
+    fn sftp_rename_path(
+        &self,
+        session_id: String,
+        from_path: String,
+        to_path: String,
+    ) -> BoxFuture<'_, Result<McpSftpRenameResult, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(async move {
+            let (transport, _) = Self::resolve_sftp_transport(queue, session_id.clone()).await?;
+            exec_sftp_rename_path(transport, session_id, from_path, to_path).await
+        })
+    }
+
+    fn preflight_connect_host(
+        &self,
+        host_id: String,
+    ) -> BoxFuture<'_, Result<McpHostSummary, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, |reply| {
+            McpBackendCall::PreflightConnectHost { host_id, reply }
+        }))
+    }
+
+    fn connect_host(
+        &self,
+        host_id: String,
+    ) -> BoxFuture<'_, Result<McpSessionSummary, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, |reply| McpBackendCall::ConnectHost {
+            host_id,
+            reply,
+        }))
+    }
 }
 
 /// How many decided, cancelled or expired approval IDs the window remembers, so a
@@ -380,8 +950,237 @@ impl McpBackend for GpuiMcpBackend {
 pub const SETTLED_APPROVAL_MEMORY: usize = 64;
 
 /// Maximum number of secret-free, device-local MCP tool-call audit records kept
-/// in memory for the Recent Activity section (R7, R9).
-pub const MAX_MCP_AUDIT_EVENTS: usize = 100;
+/// in memory and persisted in `mcp_audit.json` (R7, R9).
+pub const MAX_MCP_AUDIT_EVENTS: usize = shellune_storage::MAX_MCP_AUDIT_EVENTS;
+
+/// Converts a live [`McpAuditEvent`] to a storage [`McpAuditRecord`] for `mcp_audit.json`.
+#[must_use]
+pub fn audit_event_to_record(event: &McpAuditEvent) -> McpAuditRecord {
+    let outcome = match event.outcome {
+        McpAuditOutcome::ReadAllowed => McpAuditRecordOutcome::ReadAllowed,
+        McpAuditOutcome::Approved => McpAuditRecordOutcome::Approved,
+        McpAuditOutcome::Denied => McpAuditRecordOutcome::Denied,
+        McpAuditOutcome::TimedOut => McpAuditRecordOutcome::TimedOut,
+        McpAuditOutcome::Cancelled => McpAuditRecordOutcome::Cancelled,
+        McpAuditOutcome::Failed => McpAuditRecordOutcome::Failed,
+    };
+    McpAuditRecord {
+        id: event.id.to_string(),
+        timestamp_unix: event.timestamp_unix,
+        caller: event.caller.clone(),
+        tool_name: event.tool_name.clone(),
+        target_summary: event.target_summary.clone(),
+        outcome,
+        duration_ms: event.duration_ms,
+        error_summary: event.error_summary.clone(),
+        high_risk: event.high_risk,
+    }
+}
+
+/// Converts a persisted [`McpAuditRecord`] from `mcp_audit.json` back into an [`McpAuditEvent`].
+#[must_use]
+pub fn audit_record_to_event(record: &McpAuditRecord) -> McpAuditEvent {
+    let outcome = match record.outcome {
+        McpAuditRecordOutcome::ReadAllowed => McpAuditOutcome::ReadAllowed,
+        McpAuditRecordOutcome::Approved => McpAuditOutcome::Approved,
+        McpAuditRecordOutcome::Denied => McpAuditOutcome::Denied,
+        McpAuditRecordOutcome::TimedOut => McpAuditOutcome::TimedOut,
+        McpAuditRecordOutcome::Cancelled => McpAuditOutcome::Cancelled,
+        McpAuditRecordOutcome::Failed => McpAuditOutcome::Failed,
+    };
+    let id = Uuid::parse_str(record.id.trim()).unwrap_or_else(|_| Uuid::new_v4());
+    McpAuditEvent {
+        id,
+        timestamp_unix: record.timestamp_unix,
+        caller: record.caller.clone(),
+        tool_name: record.tool_name.clone(),
+        target_summary: record.target_summary.clone(),
+        outcome,
+        duration_ms: record.duration_ms,
+        error_summary: record.error_summary.clone(),
+        high_risk: record.high_risk,
+    }
+}
+
+/// Filter criteria for the Recent Activity audit list in MCP Settings (R9).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpAuditFilter {
+    /// Case-insensitive substring matched against tool name, caller, target, or error summary.
+    pub query: String,
+    /// Optional exact outcome filter.
+    pub outcome: Option<McpAuditOutcome>,
+    /// When `true`, shows only events that triggered high-risk / TUI warnings.
+    pub high_risk_only: bool,
+}
+
+impl McpAuditFilter {
+    /// Returns whether `event` matches all active filter predicates.
+    #[must_use]
+    pub fn matches(&self, event: &McpAuditEvent) -> bool {
+        if self.high_risk_only && !event.high_risk {
+            return false;
+        }
+        if let Some(expected) = self.outcome
+            && event.outcome != expected
+        {
+            return false;
+        }
+        let needle = self.query.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        event.tool_name.to_lowercase().contains(&needle)
+            || event.caller.to_lowercase().contains(&needle)
+            || event
+                .target_summary
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(&needle))
+            || event
+                .error_summary
+                .as_deref()
+                .is_some_and(|e| e.to_lowercase().contains(&needle))
+    }
+}
+
+fn outcome_wire_str(outcome: McpAuditOutcome) -> &'static str {
+    match outcome {
+        McpAuditOutcome::ReadAllowed => "read_allowed",
+        McpAuditOutcome::Approved => "approved",
+        McpAuditOutcome::Denied => "denied",
+        McpAuditOutcome::TimedOut => "timed_out",
+        McpAuditOutcome::Cancelled => "cancelled",
+        McpAuditOutcome::Failed => "failed",
+    }
+}
+
+fn push_json_escaped(out: &mut String, raw: &str) {
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Formats redacted [`McpAuditEvent`] entries as a pretty-printed RFC 8259 JSON
+/// array without requiring optional `serde_json` in default builds (R9).
+#[must_use]
+pub fn format_audit_events_json(events: &[McpAuditEvent]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[\n");
+    for (idx, event) in events.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("  {\n    \"id\": ");
+        push_json_escaped(&mut out, &event.id.to_string());
+        let _ = write!(
+            out,
+            ",\n    \"timestamp_unix\": {},\n    \"caller\": ",
+            event.timestamp_unix
+        );
+        push_json_escaped(&mut out, &event.caller);
+        out.push_str(",\n    \"tool_name\": ");
+        push_json_escaped(&mut out, &event.tool_name);
+        out.push_str(",\n    \"target_summary\": ");
+        match event.target_summary.as_deref() {
+            Some(target) => push_json_escaped(&mut out, target),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\n    \"outcome\": ");
+        push_json_escaped(&mut out, outcome_wire_str(event.outcome));
+        let _ = write!(
+            out,
+            ",\n    \"duration_ms\": {},\n    \"high_risk\": {},\n    \"error_summary\": ",
+            event.duration_ms, event.high_risk
+        );
+        match event.error_summary.as_deref() {
+            Some(err) => push_json_escaped(&mut out, err),
+            None => out.push_str("null"),
+        }
+        out.push_str("\n  }");
+    }
+    if !events.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
+fn push_csv_field(out: &mut String, raw: &str) {
+    let needs_quotes = raw.contains([',', '"', '\n', '\r']);
+    if needs_quotes {
+        out.push('"');
+        for ch in raw.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        out.push_str(raw);
+    }
+}
+
+/// Formats redacted [`McpAuditEvent`] entries as an RFC 4180 CSV document (R9).
+#[must_use]
+pub fn format_audit_events_csv(events: &[McpAuditEvent]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "id,timestamp_unix,caller,tool_name,target_summary,outcome,duration_ms,high_risk,error_summary\n",
+    );
+    for event in events {
+        push_csv_field(&mut out, &event.id.to_string());
+        let _ = write!(out, ",{},", event.timestamp_unix);
+        push_csv_field(&mut out, &event.caller);
+        out.push(',');
+        push_csv_field(&mut out, &event.tool_name);
+        out.push(',');
+        push_csv_field(&mut out, event.target_summary.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_field(&mut out, outcome_wire_str(event.outcome));
+        let _ = write!(out, ",{},{},", event.duration_ms, event.high_risk);
+        push_csv_field(&mut out, event.error_summary.as_deref().unwrap_or(""));
+        out.push('\n');
+    }
+    out
+}
+
+/// Resolves the best binary path for `shellune mcp-stdio` snippets and reports
+/// whether the resolved path points inside an ephemeral Linux AppImage FUSE
+/// mount (`/tmp/.mount_*`) (R9).
+///
+/// Prefers `appimage` (`$APPIMAGE`) when set and non-empty so Linux AppImage
+/// users automatically get their stable `.AppImage` path instead of the
+/// ephemeral `/tmp/.mount_*` path.
+#[must_use]
+pub fn resolve_stdio_binary_path(
+    appimage: Option<&str>,
+    current_exe: Option<&str>,
+) -> (String, bool) {
+    let chosen = appimage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| current_exe.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("shellune")
+        .to_owned();
+    let is_ephemeral_mount = chosen.starts_with("/tmp/.mount_");
+    (chosen, is_ephemeral_mount)
+}
 
 /// Live result of the loopback `Test endpoint` self-test in MCP Settings (R7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -405,11 +1204,39 @@ pub enum McpStop {
     Enabled,
     /// Copy the loopback endpoint URL.
     CopyUrl,
+    /// Quick-fix button inside the ephemeral port 0 warning.
+    PortEphemeralFix,
+    /// Client preset tab: Claude Code.
+    PresetClaudeCode,
+    /// Client preset tab: Cursor.
+    PresetCursor,
+    /// Client preset tab: VS Code.
+    PresetVsCode,
+    /// Client preset tab: Windsurf.
+    PresetWindsurf,
+    /// Client preset tab: Zed.
+    PresetZed,
+    /// Client preset tab: Gemini CLI.
+    PresetGeminiCli,
+    /// Client preset tab: Claude Desktop.
+    PresetClaudeDesktop,
+    /// Client preset tab: Codex.
+    PresetCodex,
+    /// Client preset tab: Generic.
+    PresetGeneric,
+    /// Generic preset transport toggle: Streamable HTTP.
+    PresetGenericHttp,
+    /// Generic preset transport toggle: stdio bridge.
+    PresetGenericStdio,
+    /// Token embed mode toggle: environment variable template.
+    PresetTokenModeEnv,
+    /// Token embed mode toggle: literal inline token.
+    PresetTokenModeInline,
     /// Copy the active client preset configuration snippet.
     CopyPreset,
     /// Run the loopback endpoint self-test.
     TestEndpoint,
-    /// Unfold or fold the advanced port and token section.
+    /// Unfold or fold the advanced port, timeout, and token section.
     Advanced,
     /// The port field; its focus handle belongs to the text field itself.
     Port,
@@ -417,6 +1244,12 @@ pub enum McpStop {
     PortApply,
     /// Switch to an automatic port.
     PortAuto,
+    /// The approval timeout field; its focus handle belongs to the text field itself.
+    Timeout,
+    /// Apply the typed approval timeout.
+    TimeoutApply,
+    /// Reset approval timeout to default (120s).
+    TimeoutDefault,
     /// Show or hide the token.
     TokenReveal,
     /// Copy the token.
@@ -427,10 +1260,30 @@ pub enum McpStop {
     RotateConfirm,
     /// Keep the token.
     RotateCancel,
-    /// Clear the in-memory Recent Activity audit log.
+    /// Audit search/filter text field; its focus handle belongs to the text field itself.
+    AuditFilter,
+    /// Export filtered audit log to JSON.
+    AuditExportJson,
+    /// Export filtered audit log to CSV.
+    AuditExportCsv,
+    /// Clear the Recent Activity audit log.
     AuditClear,
+    /// Previous queued approval request (banner, multi-item queue only).
+    ApprovalPrev,
+    /// Next queued approval request (banner, multi-item queue only).
+    ApprovalNext,
+    /// Clickable target session jump or note preview toggle in the banner.
+    ApprovalTarget,
+    /// Toggle inline payload editing in the approval banner.
+    ApprovalEdit,
+    /// Copy the approval payload content.
+    ApprovalCopy,
     /// Unfold or fold the long content of the displayed approval.
     ApprovalExpand,
+    /// Inline payload editor text area in the approval banner.
+    ApprovalEditInput,
+    /// Optional rejection reason text field in the approval banner.
+    ApprovalDenyReason,
     /// Reject every queued approval at once (only shown when > 1 pending).
     ApprovalRejectAll,
     /// Reject the displayed approval.
@@ -454,22 +1307,96 @@ impl McpStop {
     pub const fn in_banner(self) -> bool {
         matches!(
             self,
-            Self::ApprovalExpand
+            Self::ApprovalPrev
+                | Self::ApprovalNext
+                | Self::ApprovalTarget
+                | Self::ApprovalEdit
+                | Self::ApprovalCopy
+                | Self::ApprovalExpand
+                | Self::ApprovalEditInput
+                | Self::ApprovalDenyReason
                 | Self::ApprovalRejectAll
                 | Self::ApprovalDeny
                 | Self::ApprovalApprove
         )
     }
+
+    /// All banner stops in declaration order.
+    pub const BANNER_STOPS: &'static [Self] = &[
+        Self::ApprovalPrev,
+        Self::ApprovalNext,
+        Self::ApprovalTarget,
+        Self::ApprovalEdit,
+        Self::ApprovalCopy,
+        Self::ApprovalExpand,
+        Self::ApprovalEditInput,
+        Self::ApprovalDenyReason,
+        Self::ApprovalRejectAll,
+        Self::ApprovalDeny,
+        Self::ApprovalApprove,
+    ];
+
+    /// All stops in declaration order.
+    #[cfg(test)]
+    pub const ALL: &'static [Self] = &[
+        Self::Enabled,
+        Self::CopyUrl,
+        Self::PortEphemeralFix,
+        Self::PresetClaudeCode,
+        Self::PresetCursor,
+        Self::PresetVsCode,
+        Self::PresetWindsurf,
+        Self::PresetZed,
+        Self::PresetGeminiCli,
+        Self::PresetClaudeDesktop,
+        Self::PresetCodex,
+        Self::PresetGeneric,
+        Self::PresetGenericHttp,
+        Self::PresetGenericStdio,
+        Self::PresetTokenModeEnv,
+        Self::PresetTokenModeInline,
+        Self::CopyPreset,
+        Self::TestEndpoint,
+        Self::Advanced,
+        Self::Port,
+        Self::PortApply,
+        Self::PortAuto,
+        Self::Timeout,
+        Self::TimeoutApply,
+        Self::TimeoutDefault,
+        Self::TokenReveal,
+        Self::TokenCopy,
+        Self::TokenRotate,
+        Self::RotateConfirm,
+        Self::RotateCancel,
+        Self::AuditFilter,
+        Self::AuditExportJson,
+        Self::AuditExportCsv,
+        Self::AuditClear,
+        Self::ApprovalPrev,
+        Self::ApprovalNext,
+        Self::ApprovalTarget,
+        Self::ApprovalEdit,
+        Self::ApprovalCopy,
+        Self::ApprovalExpand,
+        Self::ApprovalEditInput,
+        Self::ApprovalDenyReason,
+        Self::ApprovalRejectAll,
+        Self::ApprovalDeny,
+        Self::ApprovalApprove,
+    ];
 }
 
 /// Window-local controller held by `ShelluneView` pointing at the process-singleton
-/// [`SharedMcpState`] hosted by [`crate::app::hub::AppHub`] (R1, R5, R7, R8, R11).
+/// [`SharedMcpState`] hosted by [`crate::app::hub::AppHub`] (R1, R5, R7, R8, R9, R11).
 ///
 /// Closing a single window drops its `McpController` without stopping the shared MCP
 /// server; only explicit disable or closing the last window stops the loopback listener.
 pub struct McpController {
     /// Device-local `mcp.json` store.
     pub store: McpSettingsStore,
+    /// Device-local `mcp_audit.json` store.
+    pub audit_store: McpAuditStore,
     /// Process-singleton MCP server runtime, pending approvals and audit ring buffer.
     pub shared: Rc<RefCell<SharedMcpState>>,
     /// Whether this window is allowed to open loopback sockets (false in offline capture).
@@ -481,17 +1408,27 @@ pub struct McpController {
     pub token_revealed: bool,
     /// 30-second auto-hide timer running only while `token_revealed` is `true` (R7).
     pub token_reveal_timer: Option<gpui::Task<()>>,
-    /// Active client configuration preset tab in MCP Settings (R7).
+    /// Active client configuration preset tab in MCP Settings (R7, R9).
     pub client_preset: McpClientPreset,
     /// Whether the `Generic` preset tab is showing `stdio` instead of Streamable HTTP.
     pub generic_stdio: bool,
+    /// Explicit token embed mode override for the current preset (`None` = preset default).
+    pub token_embed_override: Option<TokenEmbedMode>,
     /// Latest loopback `Test endpoint` self-test state (R7).
     pub probe_state: McpProbeState,
     /// Monotonic generation counter invalidating stale self-test replies on stop/restart.
     pub probe_generation: u64,
     /// Port editor input field on the MCP Settings page (created once with the window).
     pub port_field: Entity<TextField>,
-    /// Approval wait timeout passed to `McpServerConfig` (120s default; overridable in tests).
+    /// Approval timeout editor input field on the MCP Settings page (15..=600s).
+    pub timeout_field: Entity<TextField>,
+    /// Recent Activity audit log filter input field.
+    pub audit_filter_field: Entity<TextField>,
+    /// Optional exact outcome filter selected in the Recent Activity filter bar.
+    pub audit_outcome_filter: Option<McpAuditOutcome>,
+    /// Whether Recent Activity shows only high-risk events.
+    pub audit_high_risk_only: bool,
+    /// Approval wait timeout passed to `McpServerConfig` (120s default; configurable 15..=600s).
     pub approval_timeout: Duration,
     /// Scroll handle of the Recent Activity audit list on the settings page.
     pub audit_scroll: ScrollHandle,
@@ -499,7 +1436,7 @@ pub struct McpController {
     pub status_popover_open: bool,
     /// Explicitly selected request in the multi-item approval queue (`None` = front).
     pub selected_approval: Option<Uuid>,
-    /// Request whose `AppendNote` target note inline read-only preview is unfolded.
+    /// Request whose `AppendNote` / `UpdateNote` target note inline read-only preview is unfolded.
     pub approval_note_preview: Option<Uuid>,
     /// Scroll handle for the inline read-only note preview inside the approval banner.
     pub approval_note_preview_scroll: ScrollHandle,
@@ -508,12 +1445,20 @@ pub struct McpController {
     /// The request whose long content the user unfolded; any other front request starts
     /// folded again.
     pub approval_expanded: Option<Uuid>,
+    /// Request currently open in inline payload edit mode inside the approval banner (R8).
+    pub approval_edit_request: Option<Uuid>,
+    /// Request whose edited text is currently loaded into [`Self::approval_edit_area`].
+    pub approval_edited_for: Option<Uuid>,
+    /// Multi-line inline payload editor for approval-gated operations (R8).
+    pub approval_edit_area: Entity<TextArea>,
+    /// Optional rejection reason text field in the approval banner (R8).
+    pub approval_deny_reason_field: Entity<TextField>,
     /// Frozen countdown used only by the static capture fixture.
     #[cfg(feature = "ui-capture")]
     pub capture_approval_seconds_left: Option<u64>,
     /// Whether the inline "rotate the token?" question is open on the settings page.
     pub token_rotate_confirm: bool,
-    /// Whether the advanced port and token section is unfolded (window-local, not saved).
+    /// Whether the advanced port, timeout, and token section is unfolded (window-local, not saved).
     pub advanced_open: bool,
     /// Scroll handle of the approval banner's details between its head and its footer.
     pub approval_body_scroll: ScrollHandle,
@@ -523,6 +1468,12 @@ pub struct McpController {
     pub focus: OnceCell<Vec<FocusHandle>>,
     /// Whether Tab in the port field already walks on to the page's next stop.
     pub port_tab_wired: Cell<bool>,
+    /// Whether Tab in the timeout field already walks on to the page's next stop.
+    pub timeout_tab_wired: Cell<bool>,
+    /// Whether Tab in the audit filter field already walks on to the page's next stop.
+    pub audit_filter_tab_wired: Cell<bool>,
+    /// Whether Tab in the approval banner inputs already walks on to the banner's stops.
+    pub banner_inputs_tab_wired: Cell<bool>,
     /// The request the banner showed when the keyboard last arrived in it or answered
     /// in it; Approve from the keyboard acts only on that request.
     pub approval_key_front: Option<Uuid>,
@@ -538,24 +1489,41 @@ pub struct McpController {
 }
 
 impl McpController {
-    /// Loads `mcp.json` safely, binding to the process-singleton [`SharedMcpState`] for
-    /// this data root without starting any network listener (R1, R5, R7).
+    /// Loads `mcp.json` and `mcp_audit.json` safely, binding to the process-singleton
+    /// [`SharedMcpState`] for this data root without starting any network listener (R1, R5, R7, R9).
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn load(
         store: McpSettingsStore,
         shared: Rc<RefCell<SharedMcpState>>,
         online: bool,
         port_field: Entity<TextField>,
+        timeout_field: Entity<TextField>,
+        audit_filter_field: Entity<TextField>,
+        approval_edit_area: Entity<TextArea>,
+        approval_deny_reason_field: Entity<TextField>,
     ) -> Self {
+        let audit_store = McpAuditStore::at(store.root());
         let (settings, err) = store.load_reported();
+        let effective_timeout = Duration::from_secs(settings.effective_approval_timeout_secs());
         {
             let mut state = shared.borrow_mut();
             if !state.is_running() {
                 state.settings = settings;
             }
+            if state.audit_store.is_none() {
+                state.audit_store = Some(audit_store.clone());
+                let (log, _audit_err) = audit_store.load_reported();
+                if state.audit_events.is_empty() && !log.is_empty() {
+                    for record in log.events() {
+                        state.push_audit_event(audit_record_to_event(record));
+                    }
+                }
+            }
         }
         Self {
             store,
+            audit_store,
             shared,
             online,
             read_problem: err.map(|error| error.to_string()),
@@ -563,10 +1531,15 @@ impl McpController {
             token_reveal_timer: None,
             client_preset: McpClientPreset::ClaudeCode,
             generic_stdio: false,
+            token_embed_override: None,
             probe_state: McpProbeState::Idle,
             probe_generation: 0,
             port_field,
-            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            timeout_field,
+            audit_filter_field,
+            audit_outcome_filter: None,
+            audit_high_risk_only: false,
+            approval_timeout: effective_timeout,
             audit_scroll: ScrollHandle::new(),
             status_popover_open: false,
             selected_approval: None,
@@ -574,6 +1547,10 @@ impl McpController {
             approval_note_preview_scroll: ScrollHandle::new(),
             approval_scroll: ScrollHandle::new(),
             approval_expanded: None,
+            approval_edit_request: None,
+            approval_edited_for: None,
+            approval_edit_area,
+            approval_deny_reason_field,
             #[cfg(feature = "ui-capture")]
             capture_approval_seconds_left: None,
             token_rotate_confirm: false,
@@ -582,12 +1559,23 @@ impl McpController {
             tools_scroll: ScrollHandle::new(),
             focus: OnceCell::new(),
             port_tab_wired: Cell::new(false),
+            timeout_tab_wired: Cell::new(false),
+            audit_filter_tab_wired: Cell::new(false),
+            banner_inputs_tab_wired: Cell::new(false),
             approval_key_front: None,
             banner_button_down: false,
             banner_return: None,
             #[cfg(test)]
             clipboard_readback: None,
         }
+    }
+
+    /// Effective token embed mode for [`Self::client_preset`] (`EnvVar` by default
+    /// for project-local configs `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
+    #[must_use]
+    pub fn effective_token_embed_mode(&self) -> TokenEmbedMode {
+        self.token_embed_override
+            .unwrap_or_else(|| self.client_preset.default_token_embed_mode())
     }
 
     /// Current device-local MCP settings from the shared state.
@@ -658,6 +1646,19 @@ impl McpController {
         self.shared.borrow().endpoint_url()
     }
 
+    /// Snapshot of currently connected MCP client sessions sorted by most recent activity (R9).
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveMcpSession> {
+        self.shared.borrow().active_sessions()
+    }
+
+    /// Revokes one active MCP client session and cancels any pending approvals for it (R9).
+    pub fn revoke_session(&mut self, session_id: &str) -> bool {
+        let revoked = self.shared.borrow_mut().revoke_session(session_id);
+        self.sync_local_approval_selection();
+        revoked
+    }
+
     /// Bound loopback port, when running.
     #[cfg(test)]
     #[must_use]
@@ -671,9 +1672,10 @@ impl McpController {
         self.shared.borrow_mut().push_audit_event(event);
     }
 
-    /// Clears all in-memory Recent Activity audit records.
+    /// Clears all in-memory and persisted Recent Activity audit records.
     pub fn clear_audit_events(&self) {
         self.shared.borrow_mut().clear_audit_events();
+        let _ = self.audit_store.clear();
     }
 
     /// Snapshot of audit events for rendering.
@@ -743,7 +1745,7 @@ impl McpController {
         self.sync_local_approval_selection();
     }
 
-    fn sync_local_approval_selection(&mut self) {
+    pub(crate) fn sync_local_approval_selection(&mut self) {
         let state = self.shared.borrow();
         let has = |id: Uuid| {
             state
@@ -759,6 +1761,12 @@ impl McpController {
         }
         if self.approval_note_preview.is_some_and(|id| !has(id)) {
             self.approval_note_preview = None;
+        }
+        if self.approval_edit_request.is_some_and(|id| !has(id)) {
+            self.approval_edit_request = None;
+        }
+        if self.approval_edited_for.is_some_and(|id| !has(id)) {
+            self.approval_edited_for = None;
         }
     }
 }
@@ -782,4 +1790,242 @@ pub fn masked_token_preview(token: &SecretString) -> String {
         .rev()
         .collect();
     format!("{prefix}••••••••••••{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_event(
+        tool_name: &str,
+        caller: &str,
+        outcome: McpAuditOutcome,
+        high_risk: bool,
+        target: Option<&str>,
+        error: Option<&str>,
+    ) -> McpAuditEvent {
+        McpAuditEvent {
+            id: Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00),
+            timestamp_unix: 1_700_000_123,
+            caller: caller.to_owned(),
+            tool_name: tool_name.to_owned(),
+            target_summary: target.map(str::to_owned),
+            outcome,
+            duration_ms: 42,
+            error_summary: error.map(str::to_owned),
+            high_risk,
+        }
+    }
+
+    #[test]
+    fn resolve_stdio_binary_path_prefers_appimage_and_flags_tmp_mount() {
+        let (path, warn) = resolve_stdio_binary_path(
+            Some("/home/ops/Shellune.AppImage"),
+            Some("/tmp/.mount_ShelluXYZ/usr/bin/shellune"),
+        );
+        assert_eq!(path, "/home/ops/Shellune.AppImage");
+        assert!(!warn);
+
+        let (mount_path, mount_warn) =
+            resolve_stdio_binary_path(None, Some("/tmp/.mount_ShelluABC/usr/bin/shellune"));
+        assert_eq!(mount_path, "/tmp/.mount_ShelluABC/usr/bin/shellune");
+        assert!(mount_warn);
+
+        let (fallback, fallback_warn) = resolve_stdio_binary_path(Some("   "), None);
+        assert_eq!(fallback, "shellune");
+        assert!(!fallback_warn);
+    }
+
+    #[test]
+    fn audit_filter_matches_tool_caller_target_outcome_and_high_risk() {
+        let read = sample_event(
+            "sftp_list_dir",
+            "Cursor 1.0",
+            McpAuditOutcome::ReadAllowed,
+            false,
+            Some("prod-web:/etc"),
+            None,
+        );
+        let high = sample_event(
+            "execute_terminal_command",
+            "Claude Code",
+            McpAuditOutcome::Cancelled,
+            true,
+            Some("prod-db"),
+            Some("cancelled by token rotation"),
+        );
+
+        let all = McpAuditFilter::default();
+        assert!(all.matches(&read));
+        assert!(all.matches(&high));
+
+        let high_only = McpAuditFilter {
+            high_risk_only: true,
+            ..Default::default()
+        };
+        assert!(!high_only.matches(&read));
+        assert!(high_only.matches(&high));
+
+        let cancelled = McpAuditFilter {
+            outcome: Some(McpAuditOutcome::Cancelled),
+            ..Default::default()
+        };
+        assert!(!cancelled.matches(&read));
+        assert!(cancelled.matches(&high));
+
+        let by_caller = McpAuditFilter {
+            query: "cursor".to_owned(),
+            ..Default::default()
+        };
+        assert!(by_caller.matches(&read));
+        assert!(!by_caller.matches(&high));
+
+        let by_target = McpAuditFilter {
+            query: "prod-db".to_owned(),
+            ..Default::default()
+        };
+        assert!(!by_target.matches(&read));
+        assert!(by_target.matches(&high));
+    }
+
+    #[test]
+    fn audit_json_and_csv_export_escape_quotes_commas_and_round_trip() {
+        let events = vec![
+            sample_event(
+                "sftp_read_file",
+                "Cursor, \"beta\"",
+                McpAuditOutcome::ReadAllowed,
+                false,
+                Some("web:/etc/hosts"),
+                None,
+            ),
+            sample_event(
+                "execute_terminal_command",
+                "Claude",
+                McpAuditOutcome::Cancelled,
+                true,
+                Some("db-1"),
+                Some("denied: \"unsafe\", abort"),
+            ),
+        ];
+
+        let json_text = format_audit_events_json(&events);
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON");
+        let arr = parsed.as_array().expect("JSON array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["caller"], "Cursor, \"beta\"");
+        assert_eq!(arr[1]["outcome"], "cancelled");
+        assert_eq!(arr[1]["high_risk"], true);
+        assert_eq!(arr[1]["error_summary"], "denied: \"unsafe\", abort");
+
+        let csv_text = format_audit_events_csv(&events);
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "id,timestamp_unix,caller,tool_name,target_summary,outcome,duration_ms,high_risk,error_summary"
+        );
+        assert!(lines[1].contains("\"Cursor, \"\"beta\"\"\""));
+        assert!(lines[2].contains(",cancelled,42,true,\"denied: \"\"unsafe\"\", abort\""));
+    }
+
+    #[test]
+    fn audit_record_conversion_round_trips_all_outcomes() {
+        for outcome in [
+            McpAuditOutcome::ReadAllowed,
+            McpAuditOutcome::Approved,
+            McpAuditOutcome::Denied,
+            McpAuditOutcome::TimedOut,
+            McpAuditOutcome::Cancelled,
+            McpAuditOutcome::Failed,
+        ] {
+            let ev = sample_event("list_hosts", "Zed", outcome, true, Some("all"), Some("err"));
+            let rec = audit_event_to_record(&ev);
+            let back = audit_record_to_event(&rec);
+            assert_eq!(back, ev);
+        }
+    }
+
+    #[test]
+    fn mcp_stop_count_and_banner_order_keep_deny_before_approve() {
+        assert_eq!(McpStop::ALL.len(), McpStop::COUNT);
+        for (idx, stop) in McpStop::ALL.iter().enumerate() {
+            assert_eq!(stop.slot(), idx);
+        }
+        assert_eq!(
+            McpStop::BANNER_STOPS[McpStop::BANNER_STOPS.len() - 2],
+            McpStop::ApprovalDeny
+        );
+        assert_eq!(
+            McpStop::BANNER_STOPS[McpStop::BANNER_STOPS.len() - 1],
+            McpStop::ApprovalApprove
+        );
+        for stop in McpStop::BANNER_STOPS {
+            assert!(stop.in_banner());
+        }
+    }
+
+    #[test]
+    fn shared_mcp_state_revoke_and_cancel_all_deny_matching_pending_approvals() {
+        use shellune_mcp::{
+            ApprovalDecision, ApprovalGate as _, ApprovalOperation, ApprovalRequest, McpCallerInfo,
+            approval_channel,
+        };
+
+        let make_pending = |session_id: &str, cmd: &str| {
+            let (gate, mut rx) = approval_channel();
+            let req = ApprovalRequest {
+                request_id: Uuid::new_v4(),
+                caller: McpCallerInfo {
+                    client_name: "Cursor".to_owned(),
+                    client_version: None,
+                    session_id: session_id.to_owned(),
+                },
+                operation: ApprovalOperation::ExecuteTerminalCommand {
+                    session_id: "term-1".to_owned(),
+                    session_label: "prod".to_owned(),
+                    command: cmd.to_owned(),
+                },
+                timeout_secs: 120,
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("rt");
+            let gate = Arc::new(gate);
+            let pending = rt.block_on(async {
+                let gate_clone = Arc::clone(&gate);
+                let _handle = tokio::spawn(async move { gate_clone.request_approval(req).await });
+                let pending = rx.recv().await.expect("pending");
+                (pending, _handle)
+            });
+            (pending, rt)
+        };
+
+        let ((p1, h1), rt1) = make_pending("mcp-sess-1", "echo one");
+        let ((p2, h2), rt2) = make_pending("mcp-sess-2", "echo two");
+        let id1 = p1.request_id();
+        let id2 = p2.request_id();
+
+        let mut state = SharedMcpState::default();
+        state.pending_approvals.push_back(p1);
+        state.pending_approvals.push_back(p2);
+
+        // Revoking mcp-sess-1 denies only p1 and leaves p2 queued.
+        let _ = state.revoke_session("mcp-sess-1");
+        assert_eq!(state.pending_approvals.len(), 1);
+        assert!(state.was_settled(id1));
+        assert!(!state.was_settled(id2));
+        let d1 = rt1.block_on(h1).expect("join").expect("decision");
+        assert!(matches!(d1, ApprovalDecision::Denied { .. }));
+
+        // Cancelling all pending approvals (e.g. token rotation) denies p2 immediately.
+        state.cancel_all_pending_approvals("token rotated");
+        assert!(state.pending_approvals.is_empty());
+        assert!(state.was_settled(id2));
+        let d2 = rt2.block_on(h2).expect("join").expect("decision");
+        assert!(matches!(
+            d2,
+            ApprovalDecision::Denied { reason: Some(ref r) } if r == "token rotated"
+        ));
+    }
 }

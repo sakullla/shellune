@@ -9933,8 +9933,8 @@ mcp_strings! {
     /// Recent Activity audit section heading
     audit_label: "Recent activity", "最近调用记录";
     /// Recent Activity audit section hint
-    audit_hint: "Device-local only (up to 100 calls in this session). Secrets and payloads are never recorded.",
-        "仅留本机内存（最多保留最近 100 条），不记录凭据与原始内容，不参与同步或备份。";
+    audit_hint: "Device-local only (persisted in mcp_audit.json, up to 500 calls). Secrets and raw payloads are never recorded.",
+        "仅留本机（持久化在 mcp_audit.json，最多保留 500 条），不记录凭据与原始内容，不参与同步或备份。";
     /// Recent Activity empty state
     audit_empty: "No MCP tool calls recorded yet.", "暂无 MCP 工具调用记录。";
     /// Recent Activity clear button
@@ -9945,12 +9945,30 @@ mcp_strings! {
     audit_outcome_approved: "Approved", "已批准";
     /// Audit outcome chip: denied
     audit_outcome_denied: "Denied", "已拒绝";
+    /// Audit outcome chip: cancelled
+    audit_outcome_cancelled: "Cancelled", "已取消";
     /// Audit outcome chip: timed out
     audit_outcome_timed_out: "Timed out", "已超时";
     /// Audit outcome chip: failed
     audit_outcome_failed: "Failed", "失败";
     /// Audit duration label
     audit_duration_ms: "{ms} ms", "{ms} 毫秒";
+    /// Audit filter placeholder
+    audit_filter_placeholder: "Filter by tool, client, or target…", "按工具、客户端或目标筛选…";
+    /// Audit outcome filter: all
+    audit_filter_all: "All", "全部";
+    /// Audit filter toggle: high risk only
+    audit_high_risk_only: "High risk", "仅看高危";
+    /// Audit export JSON button
+    audit_export_json: "Export JSON", "导出 JSON";
+    /// Audit export CSV button
+    audit_export_csv: "Export CSV", "导出 CSV";
+    /// Audit filtered empty state
+    audit_no_matches: "No audit records match the current filters.", "当前筛选条件下没有匹配的调用记录。";
+    /// Toast after exporting audit log
+    toast_audit_exported: "Exported {count} MCP audit record(s)", "已导出 {count} 条 MCP 审计记录";
+    /// Toast when exporting audit log fails
+    toast_audit_export_failed: "Could not export MCP audit log: {reason}", "导出 MCP 审计记录失败：{reason}";
     /// Approval banner reject-all button when queue has multiple items
     approval_reject_all: "Reject all ({count})", "全部拒绝 ({count})";
     /// Toast after rejecting all queued approvals
@@ -9964,6 +9982,22 @@ mcp_strings! {
     /// Toast after copying approval payload
     toast_approval_content_copied: "Approval content copied to clipboard",
         "已复制审批内容到剪贴板";
+    /// Edit payload toggle in approval banner
+    approval_edit: "Edit", "编辑";
+    /// Finish editing payload in approval banner
+    approval_edit_done: "Preview", "预览";
+    /// Reset edited payload back to original
+    approval_edit_reset: "Reset", "还原";
+    /// Chip shown when reviewer modified the approval payload
+    approval_edited_badge: "Edited", "已修改";
+    /// Placeholder for optional deny reason input in approval banner
+    approval_deny_reason_placeholder: "Optional rejection reason…", "可选：填写拒绝原因…";
+    /// Approve button when payload was edited
+    approval_approve_edited: "Approve edited", "批准修改后内容";
+    /// Desktop notification title for pending approval when Shellune is unfocused
+    approval_desktop_notify_title: "MCP Approval Required", "需要审批 MCP 操作";
+    /// Desktop notification body for pending approval (never contains secrets)
+    approval_desktop_notify_body: "{caller} requested {operation} on {target}", "{caller} 请求对 {target} 执行「{operation}」";
     /// Tooltip for clickable terminal session target in approval banner
     approval_jump_session_tip: "Click to focus target terminal session",
         "点击跳转到目标终端会话";
@@ -9992,6 +10026,95 @@ mcp_strings! {
     risk_destructive_sql: "Destructive SQL statement", "破坏性 SQL 语句";
     /// High-risk reason: multiline script
     risk_multiline_script: "Multi-line shell script", "多行 Shell 脚本";
+    /// High-risk reason: recursive permission change
+    risk_recursive_permission_change: "Recursive permission or ownership change", "递归修改系统权限或属主";
+    /// High-risk reason: firewall or schedule disruption
+    risk_firewall_or_schedule_disruption: "Firewall rule flush or crontab removal", "清空防火墙规则或删除计划任务";
+    /// High-risk reason: destructive VCS or infrastructure command
+    risk_destructive_vcs_or_infra: "Destructive Git, container, or cluster action", "破坏性版本库、容器或集群操作";
+    /// High-risk reason: unconditional SQL DELETE
+    risk_unconditional_sql_delete: "SQL DELETE without WHERE clause", "无 WHERE 条件的 SQL DELETE";
+    /// High-risk reason: raw device or /etc write
+    risk_raw_device_or_etc_write: "Write to /dev or /etc system path", "写入 /dev 或 /etc 系统路径";
+    /// High-risk reason: non-newline control characters
+    risk_control_characters: "Contains terminal control or escape characters", "包含终端控制字符或转义序列";
+    /// High-risk reason: alternate-screen TUI active
+    risk_alternate_screen_tui: "Target terminal is running a full-screen TUI app", "目标终端正处于全屏 TUI 程序界面";
+    /// Operation label: update_note
+    op_update_note: "Update Runbook note", "更新运维笔记";
+    /// Operation label: connect_host
+    op_connect_host: "Open connection to saved host", "打开已保存主机连接";
+    /// Operation label: sftp_write_file
+    op_sftp_write_file: "Write remote file via SFTP", "通过 SFTP 写入远端文件";
+    /// Operation label: sftp_upload_file
+    op_sftp_upload_file: "Upload local file via SFTP", "通过 SFTP 上传本地文件";
+    /// Operation label: sftp_download_file
+    op_sftp_download_file: "Download remote file via SFTP", "通过 SFTP 下载远端文件";
+    /// Operation label: sftp_delete_path
+    op_sftp_delete_path: "Delete remote path via SFTP", "通过 SFTP 删除远端路径";
+    /// Operation label: sftp_rename_path
+    op_sftp_rename_path: "Rename or move remote path via SFTP", "通过 SFTP 重命名或移动远端路径";
+    /// Tool description: list_snippets
+    tool_list_snippets: "List saved command snippets", "列出已保存的快捷命令";
+    /// Tool description: update_note
+    tool_update_note: "Replace a Runbook note's title, tags, and body", "更新运维笔记的标题、标签与正文";
+    /// Tool description: connect_host
+    tool_connect_host: "Open a saved host using Shellune's local auth UI", "通过 Shellune 本地认证界面打开已保存主机";
+    /// Tool description: sftp_list_dir
+    tool_sftp_list_dir: "List remote directory entries over SSH SFTP", "通过 SSH SFTP 列出远端目录";
+    /// Tool description: sftp_read_file
+    tool_sftp_read_file: "Read a bounded UTF-8 text file over SSH SFTP", "通过 SSH SFTP 读取受限 UTF-8 文本文件";
+    /// Tool description: sftp_write_file
+    tool_sftp_write_file: "Write UTF-8 text to a remote file over SFTP", "通过 SFTP 向远端文件写入 UTF-8 文本";
+    /// Tool description: sftp_upload_file
+    tool_sftp_upload_file: "Upload a local file to a remote SSH host", "通过 SFTP 上传本地文件到远端主机";
+    /// Tool description: sftp_download_file
+    tool_sftp_download_file: "Download a remote file to the local machine", "通过 SFTP 下载远端文件到本地";
+    /// Tool description: sftp_delete_path
+    tool_sftp_delete_path: "Delete a remote file or directory over SFTP", "通过 SFTP 删除远端文件或目录";
+    /// Tool description: sftp_rename_path
+    tool_sftp_rename_path: "Rename or move a remote path over SFTP", "通过 SFTP 重命名或移动远端路径";
+    /// Approval timeout row label in Advanced
+    timeout_label: "Approval timeout (seconds)", "审批等待超时（秒）";
+    /// Approval timeout row hint in Advanced
+    timeout_hint: "How long pending MCP write/exec requests wait before auto-cancelling (15–600 seconds, default 120).",
+        "待审批的写入或执行请求自动取消前的等待时长（15–600 秒，默认 120 秒）。";
+    /// Approval timeout field placeholder
+    timeout_placeholder: "120", "默认 120";
+    /// Apply approval timeout button
+    timeout_apply: "Apply timeout", "应用超时";
+    /// Reset approval timeout button
+    timeout_default: "Default (120s)", "默认 (120秒)";
+    /// Validation error: invalid approval timeout
+    timeout_invalid: "Enter a timeout between 15 and 600 seconds.", "请输入 15 到 600 秒之间的超时值。";
+    /// Toast after updating approval timeout
+    toast_timeout_updated: "MCP approval timeout updated to {seconds}s", "已将 MCP 审批超时更新为 {seconds} 秒";
+    /// Active connected clients section heading
+    clients_label: "Connected clients", "已连接客户端";
+    /// Active connected clients section hint
+    clients_hint: "Active MCP sessions authenticated against this server. Revoking a client immediately closes its session and cancels pending approvals.",
+        "当前已认证的活跃 MCP 会话。撤销后将立即断开该客户端并取消其待处理审批。";
+    /// Active connected clients empty state
+    clients_empty: "No MCP clients are currently connected.", "当前暂无已连接的 MCP 客户端。";
+    /// Revoke button for one connected client
+    clients_revoke: "Revoke", "撤销";
+    /// Compact connected clients count badge in topbar popover
+    clients_count: "{count} connected client(s)", "{count} 个活跃客户端";
+    /// Toast after revoking one connected MCP client
+    toast_client_revoked: "Revoked MCP client session ({client})", "已撤销 MCP 客户端会话（{client}）";
+    /// Token embed mode toggle: environment variable template
+    token_mode_env: "Env var (${SHELLUNE_MCP_TOKEN})", "环境变量 (${SHELLUNE_MCP_TOKEN})";
+    /// Token embed mode toggle: literal inline token
+    token_mode_inline: "Inline token", "内联明文令牌";
+    /// Git secret-leak hint when EnvVar mode is used for project-local config files
+    preset_git_env_hint: "Project config files are often committed to Git. Using ${SHELLUNE_MCP_TOKEN} avoids leaking your token; export SHELLUNE_MCP_TOKEN in your shell environment.",
+        "项目级配置文件常会被提交至 Git，默认使用 ${SHELLUNE_MCP_TOKEN} 可防止令牌泄露；请在 Shell 环境中导出 SHELLUNE_MCP_TOKEN。";
+    /// Git secret-leak warning when Inline mode is chosen for project-local config files
+    preset_git_inline_warning: "Warning: this project-local config file will contain a literal Bearer Token. Do not commit it to Git — add it to .gitignore or switch back to Env var mode.",
+        "警告：当前项目级配置将包含明文 Bearer Token，切勿提交到 Git 仓库！请加入 .gitignore 或切回环境变量模式。";
+    /// Linux AppImage temporary mount warning for stdio presets
+    preset_appimage_warning: "Shellune is running from a temporary AppImage mount (/tmp/.mount_*). Replace the command path with your permanent .AppImage file path so stdio clients keep working after restart.",
+        "当前正从临时 AppImage 挂载路径 (/tmp/.mount_*) 运行，请将配置中的命令路径替换为固定的 .AppImage 文件路径，以免重启后 stdio 客户端失效。";
 }
 
 /// The MCP strings of one language.

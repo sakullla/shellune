@@ -165,6 +165,7 @@ impl ShelluneView {
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
             pane.update(cx, |pane, cx| pane.set_notes_enabled(enabled, cx));
         }
+        self.mcp_notify_catalog_changed(true, true, true);
         let _ = self.persist_preferences();
         cx.notify();
     }

@@ -3724,16 +3724,50 @@ impl ShelluneView {
         let ai_history_store = AiHistoryStore::at(store.root());
         let mcp_store = McpSettingsStore::at(store.root());
         let (mcp_initial_settings, _) = mcp_store.load_reported();
-        let mcp_port_placeholder = copy::mcp_for(workspace.locale()).port_placeholder;
+        let mcp_strings_init = copy::mcp_for(workspace.locale());
         let mcp_port_initial = mcp_initial_settings.port.to_string();
-        let mcp_port_field =
-            cx.new(|cx| TextField::with_text(mcp_port_placeholder, &mcp_port_initial, cx));
+        let mcp_port_field = cx.new(|cx| {
+            TextField::with_text(mcp_strings_init.port_placeholder, &mcp_port_initial, cx)
+        });
         // A port typed into the field is judged as it is typed: invalid at once, and
         // "Apply port" only lights up for a valid port that differs from the saved one.
         cx.observe(&mcp_port_field, |view, _field, cx| {
             view.mcp_port_field_changed(cx);
         })
         .detach();
+        let mcp_timeout_initial = mcp_initial_settings
+            .effective_approval_timeout_secs()
+            .to_string();
+        let mcp_timeout_field = cx.new(|cx| {
+            TextField::with_text(
+                mcp_strings_init.timeout_placeholder,
+                &mcp_timeout_initial,
+                cx,
+            )
+        });
+        cx.observe(&mcp_timeout_field, |view, _field, cx| {
+            view.mcp_timeout_field_changed(cx);
+        })
+        .detach();
+        let mcp_audit_filter_field =
+            cx.new(|cx| TextField::new(mcp_strings_init.audit_filter_placeholder, cx));
+        cx.observe(&mcp_audit_filter_field, |_view, _field, cx| {
+            cx.notify();
+        })
+        .detach();
+        let mcp_edit_max_h =
+            theme::Metrics::new(workspace.zoom()).scale(mcp::MCP_APPROVAL_CONTENT_MAX_HEIGHT);
+        let mcp_approval_edit_area = cx.new(|cx| {
+            let mut area = crate::app::text_area::TextArea::new("", mcp_edit_max_h, cx);
+            area.set_monospace(true, cx);
+            area
+        });
+        cx.observe(&mcp_approval_edit_area, |_view, _area, cx| {
+            cx.notify();
+        })
+        .detach();
+        let mcp_approval_deny_reason_field =
+            cx.new(|cx| TextField::new(mcp_strings_init.approval_deny_reason_placeholder, cx));
         let data_root = store.root().to_path_buf();
         AppHub::register_secrets(&data_root, secrets.clone(), cx);
         let hub_mcp = AppHub::mcp_shared(&data_root, cx);
@@ -3741,7 +3775,16 @@ impl ShelluneView {
         let hub_sync = AppHub::sync_shared(&data_root, cx);
         let hub_transfers = AppHub::transfers_shared(&data_root, cx);
         let hub_workspaces = AppHub::workspaces_shared(&data_root, cx);
-        let mcp_controller = McpController::load(mcp_store, hub_mcp, online, mcp_port_field);
+        let mcp_controller = McpController::load(
+            mcp_store,
+            hub_mcp,
+            online,
+            mcp_port_field,
+            mcp_timeout_field,
+            mcp_audit_filter_field,
+            mcp_approval_edit_area,
+            mcp_approval_deny_reason_field,
+        );
         // The group tree lives in the same directory as the hosts, and one service
         // writes both so a moved branch and the hosts in it cannot part.
         let group_service = GroupService::at(store.root());
