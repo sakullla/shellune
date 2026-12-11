@@ -9355,10 +9355,17 @@ impl ShelluneView {
                 self.apply_hub_vault_synced(cx);
             }
             HubBroadcast::McpUpdated => {
-                let port_text = self.mcp.settings().port.to_string();
+                let settings = self.mcp.settings();
+                let port_text = settings.port.to_string();
                 self.mcp
                     .port_field
                     .update(cx, |field, cx| field.set_text(&port_text, cx));
+                let timeout_secs = settings.effective_approval_timeout_secs();
+                self.mcp.approval_timeout = std::time::Duration::from_secs(timeout_secs);
+                let timeout_text = timeout_secs.to_string();
+                self.mcp
+                    .timeout_field
+                    .update(cx, |field, cx| field.set_text(&timeout_text, cx));
                 self.mcp.forget_settled_approvals();
             }
             HubBroadcast::SyncUpdated => {
@@ -20388,7 +20395,7 @@ impl ShelluneView {
     /// everything else. Walking the window's layers whole would close a banner
     /// underneath a pane menu the key was meant for (ADR-5, ADR-6).
     fn dismiss_escape_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mcp_focused_banner_stop(window).is_some() {
+        if self.mcp_focused_banner_stop_with_cx(window, cx).is_some() {
             self.mcp_leave_banner(window, cx);
             return true;
         }
@@ -31911,9 +31918,10 @@ impl Render for ShelluneView {
                 // When the top-layer MCP approval banner holds keyboard focus, Escape
                 // returns focus to the underlying modal or terminal without closing
                 // the modal underneath (R2, R8).
+                let mcp_banner_focused = this.mcp_focused_banner_stop_with_cx(window, cx).is_some();
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers.number_of_modifiers() == 0
-                    && this.mcp_focused_banner_stop(window).is_some()
+                    && mcp_banner_focused
                 {
                     this.mcp_leave_banner(window, cx);
                     cx.stop_propagation();
@@ -31923,7 +31931,7 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
-                if this.question_open() && !this.paste_prompt_open(cx) {
+                if this.question_open() && !this.paste_prompt_open(cx) && !mcp_banner_focused {
                     if event.keystroke.key == "escape"
                         && event.keystroke.modifiers.number_of_modifiers() == 0
                     {
@@ -31943,7 +31951,7 @@ impl Render for ShelluneView {
                 // receives nothing while it is up: Escape drops the paste, Enter
                 // confirms it, and every other key is spent on the dialog rather than
                 // typed into a program the user cannot see past it (R17).
-                if this.paste_prompt_open(cx) {
+                if this.paste_prompt_open(cx) && !mcp_banner_focused {
                     // Typing in the dialog's editor: the interceptor already answered
                     // Escape and the confirm key, and every other key is the editor's.
                     if this.paste_editing(window, cx) {

@@ -1513,7 +1513,8 @@ impl McpController {
             }
             if state.audit_store.is_none() {
                 state.audit_store = Some(audit_store.clone());
-                let (log, _audit_err) = audit_store.load_reported();
+                let (log, audit_err) = audit_store.load_reported();
+                state.audit_read_problem = audit_err.map(|error| error.to_string());
                 if state.audit_events.is_empty() && !log.is_empty() {
                     for record in log.events() {
                         state.push_audit_event(audit_record_to_event(record));
@@ -1672,10 +1673,38 @@ impl McpController {
         self.shared.borrow_mut().push_audit_event(event);
     }
 
-    /// Clears all in-memory and persisted Recent Activity audit records.
+    /// Non-fatal `mcp_audit.json` read problem, when the file on disk was unreadable or newer (R9, R10).
+    #[must_use]
+    pub fn audit_read_problem(&self) -> Option<String> {
+        self.shared.borrow().audit_read_problem.clone()
+    }
+
+    /// Non-fatal `mcp_audit.json` write warning, when persisting an audit change failed (R9).
+    #[must_use]
+    pub fn audit_write_warning(&self) -> Option<String> {
+        self.shared.borrow().audit_write_warning.clone()
+    }
+
+    /// Clears all in-memory Recent Activity audit records, and clears `mcp_audit.json`
+    /// on disk ONLY when no `audit_read_problem` is active (never overwriting a corrupt
+    /// or newer-version file on disk, R9, R10).
     pub fn clear_audit_events(&self) {
-        self.shared.borrow_mut().clear_audit_events();
-        let _ = self.audit_store.clear();
+        let has_read_problem = {
+            let mut shared = self.shared.borrow_mut();
+            shared.clear_audit_events();
+            shared.audit_read_problem.is_some()
+        };
+        if has_read_problem {
+            return;
+        }
+        match self.audit_store.clear() {
+            Ok(()) => {
+                self.shared.borrow_mut().audit_write_warning = None;
+            }
+            Err(error) => {
+                self.shared.borrow_mut().audit_write_warning = Some(error.to_string());
+            }
+        }
     }
 
     /// Snapshot of audit events for rendering.
@@ -2027,5 +2056,60 @@ mod tests {
             d2,
             ApprovalDecision::Denied { reason: Some(ref r) } if r == "token rotated"
         ));
+    }
+
+    #[gpui::test]
+    fn corrupt_or_newer_audit_file_records_read_problem_and_clear_preserves_disk_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        let dir = std::env::temp_dir().join(format!("shellune-mcp-audit-ro-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let audit_store = McpAuditStore::at(&dir);
+        let newer_bytes = br#"{"version":99,"events":[]}"#;
+        std::fs::write(audit_store.path(), newer_bytes).expect("write newer audit");
+
+        let controller = cx.update(|app| {
+            let port_field = app.new(|cx| TextField::new("0", cx));
+            let timeout_field = app.new(|cx| TextField::new("120", cx));
+            let audit_filter_field = app.new(|cx| TextField::new("filter", cx));
+            let approval_edit_area = app.new(|cx| TextArea::new("", gpui::px(120.0), cx));
+            let approval_deny_reason_field = app.new(|cx| TextField::new("reason", cx));
+            McpController::load(
+                McpSettingsStore::at(&dir),
+                Rc::new(RefCell::new(SharedMcpState::default())),
+                false,
+                port_field,
+                timeout_field,
+                audit_filter_field,
+                approval_edit_area,
+                approval_deny_reason_field,
+            )
+        });
+
+        assert!(
+            controller.audit_read_problem().is_some(),
+            "newer-version mcp_audit.json must surface a non-blocking audit_read_problem"
+        );
+        controller.push_audit_event(sample_event(
+            "list_hosts",
+            "Cursor",
+            McpAuditOutcome::ReadAllowed,
+            false,
+            None,
+            None,
+        ));
+        assert_eq!(controller.audit_events_snapshot().len(), 1);
+
+        // Clearing Recent Activity clears in-memory records but MUST NOT overwrite the disk file.
+        controller.clear_audit_events();
+        assert!(controller.audit_events_snapshot().is_empty());
+        assert_eq!(
+            std::fs::read(audit_store.path()).expect("read back"),
+            newer_bytes,
+            "clear_audit_events must never overwrite an unreadable or newer-version mcp_audit.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

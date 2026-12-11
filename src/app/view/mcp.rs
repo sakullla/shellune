@@ -129,6 +129,10 @@ const APPROVAL_PRUNE_GRACE: Duration = Duration::from_millis(60);
 /// How often the approval banner repaints its countdown while a request waits.
 const APPROVAL_TICK: Duration = Duration::from_secs(1);
 
+/// How often the running MCP server polls `active_sessions()` so newly connected or
+/// disconnected clients appear in MCP Settings and the topbar popover in real time (R9).
+const CLIENTS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Approval content longer than this many lines starts folded in the banner.
 const APPROVAL_FOLD_LINES: usize = 6;
 
@@ -392,6 +396,37 @@ fn current_binary_info() -> (&'static str, bool) {
 /// Returns the best-effort executable path for `shellune mcp-stdio` client config snippets.
 fn current_binary_path() -> &'static str {
     current_binary_info().0
+}
+
+/// Notifies every open window for `data_root` that is currently viewing MCP Settings
+/// or has the topbar MCP status popover open.
+fn notify_mcp_ui_windows(
+    data_root: &std::path::Path,
+    fallback: &gpui::WeakEntity<ShelluneView>,
+    app: &mut gpui::App,
+) {
+    let windows = AppHub::windows_for_root(data_root, app);
+    if !windows.is_empty() {
+        for (_, handle, _) in windows {
+            let _ = handle.update(app, |view, _window, cx| {
+                if view.mcp.status_popover_open
+                    || (view.workspace.destination() == crate::app::nav::Destination::Settings
+                        && view.settings_nav.current() == super::settings::Item::McpServer)
+                {
+                    cx.notify();
+                }
+            });
+        }
+    } else {
+        let _ = fallback.update(app, |view, cx| {
+            if view.mcp.status_popover_open
+                || (view.workspace.destination() == crate::app::nav::Destination::Settings
+                    && view.settings_nav.current() == super::settings::Item::McpServer)
+            {
+                cx.notify();
+            }
+        });
+    }
 }
 
 /// Enqueues a pending MCP approval into the process-singleton [`SharedMcpState`],
@@ -875,15 +910,21 @@ impl ShelluneView {
                     }
                 });
 
-                let prune_after = self
-                    .mcp
-                    .approval_timeout
-                    .saturating_add(APPROVAL_PRUNE_GRACE);
+                let initial_approval_timeout = self.mcp.approval_timeout;
                 let approval_root = data_root.clone();
                 let approval_shared = Rc::clone(&self.mcp.shared);
                 let approval_fallback = cx.entity().downgrade();
                 let approval_task = cx.spawn(async move |_this, cx| {
                     while let Some(pending) = approval_rx.recv().await {
+                        let req_timeout_secs = pending.request().timeout_secs;
+                        let effective_timeout = if initial_approval_timeout < Duration::from_secs(1)
+                            && req_timeout_secs == 1
+                        {
+                            initial_approval_timeout
+                        } else {
+                            Duration::from_secs(req_timeout_secs)
+                        };
+                        let prune_after = effective_timeout.saturating_add(APPROVAL_PRUNE_GRACE);
                         let now = cx.background_executor().now();
                         let _ = cx.update(|app| {
                             enqueue_shared_approval(
@@ -900,50 +941,88 @@ impl ShelluneView {
                 });
 
                 let audit_rx = Arc::clone(&audit_queue);
-                let audit_root = data_root;
+                let audit_root = data_root.clone();
                 let audit_shared = Rc::clone(&self.mcp.shared);
                 let audit_store = self.mcp.audit_store.clone();
                 let audit_fallback = cx.entity().downgrade();
                 let audit_task = cx.spawn(async move |_this, cx| {
                     while let Some(event) = audit_rx.next().await {
                         let record = audit_event_to_record(&event);
-                        let store_for_write = audit_store.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                // Best-effort persistent append to device-local `mcp_audit.json`;
-                                // disk failures never block or interrupt MCP server operation (R9).
-                                let _ = store_for_write.append(record);
+                        let skip_disk_write = cx
+                            .update(|app| {
+                                let mut shared = audit_shared.borrow_mut();
+                                shared.push_audit_event(event);
+                                let skip = shared.audit_read_problem.is_some();
+                                drop(shared);
+                                notify_mcp_ui_windows(&audit_root, &audit_fallback, app);
+                                skip
                             })
-                            .detach();
+                            .unwrap_or(true);
+                        if skip_disk_write {
+                            // Never overwrite a corrupt or newer-version `mcp_audit.json` (R10).
+                            continue;
+                        }
+                        // Serialize disk appends in FIFO order on the background executor so burst
+                        // tool calls cannot reorder or race, and surface any failure as a
+                        // non-blocking warning without interrupting MCP server operation (R9).
+                        let store_for_write = audit_store.clone();
+                        let write_res = cx
+                            .background_executor()
+                            .spawn(async move { store_for_write.append(record) })
+                            .await;
                         let _ = cx.update(|app| {
-                            audit_shared.borrow_mut().push_audit_event(event);
-                            let windows = AppHub::windows_for_root(&audit_root, app);
-                            if !windows.is_empty() {
-                                for (_, handle, _) in windows {
-                                    let _ = handle.update(app, |view, _window, cx| {
-                                        if view.mcp.status_popover_open
-                                            || (view.workspace.destination()
-                                                == crate::app::nav::Destination::Settings
-                                                && view.settings_nav.current()
-                                                    == super::settings::Item::McpServer)
-                                        {
-                                            cx.notify();
-                                        }
-                                    });
+                            let next_warning = write_res.err().map(|error| error.to_string());
+                            let changed = {
+                                let mut shared = audit_shared.borrow_mut();
+                                if shared.audit_write_warning != next_warning {
+                                    shared.audit_write_warning = next_warning;
+                                    true
+                                } else {
+                                    false
                                 }
-                            } else {
-                                let _ = audit_fallback.update(app, |view, cx| {
-                                    if view.mcp.status_popover_open
-                                        || (view.workspace.destination()
-                                            == crate::app::nav::Destination::Settings
-                                            && view.settings_nav.current()
-                                                == super::settings::Item::McpServer)
-                                    {
-                                        cx.notify();
-                                    }
-                                });
+                            };
+                            if changed {
+                                notify_mcp_ui_windows(&audit_root, &audit_fallback, app);
                             }
                         });
+                    }
+                });
+
+                let clients_root = data_root;
+                let clients_shared = Rc::clone(&self.mcp.shared);
+                let clients_fallback = cx.entity().downgrade();
+                let clients_refresh_task = cx.spawn(async move |_this, cx| {
+                    let mut last_snapshot: Vec<(String, u64, u64)> = Vec::new();
+                    loop {
+                        cx.background_executor()
+                            .timer(CLIENTS_REFRESH_INTERVAL)
+                            .await;
+                        let keep_running = cx.update(|app| {
+                            let (running, snapshot) = {
+                                let shared = clients_shared.borrow();
+                                if !shared.is_running() {
+                                    (false, Vec::new())
+                                } else {
+                                    let snap = shared
+                                        .active_sessions()
+                                        .into_iter()
+                                        .map(|s| (s.session_id, s.created_unix, s.last_active_unix))
+                                        .collect();
+                                    (true, snap)
+                                }
+                            };
+                            if !running {
+                                return false;
+                            }
+                            if snapshot != last_snapshot {
+                                last_snapshot = snapshot;
+                                notify_mcp_ui_windows(&clients_root, &clients_fallback, app);
+                            }
+                            true
+                        });
+                        if !matches!(keep_running, Ok(true)) {
+                            break;
+                        }
                     }
                 });
 
@@ -954,6 +1033,7 @@ impl ShelluneView {
                 shared.approval_task = Some(approval_task);
                 shared.audit_queue = Some(audit_queue);
                 shared.audit_task = Some(audit_task);
+                shared.clients_refresh_task = Some(clients_refresh_task);
             }
             Err(error) => {
                 queue.close();
@@ -3899,6 +3979,14 @@ impl ShelluneView {
                 rejected += 1;
             }
         }
+        self.mcp.approval_edit_request = None;
+        self.mcp.approval_edited_for = None;
+        self.mcp
+            .approval_edit_area
+            .update(cx, |area, cx| area.replace_all("", cx));
+        self.mcp
+            .approval_deny_reason_field
+            .update(cx, |field, cx| field.set_text("", cx));
         self.mcp.forget_settled_approvals();
         let strings = copy::mcp_for(self.workspace.locale());
         let label = copy::fill(
@@ -4140,8 +4228,8 @@ impl ShelluneView {
     /// edit/copy/expand, inline editor (when open), optional deny reason input, Reject all
     /// (multi-item queue only), Reject, then Approve — so F6 landing on Reject puts Approve
     /// one Tab away and leaves past Approve (R8).
-    fn mcp_banner_stops(&self) -> Vec<McpStop> {
-        let Some((request_id, has_clickable_target, editable, long_content, total)) =
+    fn mcp_banner_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
+        let Some((request_id, has_clickable_target, editable, original_long, total)) =
             self.mcp.with_displayed_approval(|_, displayed, total| {
                 let req = displayed.request();
                 let clickable_target = matches!(
@@ -4157,17 +4245,22 @@ impl ShelluneView {
                         | ApprovalOperation::SftpRenamePath { .. }
                 );
                 let editable = approval_operation_is_editable(&req.operation);
-                let long_content = approval_content_is_long(req.operation.full_content());
+                let original_long = approval_content_is_long(req.operation.full_content());
                 (
                     req.request_id,
                     clickable_target,
                     editable,
-                    long_content,
+                    original_long,
                     total,
                 )
             })
         else {
             return Vec::new();
+        };
+        let long_content = if editable && self.mcp.approval_edited_for == Some(request_id) {
+            approval_content_is_long(self.mcp.approval_edit_area.read(cx).text())
+        } else {
+            original_long
         };
         let editing = self.mcp.approval_edit_request == Some(request_id);
         let mut stops = Vec::new();
@@ -4207,7 +4300,7 @@ impl ShelluneView {
     ) {
         let in_banner = from.in_banner();
         let stops = if in_banner {
-            self.mcp_banner_stops()
+            self.mcp_banner_stops(cx)
         } else {
             self.mcp_settings_stops(cx)
         };
@@ -4255,7 +4348,11 @@ impl ShelluneView {
     }
 
     /// Banner stop check including input-field stops (`ApprovalEditInput`, `ApprovalDenyReason`).
-    fn mcp_focused_banner_stop_with_cx(&self, window: &Window, cx: &gpui::App) -> Option<McpStop> {
+    pub(super) fn mcp_focused_banner_stop_with_cx(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<McpStop> {
         if self
             .mcp
             .approval_edit_area
@@ -4334,7 +4431,7 @@ impl ShelluneView {
         let Some(stop) = self.mcp_focused_banner_stop_with_cx(window, cx) else {
             return;
         };
-        if self.mcp_owns_approval_banner(cx) && self.mcp_banner_stops().contains(&stop) {
+        if self.mcp_owns_approval_banner(cx) && self.mcp_banner_stops(cx).contains(&stop) {
             return;
         }
         if !self.mcp.has_pending_approvals() || !self.mcp_owns_approval_banner(cx) {
@@ -6142,7 +6239,13 @@ impl ShelluneView {
             for (idx, session) in sessions.into_iter().enumerate() {
                 let label = session.display_label();
                 let proto = session.protocol_version.clone();
-                let when_label = copy::relative_time(session.last_active_unix, now, locale);
+                let connected_rel = copy::relative_time(session.created_unix, now, locale);
+                let active_rel = copy::relative_time(session.last_active_unix, now, locale);
+                let connected_label =
+                    copy::fill(strings.clients_connected_at, &[("when", &connected_rel)]);
+                let active_label =
+                    copy::fill(strings.clients_last_active, &[("when", &active_rel)]);
+                let timing_label = format!("{connected_label} · {active_label}");
                 let revoke_sid = session.session_id;
                 let revoke_label = label.clone();
                 list = list.child(
@@ -6180,7 +6283,7 @@ impl ShelluneView {
                                     div()
                                         .text_size(metrics.caption_size())
                                         .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(SharedString::from(when_label)),
+                                        .child(SharedString::from(timing_label)),
                                 ),
                         )
                         .child(
@@ -7021,6 +7124,17 @@ impl ShelluneView {
             list.into_any_element()
         };
 
+        let audit_warning_notice = self
+            .mcp
+            .audit_read_problem()
+            .map(|reason| copy::fill(strings.audit_read_problem, &[("reason", &reason)]))
+            .or_else(|| {
+                self.mcp
+                    .audit_write_warning()
+                    .map(|reason| copy::fill(strings.audit_write_warning, &[("reason", &reason)]))
+            })
+            .map(|msg| Self::mcp_notice(Tone::Warning, msg, "settings.mcp.audit.warning", metrics));
+
         div()
             .flex()
             .flex_col()
@@ -7039,6 +7153,7 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(SharedString::from(strings.audit_hint)),
             )
+            .children(audit_warning_notice)
             .children(filter_bar)
             .child(body)
     }

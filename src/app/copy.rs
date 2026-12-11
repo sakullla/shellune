@@ -9969,6 +9969,12 @@ mcp_strings! {
     toast_audit_exported: "Exported {count} MCP audit record(s)", "已导出 {count} 条 MCP 审计记录";
     /// Toast when exporting audit log fails
     toast_audit_export_failed: "Could not export MCP audit log: {reason}", "导出 MCP 审计记录失败：{reason}";
+    /// Non-blocking warning when mcp_audit.json could not be loaded (preserved read-only on disk)
+    audit_read_problem: "Could not load mcp_audit.json ({reason}). Existing file is preserved read-only and new calls stay in memory only.",
+        "无法读取 mcp_audit.json（{reason}）。磁盘原文件将保持只读不覆盖，新记录仅留在内存中。";
+    /// Non-blocking warning when persisting to mcp_audit.json failed
+    audit_write_warning: "Could not save MCP audit log ({reason}). The MCP server continues running normally.",
+        "无法保存 MCP 审计日志（{reason}）。MCP 服务仍正常运行。";
     /// Approval banner reject-all button when queue has multiple items
     approval_reject_all: "Reject all ({count})", "全部拒绝 ({count})";
     /// Toast after rejecting all queued approvals
@@ -10100,6 +10106,10 @@ mcp_strings! {
     clients_revoke: "Revoke", "撤销";
     /// Compact connected clients count badge in topbar popover
     clients_count: "{count} connected client(s)", "{count} 个活跃客户端";
+    /// Connected timestamp label on one active MCP client row
+    clients_connected_at: "Connected {when}", "连接于 {when}";
+    /// Last active timestamp label on one active MCP client row
+    clients_last_active: "Active {when}", "活跃于 {when}";
     /// Toast after revoking one connected MCP client
     toast_client_revoked: "Revoked MCP client session ({client})", "已撤销 MCP 客户端会话（{client}）";
     /// Token embed mode toggle: environment variable template

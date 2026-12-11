@@ -68,6 +68,13 @@ pub struct SharedMcpState {
     pub audit_task: Option<gpui::Task<()>>,
     /// Device-local `mcp_audit.json` store for persistent audit logging (R9).
     pub audit_store: Option<McpAuditStore>,
+    /// Non-fatal load error when `mcp_audit.json` on disk was corrupt, newer, or rejected.
+    /// While set, disk writes (`append`/`clear`) are skipped so the file on disk is never overwritten (R9, R10).
+    pub audit_read_problem: Option<String>,
+    /// Non-fatal write warning when saving/appending `mcp_audit.json` failed (R9).
+    pub audit_write_warning: Option<String>,
+    /// App-level GPUI task refreshing connected client lists when sessions connect or disconnect (R9).
+    pub clients_refresh_task: Option<gpui::Task<()>>,
     /// Bounded in-memory device-local Recent Activity audit ring buffer (at most 500 entries).
     pub audit_events: VecDeque<McpAuditEvent>,
     /// FIFO queue of live interactive approval prompts awaiting human decision in the active window.
@@ -231,6 +238,7 @@ impl SharedMcpState {
         self.approval_task = None;
         self.backend_task = None;
         self.audit_task = None;
+        self.clients_refresh_task = None;
         if let Some(handle) = self.handle.take() {
             handle.stop();
         }
