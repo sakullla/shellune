@@ -1,5 +1,6 @@
-//! Runbook notes in the window: library persistence, search/scope filtering,
-//! editor drafts, and dangling-scope rebinding (R2, R3, R4).
+//! Runbook notes in the window: library persistence, search/scope/multi-tag
+//! filtering, editor drafts, custom templates, multi-step Runbook run tracking,
+//! per-session variable isolation, and dangling-scope rebinding (R1, R5, R6).
 //!
 //! Like [`crate::app::snippets`], this module owns state and persistence rules
 //! without drawing GPUI views:
@@ -9,16 +10,21 @@
 //!   and never overwritten while `read_problem` is set;
 //! * writes can be held during backup import / WebDAV sync and rebased cleanly.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{App, Entity, FocusHandle, ScrollHandle};
 
 use shellune_core::{
-    GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope, SessionId, TemplateVarSpec,
+    GroupPath, HostId, Note, NoteBook, NoteId, NoteProblem, NoteScope, NoteTemplate,
+    NoteTemplateProblem, SessionId, TemplateVarSpec,
 };
 use shellune_storage::NoteStore;
 
 use crate::app::copy::{self, Locale};
+use crate::app::markdown::MarkdownHeadingAnchors;
 use crate::app::nav::Destination;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
@@ -38,6 +44,29 @@ impl NoteSaveError {
     pub fn text(&self, locale: Locale) -> String {
         match self {
             Self::Problem(problem) => copy::note_problem_text(problem, locale),
+            Self::Write(reason) => {
+                let strings = copy::notes_for(locale);
+                copy::fill(strings.save_failed, &[("reason", reason)])
+            }
+        }
+    }
+}
+
+/// Why a change to the custom note templates inside `notes.json` was refused (R5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoteTemplateSaveError {
+    /// Validation failed on template name, title skeleton, tags, body, count, or id.
+    Problem(NoteTemplateProblem),
+    /// Atomic persistence failed or an unreadable file was protected from overwrite.
+    Write(String),
+}
+
+impl NoteTemplateSaveError {
+    /// Localized explanation suitable for inline banners and toasts.
+    #[must_use]
+    pub fn text(&self, locale: Locale) -> String {
+        match self {
+            Self::Problem(problem) => copy::note_template_problem_text(problem, locale),
             Self::Write(reason) => {
                 let strings = copy::notes_for(locale);
                 copy::fill(strings.save_failed, &[("reason", reason)])
@@ -68,6 +97,190 @@ pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+/// Whether `name` is a live built-in session/host variable (`{{host}}`, `{{address}}`,
+/// `{{port}}`, `{{cwd}}`, `{{user}}`, etc.) that must always be resolved live from the
+/// active session and never cached across sessions or hosts (R6).
+#[must_use]
+pub fn is_builtin_template_var(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "host_name"
+            | "address"
+            | "host_address"
+            | "port"
+            | "host_port"
+            | "cwd"
+            | "session_cwd"
+            | "user"
+            | "username"
+            | "host_user"
+    )
+}
+
+/// Formats captured terminal selection text into a fenced Markdown code block safely
+/// clamped to `max_chars`, returning `(markdown_body, was_truncated)` (R5).
+#[must_use]
+pub fn clamp_captured_terminal_selection(text: &str, max_chars: usize) -> (String, bool) {
+    const PREFIX: &str = "```text\n";
+    const SUFFIX: &str = "\n```";
+    const TRUNCATED_SUFFIX: &str = "\n…[truncated]\n```";
+    let trimmed = text.trim_end();
+    let full = format!("{PREFIX}{trimmed}{SUFFIX}");
+    if full.chars().count() <= max_chars {
+        return (full, false);
+    }
+    let overhead = PREFIX.chars().count() + TRUNCATED_SUFFIX.chars().count();
+    let budget = max_chars.saturating_sub(overhead);
+    let kept: String = trimmed.chars().take(budget).collect();
+    let mut out = format!("{PREFIX}{kept}{TRUNCATED_SUFFIX}");
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars).collect();
+    }
+    (out, true)
+}
+
+/// Formats a captured OSC 133/633 command block into Markdown safely clamped to
+/// `max_chars` (truncating output first, then command if needed while preserving
+/// fenced code block structure), returning `(markdown_body, was_truncated)` (R5).
+#[must_use]
+pub fn clamp_captured_command_block(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    cwd: Option<&str>,
+    max_chars: usize,
+) -> (String, bool) {
+    let mut header = String::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        header.push_str(&format!("- Working directory: `{dir}`\n"));
+    }
+    if let Some(code) = exit_code {
+        header.push_str(&format!("- Exit code: `{code}`\n"));
+    }
+    if !header.is_empty() {
+        header.push('\n');
+    }
+
+    let cmd_trimmed = command.trim_end();
+    let out_trimmed = output.trim_end();
+
+    let build = |cmd: &str, out: &str, out_trunc: bool, cmd_trunc: bool| -> String {
+        let mut body = header.clone();
+        if !cmd.trim().is_empty() {
+            body.push_str("```sh\n");
+            body.push_str(cmd);
+            if cmd_trunc {
+                body.push_str("\n…[truncated]");
+            }
+            body.push_str("\n```\n");
+        }
+        if !out.trim().is_empty() {
+            body.push_str("\n### Output\n\n```text\n");
+            body.push_str(out);
+            if out_trunc {
+                body.push_str("\n…[truncated]");
+            }
+            body.push_str("\n```\n");
+        }
+        body.trim_end().to_owned()
+    };
+
+    let full = build(cmd_trimmed, out_trimmed, false, false);
+    if full.chars().count() <= max_chars {
+        return (full, false);
+    }
+
+    // First try clamping only the output while keeping the full command intact.
+    if !out_trimmed.trim().is_empty() {
+        let without_output = build(cmd_trimmed, "", false, false);
+        let output_wrapper_chars = "\n\n### Output\n\n```text\n\n…[truncated]\n```"
+            .chars()
+            .count();
+        let used = without_output.chars().count() + output_wrapper_chars;
+        if used < max_chars {
+            let budget = max_chars - used;
+            let kept_out: String = out_trimmed.chars().take(budget).collect();
+            let candidate = build(cmd_trimmed, kept_out.trim_end(), true, false);
+            if candidate.chars().count() <= max_chars {
+                return (candidate, true);
+            }
+        }
+    }
+
+    // If even the command + header exceeds max_chars, clamp command and drop output.
+    let cmd_overhead = header.chars().count() + "```sh\n\n…[truncated]\n```".chars().count();
+    if cmd_overhead < max_chars && !cmd_trimmed.trim().is_empty() {
+        let budget = max_chars - cmd_overhead;
+        let kept_cmd: String = cmd_trimmed.chars().take(budget).collect();
+        let candidate = build(kept_cmd.trim_end(), "", false, true);
+        if candidate.chars().count() <= max_chars {
+            return (candidate, true);
+        }
+    }
+
+    (full.chars().take(max_chars).collect(), true)
+}
+
+/// Safely clamps arbitrary Markdown text to `max_chars`, returning `(text, was_truncated)`.
+#[must_use]
+pub fn clamp_note_body(body: &str, max_chars: usize) -> (String, bool) {
+    if body.chars().count() <= max_chars {
+        return (body.to_owned(), false);
+    }
+    const MARKER: &str = "\n\n…[truncated]";
+    let budget = max_chars.saturating_sub(MARKER.chars().count());
+    let mut kept: String = body.chars().take(budget).collect();
+    if budget > 0 {
+        kept.push_str(MARKER);
+    }
+    if kept.chars().count() > max_chars {
+        kept = kept.chars().take(max_chars).collect();
+    }
+    (kept, true)
+}
+
+/// Builds a filesystem-safe `.md` default filename from a note title.
+#[must_use]
+pub fn default_note_export_name(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            slug.push(ch);
+            prev_dash = false;
+        } else if (ch.is_whitespace() || matches!(ch, '/' | '\\' | ':' | '.')) && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "runbook-note.md".to_owned()
+    } else {
+        let bounded: String = trimmed.chars().take(64).collect();
+        format!("{bounded}.md")
+    }
+}
+
+/// Produces a collision-free `.md` filename within a bulk export directory, tracking
+/// case-insensitively used names so Windows/macOS filesystems never overwrite siblings.
+#[must_use]
+pub fn unique_export_filename(title: &str, used_lower: &mut HashSet<String>) -> String {
+    let base = default_note_export_name(title);
+    let stem = base.strip_suffix(".md").unwrap_or(&base);
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base;
+    }
+    for n in 2usize.. {
+        let candidate = format!("{stem}-{n}.md");
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded suffix sequence always finds a free filename")
 }
 
 /// The saved Runbook notes as the window holds them.
@@ -145,6 +358,18 @@ impl NoteLibrary {
         self.book.get(id)
     }
 
+    /// Every saved custom note template (R5).
+    #[must_use]
+    pub fn templates(&self) -> &[NoteTemplate] {
+        self.book.templates()
+    }
+
+    /// Looks up one custom note template by id (R5).
+    #[must_use]
+    pub fn get_template(&self, id: &str) -> Option<&NoteTemplate> {
+        self.book.get_template(id)
+    }
+
     /// Whether writes are allowed (false when the on-disk file could not be read).
     #[must_use]
     pub fn can_write(&self) -> bool {
@@ -175,6 +400,28 @@ impl NoteLibrary {
         let id = next
             .create(title, tags, scope, body, now_unix())
             .map_err(NoteSaveError::Problem)?;
+        self.commit(next)?;
+        Ok(id)
+    }
+
+    /// Creates a new note with an explicit initial pinned flag and commits it atomically.
+    pub fn create_with_pinned(
+        &mut self,
+        title: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        scope: NoteScope,
+        body: impl Into<String>,
+        pinned: bool,
+    ) -> Result<NoteId, NoteSaveError> {
+        let mut next = self.book.clone();
+        let now = now_unix();
+        let id = next
+            .create(title, tags, scope, body, now)
+            .map_err(NoteSaveError::Problem)?;
+        if pinned {
+            next.set_pinned(id, true, now)
+                .map_err(NoteSaveError::Problem)?;
+        }
         self.commit(next)?;
         Ok(id)
     }
@@ -283,6 +530,62 @@ impl NoteLibrary {
         Ok(removed)
     }
 
+    /// Creates a new custom note template and commits `notes.json` atomically (R5).
+    pub fn create_template(
+        &mut self,
+        name: impl Into<String>,
+        title_template: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        body: impl Into<String>,
+    ) -> Result<String, NoteTemplateSaveError> {
+        let mut next = self.book.clone();
+        let id = next
+            .create_template(name, title_template, tags, body)
+            .map_err(NoteTemplateSaveError::Problem)?;
+        self.commit(next).map_err(|err| match err {
+            NoteSaveError::Write(reason) => NoteTemplateSaveError::Write(reason),
+            NoteSaveError::Problem(problem) => {
+                NoteTemplateSaveError::Problem(NoteTemplateProblem::InvalidContent(problem))
+            }
+        })?;
+        Ok(id)
+    }
+
+    /// Updates an existing custom note template and commits `notes.json` atomically (R5).
+    pub fn update_template(
+        &mut self,
+        id: &str,
+        name: impl Into<String>,
+        title_template: impl Into<String>,
+        tags: impl IntoIterator<Item = String>,
+        body: impl Into<String>,
+    ) -> Result<(), NoteTemplateSaveError> {
+        let mut next = self.book.clone();
+        next.update_template(id, name, title_template, tags, body)
+            .map_err(NoteTemplateSaveError::Problem)?;
+        self.commit(next).map_err(|err| match err {
+            NoteSaveError::Write(reason) => NoteTemplateSaveError::Write(reason),
+            NoteSaveError::Problem(problem) => {
+                NoteTemplateSaveError::Problem(NoteTemplateProblem::InvalidContent(problem))
+            }
+        })
+    }
+
+    /// Removes a custom note template by id and commits `notes.json` atomically (R5).
+    pub fn remove_template(&mut self, id: &str) -> Result<bool, NoteTemplateSaveError> {
+        let mut next = self.book.clone();
+        let removed = next.remove_template(id).is_some();
+        if removed {
+            self.commit(next).map_err(|err| match err {
+                NoteSaveError::Write(reason) => NoteTemplateSaveError::Write(reason),
+                NoteSaveError::Problem(problem) => {
+                    NoteTemplateSaveError::Problem(NoteTemplateProblem::InvalidContent(problem))
+                }
+            })?;
+        }
+        Ok(removed)
+    }
+
     fn commit(&mut self, next: NoteBook) -> Result<(), NoteSaveError> {
         if let Some(problem) = self.read_problem.clone() {
             let reason = format!("{} · {}", self.store.path().display(), problem.trim());
@@ -350,19 +653,117 @@ pub enum NoteEditorMode {
     Edit,
     /// Rendered Markdown preview only.
     Preview,
-    /// Side-by-side editor and live Markdown preview (wide modal only).
+    /// Side-by-side editor and live Markdown preview (wide workspace/modal).
     Split,
+}
+
+/// Execution status of one step in a multi-step Runbook run (R6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunbookStepStatus {
+    /// Not run yet in this runbook pass.
+    #[default]
+    Pending,
+    /// Submitted to the active terminal (awaiting completion or confirmation).
+    Submitted,
+    /// Finished with exit code 0 or explicitly marked done.
+    Succeeded,
+    /// Finished with a non-zero exit code or explicitly marked failed.
+    Failed,
+}
+
+/// Tracked result of one Runbook code block execution (R6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunbookStepRecord {
+    /// Step execution status.
+    pub status: RunbookStepStatus,
+    /// Reported exit code when OSC 133/633 shell integration observed completion.
+    pub exit_code: Option<i32>,
+    /// Bounded, redacted output snippet captured from the completed command block.
+    pub output_excerpt: Option<String>,
+}
+
+/// Per-(note, session) in-memory execution tracking for multi-step Runbooks (R6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunbookRunState {
+    /// Recorded status/output by 0-based code block index.
+    pub steps: HashMap<usize, RunbookStepRecord>,
+    /// Most recently started/active step index.
+    pub active_step: Option<usize>,
+    /// Monotonic generation incremented on reset so stale async block watchers ignore late updates.
+    pub generation: u64,
+}
+
+impl RunbookRunState {
+    /// Status of `step_index`, defaulting to [`RunbookStepStatus::Pending`].
+    #[must_use]
+    pub fn status(&self, step_index: usize) -> RunbookStepStatus {
+        self.steps
+            .get(&step_index)
+            .map_or(RunbookStepStatus::Pending, |rec| rec.status)
+    }
+
+    /// Number of steps currently marked [`RunbookStepStatus::Succeeded`].
+    #[must_use]
+    pub fn succeeded_count(&self, total_steps: usize) -> usize {
+        (0..total_steps)
+            .filter(|idx| self.status(*idx) == RunbookStepStatus::Succeeded)
+            .count()
+    }
+
+    /// First step index in `0..total_steps` that is `Pending` or `Failed`.
+    #[must_use]
+    pub fn next_pending_step(&self, total_steps: usize) -> Option<usize> {
+        (0..total_steps).find(|idx| {
+            matches!(
+                self.status(*idx),
+                RunbookStepStatus::Pending | RunbookStepStatus::Failed
+            )
+        })
+    }
+
+    /// Resets all step statuses and advances `generation`.
+    pub fn reset(&mut self) {
+        self.steps.clear();
+        self.active_step = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Command staged from a host/group-bound note while the active terminal belongs to
+/// a different host or group, waiting for explicit confirmation or host switch (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMismatchRun {
+    /// Note whose code block was triggered.
+    pub note_id: NoteId,
+    /// Optional 0-based code block index for Runbook step tracking.
+    pub step_index: Option<usize>,
+    /// Raw command template (still unescaped/parameterized if applicable).
+    pub code: String,
+    /// Whether the user asked to run (`true`) or insert (`false`).
+    pub execute: bool,
+    /// Whether terminal confirmation must always be shown.
+    pub always_confirm: bool,
+    /// Display name of the note's bound host or group.
+    pub expected_label: String,
+    /// Display name of the active terminal's host (or local shell).
+    pub actual_label: String,
 }
 
 /// Interactive parameter-fill dialog for Runbook or AI command blocks containing `{{var}}` or `{{var:default}}` (R6).
 pub struct NoteTemplateFill {
+    /// Source note id when launched from a Runbook note (for step status tracking).
+    pub note_id: Option<NoteId>,
+    /// Optional 0-based code block index when launched from a Runbook note.
+    pub step_index: Option<usize>,
     /// Original code block template before literal substitution.
     pub template: String,
     /// Unique variable names extracted in first-appearance order.
     pub vars: Vec<String>,
     /// Full variable specs including optional `:default` values.
     pub specs: Vec<TemplateVarSpec>,
-    /// Whether each variable was pre-filled from session memory or host/session context.
+    /// Whether each variable was pre-filled from live built-in active-session metadata.
+    pub prefilled_from_builtin: Vec<bool>,
+    /// Whether each variable was pre-filled from this session's remembered custom values.
     pub prefilled_from_session: Vec<bool>,
     /// One input field per variable (same order as `vars`).
     pub fields: Vec<Entity<TextField>>,
@@ -370,9 +771,29 @@ pub struct NoteTemplateFill {
     pub execute: bool,
     /// Whether confirming must pass through terminal confirmation (`always_confirm`).
     pub always_confirm: bool,
+    /// Optional host/group scope mismatch notice shown inside the fill dialog.
+    pub host_mismatch_notice: Option<String>,
     /// Set when the user tries to confirm while one or more parameters are empty.
     pub missing_values: bool,
     /// Focuses the first variable field on the next frame after opening.
+    pub focus_pending: bool,
+}
+
+/// Interactive custom note template manager modal state (R5).
+pub struct NoteTemplateManagerState {
+    /// Template id being edited, or `None` when creating a new custom template.
+    pub editing_id: Option<String>,
+    /// Template display name field.
+    pub name: Entity<TextField>,
+    /// Optional default title skeleton field.
+    pub title_template: Entity<TextField>,
+    /// Comma-separated default tags field.
+    pub tags: Entity<TextField>,
+    /// Template Markdown body editor.
+    pub body: Entity<TextArea>,
+    /// Inline validation or persistence error.
+    pub problem: Option<String>,
+    /// Focuses the template name field on the next frame after opening.
     pub focus_pending: bool,
 }
 
@@ -439,14 +860,25 @@ pub enum LeaveEditor {
         body: String,
         in_side_panel: bool,
     },
+    /// Pre-fill the Note Editor from selected terminal text (R5).
+    PrefillTerminalSelection { text: String },
+    /// Pre-fill the Note Editor from a captured terminal command block (R5).
+    PrefillCommandBlock {
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        cwd: Option<String>,
+    },
+    /// Import a Markdown file into the Note Editor (R5).
+    ImportMarkdownPath(PathBuf),
 }
 
 /// Which notes list an entry point opens once an edited draft is out of the way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotesEntry {
-    /// The notes dialog with every note.
+    /// The notes dialog / full-screen workspace with every note.
     Tool,
-    /// The notes dialog narrowed to one saved host.
+    /// The notes workspace narrowed to one saved host.
     Host(HostId),
     /// The session's notes side panel, narrowed to the session.
     SidePanel,
@@ -464,6 +896,8 @@ pub struct NoteEditor {
     pub tags: Entity<TextField>,
     /// Selected scope (Global, Host, or Group).
     pub scope: NoteScope,
+    /// Initial pinned state preserved when importing a `.md` with `pinned: true` (R5).
+    pub pinned: bool,
     /// Multi-line Markdown body editor.
     pub body: Entity<TextArea>,
     /// Active Edit / Preview / Split mode (R6).
@@ -472,6 +906,8 @@ pub struct NoteEditor {
     pub monospace: bool,
     /// Scroll handle for the live Markdown preview pane.
     pub preview_scroll: ScrollHandle,
+    /// Last editor scroll ratio synced onto `preview_scroll` in Split mode (R5).
+    pub last_synced_scroll_ratio: Rc<Cell<f32>>,
     /// Inline validation or write error shown in the footer banner.
     pub problem: Option<String>,
     /// Field-level validation error shown under the title field.
@@ -482,13 +918,16 @@ pub struct NoteEditor {
     pub body_problem: Option<String>,
     /// What the draft held when the editor opened.
     pub original: EditorSnapshot,
+    /// True for pre-filled unsaved drafts (AI handoff, terminal capture, `.md` import)
+    /// so pressing Escape or switching away triggers unsaved-draft confirmation (R5).
+    pub prefilled_unsaved: bool,
     /// The way out that waits for "Discard" while the draft has unsaved changes.
     pub confirm_leave: Option<LeaveEditor>,
     /// Scroll of the title, tags and scope rows when the editor is too short for them.
     pub fields_scroll: ScrollHandle,
     /// The field row last brought into view for the keyboard focus or an open scope
     /// picker, so the reveal happens once per change.
-    pub fields_revealed: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    pub fields_revealed: Rc<Cell<Option<usize>>>,
 }
 
 impl NoteEditor {
@@ -497,7 +936,7 @@ impl NoteEditor {
     #[must_use]
     pub fn effective_tags(&self, cx: &App) -> Vec<String> {
         let mut out = Vec::with_capacity(self.tag_chips.len());
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for tag in self
             .tag_chips
             .iter()
@@ -523,10 +962,11 @@ impl NoteEditor {
         }
     }
 
-    /// Whether the draft differs from what the editor opened with.
+    /// Whether the draft differs from what the editor opened with, or holds an
+    /// unsaved pre-filled capture/import/AI draft (R5).
     #[must_use]
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.snapshot(cx) != self.original
+        self.prefilled_unsaved || self.snapshot(cx) != self.original
     }
 }
 
@@ -545,19 +985,28 @@ pub enum NotesCaptureState {
     SideLongEdit,
 }
 
-/// Interactive UI state for both the Runbook notes modal tool and session side panel.
-#[derive(Default)]
+/// Interactive UI state for both the full-screen Notes workspace and session side panel.
 pub struct NotesPanelState {
     /// Search input field (lazily created with GPUI context).
     pub search: Option<Entity<TextField>>,
     /// Current search query mirror.
     pub query: String,
-    /// Active tag filter, if any.
+    /// Primary active tag filter, if any (cleared to `None` when all tag filters are cleared).
     pub tag_filter: Option<String>,
+    /// Additional active tag filters when combining multiple tags in the 3-pane workspace (R5).
+    pub extra_tag_filters: Vec<String>,
     /// Active scope filter.
     pub scope_filter: NotesFilter,
     /// Device-local sort order (pinned notes always come first).
     pub sort: NotesSort,
+    /// Whether the left navigation rail drawer is open on narrow full-screen viewports (R5).
+    pub nav_rail_open: bool,
+    /// Whether the Hosts section in the left navigation rail is expanded.
+    pub nav_hosts_expanded: bool,
+    /// Whether the Groups section in the left navigation rail is expanded.
+    pub nav_groups_expanded: bool,
+    /// Distraction-free focus reading mode in the terminal side panel (R5).
+    pub focus_reading: bool,
     /// The note open on its own page of the session side panel, which navigates
     /// list -> note -> editor in one column; `None` shows the list (ADR-3). The
     /// editor, when open, is drawn over either page and leaves back to it.
@@ -568,24 +1017,91 @@ pub struct NotesPanelState {
     pub editor: Option<NoteEditor>,
     /// Active parameter-fill dialog for a `{{var}}` Runbook command block (R6).
     pub template_fill: Option<NoteTemplateFill>,
+    /// Active custom note template manager modal (R5).
+    pub template_manager: Option<NoteTemplateManagerState>,
     /// Note awaiting delete confirmation.
     pub pending_delete: Option<NoteId>,
+    /// Host/group mismatch confirmation before running a note command on another terminal (R6).
+    pub pending_mismatch_run: Option<PendingMismatchRun>,
     /// Holds the keyboard for the list's Up and Down when no field inside has it.
     pub focus: Option<FocusHandle>,
+    /// Left navigation rail scroll handle.
+    pub nav_scroll: ScrollHandle,
     /// List scroll handle.
     pub list_scroll: ScrollHandle,
     /// Reader scroll handle.
     pub detail_scroll: ScrollHandle,
+    /// Rendered heading layout anchors for smooth clickable Outline jumps (R5).
+    pub heading_anchors: MarkdownHeadingAnchors,
     /// Whether the heading outline popover is open in note detail.
     pub outline_open: bool,
+    /// Whether the in-note find bar is open in note detail or editor (R5).
+    pub find_open: bool,
+    /// In-note find input field (decoupled from the library list search).
+    pub find_field: Option<Entity<TextField>>,
+    /// Mirror of the current in-note find query.
+    pub find_query: String,
+    /// Zero-based active match index for in-note find navigation.
+    pub find_active_index: usize,
+    /// Focuses `find_field` on the next frame after opening the in-note find bar.
+    pub find_focus_pending: bool,
     /// Whether the starter templates picker is open in a blank new note editor.
     pub templates_open: bool,
-    /// Per-session remembered values for `{{var}}` runbook parameters so multi-step
-    /// runbooks automatically pre-fill shared variables across code blocks.
-    pub session_vars: HashMap<String, String>,
+    /// Bulk multi-select mode in the full-screen notes list (R5).
+    pub bulk_select_mode: bool,
+    /// Notes currently selected for bulk `.md` export (R5).
+    pub bulk_selected: HashSet<NoteId>,
+    /// Per-session remembered values for custom `{{var}}` runbook parameters, strictly
+    /// isolated by [`SessionId`] and cleared on session close (R6). Built-in live variables
+    /// (`host`, `address`, `port`, `cwd`, `user`) are never stored here.
+    pub session_vars: HashMap<SessionId, HashMap<String, String>>,
+    /// Per-(note, session) Runbook step execution tracking (R6).
+    pub runbook_runs: HashMap<(NoteId, Option<SessionId>), RunbookRunState>,
     /// The reader title's text as last drawn, for a test to read its wrapped lines.
     #[cfg(test)]
     pub detail_title_layout: std::cell::RefCell<Option<gpui::TextLayout>>,
+}
+
+impl Default for NotesPanelState {
+    fn default() -> Self {
+        Self {
+            search: None,
+            query: String::new(),
+            tag_filter: None,
+            extra_tag_filters: Vec::new(),
+            scope_filter: NotesFilter::default(),
+            sort: NotesSort::default(),
+            nav_rail_open: false,
+            nav_hosts_expanded: true,
+            nav_groups_expanded: true,
+            focus_reading: false,
+            side_detail: None,
+            selected: None,
+            editor: None,
+            template_fill: None,
+            template_manager: None,
+            pending_delete: None,
+            pending_mismatch_run: None,
+            focus: None,
+            nav_scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            heading_anchors: MarkdownHeadingAnchors::new(),
+            outline_open: false,
+            find_open: false,
+            find_field: None,
+            find_query: String::new(),
+            find_active_index: 0,
+            find_focus_pending: false,
+            templates_open: false,
+            bulk_select_mode: false,
+            bulk_selected: HashSet::new(),
+            session_vars: HashMap::new(),
+            runbook_runs: HashMap::new(),
+            #[cfg(test)]
+            detail_title_layout: std::cell::RefCell::new(None),
+        }
+    }
 }
 
 impl NotesPanelState {
@@ -595,12 +1111,390 @@ impl NotesPanelState {
         Self::default()
     }
 
-    /// Cancels any in-progress edit, delete confirmation, or template parameter dialog.
+    /// Active tag filters in selection order (empty when `tag_filter` is `None`).
+    #[must_use]
+    pub fn active_tag_filters(&self) -> Vec<&str> {
+        let Some(first) = self.tag_filter.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(1 + self.extra_tag_filters.len());
+        out.push(first);
+        for extra in &self.extra_tag_filters {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(extra))
+            {
+                out.push(extra.as_str());
+            }
+        }
+        out
+    }
+
+    /// Whether `tag` is currently selected in the active tag filter set (case-insensitive).
+    #[must_use]
+    pub fn has_tag_filter(&self, tag: &str) -> bool {
+        self.active_tag_filters()
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(tag))
+    }
+
+    /// Whether any tag filter is active.
+    #[must_use]
+    pub fn has_any_tag_filter(&self) -> bool {
+        self.tag_filter.is_some()
+    }
+
+    /// Toggles `tag` in the multi-select tag filter set (R5).
+    pub fn toggle_tag_filter(&mut self, tag: String) {
+        if let Some(first) = self.tag_filter.as_deref() {
+            if first.eq_ignore_ascii_case(&tag) {
+                self.tag_filter = if self.extra_tag_filters.is_empty() {
+                    None
+                } else {
+                    Some(self.extra_tag_filters.remove(0))
+                };
+                return;
+            }
+            if let Some(pos) = self
+                .extra_tag_filters
+                .iter()
+                .position(|existing| existing.eq_ignore_ascii_case(&tag))
+            {
+                self.extra_tag_filters.remove(pos);
+            } else {
+                self.extra_tag_filters.push(tag);
+            }
+        } else {
+            self.extra_tag_filters.clear();
+            self.tag_filter = Some(tag);
+        }
+    }
+
+    /// Replaces the active tag filters with a single optional tag.
+    pub fn set_single_tag_filter(&mut self, tag: Option<String>) {
+        self.tag_filter = tag;
+        self.extra_tag_filters.clear();
+    }
+
+    /// Clears every active tag filter.
+    pub fn clear_tag_filters(&mut self) {
+        self.tag_filter = None;
+        self.extra_tag_filters.clear();
+    }
+
+    /// Looks up a remembered custom Runbook variable for `session_id` (R6).
+    #[must_use]
+    pub fn remembered_session_var(
+        &self,
+        session_id: Option<SessionId>,
+        name: &str,
+    ) -> Option<&str> {
+        let sid = session_id?;
+        self.session_vars
+            .get(&sid)
+            .and_then(|vars| vars.get(name))
+            .map(String::as_str)
+    }
+
+    /// Stores a custom Runbook variable for `session_id`, ignoring live built-in variable names (R6).
+    pub fn remember_session_var(
+        &mut self,
+        session_id: Option<SessionId>,
+        name: &str,
+        value: String,
+    ) {
+        if is_builtin_template_var(name) {
+            return;
+        }
+        let Some(sid) = session_id else {
+            return;
+        };
+        self.session_vars
+            .entry(sid)
+            .or_default()
+            .insert(name.to_owned(), value);
+    }
+
+    /// Clears per-session remembered variables and Runbook execution tracking when a
+    /// session is closed or reset (R6).
+    pub fn clear_session_state(&mut self, session_id: SessionId) {
+        self.session_vars.remove(&session_id);
+        self.runbook_runs
+            .retain(|(_, sid), _| *sid != Some(session_id));
+    }
+
+    /// Resets transient reader state when switching to a different note (R5).
+    pub fn on_note_switched(&mut self) {
+        self.pending_delete = None;
+        self.pending_mismatch_run = None;
+        self.outline_open = false;
+        self.heading_anchors.clear();
+        self.find_active_index = 0;
+        self.detail_scroll.set_offset(gpui::Point::default());
+    }
+
+    /// Cancels any in-progress edit, delete confirmation, mismatch warning, template
+    /// manager, or parameter dialog.
     pub fn reset_transient(&mut self) {
         self.editor = None;
         self.pending_delete = None;
+        self.pending_mismatch_run = None;
         self.template_fill = None;
+        self.template_manager = None;
         self.outline_open = false;
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_active_index = 0;
+        self.find_focus_pending = false;
         self.templates_open = false;
+        self.nav_rail_open = false;
+        self.bulk_select_mode = false;
+        self.bulk_selected.clear();
+        self.heading_anchors.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use shellune_core::{MAX_NOTE_BODY_CHARS, NoteId, SessionId};
+
+    use super::{
+        NotesPanelState, RunbookRunState, RunbookStepRecord, RunbookStepStatus,
+        clamp_captured_command_block, clamp_captured_terminal_selection, clamp_note_body,
+        default_note_export_name, is_builtin_template_var, unique_export_filename,
+    };
+
+    #[test]
+    fn session_vars_are_isolated_per_session_and_never_store_builtins() {
+        let mut panel = NotesPanelState::new();
+        let s1 = SessionId::new();
+        let s2 = SessionId::new();
+
+        panel.remember_session_var(Some(s1), "service", "nginx".to_owned());
+        panel.remember_session_var(Some(s1), "host", "prod-a".to_owned());
+        panel.remember_session_var(Some(s1), "cwd", "/var/log".to_owned());
+        panel.remember_session_var(Some(s1), "user", "ops".to_owned());
+        panel.remember_session_var(Some(s2), "service", "postgres".to_owned());
+
+        assert_eq!(
+            panel.remembered_session_var(Some(s1), "service"),
+            Some("nginx")
+        );
+        assert_eq!(
+            panel.remembered_session_var(Some(s2), "service"),
+            Some("postgres")
+        );
+        // Live built-in variables are never persisted into session_vars.
+        assert_eq!(panel.remembered_session_var(Some(s1), "host"), None);
+        assert_eq!(panel.remembered_session_var(Some(s1), "cwd"), None);
+        assert_eq!(panel.remembered_session_var(Some(s1), "user"), None);
+        assert!(is_builtin_template_var("USER"));
+        assert!(is_builtin_template_var("host_address"));
+        assert!(!is_builtin_template_var("service"));
+
+        // Closing s1 clears only s1's vars and runbook runs.
+        let note_id = NoteId::new();
+        panel
+            .runbook_runs
+            .entry((note_id, Some(s1)))
+            .or_default()
+            .steps
+            .insert(
+                0,
+                RunbookStepRecord {
+                    status: RunbookStepStatus::Succeeded,
+                    exit_code: Some(0),
+                    output_excerpt: None,
+                },
+            );
+        panel
+            .runbook_runs
+            .entry((note_id, Some(s2)))
+            .or_default()
+            .steps
+            .insert(
+                0,
+                RunbookStepRecord {
+                    status: RunbookStepStatus::Submitted,
+                    exit_code: None,
+                    output_excerpt: None,
+                },
+            );
+
+        panel.clear_session_state(s1);
+        assert_eq!(panel.remembered_session_var(Some(s1), "service"), None);
+        assert_eq!(
+            panel.remembered_session_var(Some(s2), "service"),
+            Some("postgres")
+        );
+        assert!(!panel.runbook_runs.contains_key(&(note_id, Some(s1))));
+        assert!(panel.runbook_runs.contains_key(&(note_id, Some(s2))));
+    }
+
+    #[test]
+    fn multi_tag_filters_toggle_and_promote_cleanly() {
+        let mut panel = NotesPanelState::new();
+        assert!(panel.active_tag_filters().is_empty());
+
+        panel.toggle_tag_filter("ops".to_owned());
+        panel.toggle_tag_filter("prod".to_owned());
+        panel.toggle_tag_filter("nginx".to_owned());
+        assert_eq!(panel.active_tag_filters(), vec!["ops", "prod", "nginx"]);
+        assert!(panel.has_tag_filter("PROD"));
+
+        // Removing the primary tag promotes the next tag cleanly.
+        panel.toggle_tag_filter("OPS".to_owned());
+        assert_eq!(panel.active_tag_filters(), vec!["prod", "nginx"]);
+
+        // Clearing primary tag_filter (as toasts.rs does) disables all tag filters.
+        panel.tag_filter = None;
+        assert!(panel.active_tag_filters().is_empty());
+    }
+
+    #[test]
+    fn terminal_capture_clamping_stays_within_max_note_body_chars() {
+        let huge = "x".repeat(MAX_NOTE_BODY_CHARS + 5_000);
+        let (sel, truncated) = clamp_captured_terminal_selection(&huge, MAX_NOTE_BODY_CHARS);
+        assert!(truncated);
+        assert!(sel.chars().count() <= MAX_NOTE_BODY_CHARS);
+        assert!(sel.starts_with("```text\n"));
+        assert!(sel.ends_with("\n```"));
+
+        let (blk, blk_trunc) = clamp_captured_command_block(
+            "journalctl -u nginx",
+            &huge,
+            Some(1),
+            Some("/etc/nginx"),
+            MAX_NOTE_BODY_CHARS,
+        );
+        assert!(blk_trunc);
+        assert!(blk.chars().count() <= MAX_NOTE_BODY_CHARS);
+        assert!(blk.contains("journalctl -u nginx"));
+
+        let (body, body_trunc) = clamp_note_body(&huge, MAX_NOTE_BODY_CHARS);
+        assert!(body_trunc);
+        assert!(body.chars().count() <= MAX_NOTE_BODY_CHARS);
+    }
+
+    #[test]
+    fn runbook_run_state_tracks_progress_next_step_and_reset() {
+        let mut run = RunbookRunState::default();
+        assert_eq!(run.succeeded_count(3), 0);
+        assert_eq!(run.next_pending_step(3), Some(0));
+
+        run.steps.insert(
+            0,
+            RunbookStepRecord {
+                status: RunbookStepStatus::Succeeded,
+                exit_code: Some(0),
+                output_excerpt: Some("ok".to_owned()),
+            },
+        );
+        run.steps.insert(
+            1,
+            RunbookStepRecord {
+                status: RunbookStepStatus::Failed,
+                exit_code: Some(2),
+                output_excerpt: Some("err".to_owned()),
+            },
+        );
+        assert_eq!(run.succeeded_count(3), 1);
+        assert_eq!(run.next_pending_step(3), Some(1));
+
+        let gen_before = run.generation;
+        run.reset();
+        assert_eq!(run.succeeded_count(3), 0);
+        assert_eq!(run.next_pending_step(3), Some(0));
+        assert!(run.generation > gen_before);
+    }
+
+    #[test]
+    fn unique_export_filenames_deduplicate_case_insensitively() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            default_note_export_name("Nginx 502 / Prod!"),
+            "Nginx-502-Prod.md"
+        );
+        assert_eq!(default_note_export_name("///"), "runbook-note.md");
+        assert_eq!(unique_export_filename("Deploy", &mut used), "Deploy.md");
+        assert_eq!(unique_export_filename("deploy", &mut used), "deploy-2.md");
+        assert_eq!(unique_export_filename("DEPLOY", &mut used), "DEPLOY-3.md");
+    }
+
+    #[test]
+    fn note_library_persists_custom_templates_pinned_create_and_guards_readonly() {
+        let dir = std::env::temp_dir().join(format!("shellune-notes-test-{}", NoteId::new()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = shellune_storage::NoteStore::at(&dir);
+        let path = store.path().to_path_buf();
+        let mut lib = super::NoteLibrary::load(store);
+        assert!(lib.can_write());
+
+        let pinned_id = lib
+            .create_with_pinned(
+                "Pinned Runbook",
+                vec!["ops".to_owned()],
+                shellune_core::NoteScope::Global,
+                "```sh\necho ok\n```",
+                true,
+            )
+            .expect("create pinned note");
+        assert!(lib.get(pinned_id).expect("note").pinned());
+
+        let tpl_id = lib
+            .create_template(
+                "Post-mortem",
+                "Incident: ",
+                vec!["incident".to_owned()],
+                "## Timeline\n\n- \n",
+            )
+            .expect("create template");
+        assert_eq!(lib.templates().len(), 1);
+        lib.update_template(
+            &tpl_id,
+            "Post-mortem v2",
+            "Incident Report: ",
+            vec!["incident".to_owned(), "ops".to_owned()],
+            "## Root Cause\n",
+        )
+        .expect("update template");
+
+        // Reload from disk and verify lossless persistence.
+        let mut reloaded = super::NoteLibrary::load(shellune_storage::NoteStore::at(&dir));
+        assert!(reloaded.get(pinned_id).expect("reloaded note").pinned());
+        let tpl = reloaded.get_template(&tpl_id).expect("reloaded template");
+        assert_eq!(tpl.name, "Post-mortem v2");
+        assert_eq!(tpl.tags, vec!["incident", "ops"]);
+
+        assert!(reloaded.remove_template(&tpl_id).expect("remove template"));
+        assert!(reloaded.templates().is_empty());
+
+        // Corrupt notes.json on disk: read-only mode refuses all writes without overwriting.
+        std::fs::write(&path, "{not valid json").expect("corrupt notes.json");
+        let mut readonly = super::NoteLibrary::load(shellune_storage::NoteStore::at(&dir));
+        assert!(!readonly.can_write());
+        assert!(readonly.read_problem().is_some());
+        assert!(
+            readonly
+                .create(
+                    "Blocked",
+                    Vec::<String>::new(),
+                    shellune_core::NoteScope::Global,
+                    ""
+                )
+                .is_err()
+        );
+        assert!(
+            readonly
+                .create_template("Blocked", "", Vec::<String>::new(), "")
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("preserved file"),
+            "{not valid json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

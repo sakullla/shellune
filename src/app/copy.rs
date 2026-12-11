@@ -9133,6 +9133,177 @@ notes_strings! {
     filter_host_prefix: "Host: {name}", "主机：{name}";
     /// Editor character counter label
     body_chars_count: "{count} / {max} chars", "{count} / {max} 字";
+    /// Toggle 3-pane navigation rail on narrow viewports
+    nav_rail_toggle: "Toggle navigation", "显示或隐藏导航栏";
+    /// Navigation rail section: hosts
+    nav_hosts: "Hosts", "主机";
+    /// Navigation rail section: groups
+    nav_groups: "Groups", "分组";
+    /// Navigation rail section: tags
+    nav_tags: "Tags", "标签";
+    /// Navigation rail multi-tag tooltip
+    nav_tags_multi_hint: "Click tags to combine filters", "可多选标签组合筛选";
+    /// Side panel focus reading toggle
+    focus_reading: "Focus reading", "专注阅读";
+    /// Side panel exit focus reading tooltip
+    exit_focus_reading: "Exit focus reading", "退出专注阅读";
+    /// In-note find button tooltip
+    find_in_note: "Find in note", "笔记内查找";
+    /// In-note find input placeholder
+    find_placeholder: "Find in this note…", "在当前笔记中查找……";
+    /// In-note find zero matches
+    find_no_matches: "No matches", "无匹配";
+    /// In-note find match counter
+    find_matches: "{current} of {total}", "第 {current} / {total} 项";
+    /// In-note find previous match
+    find_prev: "Previous match", "上一个匹配";
+    /// In-note find next match
+    find_next: "Next match", "下一个匹配";
+    /// In-note find close button
+    find_close: "Close find", "关闭查找";
+    /// Formatting toolbar: H1 heading
+    fmt_h1: "H1", "一级标题";
+    /// Formatting toolbar tooltip: H1 heading
+    fmt_h1_hint: "Toggle level-1 heading (# )", "切换一级标题 (# )";
+    /// Formatting toolbar: H3 heading
+    fmt_h3: "H3", "三级标题";
+    /// Formatting toolbar tooltip: H3 heading
+    fmt_h3_hint: "Toggle level-3 heading (### )", "切换三级标题 (### )";
+    /// Formatting toolbar: strikethrough
+    fmt_strike: "Strike", "删除线";
+    /// Formatting toolbar tooltip: strikethrough
+    fmt_strike_hint: "Toggle strikethrough (~~text~~)", "切换删除线 (~~文本~~)";
+    /// Formatting toolbar: unordered list
+    fmt_bullet: "List", "列表";
+    /// Formatting toolbar tooltip: unordered list
+    fmt_bullet_hint: "Toggle bullet list (- )", "切换无序列表 (- )";
+    /// Formatting toolbar: ordered list
+    fmt_numbered: "1. List", "编号";
+    /// Formatting toolbar tooltip: ordered list
+    fmt_numbered_hint: "Toggle numbered list (1. )", "切换有序列表 (1. )";
+    /// Formatting toolbar: table scaffold
+    fmt_table: "Table", "表格";
+    /// Formatting toolbar tooltip: table scaffold
+    fmt_table_hint: "Insert Markdown table", "插入 Markdown 表格";
+    /// Formatting toolbar: GitHub callout
+    fmt_callout: "Callout", "提示块";
+    /// Formatting toolbar tooltip: GitHub callout
+    fmt_callout_hint: "Insert GitHub callout (> [!NOTE])", "插入提示块 (> [!NOTE])";
+    /// Formatting toolbar: Runbook variable placeholder
+    fmt_var: "Var", "变量";
+    /// Formatting toolbar tooltip: Runbook variable placeholder
+    fmt_var_hint: "Insert Runbook placeholder ({{var}})", "插入 Runbook 参数占位符 ({{var}})";
+    /// Editor template menu group: built-in templates
+    templates_builtin_group: "Built-in templates", "内置模板";
+    /// Editor template menu group: custom templates
+    templates_custom_group: "Custom templates", "自定义模板";
+    /// Editor template menu action: save current draft as template
+    template_save_as: "Save draft as template…", "将当前草稿存为模板…";
+    /// Editor template menu action: manage custom templates
+    template_manage: "Manage templates…", "管理自定义模板…";
+    /// Custom template manager dialog title
+    template_manager_title: "Custom note templates", "自定义笔记模板";
+    /// Custom template manager dialog subtitle
+    template_manager_subtitle: "Reusable Markdown templates synced across your devices.",
+        "可在设备间同步复用的 Markdown 笔记模板。";
+    /// Custom template manager: new template button
+    template_new: "New template", "新建模板";
+    /// Custom template manager: template name field
+    template_name_field: "Template name", "模板名称";
+    /// Custom template manager: template name placeholder
+    template_name_placeholder: "e.g. Post-mortem report", "例如：故障复盘报告";
+    /// Custom template manager: default title field
+    template_title_field: "Default title", "默认标题";
+    /// Custom template manager: default title placeholder
+    template_title_placeholder: "Optional note title skeleton", "可选的默认标题骨架";
+    /// Custom template manager: save button
+    template_save_btn: "Save template", "保存模板";
+    /// Custom template manager: insert into editor button
+    template_insert_btn: "Insert into draft", "插入到草稿";
+    /// Custom template manager: empty list state
+    template_empty: "No custom templates yet", "暂无自定义模板";
+    /// Toast: template saved
+    toast_template_saved: "Note template saved", "笔记模板已保存";
+    /// Toast: template deleted
+    toast_template_deleted: "Note template deleted", "笔记模板已删除";
+    /// Template validation: empty name
+    template_problem_empty_name: "Enter a template name.", "请填写模板名称。";
+    /// Template validation: name too long
+    template_problem_name_long: "The template name cannot exceed {max} characters.",
+        "模板名称不能超过 {max} 个字符。";
+    /// Template validation: control char in name
+    template_problem_name_control: "The template name cannot contain control characters.",
+        "模板名称不能包含控制字符。";
+    /// Template validation: too many templates
+    template_problem_too_many: "At most {max} custom templates can be saved.",
+        "最多可保存 {max} 个自定义模板。";
+    /// Template validation: unknown template id
+    template_problem_unknown: "This template no longer exists.", "该模板已不存在。";
+    /// Bulk select toggle button
+    bulk_select: "Select", "批量选择";
+    /// Exit bulk select mode
+    bulk_select_done: "Done", "完成选择";
+    /// Bulk export selected notes
+    bulk_export_selected: "Export {count} selected…", "导出已选 {count} 篇…";
+    /// Bulk export visible notes
+    bulk_export_visible: "Export visible (.md)…", "批量导出当前列表 (.md)…";
+    /// Bulk import multiple Markdown files
+    bulk_import: "Import .md files…", "批量导入 .md 文件…";
+    /// Toast: bulk export succeeded
+    toast_bulk_exported: "Exported {count} notes to {dir}", "已导出 {count} 篇笔记到 {dir}";
+    /// Toast: bulk import succeeded
+    toast_bulk_imported: "Imported {count} notes", "已导入 {count} 篇笔记";
+    /// Toast: captured terminal text was clamped to MAX_NOTE_BODY_CHARS
+    toast_capture_truncated: "Captured text exceeded the note size limit and was truncated.",
+        "采集内容超过单篇笔记字符上限，已安全截断。";
+    /// Runbook multi-step card title
+    runbook_steps_title: "Runbook steps", "Runbook 步骤执行";
+    /// Runbook multi-step progress badge
+    runbook_progress: "{done}/{total} steps", "已完成 {done}/{total} 步";
+    /// Runbook single step label
+    runbook_step_label: "Step {index}", "步骤 {index}";
+    /// Runbook action: run next pending/failed step
+    runbook_run_next: "Run next", "执行下一步";
+    /// Runbook action: run this step
+    runbook_run_step: "Run", "运行";
+    /// Runbook action: reset step run statuses
+    runbook_reset: "Reset run", "重置进度";
+    /// Runbook step status: pending
+    runbook_status_pending: "Pending", "未执行";
+    /// Runbook step status: submitted
+    runbook_status_submitted: "Submitted", "已提交";
+    /// Runbook step status: succeeded
+    runbook_status_succeeded: "Succeeded", "成功";
+    /// Runbook step status: failed
+    runbook_status_failed: "Failed", "失败";
+    /// Runbook step exit code badge
+    runbook_exit_code: "Exit {code}", "退出码 {code}";
+    /// Runbook step manual mark succeeded tooltip
+    runbook_mark_done: "Mark succeeded", "标为成功";
+    /// Runbook step manual mark failed tooltip
+    runbook_mark_failed: "Mark failed", "标为失败";
+    /// Host scope mismatch warning title
+    host_mismatch_title: "Target host mismatch", "目标主机不匹配";
+    /// Host scope mismatch warning body
+    host_mismatch_body: "This note is bound to {expected}, but the active terminal is {actual}.",
+        "该笔记绑定于 {expected}，但当前活跃终端为 {actual}。";
+    /// Active terminal description when local shell
+    host_mismatch_local: "a local shell", "本地终端";
+    /// Confirm running command on mismatched active terminal anyway
+    host_mismatch_run_anyway: "Run on active terminal anyway", "仍在当前终端执行";
+    /// Detail header button: jump to an open matching session
+    jump_to_session: "Jump to session", "跳转活跃会话";
+    /// Detail header button: connect the bound host
+    connect_target_host: "Connect {name}", "连接 {name}";
+    /// Editor toolbar button: insert saved snippet
+    insert_snippet: "Snippet", "快捷命令";
+    /// Editor toolbar tooltip: insert saved snippet
+    insert_snippet_hint: "Insert a saved snippet as a code block",
+        "将已保存的快捷命令插入为代码块";
+    /// Empty snippet picker message
+    insert_snippet_empty: "No saved snippets yet", "暂无已保存的快捷命令";
+    /// Parameter fill hint when prefilled from live session metadata
+    template_builtin_hint: "Live from active session", "实时取自当前活跃会话";
 }
 
 /// The notes strings of one language.
@@ -9168,6 +9339,37 @@ pub fn note_problem_text(problem: &shellune_core::NoteProblem, locale: Locale) -
         }
         shellune_core::NoteProblem::ControlCharacterInTag => strings.problem_tag_control.to_owned(),
         shellune_core::NoteProblem::Unknown { .. } => strings.problem_unknown.to_owned(),
+    }
+}
+
+/// Why a custom note template cannot be saved, in a language.
+#[must_use]
+pub fn note_template_problem_text(
+    problem: &shellune_core::NoteTemplateProblem,
+    locale: Locale,
+) -> String {
+    let strings = notes_for(locale);
+    match problem {
+        shellune_core::NoteTemplateProblem::EmptyName => {
+            strings.template_problem_empty_name.to_owned()
+        }
+        shellune_core::NoteTemplateProblem::NameTooLong { max } => fill(
+            strings.template_problem_name_long,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::NoteTemplateProblem::ControlCharacterInName => {
+            strings.template_problem_name_control.to_owned()
+        }
+        shellune_core::NoteTemplateProblem::TooManyTemplates { max } => fill(
+            strings.template_problem_too_many,
+            &[("max", &max.to_string())],
+        ),
+        shellune_core::NoteTemplateProblem::Unknown { .. } => {
+            strings.template_problem_unknown.to_owned()
+        }
+        shellune_core::NoteTemplateProblem::InvalidContent(inner) => {
+            note_problem_text(inner, locale)
+        }
     }
 }
 

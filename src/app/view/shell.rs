@@ -4341,6 +4341,12 @@ pub(crate) enum PickerKind {
     NotesEditorScope,
     /// The new scope of a note whose host or group is gone.
     NotesRebind(shellune_core::NoteId),
+    /// The note editor's built-in + custom templates menu (R5).
+    NotesTemplates,
+    /// The note editor's insert-saved-snippet menu (R6).
+    NotesInsertSnippet,
+    /// The notes list bulk import/export actions menu (R5).
+    NotesBulkActions,
     /// The picker the tests drive directly.
     #[cfg(test)]
     Probe,
@@ -4354,7 +4360,10 @@ impl PickerKind {
     pub(crate) fn always_searchable(self) -> bool {
         matches!(
             self,
-            Self::AiAttach | Self::AiSaveNote(_) | Self::AiReplyActions(_)
+            Self::AiAttach
+                | Self::AiSaveNote(_)
+                | Self::AiReplyActions(_)
+                | Self::NotesInsertSnippet
         )
     }
 }

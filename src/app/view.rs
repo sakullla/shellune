@@ -6009,7 +6009,16 @@ impl ShelluneView {
                     self.hosts.retain_selected(&self.book);
                 }
                 if let Some((from, to)) = &renamed_target {
-                    let _ = self.notes.rename_group(from, to);
+                    match self.notes.rename_group(from, to) {
+                        Ok(updated) if updated > 0 => {
+                            self.note_data_changed(cx);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let text = error.text(self.workspace.locale());
+                            self.toast(Tone::Danger, text, None, cx);
+                        }
+                    }
                     if let Some(filter) = self.hosts.filter().group().cloned()
                         && let Some(rebased) = rebase_group_path(&filter, from, to)
                     {
@@ -6844,6 +6853,11 @@ impl ShelluneView {
         if let Some(search) = self.notes_panel.search.as_ref() {
             search.update(cx, |field, cx| {
                 field.set_placeholder(notes_strings.search_placeholder, cx);
+            });
+        }
+        if let Some(find_field) = self.notes_panel.find_field.as_ref() {
+            find_field.update(cx, |field, cx| {
+                field.set_placeholder(notes_strings.find_placeholder, cx);
             });
         }
         if let Some(editor) = self.notes_panel.editor.as_ref() {
@@ -8572,6 +8586,7 @@ impl ShelluneView {
     /// and the other sessions keep answering.
     pub fn close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.end_session_resources(id, ResourceEnd::Closed, cx);
+        self.notes_panel.clear_session_state(id);
         // A host that was only saved as an unsaved quick connection goes with the
         // session it belonged to; the record of a session that is still open does not.
         self.unsaved.retain(|(session, _)| *session != id);
@@ -19877,6 +19892,7 @@ impl ShelluneView {
         self.telnet_question_open()
             || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
+            || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
             || self.batch.view().is_open()
@@ -19952,6 +19968,9 @@ impl ShelluneView {
                 .first()
                 .map(|field| field.read(cx).focus_handle().clone())
                 .unwrap_or_else(|| self.root_focus.clone());
+        }
+        if let Some(manager) = self.notes_panel.template_manager.as_ref() {
+            return manager.name.read(cx).focus_handle().clone();
         }
         if self.tool == Some(shell::Tool::Snippets) {
             return self.snippet_focus.clone();
@@ -20643,10 +20662,14 @@ impl ShelluneView {
             self.close_snippet_picker(cx);
             return true;
         }
-        // Parameter-fill dialog for a Runbook `{{var}}` code block closes before the
-        // notes modal or side panel beneath it (R2, R6).
+        // Parameter-fill dialog and custom template manager close before the notes surface beneath (R2, R5, R6).
         if self.notes_panel.template_fill.is_some() {
             self.notes_panel.template_fill = None;
+            cx.notify();
+            return true;
+        }
+        if self.notes_panel.template_manager.is_some() {
+            self.notes_panel.template_manager = None;
             cx.notify();
             return true;
         }
@@ -20655,13 +20678,7 @@ impl ShelluneView {
         if self.tool == Some(shell::Tool::Ai) && self.ai_handle_escape_layer(window, cx) {
             return true;
         }
-        if self.tool == Some(shell::Tool::Notes) && self.notes_panel.pending_delete.is_some() {
-            self.notes_panel.pending_delete = None;
-            cx.notify();
-            return true;
-        }
-        if self.tool == Some(shell::Tool::Notes) && self.notes_panel.editor.is_some() {
-            self.notes_escape_editor(cx);
+        if self.tool == Some(shell::Tool::Notes) && self.notes_handle_escape_layer(cx) {
             return true;
         }
         if self.tool.is_some() {
@@ -20722,16 +20739,9 @@ impl ShelluneView {
         if self.tool.is_none()
             && self.workspace.destination() == Destination::Notes
             && self.notes_enabled
+            && self.notes_handle_escape_layer(cx)
         {
-            if self.notes_panel.pending_delete.is_some() {
-                self.notes_panel.pending_delete = None;
-                cx.notify();
-                return true;
-            }
-            if self.notes_panel.editor.is_some() {
-                self.notes_escape_editor(cx);
-                return true;
-            }
+            return true;
         }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
         // cancel inline confirmations, step out of an editor draft, then close the panel
@@ -20746,17 +20756,8 @@ impl ShelluneView {
         }
         if side_escape_eligible
             && self.notes_side_panel_drawn()
-            && self.notes_panel.pending_delete.is_some()
+            && self.notes_handle_escape_layer(cx)
         {
-            self.notes_panel.pending_delete = None;
-            cx.notify();
-            return true;
-        }
-        if side_escape_eligible
-            && self.notes_side_panel_drawn()
-            && self.notes_panel.editor.is_some()
-        {
-            self.notes_escape_editor(cx);
             return true;
         }
         if side_escape_eligible && let Some(panel) = self.session_side_panel {
@@ -22913,6 +22914,7 @@ impl ShelluneView {
     fn markdown_surface_visible(&self, cx: &gpui::App) -> bool {
         if self.palette.is_some()
             || self.notes_panel.template_fill.is_some()
+            || self.notes_panel.template_manager.is_some()
             || self.snippet_picker_open()
             || self.snippet_fill_open()
             || self.host_fields.is_some()
@@ -31774,6 +31776,23 @@ impl Render for ShelluneView {
                 window.focus(&handle);
             }
         }
+        if let Some(manager) = self.notes_panel.template_manager.as_mut()
+            && std::mem::take(&mut manager.focus_pending)
+        {
+            let handle = manager.name.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
+        if std::mem::take(&mut self.notes_panel.find_focus_pending)
+            && self.notes_panel.find_open
+            && let Some(field) = self.notes_panel.find_field.as_ref()
+        {
+            let handle = field.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
         // Auto-focus the Note title field when starting a note editor (R1, R2).
         if std::mem::take(&mut self.focus_note_title_pending)
             && self.palette.is_none()
@@ -32366,6 +32385,7 @@ impl Render for ShelluneView {
             self.import_overlay(window, cx),
             self.tool_overlay(window, cx),
             self.notes_template_fill_overlay(window, cx),
+            self.notes_template_manager_overlay(window, cx),
             self.batch_overlay(window, cx),
             self.snippet_picker_overlay(window, cx),
             self.snippet_fill_overlay(window, cx),
